@@ -275,6 +275,7 @@ set(SRC
   intern/sound.cc
   intern/sound_reader_cache.cc
   intern/speaker.cc
+  intern/stable_id_mesh.cc
   intern/studiolight.cc
   intern/subdiv.cc
   intern/subdiv_ccg.cc
@@ -523,6 +524,7 @@ set(SRC
   BKE_sound_types.hh
   BKE_speaker.hh
   BKE_stable_id.hh
+  BKE_stable_id_mesh.hh
   BKE_studiolight.h
   BKE_subdiv.hh
   BKE_subdiv_ccg.hh
