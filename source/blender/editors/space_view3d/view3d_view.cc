@@ -387,15 +387,27 @@ static void obmat_to_viewmat(RegionView3D *rv3d, Object *ob)
   rv3d->view = RV3D_VIEW_USER; /* don't show the grid */
 
   normalize_m4_m4(bmat, ob->object_to_world().ptr());
+
+  /* view quat calculation, needed for add object.
+   * From the camera's own orientation, without its tilt correction: navigation (fly, walk,
+   * camera lock) starts from this quat and writes it back to the camera, so with the corrected
+   * one, every redraw would undo the camera's tilt. */
+  float bmat_camera[4][4];
+  float viewmat_camera[4][4];
+  copy_m4_m4(bmat_camera, bmat);
+  if (rv3d->camroll != 0.0f) {
+    rotate_m4(bmat_camera, 'Z', -rv3d->camroll);
+  }
+  invert_m4_m4(viewmat_camera, bmat_camera);
+  mat4_normalized_to_quat(rv3d->viewquat, viewmat_camera);
+
+  /* What is drawn: the camera as its tilt correction turns it. */
   BKE_camera_tilt_correction_apply(ob, bmat);
   /* Apply roll. */
   if (rv3d->camroll != 0.0f) {
     rotate_m4(bmat, 'Z', -rv3d->camroll);
   }
   invert_m4_m4(rv3d->viewmat, bmat);
-
-  /* view quat calculation, needed for add object */
-  mat4_normalized_to_quat(rv3d->viewquat, rv3d->viewmat);
 
   if (rv3d->rflag & RV3D_FLIP_X) {
     transpose_m4(rv3d->viewmat);
