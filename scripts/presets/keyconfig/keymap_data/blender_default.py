@@ -2407,6 +2407,8 @@ def km_node_editor(params):
         ("node.comment_edit", {"type": 'F2', "value": 'PRESS'},
          {"properties": [("use_active", True)]}),
         ("node.group_enter_exit", {"type": 'LEFTMOUSE', "value": 'DOUBLE_CLICK'}, None),
+        # Edit Poly stack: Tab on an active Edit Poly node edits it (passes through otherwise).
+        ("object.edit_poly_tab", {"type": 'TAB', "value": 'PRESS'}, None),
         ("node.group_edit", {"type": 'TAB', "value": 'PRESS'},
          {"properties": [("exit", False)]}),
         ("node.group_edit", {"type": 'TAB', "value": 'PRESS', "ctrl": True},
