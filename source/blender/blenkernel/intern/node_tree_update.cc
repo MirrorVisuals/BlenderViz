@@ -2140,9 +2140,12 @@ class NodeTreeMainUpdater {
       }
     }
     if (ntree.type == NTREE_GEOMETRY) {
-      /* Create references for simulations and bake nodes in geometry nodes.
-       * Those are the nodes that we want to store settings for at a higher level. */
-      for (const UString idname : {"GeometryNodeSimulationOutput"_ustr, "GeometryNodeBake"_ustr}) {
+      /* Create references for simulations, bake nodes and Edit Poly nodes in geometry nodes.
+       * Those are the nodes that we want to store settings or data for at a higher level. */
+      for (const UString idname : {"GeometryNodeSimulationOutput"_ustr,
+                                   "GeometryNodeBake"_ustr,
+                                   "GeometryNodeEditPoly"_ustr})
+      {
         for (const bNode *node : ntree.nodes_by_type(idname)) {
           nested_node_paths.append({node->identifier, -1});
         }
