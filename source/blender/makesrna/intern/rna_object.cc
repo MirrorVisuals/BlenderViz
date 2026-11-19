@@ -124,6 +124,11 @@ const EnumPropertyItem rna_enum_object_empty_drawtype_items[] = {
      ICON_MESH_PLANE,
      "Plane",
      "Square with its normal, used by Slice to cut meshes in Edit Mode"},
+    {OB_EMPTY_CYLINDER,
+     "CYLINDER",
+     ICON_MESH_CYLINDER,
+     "Cylinder",
+     "Cylinder around Z, used by cylindrical decals"},
     {OB_EMPTY_IMAGE, "IMAGE", ICON_FILE_IMAGE, "Image", ""},
     {0, nullptr, 0, nullptr, nullptr},
 };
