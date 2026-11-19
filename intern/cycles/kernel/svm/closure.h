@@ -248,9 +248,9 @@ ccl_device
       }
 
 #ifdef __CAUSTICS_TRICKS__
-      const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+      const bool reflective_caustics = (svm_caustics_reflective(kg, sd) ||
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
-      const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
+      const bool refractive_caustics = (svm_caustics_refractive(kg, sd) ||
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 #else
       const bool reflective_caustics = true;
@@ -497,9 +497,7 @@ ccl_device
           kg, &offset);
 
 #ifdef __CAUSTICS_TRICKS__
-      if (!kernel_data.integrator.caustics_reflective &&
-          (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE))
-      {
+      if (!svm_caustics_reflective(kg, sd) && (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE)) {
         break;
       }
 #endif
@@ -601,9 +599,7 @@ ccl_device
           kg, &offset);
 
 #ifdef __CAUSTICS_TRICKS__
-      if (!kernel_data.integrator.caustics_reflective &&
-          (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE))
-      {
+      if (!svm_caustics_reflective(kg, sd) && (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE)) {
         break;
       }
 #endif
@@ -673,9 +669,7 @@ ccl_device
           svm_node_get<SVMNodeRefractionBsdfData>(kg, &offset);
 
 #ifdef __CAUSTICS_TRICKS__
-      if (!kernel_data.integrator.caustics_refractive &&
-          (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE))
-      {
+      if (!svm_caustics_refractive(kg, sd) && (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE)) {
         break;
       }
 #endif
@@ -716,9 +710,9 @@ ccl_device
           kg, &offset);
 
 #ifdef __CAUSTICS_TRICKS__
-      const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+      const bool reflective_caustics = (svm_caustics_reflective(kg, sd) ||
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
-      const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
+      const bool refractive_caustics = (svm_caustics_refractive(kg, sd) ||
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
       if (!(reflective_caustics || refractive_caustics)) {
         break;
@@ -827,7 +821,7 @@ ccl_device
                                                                                           &offset);
 
 #ifdef __CAUSTICS_TRICKS__
-      if (type == CLOSURE_BSDF_GLOSSY_TOON_ID && !kernel_data.integrator.caustics_reflective &&
+      if (type == CLOSURE_BSDF_GLOSSY_TOON_ID && !svm_caustics_reflective(kg, sd) &&
           (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE))
       {
         break;

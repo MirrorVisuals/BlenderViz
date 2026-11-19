@@ -1563,6 +1563,22 @@ ccl_device_inline Spectrum slab_color_at_angle(const float3 color,
   return power(color, optical_depth);
 }
 
+/* Caustics are allowed by Light Paths, or by the material (for one water surface or glass, without
+ * the noise of caustics in the whole scene). */
+ccl_device_inline bool svm_caustics_reflective(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+  return kernel_data.integrator.caustics_reflective ||
+         (kernel_data_fetch(shaders, sd->shader & SHADER_MASK).caustics &
+          SHADER_CAUSTICS_REFLECTIVE);
+}
+
+ccl_device_inline bool svm_caustics_refractive(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+  return kernel_data.integrator.caustics_refractive ||
+         (kernel_data_fetch(shaders, sd->shader & SHADER_MASK).caustics &
+          SHADER_CAUSTICS_REFRACTIVE);
+}
+
 /* Set up coat BSDF, and return the coat albedo for layering. */
 ccl_device Spectrum bsdf_coat_setup(KernelGlobals kg,
                                     ccl_private ShaderData *sd,
@@ -1571,7 +1587,7 @@ ccl_device Spectrum bsdf_coat_setup(KernelGlobals kg,
 
 {
 #ifdef __CAUSTICS_TRICKS__
-  const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+  const bool reflective_caustics = (svm_caustics_reflective(kg, sd) ||
                                     (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 #else
   const bool reflective_caustics = true;
