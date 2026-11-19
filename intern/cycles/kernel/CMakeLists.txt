@@ -143,6 +143,7 @@ set(SRC_KERNEL_GEOM_HEADERS
   geom/point_intersect.h
   geom/primitive.h
   geom/section.h
+  geom/decal.h
   geom/shader_data.h
   geom/triangle.h
   geom/triangle_intersect.h
