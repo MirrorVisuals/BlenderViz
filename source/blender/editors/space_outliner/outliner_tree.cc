@@ -24,6 +24,7 @@
 #include "BLI_set.hh"
 #include "BLI_string.hh"
 #include "BLI_utildefines.hh"
+#include "BLI_vector.hh"
 
 #include "BKE_collection.hh"
 #include "BKE_layer.hh"
@@ -670,6 +671,47 @@ static void outliner_sort_custom(Main *bmain, Scene *scene, ListBaseT<TreeElemen
 
   outliner_sort_custom(bmain, scene, lb, sort_maps);
 }
+
+/* BlenderViz: collections (in the View Layer and Scenes displays) sorted by name among
+ * themselves, in natural order ("Floor 2" before "Floor 10"). Each keeps one of the places the
+ * collections had in the list, so they stay before the objects. */
+static bool tree_element_is_collection(const TreeElement &te)
+{
+  const TreeStoreElem *tselem = TREESTORE(&te);
+  return tselem->type == TSE_LAYER_COLLECTION ||
+         (tselem->type == TSE_SOME_ID && te.idcode == ID_GR);
+}
+
+static void outliner_sort_collections(ListBaseT<TreeElement> *lb)
+{
+  Vector<TreeElement *> elements;
+  Vector<int> places;
+  Vector<TreeElement *> collections;
+  for (TreeElement &te : *lb) {
+    if (tree_element_is_collection(te)) {
+      places.append(int(elements.size()));
+      collections.append(&te);
+    }
+    elements.append(&te);
+  }
+  if (collections.size() > 1) {
+    std::stable_sort(
+        collections.begin(), collections.end(), [](const TreeElement *a, const TreeElement *b) {
+          return BLI_strcasecmp_natural(a->name, b->name) < 0;
+        });
+    for (const int i : places.index_range()) {
+      elements[places[i]] = collections[i];
+    }
+    lb->clear_no_delete();
+    for (TreeElement *te : elements) {
+      BLI_addtail(lb, te);
+    }
+  }
+  for (TreeElement &te : *lb) {
+    outliner_sort_collections(&te.subtree);
+  }
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -1259,6 +1301,9 @@ void outliner_build_tree(Main *mainvar,
   switch (space_outliner->sort_method) {
     case SO_SORT_ALPHA:
       outliner_sort(&space_outliner->runtime->tree);
+      if ((space_outliner->flag & SO_SKIP_SORT_COLLECTIONS) == 0) {
+        outliner_sort_collections(&space_outliner->runtime->tree);
+      }
       break;
 
     case SO_SORT_CUSTOM:

@@ -446,6 +446,10 @@ class OUTLINER_PT_filter(Panel):
             col.use_property_decorate = False
             sub = col.column()
             sub.prop(space, "sort_method", text="Sort")
+            if display_mode in {'VIEW_LAYER', 'SCENES'}:
+                sub = col.column()
+                sub.active = space.sort_method == 'ALPHA'
+                sub.prop(space, "use_sort_collections")
             layout.separator()
 
         if display_mode != 'LIBRARY_OVERRIDES':

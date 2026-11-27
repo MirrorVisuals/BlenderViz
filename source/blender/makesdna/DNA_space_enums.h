@@ -157,6 +157,8 @@ enum eSpaceOutliner_Flag : short {
   SO_SCROLL_TO_ACTIVE = (1 << 7),
   SO_EXPAND_ON_FOCUS = (1 << 8),
   SO_USERS_COLUMN = (1 << 9),
+  /** BlenderViz: with Sort: Alphabetical, leave the collections in their own order. */
+  SO_SKIP_SORT_COLLECTIONS = (1 << 10),
 };
 ENUM_OPERATORS(eSpaceOutliner_Flag)
 
