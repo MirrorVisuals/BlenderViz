@@ -108,28 +108,36 @@ ccl_device float cumulus_density(KernelGlobals kg,
   if (weather.x <= 1e-3f) {
     return 0.0f;
   }
-  const float h = (p.z - c.base) / (c.thickness * weather.y);
+  const float S = c.shape_scale;
+  /* The cloud base wanders up a little from place to place (no single flat shelf). */
+  const float base_z = c.base + 0.3f * saturatef(0.5f + cirrus_fbm(p.x / (0.9f * S), p.y / (0.9f * S),
+                                                                   2, c.seed + 530u, 1e-6f));
+  const float h = (p.z - base_z) / (c.thickness * weather.y);
   if (h <= 0.0f || h >= 1.0f) {
     return 0.0f;
   }
-  /* Cumulus profile: a flat base, full in the middle, rounding off toward the top. */
-  const float grad = cirrus_smoothstep(0.0f, 0.08f, h) * (1.0f - cirrus_smoothstep(0.6f, 0.97f, h));
+  /* Cumulus profile: a base rounded off from below, full in the middle, rounding off on top. */
+  const float grad = cirrus_smoothstep(0.0f, 0.16f, h) * (1.0f - cirrus_smoothstep(0.6f, 0.97f, h));
+  /* Warp the noise with a slow noise that never repeats: no two places read the same part of the
+   * (tiling) noise volume, so no pattern lines up into rows toward the horizon. */
+  const float wx = cirrus_fbm(p.x / (2.7f * S), p.y / (2.7f * S), 2, c.seed + 500u, 1e-6f);
+  const float wy = cirrus_fbm(p.x / (2.7f * S), p.y / (2.7f * S), 2, c.seed + 510u, 1e-6f);
   /* The clouds lean with the wind higher up. */
-  const float lean = p.z - c.base;
-  const float3 q = make_float3(p.x + 0.35f * lean, p.y, p.z) / c.shape_scale;
+  const float lean = p.z - base_z;
+  /* Small enough not to stretch the shapes, large enough to shift them. */
+  const float px = p.x + 0.35f * lean + 0.45f * S * wx;
+  const float py = p.y + 0.45f * S * wy;
+  const float3 q = make_float3(px, py, p.z) / S;
   const float4 s = cumulus_noise(kg, sd, c.noise_id, q);
-  /* The same noise again, turned 37 degrees and 2.63 times smaller: medium lumps on the shapes,
-   * and the two never line up, so the tiling of the noise does not show. */
+  /* The same noise again, turned 37 degrees and 2.63 times smaller: medium lumps on the shapes. */
   const float ca = 0.7986f, sa = 0.6018f;
   const float3 q2 = make_float3(ca * q.x - sa * q.y, sa * q.x + ca * q.y, q.z) * 2.63f +
                     make_float3(0.31f, 0.67f, 0.13f);
   const float4 s2 = cumulus_noise(kg, sd, c.noise_id, q2);
-  /* And a slow variation that does not repeat at all. */
-  const float slow = cirrus_fbm(p.x / (2.3f * c.shape_scale), p.y / (2.3f * c.shape_scale), 2,
-                                c.seed + 420u, 1e-6f);
   /* Perlin-Worley shapes, cut by the low-frequency Worley; the Perlin-Worley spans only part of
-   * 0..1: stretch it so shapes and gaps differ. */
-  float base = saturatef(cumulus_remap(s.x - 0.25f * (1.0f - s.y) + 0.12f * slow, 0.3f, 0.75f, 0.0f, 1.0f));
+   * 0..1: stretch it so shapes and gaps differ. The warp also varies them slowly. */
+  float base = saturatef(
+      cumulus_remap(s.x - 0.25f * (1.0f - s.y) + 0.12f * wx, 0.3f, 0.75f, 0.0f, 1.0f));
   base = saturatef(cumulus_remap(base, 0.3f * (1.0f - s2.x), 1.0f, 0.0f, 1.0f));
   base *= grad;
   /* The coverage cuts the shapes down; thinner at the tops, so they round off. */
@@ -138,16 +146,21 @@ ccl_device float cumulus_density(KernelGlobals kg,
   if (d <= 0.0f) {
     return 0.0f;
   }
-  /* Billows: fine Worley eats the edges; swirled a little by the coarse noise. */
+  /* Billows: fine Worley eats the edges; swirled by the coarse noise, warped like the shapes. */
   const float3 swirl = make_float3(s.y - 0.5f, s.z - 0.5f, s.w - 0.5f) * (0.35f * (1.0f - h));
-  const float3 qd = make_float3(p.x + 0.3f * lean, p.y, p.z) / c.detail_scale + swirl;
+  const float3 qd = make_float3(p.x + 0.3f * lean + 0.45f * S * wx, py, p.z) / c.detail_scale + swirl;
   float hf = cumulus_noise(kg, sd, c.noise_id, qd).w;
   if (detail) {
-    hf = 0.7f * hf + 0.3f * cumulus_noise(kg, sd, c.noise_id, qd * 3.1f + make_float3(0.37f, 0.11f, 0.73f)).w;
+    const float cb = 0.4226f, sb = 0.9063f; /* 65 degrees */
+    const float3 qd2 = make_float3(cb * qd.x - sb * qd.y, sb * qd.x + cb * qd.y, qd.z) * 3.1f +
+                       make_float3(0.37f, 0.11f, 0.73f);
+    hf = 0.7f * hf + 0.3f * cumulus_noise(kg, sd, c.noise_id, qd2).w;
   }
-  /* Wispy (the Worley itself) at the base, billowy (inverted) higher up. */
+  /* Wispy (the Worley itself) at the base, billowy (inverted) higher up; far away (coarse steps)
+   * the billows fade, where they would only alias into a pattern. */
   const float hf_mod = mix(hf, 1.0f - hf, saturatef(h * 6.0f));
-  d = saturatef(cumulus_remap(d, hf_mod * 0.4f, 1.0f, 0.0f, 1.0f));
+  const float erode = 0.55f * saturatef(1.0f - 2.5f * blur);
+  d = saturatef(cumulus_remap(d, hf_mod * erode, 1.0f, 0.0f, 1.0f));
   /* Crisp surfaces, no sharper than the ray steps resolve. */
   return saturatef(d / (0.12f + blur * 1.5f));
 }
