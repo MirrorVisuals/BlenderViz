@@ -72,18 +72,27 @@ ccl_device_inline float cumulus_remap(
   return c + (x - a) / (b - a) * (d - c);
 }
 
-/* Where the clouds are (x: coverage 0..1) and how tall they grow (y: share of the thickness). */
+/* The cloud field, as in the cloud systems of Horizon Zero Dawn (Schneider 2015, 2017) and
+ * Frostbite (Hillaire 2016): a weather map says how much cloud there is overhead (up to a closed,
+ * overcast deck) and how tall it grows; within it, big Perlin-Worley shapes (kilometres across)
+ * are cut down by the coverage, and finer Worley billows erode their edges, wispy at the base and
+ * billowy at the tops. */
+
+/* Coverage (x, 0..1) and the share of the layer the clouds grow into (y). */
 ccl_device float2 cumulus_weather(const ccl_global SVMNodeTexSkyCumulusData &c,
                                   const float x,
                                   const float y)
 {
-  const float s = c.weather_scale;
+  const float s = 3.0f * c.weather_scale;
   const float n = cirrus_fbm(x / s, y / s, 4, c.seed + 300u, 1e-6f);
-  const float n2 = cirrus_fbm(x / (0.35f * s), y / (0.35f * s), 3, c.seed + 350u, 1e-6f);
-  float cov = saturatef((n * 0.8f + n2 * 0.5f) * 1.6f + (c.coverage - 0.5f) * 1.4f + 0.5f);
-  cov = cirrus_smoothstep(0.35f, 0.8f, cov);
-  const float tall = cirrus_fbm(x / (1.3f * s), y / (1.3f * s), 2, c.seed + 390u, 1e-6f);
-  const float h = clamp(0.45f + 0.9f * tall + 0.35f * cov, 0.25f, 1.0f);
+  const float n2 = cirrus_fbm(x / (0.3f * s), y / (0.3f * s), 3, c.seed + 350u, 1e-6f);
+  const float field = saturatef(0.5f + 1.1f * n + 0.45f * n2);
+  /* Coverage 0 clear, 0.5 broken, 1 closed. */
+  /* A soft map: the 3D shapes, not the map, make the outlines of the clouds. */
+  const float cov = saturatef(
+      cumulus_remap(field, 0.85f - 1.1f * c.coverage, 1.45f - 1.1f * c.coverage, 0.0f, 1.0f));
+  const float tall = cirrus_fbm(x / (1.7f * s), y / (1.7f * s), 2, c.seed + 390u, 1e-6f);
+  const float h = clamp(0.35f + 0.9f * tall + 0.4f * cov, 0.2f, 1.0f);
   return make_float2(cov, h);
 }
 
@@ -93,34 +102,44 @@ ccl_device float cumulus_density(KernelGlobals kg,
                                  const ccl_global SVMNodeTexSkyCumulusData &c,
                                  const float3 p,
                                  const float2 weather,
-                                 const bool detail)
+                                 const bool detail,
+                                 const float blur)
 {
+  if (weather.x <= 1e-3f) {
+    return 0.0f;
+  }
   const float h = (p.z - c.base) / (c.thickness * weather.y);
   if (h <= 0.0f || h >= 1.0f) {
     return 0.0f;
   }
-  /* Domes: the cloud narrows toward its top. */
-  const float cov = weather.x * (1.0f - 0.75f * h * sqrtf(h));
-  if (cov <= 1e-3f) {
+  /* Cumulus profile: a flat base, full in the middle, rounding off toward the top. */
+  const float grad = cirrus_smoothstep(0.0f, 0.08f, h) * (1.0f - cirrus_smoothstep(0.6f, 0.97f, h));
+  /* The clouds lean with the wind higher up. */
+  const float lean = p.z - c.base;
+  const float3 q = make_float3(p.x + 0.35f * lean, p.y, p.z) / c.shape_scale;
+  const float4 s = cumulus_noise(kg, sd, c.noise_id, q);
+  /* Perlin-Worley shapes, cut by the low-frequency Worley. */
+  /* The Perlin-Worley spans only part of 0..1: stretch it so shapes and gaps differ. */
+  float base = saturatef(cumulus_remap(s.x - 0.25f * (1.0f - s.y), 0.3f, 0.75f, 0.0f, 1.0f));
+  base *= grad;
+  /* The coverage cuts the shapes down; thinner at the tops, so they round off. */
+  const float cov = weather.x * (1.0f - 0.25f * h);
+  float d = saturatef(cumulus_remap(base, 1.0f - cov, 1.0f, 0.0f, 1.0f)) * cov;
+  if (d <= 0.0f) {
     return 0.0f;
   }
-  const float grad = cirrus_smoothstep(0.0f, 0.1f, h) * (1.0f - cirrus_smoothstep(0.45f, 1.0f, h));
-  /* The clouds lean a little with the wind higher up. */
-  const float lean = p.z - c.base;
-  const float3 q = make_float3(p.x + 0.4f * lean, p.y, p.z) / c.shape_scale;
-  const float4 s = cumulus_noise(kg, sd, c.noise_id, q);
-  float base = saturatef(cumulus_remap(s.x, -(1.0f - s.y * 0.6f - s.z * 0.4f), 1.0f, 0.0f, 1.0f));
-  base = cirrus_smoothstep(0.45f, 0.95f, base);
-  float d = saturatef(cumulus_remap(base * grad, 1.0f - cov, 1.0f, 0.0f, 1.0f)) * cov;
-  if (detail && d > 0.0f) {
-    const float3 qd = make_float3(p.x + 0.3f * lean, p.y, p.z) / c.detail_scale;
-    const float dn = cumulus_noise(kg, sd, c.noise_id, qd).w;
-    /* Wispy at the base, billowy at the top. */
-    const float top = saturatef(h * 3.0f);
-    const float mod = dn * (1.0f - top) + (1.0f - dn) * top;
-    d = saturatef(cumulus_remap(d, mod * 0.3f, 1.0f, 0.0f, 1.0f));
+  /* Billows: fine Worley eats the edges; swirled a little by the coarse noise. */
+  const float3 swirl = make_float3(s.y - 0.5f, s.z - 0.5f, s.w - 0.5f) * (0.35f * (1.0f - h));
+  const float3 qd = make_float3(p.x + 0.3f * lean, p.y, p.z) / c.detail_scale + swirl;
+  float hf = cumulus_noise(kg, sd, c.noise_id, qd).w;
+  if (detail) {
+    hf = 0.7f * hf + 0.3f * cumulus_noise(kg, sd, c.noise_id, qd * 3.1f + make_float3(0.37f, 0.11f, 0.73f)).w;
   }
-  return d;
+  /* Wispy (the Worley itself) at the base, billowy (inverted) higher up. */
+  const float hf_mod = mix(hf, 1.0f - hf, saturatef(h * 6.0f));
+  d = saturatef(cumulus_remap(d, hf_mod * 0.4f, 1.0f, 0.0f, 1.0f));
+  /* Crisp surfaces, no sharper than the ray steps resolve. */
+  return saturatef(d / (0.12f + blur * 1.5f));
 }
 
 /* Distance along a ray (sine of its elevation `dz`) to height `height` above the curved ground. */
@@ -140,6 +159,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
                               const float3 dir,
                               const float3 sun_dir,
                               const float3 sky_rgb,
+                              const float3 clear_sky,
                               const CirrusAmbient &ambient)
 {
   if (dir.z <= 0.0f) {
@@ -152,12 +172,12 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   if (t0 > max_distance) {
     return sky_rgb;
   }
-  const float t1 = fminf(cumulus_distance_to(dir.z, c.base + c.thickness, earth), t0 + 25.0f);
+  const float t1 = fminf(cumulus_distance_to(dir.z, c.base + c.thickness, earth), t0 + 15.0f);
 
   /* Full detail, except where the sky is baked for sampling the light it casts. */
   const bool camera = (path_flag & PATH_RAY_IMPORTANCE_BAKE) == 0;
-  const int steps = camera ? 48 : 12;
-  const int light_steps = camera ? 5 : 2;
+  const int steps = camera ? 112 : 12;
+  const int light_steps = camera ? 6 : 2;
   const float dt = (t1 - t0) / float(steps);
   const float jitter = cirrus_unit(
       hash_uint3(__float_as_uint(dir.x), __float_as_uint(dir.y), __float_as_uint(dir.z)));
@@ -170,9 +190,9 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   }
   const float3 sun_xyz = make_float3(c.sun_x, c.sun_y, c.sun_z);
   /* Light from all around: the sky above at the tops, the horizon and the sunlit ground below. */
-  const float3 amb_top = ambient.above * (M_PI_F * 0.9f);
+  const float3 amb_top = ambient.above * (M_PI_F * 0.85f);
   const float3 ground = sun_xyz * (fmaxf(sun_dir.z, 0.0f) * 0.25f);
-  const float3 amb_bottom = ground * 0.5f + ambient.below * (M_PI_F * 0.3f);
+  const float3 amb_bottom = ground * 0.3f + ambient.below * (M_PI_F * 0.2f);
 
   float transmittance = 1.0f;
   float3 light = zero_float3();
@@ -183,11 +203,12 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     p.z = t * dir.z + t * t * (1.0f - dir.z * dir.z) / (2.0f * earth);
     p.x += c.offset_x;
     p.y += c.offset_y;
+    /* Edges no sharper than a step can resolve. */
     const float2 weather = cumulus_weather(c, p.x, p.y);
-    if (weather.x < 0.01f) {
+    if (weather.x < 1e-3f) {
       continue;
     }
-    const float rho = cumulus_density(kg, sd, c, p, weather, camera && t < 40.0f);
+    const float rho = cumulus_density(kg, sd, c, p, weather, camera && t < 60.0f, 0.7f * dt);
     if (rho < 1e-3f) {
       continue;
     }
@@ -195,22 +216,24 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     float od = 0.0f, prev = 0.0f;
     for (int j = 0; j < light_steps; j++) {
       const float f = float(j + 1) / float(light_steps);
-      const float ld = 0.04f + 1.36f * f * f;
+      const float ld = 0.015f + 1.985f * f * f;
       const float3 q = p + sun_dir * ld;
-      od += cumulus_density(kg, sd, c, q, cumulus_weather(c, q.x, q.y), false) * c.sigma *
+      od += cumulus_density(kg, sd, c, q, cumulus_weather(c, q.x, q.y), camera && j < 2 && t < 30.0f,
+                            0.5f * (ld - prev)) *
+            c.sigma *
             (ld - prev);
       prev = ld;
     }
     float scatter = 0.0f;
     for (int k = 0; k < 4; k++) {
       const float g = 1.0f / float(1 << k);
-      scatter += g * phase[k] * expf(-od * g * (k ? 0.25f : 1.0f));
+      scatter += g * phase[k] * expf(-od * g * (k ? 0.4f : 1.0f));
     }
     /* Edges facing the sun are a little darker: little light has scattered in yet. */
     const float powder = 1.0f - expf(-rho * c.sigma * 0.15f);
-    scatter *= M_PI_F * (0.6f + 0.4f * powder);
+    scatter *= M_PI_F * 1.15f * (0.6f + 0.4f * powder);
     const float hn = saturatef((p.z - c.base) / (c.thickness * weather.y));
-    const float3 amb = amb_top * (0.35f + 0.65f * hn) + amb_bottom * ((1.0f - hn) * 0.6f);
+    const float3 amb = amb_top * (0.4f + 0.6f * hn) + amb_bottom * ((1.0f - hn) * 0.45f);
     const float3 source = sun_xyz * scatter + amb * (1.0f / M_2PI_F);
     const float step_t = expf(-rho * c.sigma * dt);
     const float absorbed = transmittance * (1.0f - step_t);
@@ -219,6 +242,8 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     w_sum += absorbed;
     transmittance *= step_t;
     if (transmittance < 0.01f) {
+      /* Opaque: nothing of the sky behind, not even the sun's disc, shows through. */
+      transmittance = 0.0f;
       break;
     }
   }
@@ -236,8 +261,12 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
                                    expf(-(c.rayleigh_b * column_r + c.mie * column_m)));
   const float3 cloud_rgb = xyz_to_rgb_clamped(kg, light);
   /* The haze glows like the sky there, but not like the sun's disc behind a cloud. */
-  const float3 haze = min(sky_rgb, xyz_to_rgb_clamped(kg, ambient.below) * 4.0f);
-  return sky_rgb * transmittance + cloud_rgb * t_air +
+  const float3 haze = min(min(clear_sky, xyz_to_rgb_clamped(kg, ambient.above) * 1.5f),
+                          xyz_to_rgb_clamped(kg, ambient.below) * 4.0f);
+  /* Behind cloud the sun's disc is hidden; only thin edges let it glow through. */
+  const float3 no_disc = min(sky_rgb, xyz_to_rgb_clamped(kg, ambient.above) * 1.5f);
+  const float3 behind = mix(no_disc, sky_rgb, cirrus_smoothstep(0.6f, 0.95f, transmittance));
+  return behind * transmittance + cloud_rgb * t_air +
          haze * (one_float3() - t_air) * (1.0f - transmittance);
 }
 
