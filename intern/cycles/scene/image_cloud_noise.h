@@ -35,4 +35,32 @@ class CloudNoiseLoader : public ImageLoader {
   bool equals(const ImageLoader &other) const override;
 };
 
+/* Cumulus from a large-eddy simulation (scene/image_cloud_noise.cpp reads cumulus_les.bin): up to
+ * four moments of a simulated cumulus field, one per channel, as NZ slices of NX x NY in a grid of
+ * tiles with a wrapped border (the simulation is periodic, so it tiles). Must match
+ * kernel/svm/sky_cumulus.h. */
+#define CLOUD_LES_RES 256
+#define CLOUD_LES_TILE 258
+#define CLOUD_LES_NZ 72
+#define CLOUD_LES_COLS 9
+
+class CloudLESLoader : public ImageLoader {
+ public:
+  explicit CloudLESLoader(const string &path) : path_(path) {}
+  ~CloudLESLoader() override = default;
+
+  bool load_metadata(ImageMetaData &metadata,
+                     const ImageLoaderParams &params,
+                     Progress &progress) override;
+
+  bool load_pixels(const ImageMetaData &metadata, void *pixels) override;
+
+  string name() const override;
+
+  bool equals(const ImageLoader &other) const override;
+
+ private:
+  string path_;
+};
+
 CCL_NAMESPACE_END
