@@ -637,10 +637,17 @@ def cirrocumulus_from_bands(band10, visible, pixel_m):
     ex = np.maximum(visible - np.percentile(visible, 15), 0.0)
     level = _blur(ex, r) + 0.01
     texture = energy / level
-    cells_here = _smoothstep(np.percentile(texture, 70), np.percentile(texture, 92), texture)
+    # High cloud (band 10) that is thin in the visible: cirrocumulus, not thick cloud masses
+    # (cumulus seen through cirrus are bright and textured as well).
     high = _smoothstep(0.03, 0.25, _blur(cirrus_opacity_from_band(band10), 3))
+    high = high * (1.0 - _smoothstep(0.12, 0.22, level))
+    # How textured counts as cells, judged among the high cloud only: over a large scene the low
+    # cumulus over land would take the top of the range otherwise.
+    region = texture[high > 0.5]
+    ref = region if region.size > 1000 else texture
+    cells_here = _smoothstep(np.percentile(ref, 55), np.percentile(ref, 85), texture)
     cell = np.maximum(ex - _blur(ex, max(2, int(round(8 * px)))) * 0.6, 0.0)
-    inside = cell[cells_here > 0.5]
+    inside = cell[(cells_here > 0.5) & (high > 0.5)]
     scale = np.percentile(inside, 96) if inside.size else max(float(cell.max()), 1e-4)
     op = np.clip(cell / max(scale, 1e-5), 0.0, 1.0) ** 1.1 * cells_here * high
     return np.clip(op * 0.9, 0.0, 1.0).astype(np.float32)
