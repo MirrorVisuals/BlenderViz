@@ -663,8 +663,50 @@ def find_satellite_band(path, band):
     return None
 
 
+def _sat_value_noise(x, y, k):
+    """Smooth value noise, -1..1, at points x, y (in lattice cells)."""
+    ix = np.floor(x).astype(np.int64)
+    iy = np.floor(y).astype(np.int64)
+    fx = x - ix
+    fy = y - iy
+    fx = fx * fx * (3 - 2 * fx)
+    fy = fy * fy * (3 - 2 * fy)
+
+    def h(i, j):
+        return _sat_hash(i, j, k) * 2 - 1
+
+    a = h(ix, iy) * (1 - fx) + h(ix + 1, iy) * fx
+    b = h(ix, iy + 1) * (1 - fx) + h(ix + 1, iy + 1) * fx
+    return a * (1 - fy) + b * fy
+
+
+def _sat_erode(op, ref, px, py, foot, strength, size_km=0.12):
+    """Crisp, ragged cloud edges finer than the satellite pixels: fractal noise on the cloud layer
+    (px, py in km) cuts into the soft falloff of each cloud, judged against the local cloud
+    brightness `ref`, so the thick middle stays. Fades out where the noise would be smaller than
+    the map's pixels (`foot`, km), toward the horizon."""
+    n = np.zeros_like(op)
+    norm = 0.0
+    amp = 1.0
+    s = size_km
+    for o in range(4):
+        w = np.clip(s / np.maximum(foot, 1e-6) / 2.0 - 1.0, 0.0, 1.0)
+        ang = 0.6 + 1.7 * o
+        c, si = math.cos(ang), math.sin(ang)
+        n += amp * w * _sat_value_noise((px * c - py * si) / s + 13.1 * o,
+                                        (px * si + py * c) / s - 7.7 * o, 50 + o)
+        norm += amp
+        amp *= 0.55
+        s *= 0.5
+    n /= norm
+    fade = np.clip(size_km / np.maximum(foot, 1e-6) / 2.0 - 1.0, 0.0, 1.0)
+    thr = strength * fade * (0.25 + 0.5 * np.clip(0.5 + 1.2 * n, 0.0, 1.0))
+    t = np.clip((op / np.maximum(ref, 0.03) - thr) / 0.08, 0.0, 1.0)
+    return op * (t * t * (3 - 2 * t))
+
+
 def cloud_map_from_planar(op_src, pixel_m, size=2048, altitude_m=9000.0, rotation=0.0,
-                          horizon_fade=3.0, shading_src=None):
+                          horizon_fade=3.0, shading_src=None, crisp=0.0):
     """Fisheye cloud map (as from the photos) of a top-down map of a cloud layer at altitude_m:
     the map is laid out over the sky at that height, repeated mirrored beyond its edges, and
     filtered more where it is seen from far away (toward the horizon)."""
@@ -701,6 +743,7 @@ def cloud_map_from_planar(op_src, pixel_m, size=2048, altitude_m=9000.0, rotatio
         gx, gy = px / cell, py / cell
         ix, iy = np.floor(gx).astype(np.int64), np.floor(gy).astype(np.int64)
         res = np.zeros_like(X)
+        res_ref = np.zeros_like(X)
         wsum = np.zeros_like(X)
         for dx in (0, 1):
             for dy in (0, 1):
@@ -713,6 +756,7 @@ def cloud_map_from_planar(op_src, pixel_m, size=2048, altitude_m=9000.0, rotatio
                 u = 0.5 + (px - cx * cell + ox) / width_km
                 v = 0.5 + (py - cy * cell + oy) / height_km
                 val = np.zeros_like(X)
+                ref = np.zeros_like(X)
                 for L in range(len(pyr) - 1):
                     m = l0 == L
                     if not m.any():
@@ -720,9 +764,16 @@ def cloud_map_from_planar(op_src, pixel_m, size=2048, altitude_m=9000.0, rotatio
                     a0 = _sat_sample(pyr[L], u[m], v[m])
                     a1 = _sat_sample(pyr[L + 1], u[m], v[m])
                     val[m] = a0 * (1 - fl[m]) + a1 * fl[m]
+                    if crisp > 0.0:
+                        # The cloud brightness around (about 160 m): what the edges are cut against.
+                        ref[m] = _sat_sample(pyr[min(L + 3, len(pyr) - 1)], u[m], v[m])
                 res += val * w
+                res_ref += ref * w
                 wsum += w
         res /= np.maximum(wsum, 1e-6)
+        if crisp > 0.0:
+            res_ref = np.maximum(res_ref / np.maximum(wsum, 1e-6) * 1.6, res)
+            res = _sat_erode(res, res_ref, px, py, foot, crisp)
         el = 90.0 - np.degrees(theta)
         res *= _smoothstep(0.0, horizon_fade, el)
         res[~inside] = 0
@@ -763,7 +814,9 @@ def make_cloud_map_from_satellite(band_image, pixel_m=20.0, name=None, size=8192
         op = cirrocumulus_from_bands(band, sum(visible) / len(visible), pixel_m)
     elif visible:
         op = sharpen_cirrus(op, band, sum(visible) / len(visible), pixel_m)
-    data = cloud_map_from_planar(op, pixel_m, size=size, altitude_m=altitude_m, rotation=rotation)
+    # Cirrocumulus: small cloudlets, a few satellite pixels each: crisp edges finer than those.
+    data = cloud_map_from_planar(op, pixel_m, size=size, altitude_m=altitude_m, rotation=rotation,
+                                 crisp=1.0 if kind == 'CIRROCUMULUS' else 0.0)
     if layer2_of is not None:
         return put_second_layer(layer2_of, data[..., 0])
     rgba = np.zeros((size, size, 4), dtype=np.float32)

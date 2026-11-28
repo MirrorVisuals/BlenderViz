@@ -1114,7 +1114,7 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_INT(cloud_seed, "Cloud Seed", 0);
   SOCKET_FLOAT(cloud_map_shading, "Cloud Map Shading", 0.5f);
   SOCKET_FLOAT(cloud_detail, "Cloud Detail", 0.3f);
-  SOCKET_FLOAT(cloud_edge_softness, "Cloud Edge Softness", 0.5f);
+  SOCKET_FLOAT(cloud_edge_softness, "Cloud Edge Softness", 0.2f);
   SOCKET_FLOAT(cloud_edge_detail, "Cloud Edge Detail", 0.5f);
   SOCKET_FLOAT(cloud_density2, "Cloud Density 2", 1.0f);
   /* BlenderViz: cumulus clouds. */

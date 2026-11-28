@@ -4136,7 +4136,7 @@ static void rna_ShaderNodeTexSky_clouds_update(Main *bmain, Scene *scene, Pointe
     sky->cloud_comb = DEG2RADF(35.0f);
     sky->cloud_map_shading = 0.5f;
     sky->cloud_detail = 0.3f;
-    sky->cloud_edge_softness = 0.5f;
+    sky->cloud_edge_softness = 0.2f;
     sky->cloud_edge_detail = 0.5f;
   }
   if (sky->use_cumulus && sky->cumulus_size == 0.0f) {

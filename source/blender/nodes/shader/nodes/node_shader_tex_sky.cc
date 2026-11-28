@@ -151,7 +151,7 @@ static void node_shader_init_tex_sky(bNodeTree * /*ntree*/, bNode *node)
   tex->cloud_comb = DEG2RADF(35.0f);
   tex->cloud_map_shading = 0.5f;
   tex->cloud_detail = 0.3f;
-  tex->cloud_edge_softness = 0.5f;
+  tex->cloud_edge_softness = 0.2f;
   tex->cloud_edge_detail = 0.5f;
   tex->cumulus_coverage = 0.4f;
   tex->cumulus_size = 1.0f;
