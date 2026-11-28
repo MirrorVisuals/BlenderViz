@@ -625,6 +625,27 @@ def sharpen_cirrus(op, band10, visible, pixel_m):
     return np.clip(op * gain, 0.0, 1.0).astype(np.float32)
 
 
+def cirrocumulus_from_bands(band10, visible, pixel_m):
+    """Opacity of cirrocumulus (rows of small high cloudlets, "mackerel sky"): where the visible
+    bands have a fine cellular texture (cells of 0.3 to 1 km), the cirrus band confirms high cloud,
+    and the cloudlets themselves are brighter than the veil around them. Cirrus streaks (smooth)
+    are left out."""
+    px = 20.0 / pixel_m
+    fine = _blur(visible, max(1, int(round(2 * px)))) - _blur(visible, max(2, int(round(12 * px))))
+    r = max(2, int(round(20 * px)))
+    energy = _blur(np.abs(fine), r)
+    ex = np.maximum(visible - np.percentile(visible, 15), 0.0)
+    level = _blur(ex, r) + 0.01
+    texture = energy / level
+    cells_here = _smoothstep(np.percentile(texture, 70), np.percentile(texture, 92), texture)
+    high = _smoothstep(0.03, 0.25, _blur(cirrus_opacity_from_band(band10), 3))
+    cell = np.maximum(ex - _blur(ex, max(2, int(round(8 * px)))) * 0.6, 0.0)
+    inside = cell[cells_here > 0.5]
+    scale = np.percentile(inside, 96) if inside.size else max(float(cell.max()), 1e-4)
+    op = np.clip(cell / max(scale, 1e-5), 0.0, 1.0) ** 1.1 * cells_here * high
+    return np.clip(op * 0.9, 0.0, 1.0).astype(np.float32)
+
+
 def find_satellite_band(path, band):
     """The image of another band next to `path` (same folder, name containing the band)."""
     import os
@@ -704,7 +725,8 @@ def cloud_map_from_planar(op_src, pixel_m, size=2048, altitude_m=9000.0, rotatio
 
 
 def make_cloud_map_from_satellite(band_image, pixel_m=20.0, name=None, size=8192,
-                                  altitude_m=9000.0, rotation=0.0, layer2_of=None):
+                                  altitude_m=9000.0, rotation=0.0, layer2_of=None,
+                                  kind='CIRRUS'):
     """New Blender image (packed) with the cirrus of a Sentinel-2 band 10 image (the cirrus band),
     laid out over the sky at altitude_m."""
     import bpy
@@ -720,15 +742,19 @@ def make_cloud_map_from_satellite(band_image, pixel_m=20.0, name=None, size=8192
     # The visible bands next to it, if they are there: finer detail.
     path = bpy.path.abspath(band_image.filepath)
     visible = []
-    for name in ('B03', 'B04'):
-        other = find_satellite_band(path, name)
+    for band_name in ('B03', 'B04'):
+        other = find_satellite_band(path, band_name)
         if other:
-            image = bpy.data.images.load(other)
-            image.colorspace_settings.is_data = True
-            if tuple(image.size) == tuple(band_image.size):
-                visible.append(read(image))
-            bpy.data.images.remove(image)
-    if visible:
+            other_image = bpy.data.images.load(other)
+            other_image.colorspace_settings.is_data = True
+            if tuple(other_image.size) == tuple(band_image.size):
+                visible.append(read(other_image))
+            bpy.data.images.remove(other_image)
+    if kind == 'CIRROCUMULUS':
+        if not visible:
+            raise ValueError("Cirrocumulus needs the visible bands (B03, B04) next to band 10")
+        op = cirrocumulus_from_bands(band, sum(visible) / len(visible), pixel_m)
+    elif visible:
         op = sharpen_cirrus(op, band, sum(visible) / len(visible), pixel_m)
     data = cloud_map_from_planar(op, pixel_m, size=size, altitude_m=altitude_m, rotation=rotation)
     if layer2_of is not None:

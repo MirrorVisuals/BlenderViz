@@ -1852,6 +1852,18 @@ def cloud_map_presets():
     return sorted(maps.items())
 
 
+def cloud_map_usable_for_layer2(image):
+    """A cloud map to add a second layer to: square (the fisheye) and not a raw source image."""
+    return image is not None and image.size[0] == image.size[1] and image.size[0] >= 512
+
+
+def refresh_cloud_map(sky, image):
+    """Assign the cloud map again, so the viewport picks up pixels changed in place."""
+    sky.cloud_map = None
+    sky.cloud_map = image
+    image.update_tag()
+
+
 def load_cloud_map(path):
     """The image of a cloud map file (loaded once), as data (not color)."""
     image = bpy.data.images.load(path, check_existing=True)
@@ -1983,8 +1995,9 @@ class CYCLES_OT_world_cloud_map_from_hdri(Operator):
             name = "Clouds " + os.path.splitext(os.path.basename(self.filepath))[0]
             sky = world_sky_node(context_world(context))
             layer2_of = sky.cloud_map if self.layer == '2' else None
-            if self.layer == '2' and layer2_of is None:
-                self.report({'ERROR'}, "Make or choose the first cloud map first")
+            if self.layer == '2' and not cloud_map_usable_for_layer2(layer2_of):
+                self.report({'ERROR'}, "Layer 2 is added to the current cloud map: make that one "
+                            "first (Photo Clouds, From HDRI or From Satellite)")
                 return {'CANCELLED'}
             image = cloud_map.make_cloud_map(source, name=name, size=int(self.size),
                                              rotation=self.rotation, layer2_of=layer2_of)
@@ -1992,7 +2005,7 @@ class CYCLES_OT_world_cloud_map_from_hdri(Operator):
             if source.name not in existing and source.users == 0:
                 bpy.data.images.remove(source)
         sky = world_sky_node(context_world(context))
-        sky.cloud_map = image
+        refresh_cloud_map(sky, image)
         sky.cloud_scale = 5.0
         if self.layer == '2' and sky.cloud_density2 == 0.0:
             sky.cloud_density2 = 1.0
@@ -2009,6 +2022,13 @@ class CYCLES_OT_world_cloud_map_from_satellite(Operator):
 
     filepath: bpy.props.StringProperty(subtype='FILE_PATH')
     filter_glob: bpy.props.StringProperty(default="*.tif;*.tiff", options={'HIDDEN'})
+    kind: bpy.props.EnumProperty(
+        name="Clouds",
+        items=(('CIRRUS', "Cirrus", "Fibrous streaks and veils"),
+               ('CIRROCUMULUS', "Cirrocumulus", "Small high cloudlets in rows (\"mackerel sky\"); "
+                "needs the visible bands B03 and B04 next to band 10. Best as Layer 2")),
+        default='CIRRUS',
+    )
     pixel_size: bpy.props.FloatProperty(
         name="Pixel Size", subtype='DISTANCE', default=20.0, min=1.0, max=1000.0,
         description="Size of one pixel of the satellite image on the ground (the resolution it "
@@ -2055,16 +2075,21 @@ class CYCLES_OT_world_cloud_map_from_satellite(Operator):
             sky = world_sky_node(context_world(context))
             name = "Clouds " + os.path.splitext(os.path.basename(self.filepath))[0]
             layer2_of = sky.cloud_map if self.layer == '2' else None
-            if self.layer == '2' and layer2_of is None:
-                self.report({'ERROR'}, "Make or choose the first cloud map first")
+            if self.layer == '2' and not cloud_map_usable_for_layer2(layer2_of):
+                self.report({'ERROR'}, "Layer 2 is added to the current cloud map: make that one "
+                            "first (Photo Clouds, From HDRI or From Satellite)")
                 return {'CANCELLED'}
             image = cloud_map.make_cloud_map_from_satellite(
                 source, pixel_m=self.pixel_size, name=name, size=int(self.size),
-                altitude_m=sky.cloud_altitude, rotation=self.rotation, layer2_of=layer2_of)
+                altitude_m=sky.cloud_altitude, rotation=self.rotation, layer2_of=layer2_of,
+                kind=self.kind)
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
         finally:
             if source.name not in existing and source.users == 0:
                 bpy.data.images.remove(source)
-        sky.cloud_map = image
+        refresh_cloud_map(sky, image)
         sky.cloud_scale = 5.0
         if self.layer == '2' and sky.cloud_density2 == 0.0:
             sky.cloud_density2 = 1.0
