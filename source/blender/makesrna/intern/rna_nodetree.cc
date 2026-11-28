@@ -5571,6 +5571,17 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
                            "cirrocumulus added to cirrus), mixed with the first");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
+  prop = RNA_def_property(srna, "cloud_cell_size", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.0f, 5000.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 2000.0f, 100, 0);
+  RNA_def_property_float_default(prop, 250.0f);
+  RNA_def_property_ui_text(prop,
+                           "Cell Size",
+                           "With a cloud map: size of the cirrocumulus cloudlets, drawn sharp at "
+                           "any zoom where the map's second layer has them (0: the map's own "
+                           "shapes)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
   /* BlenderViz: cumulus clouds. */
   prop = RNA_def_property(srna, "use_cumulus", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "use_cumulus", 1);

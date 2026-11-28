@@ -2662,7 +2662,9 @@ struct NodeTexSky {
   float cumulus_density = 0;
   /** With a cloud map: optical thickness of its second layer (opacity in blue). */
   float cloud_density2 = 0;
-  char _pad_layer2[4] = {};
+  /** With a cloud map: size of procedural cirrocumulus cells (m), the map's second layer then
+   * says where they are. 0: the second layer is their shapes. */
+  float cloud_cell_size = 0;
 };
 
 struct NodeTexImage {

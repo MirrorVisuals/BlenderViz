@@ -1019,6 +1019,7 @@ SVMNodeTexSkyCloudsData SkyTextureNode::clouds_data()
       .edge_detail = clamp(cloud_edge_detail, 0.0f, 1.0f),
       .layer1 = max(cloud_density, 0.0f),
       .layer2 = max(cloud_density2, 0.0f),
+      .cell_size = max(cloud_cell_size, 0.0f) / 1000.0f,
   };
 }
 
@@ -1117,6 +1118,7 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_FLOAT(cloud_edge_softness, "Cloud Edge Softness", 0.2f);
   SOCKET_FLOAT(cloud_edge_detail, "Cloud Edge Detail", 0.5f);
   SOCKET_FLOAT(cloud_density2, "Cloud Density 2", 1.0f);
+  SOCKET_FLOAT(cloud_cell_size, "Cloud Cell Size", 250.0f);
   /* BlenderViz: cumulus clouds. */
   SOCKET_BOOLEAN(use_cumulus, "Cumulus", false);
   SOCKET_FLOAT(cumulus_coverage, "Cumulus Coverage", 0.4f);

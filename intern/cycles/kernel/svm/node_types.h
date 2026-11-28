@@ -845,6 +845,9 @@ struct SVMNodeTexSkyCloudsData {
   /* Cloud map: optical thickness of its two layers (opacity in red and in blue). */
   float layer1;
   float layer2;
+  /* Cloud map: size of procedural cirrocumulus cells (km); the map's blue is then where they
+   * are. 0: the blue is their shapes. */
+  float cell_size;
 };
 static_assert(alignof(SVMNodeTexSkyCloudsData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCloudsData) % sizeof(uint) == 0);

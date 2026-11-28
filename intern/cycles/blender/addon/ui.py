@@ -2093,6 +2093,11 @@ class CYCLES_OT_world_cloud_map_from_satellite(Operator):
         sky.cloud_scale = 5.0
         if self.layer == '2' and sky.cloud_density2 == 0.0:
             sky.cloud_density2 = 1.0
+        if self.kind == 'CIRROCUMULUS' and sky.cloud_cell_size == 0.0:
+            # The map now says where the cirrocumulus are; the Sky Texture draws the cells.
+            sky.cloud_cell_size = 250.0
+            sky.cloud_amount = 0.8
+            sky.cloud_dapple = 0.2
         sky.use_clouds = True
         return {'FINISHED'}
 
@@ -2132,6 +2137,10 @@ class CYCLES_WORLD_PT_clouds(CyclesButtonsPanel, Panel):
             col = layout.column(align=True)
             col.prop(sky, "cloud_density", text="Density")
             col.prop(sky, "cloud_density2", text="Layer 2 Density")
+            col.prop(sky, "cloud_cell_size")
+            if sky.cloud_cell_size > 0.0:
+                col.prop(sky, "cloud_amount", text="Cell Coverage")
+                col.prop(sky, "cloud_dapple", text="Cell Opacity")
             col.prop(sky, "cloud_map_shading")
             col.prop(sky, "cloud_direction", text="Rotation")
             col = layout.column(align=True)
