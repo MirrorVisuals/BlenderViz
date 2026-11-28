@@ -1151,6 +1151,12 @@ static ShaderNode *add_node(Scene *scene,
       return dir ? path_join(*dir, "cumulus_les.bin") : string();
     }();
     sky->cumulus_les_path = les_path;
+    static const string stamp_path = les_path.empty() ?
+                                         string() :
+                                         path_join(path_dirname(les_path), "cumulus_stamps.bin");
+    /* The scattered library is switched off: the continuous simulated field looks better. */
+    (void)stamp_path;
+    sky->cumulus_stamp_path = string();
     /* BlenderViz: cloud map, made from a photo (the node's image). */
     blender::Image *b_cloud_image = blender::id_cast<blender::Image *>(b_node.id);
     if (b_cloud_image && storage.use_clouds) {

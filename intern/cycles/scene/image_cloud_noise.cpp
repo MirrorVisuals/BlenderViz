@@ -249,4 +249,79 @@ bool CloudLESLoader::equals(const ImageLoader &other) const
   return path_ == o.path_;
 }
 
+/* The cloud library: header "LESS", n, nxy, nz (int32), then uint8 [n][nz][nxy][nxy]. */
+static constexpr int STAMP_SLOTS = CLOUD_STAMP_N / 4;
+static constexpr int STAMP_TILES = STAMP_SLOTS * CLOUD_STAMP_NZ;
+static constexpr int STAMP_ROWS = (STAMP_TILES + CLOUD_STAMP_COLS - 1) / CLOUD_STAMP_COLS;
+
+bool CloudStampLoader::load_metadata(ImageMetaData &metadata,
+                                     const ImageLoaderParams & /*params*/,
+                                     Progress & /*progress*/)
+{
+  FILE *f = fopen(path_.c_str(), "rb");
+  if (!f) {
+    return false;
+  }
+  fclose(f);
+  metadata.width = CLOUD_STAMP_TILE * CLOUD_STAMP_COLS;
+  metadata.height = CLOUD_STAMP_TILE * STAMP_ROWS;
+  metadata.channels = 4;
+  metadata.type = IMAGE_DATA_TYPE_BYTE4;
+  metadata.is_compressible_as_srgb = false;
+  return true;
+}
+
+bool CloudStampLoader::load_pixels(const ImageMetaData &metadata, void *pixels)
+{
+  FILE *f = fopen(path_.c_str(), "rb");
+  if (!f) {
+    return false;
+  }
+  char magic[4];
+  int dims[3];
+  bool ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, "LESS", 4) == 0 &&
+            fread(dims, sizeof(int), 3, f) == 3 && dims[0] == CLOUD_STAMP_N &&
+            dims[1] == CLOUD_STAMP_RES && dims[2] == CLOUD_STAMP_NZ;
+  vector<uint8_t> data;
+  if (ok) {
+    data.resize(size_t(CLOUD_STAMP_N) * CLOUD_STAMP_NZ * CLOUD_STAMP_RES * CLOUD_STAMP_RES);
+    ok = fread(data.data(), 1, data.size(), f) == data.size();
+  }
+  fclose(f);
+  if (!ok) {
+    return false;
+  }
+  const int n = CLOUD_STAMP_RES, nz = CLOUD_STAMP_NZ;
+  const int width = metadata.width;
+  uchar *out = (uchar *)pixels;
+  memset(out, 0, 4 * size_t(width) * metadata.height);
+  for (int k = 0; k < CLOUD_STAMP_N; k++) {
+    const int ch = k % 4, slot = k / 4;
+    for (int z = 0; z < nz; z++) {
+      const int tile = slot * nz + z;
+      const int col = tile % CLOUD_STAMP_COLS, row = tile / CLOUD_STAMP_COLS;
+      /* The border stays empty: the clouds do not touch their box. */
+      for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+          out[4 * (size_t(row * CLOUD_STAMP_TILE + 1 + y) * width +
+                   size_t(col * CLOUD_STAMP_TILE + 1 + x)) +
+              ch] = data[((size_t(k) * nz + z) * n + y) * n + x];
+        }
+      }
+    }
+  }
+  return true;
+}
+
+string CloudStampLoader::name() const
+{
+  return "cloud_stamps";
+}
+
+bool CloudStampLoader::equals(const ImageLoader &other) const
+{
+  const CloudStampLoader &o = static_cast<const CloudStampLoader &>(other);
+  return path_ == o.path_;
+}
+
 CCL_NAMESPACE_END

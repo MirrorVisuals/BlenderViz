@@ -882,6 +882,10 @@ struct SVMNodeTexSkyCumulusData {
   /* The simulated cumulus field (scene/image_cloud_noise.h), -1 without; its tile in km. */
   int les_id;
   float les_tile;
+  /* The library of single simulated clouds (scattered), -1 without; the width of a cloud box at
+   * size 1 in km. */
+  int stamp_id;
+  float stamp_size;
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);

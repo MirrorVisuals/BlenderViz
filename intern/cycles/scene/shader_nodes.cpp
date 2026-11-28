@@ -976,6 +976,8 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
       .noise_id = cumulus_handle.empty() ? -1 : cumulus_handle.kernel_id(),
       .les_id = cumulus_les_handle.empty() ? -1 : cumulus_les_handle.kernel_id(),
       .les_tile = 6.4f * size,
+      .stamp_id = cumulus_stamp_handle.empty() ? -1 : cumulus_stamp_handle.kernel_id(),
+      .stamp_size = 3.8f * size,
   };
 }
 
@@ -1243,6 +1245,15 @@ void SkyTextureNode::compile(SVMCompiler &compiler)
     les_params.extension = EXTENSION_EXTEND;
     cumulus_les_handle = compiler.scene->image_manager->add_image(
         make_unique<CloudLESLoader>(cumulus_les_path), les_params);
+  }
+  if (cumulus && cumulus_stamp_handle.empty() && !cumulus_stamp_path.empty() &&
+      path_exists(cumulus_stamp_path))
+  {
+    ImageParams stamp_params;
+    stamp_params.interpolation = INTERPOLATION_LINEAR;
+    stamp_params.extension = EXTENSION_EXTEND;
+    cumulus_stamp_handle = compiler.scene->image_manager->add_image(
+        make_unique<CloudStampLoader>(cumulus_stamp_path), stamp_params);
   }
   compiler.add_node(this,
                     NODE_TEX_SKY,

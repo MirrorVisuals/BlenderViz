@@ -228,6 +228,9 @@ class SkyTextureNode : public TextureNode {
   /* The simulated cumulus field, and the file it is read from (set by the host application). */
   ImageHandle cumulus_les_handle;
   string cumulus_les_path;
+  /* The library of single simulated clouds, scattered over the sky. */
+  ImageHandle cumulus_stamp_handle;
+  string cumulus_stamp_path;
   /* Cloud map made from a photo (set by the host application); empty: procedural cirrus. */
   ImageHandle cloud_handle;
 
