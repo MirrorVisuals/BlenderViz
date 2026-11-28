@@ -134,6 +134,61 @@ ccl_device_inline float cumulus_les_at_coverage(const float4 m, const float cov)
   return m.w + (cov - 0.96f) * 2.0f;
 }
 
+/* The library of single simulated cumulus (scene/image_cloud_noise.h): 32 clouds, each in a box of
+ * 96 x 96 x 72 cells (its base at the bottom), four to a pixel (one per channel). */
+#define CUMULUS_STAMP_RES 96
+#define CUMULUS_STAMP_TILE 98
+#define CUMULUS_STAMP_NZ 72
+#define CUMULUS_STAMP_N 32
+#define CUMULUS_STAMP_COLS 24
+
+ccl_device_inline float cumulus_stamp_slice(KernelGlobals kg,
+                                            ccl_private ShaderData *sd,
+                                            const int id,
+                                            const int k,
+                                            const float u,
+                                            const float v,
+                                            const int z)
+{
+  const int slots = CUMULUS_STAMP_N / 4;
+  const int rows = (slots * CUMULUS_STAMP_NZ + CUMULUS_STAMP_COLS - 1) / CUMULUS_STAMP_COLS;
+  const int tile = (k / 4) * CUMULUS_STAMP_NZ + z;
+  const int col = tile % CUMULUS_STAMP_COLS, row = tile / CUMULUS_STAMP_COLS;
+  const float x = (float(col * CUMULUS_STAMP_TILE) + 1.0f + u * float(CUMULUS_STAMP_RES)) /
+                  float(CUMULUS_STAMP_TILE * CUMULUS_STAMP_COLS);
+  const float y = (float(row * CUMULUS_STAMP_TILE) + 1.0f + v * float(CUMULUS_STAMP_RES)) /
+                  float(CUMULUS_STAMP_TILE * rows);
+  const float4 t = kernel_image_interp(kg, sd, id, dual2(make_float2(x, y)));
+  const int ch = k % 4;
+  return (ch == 0) ? t.x : (ch == 1) ? t.y : (ch == 2) ? t.z : t.w;
+}
+
+/* Cloud water (0..1) of library cloud `k` at (u, v) in its box (0..1) and `zl` cells above its base. */
+ccl_device float cumulus_stamp(KernelGlobals kg,
+                               ccl_private ShaderData *sd,
+                               const int id,
+                               const int k,
+                               const float u,
+                               const float v,
+                               const float zl)
+{
+  const float zf = zl - 0.5f;
+  if (zf <= -1.0f || zf >= float(CUMULUS_STAMP_NZ) || u <= 0.0f || u >= 1.0f || v <= 0.0f ||
+      v >= 1.0f)
+  {
+    return 0.0f;
+  }
+  const float z0f = floorf(zf);
+  const float t = zf - z0f;
+  const int z0 = int(z0f);
+  const float a = (z0 >= 0) ? cumulus_stamp_slice(kg, sd, id, k, u, v, z0) : 0.0f;
+  const float b = (z0 + 1 < CUMULUS_STAMP_NZ) ? cumulus_stamp_slice(kg, sd, id, k, u, v, z0 + 1) :
+                                                 0.0f;
+  const float w = a + (b - a) * t;
+  /* Stored as the square root of the cloud water. */
+  return w * w;
+}
+
 ccl_device_inline float cumulus_remap(
     const float x, const float a, const float b, const float c, const float d)
 {
@@ -164,6 +219,100 @@ ccl_device float2 cumulus_weather(const ccl_global SVMNodeTexSkyCumulusData &c,
   return make_float2(cov, h);
 }
 
+/* Density (0..1) at `p` from single simulated clouds scattered over the sky: one or two per cell
+ * of a jittered grid, each a random cloud of the library at a random size, turned and mirrored at
+ * random. The coverage sets how many there are and how big; a slow noise gathers them into
+ * fields and leaves clear patches. Near a closed deck the continuous simulated field fills in. */
+ccl_device float cumulus_density_stamps(KernelGlobals kg,
+                                        ccl_private ShaderData *sd,
+                                        const ccl_global SVMNodeTexSkyCumulusData &c,
+                                        const float3 p,
+                                        const bool detail,
+                                        const float blur)
+{
+  const float above = p.z - c.base;
+  if (above <= 0.0f) {
+    return 0.0f;
+  }
+  const float W = c.stamp_size; /* box width of a cloud at scale 1, km */
+  const float C = 0.8f * W;     /* grid cell: neighbours overlap, so clouds can cluster */
+  const float cov_g = saturatef(c.coverage);
+  const uint seed = c.seed + 900u;
+  /* Clouds lean a little with the wind higher up. */
+  const float px = p.x + 0.25f * above, py = p.y;
+  const int ix = int(floorf(px / C)), iy = int(floorf(py / C));
+  float d = 0.0f;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      const int cx = ix + dx, cy = iy + dy;
+      for (int n = 0; n < 2; n++) {
+        const uint h = hash_uint3(uint(cx), uint(cy), seed + uint(n) * 7919u);
+        const float r0 = cirrus_unit(h), r1 = cirrus_unit(h ^ 0x68bc21ebu),
+                    r2 = cirrus_unit(h ^ 0x02e5be93u), r3 = cirrus_unit(h ^ 0x967a889bu),
+                    r4 = cirrus_unit(h ^ 0x1b873593u), r5 = cirrus_unit(h ^ 0xcc9e2d51u);
+        const float ccx = (float(cx) + 0.15f + 0.7f * r1) * C;
+        const float ccy = (float(cy) + 0.15f + 0.7f * r2) * C;
+        const float hx = px - ccx, hy = py - ccy;
+        /* Out of reach of even the biggest cloud: skip before any noise is evaluated. */
+        if (hx * hx + hy * hy > 0.5f * sqr(W * 1.3f * 1.35f)) {
+          continue;
+        }
+        /* Fields and clear patches. */
+        const float field = cirrus_fbm(ccx / (6.0f * W), ccy / (6.0f * W), 2, seed + 11u, 1e-6f);
+        const float cov = saturatef(cov_g + 0.45f * field);
+        const float chance = (n == 0) ? saturatef(cov * 2.6f) : saturatef(cov * 2.2f - 0.2f);
+        if (r0 >= chance) {
+          continue;
+        }
+        /* Few big clouds, many small; bigger where it is cloudier. */
+        const float scale = (0.45f + 0.85f * r3 * r3) * (0.75f + 0.6f * cov);
+        const float w = W * scale;
+        if (hx * hx + hy * hy > 0.5f * w * w) {
+          continue;
+        }
+        const float a = M_2PI_F * r4;
+        const float ca = cosf(a), sa = sinf(a);
+        float u = (ca * hx + sa * hy) / w + 0.5f;
+        const float v = (-sa * hx + ca * hy) / w + 0.5f;
+        if (r5 < 0.5f) {
+          u = 1.0f - u;
+        }
+        const int k = int(r5 * 997.0f) % CUMULUS_STAMP_N;
+        /* The cloud base wanders a little from cloud to cloud. */
+        /* 1.6 times taller than simulated: the library is fair-weather cumulus, the sky wants
+         * them a little more towering. */
+        const float zl = (above - 0.06f * W * r1 * r2) / (1.6f * w / float(CUMULUS_STAMP_RES));
+        d = fmaxf(d, cumulus_stamp(kg, sd, c.stamp_id, k, u, v, zl));
+      }
+    }
+  }
+  /* Toward a closed deck the continuous simulated field fills in between. */
+  if (c.les_id >= 0 && cov_g > 0.65f) {
+    const float zl = above / (0.025f * c.les_tile / 6.4f);
+    if (zl < float(CUMULUS_LES_NZ)) {
+      const float4 m = cumulus_les(kg, sd, c.les_id, px / c.les_tile, py / c.les_tile, zl);
+      d = fmaxf(d, cumulus_les_at_coverage(m, cov_g) * cirrus_smoothstep(0.65f, 0.95f, cov_g));
+    }
+  }
+  if (d <= 0.0f) {
+    return 0.0f;
+  }
+  /* Billows finer than the simulation's cells: they eat into the surface, wispy at the base and
+   * cauliflower higher up. */
+  if (c.noise_id >= 0) {
+    const float3 qd = make_float3(px, py, p.z) / (0.45f * W);
+    float hf = cumulus_noise(kg, sd, c.noise_id, qd).w;
+    if (detail) {
+      hf = 0.6f * hf + 0.4f * cumulus_noise(kg, sd, c.noise_id, qd * 2.9f + make_float3(0.37f, 0.11f, 0.73f)).w;
+    }
+    const float hb = saturatef(above / (0.35f * W));
+    const float hf_mod = mix(hf, 1.0f - hf, hb);
+    d = saturatef(cumulus_remap(d, hf_mod * 0.5f * saturatef(1.0f - 2.5f * blur), 1.0f, 0.0f, 1.0f));
+  }
+  /* Softer where the steps are coarse, but not thinner: far clouds stay as full as near ones. */
+  return saturatef(d / (0.08f + blur * 0.4f));
+}
+
 /* Density (0..1) at `p` from the simulated cumulus field. */
 ccl_device float cumulus_density_les(KernelGlobals kg,
                                      ccl_private ShaderData *sd,
@@ -176,7 +325,7 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   /* The simulation's own proportions: 25 m levels, scaled with the cloud size like the cells;
    * the layer's thickness only caps how tall they grow. */
   const float above = p.z - c.base;
-  if (above <= 0.0f || above >= c.thickness) {
+  if (above <= 0.0f) {
     return 0.0f;
   }
   const float zl = above / (0.025f * T / 6.4f);
@@ -198,11 +347,22 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   if (d <= 0.0f) {
     return 0.0f;
   }
-  /* Finer than the simulation's 25 m: a touch of billows on the surface, near the eye. */
-  if (detail && c.noise_id >= 0) {
-    const float3 qd = make_float3(p.x * 13.0f / T, p.y * 13.0f / T, p.z * 13.0f / T);
-    const float hf = cumulus_noise(kg, sd, c.noise_id, qd).w;
-    d = saturatef(cumulus_remap(d, (1.0f - hf) * 0.12f * saturatef(1.0f - 3.0f * blur), 1.0f, 0.0f, 1.0f));
+  /* Billows finer than the simulation's 25 m cells: two octaves that eat into the surface, wispy
+   * at the base and cauliflower higher up, fading where the steps are coarse. */
+  if (c.noise_id >= 0) {
+    const float3 qd = make_float3(x, y, above * 6.4f / T) * 9.0f;
+    float hf = cumulus_noise(kg, sd, c.noise_id, qd).w;
+    if (detail) {
+      const float cb = 0.4226f, sb = 0.9063f;
+      const float3 qd2 = make_float3(cb * qd.x - sb * qd.y, sb * qd.x + cb * qd.y, qd.z) * 3.1f +
+                         make_float3(0.37f, 0.11f, 0.73f);
+      hf = 0.6f * hf + 0.4f * cumulus_noise(kg, sd, c.noise_id, qd2).w;
+    }
+    const float hb = saturatef(zl / 12.0f);
+    const float hf_mod = mix(hf, 1.0f - hf, hb);
+    /* The billows shape the edges without shrinking the clouds overall. */
+    const float er = 0.28f * saturatef(1.0f - 2.5f * blur);
+    d = saturatef(cumulus_remap(d * (1.0f + er * 1.6f), hf_mod * er, 1.0f, 0.0f, 1.0f));
   }
   /* Cloud water to cloud: dense within a few metres of the edge, softer where the steps are
    * coarse. */
@@ -218,6 +378,9 @@ ccl_device float cumulus_density(KernelGlobals kg,
                                  const bool detail,
                                  const float blur)
 {
+  if (c.stamp_id >= 0) {
+    return cumulus_density_stamps(kg, sd, c, p, detail, blur);
+  }
   if (c.les_id >= 0) {
     return cumulus_density_les(kg, sd, c, p, detail, blur);
   }
@@ -311,7 +474,13 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   if (t0 > max_distance) {
     return sky_rgb;
   }
-  const float t1 = fminf(cumulus_distance_to(dir.z, c.base + c.thickness, earth), t0 + 15.0f);
+  /* The scattered clouds keep their own proportions: their tops are not cut by the thickness. */
+  /* The simulated clouds keep their own height (72 levels of 25 m at Size 1): their tops are
+   * not cut by the thickness. */
+  const float top = (c.stamp_id >= 0) ? fmaxf(c.thickness, 2.0f * c.stamp_size + 0.4f) :
+                    (c.les_id >= 0)   ? fmaxf(c.thickness, 1.85f * c.les_tile / 6.4f) :
+                                        c.thickness;
+  const float t1 = fminf(cumulus_distance_to(dir.z, c.base + top, earth), t0 + 15.0f);
 
   /* Full detail, except where the sky is baked for sampling the light it casts. */
   const bool camera = (path_flag & PATH_RAY_IMPORTANCE_BAKE) == 0;
@@ -344,7 +513,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     p.y += c.offset_y;
     /* Edges no sharper than a step can resolve. */
     /* The simulated field carries its own coverage and heights. */
-    const float2 weather = (c.les_id >= 0) ? make_float2(1.0f, 0.75f) :
+    const float2 weather = (c.les_id >= 0 || c.stamp_id >= 0) ? make_float2(1.0f, 0.75f) :
                                              cumulus_weather(c, p.x, p.y);
     if (weather.x < 1e-3f) {
       continue;

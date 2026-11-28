@@ -63,4 +63,32 @@ class CloudLESLoader : public ImageLoader {
   string path_;
 };
 
+/* A library of single simulated cumulus (cumulus_stamps.bin) for the scattered cumulus: N clouds,
+ * each NXY x NXY x NZ, four per pixel (one per channel), slices in a grid of tiles with a 1 pixel
+ * border. Must match kernel/svm/sky_cumulus.h. */
+#define CLOUD_STAMP_RES 96
+#define CLOUD_STAMP_TILE 98
+#define CLOUD_STAMP_NZ 72
+#define CLOUD_STAMP_N 32
+#define CLOUD_STAMP_COLS 24
+
+class CloudStampLoader : public ImageLoader {
+ public:
+  explicit CloudStampLoader(const string &path) : path_(path) {}
+  ~CloudStampLoader() override = default;
+
+  bool load_metadata(ImageMetaData &metadata,
+                     const ImageLoaderParams &params,
+                     Progress &progress) override;
+
+  bool load_pixels(const ImageMetaData &metadata, void *pixels) override;
+
+  string name() const override;
+
+  bool equals(const ImageLoader &other) const override;
+
+ private:
+  string path_;
+};
+
 CCL_NAMESPACE_END
