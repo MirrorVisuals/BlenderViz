@@ -322,8 +322,120 @@ ccl_device_inline float cirrus_map_opacity(const ccl_global SVMNodeTexSkyCloudsD
                                            const float4 m)
 {
   const float t1 = (c.layer1 > 0.0f) ? powf(1.0f - saturatef(m.x), c.layer1) : 1.0f;
-  const float t2 = (c.layer2 > 0.0f) ? powf(1.0f - saturatef(m.z), c.layer2) : 1.0f;
+  /* With procedural cirrocumulus (cell_size > 0) blue is where they are, not their shapes: they
+   * are added by sky_cirrocumulus(). */
+  const float t2 = (c.layer2 > 0.0f && c.cell_size <= 0.0f) ?
+                       powf(1.0f - saturatef(m.z), c.layer2) :
+                       1.0f;
   return 1.0f - t1 * t2;
+}
+
+/* Cirrocumulus cells: soft round cloudlets of random size and thickness on a jittered lattice,
+ * summed (so neighbours merge smoothly, no seams). Returns their thickness (about 0..1.5) and the
+ * thickness-weighted offset from their middles, in units of their radius (for the light on their
+ * sun side). */
+ccl_device float cirrus_cells(const float u,
+                              const float v,
+                              const uint s,
+                              ccl_private float2 *offset)
+{
+  const float iu = floorf(u);
+  const float iv = floorf(v);
+  float total = 0.0f;
+  float gx = 0.0f;
+  float gy = 0.0f;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      const float cu = iu + float(i);
+      const float cv = iv + float(j);
+      const uint h = cirrus_hash(cu, cv, s);
+      const float pu = cu + 0.1f + 0.8f * cirrus_unit(h);
+      const float pv = cv + 0.1f + 0.8f * cirrus_unit(h * 0x2c1b3c6du + 0x297a2d39u);
+      const float r = 0.32f + 0.22f * cirrus_unit(h * 0x9e3779b9u + 0x85ebca6bu);
+      const float amp = 0.55f + 0.45f * cirrus_unit(h * 0x165667b1u + 0xc2b2ae3du);
+      const float du = (u - pu) / r;
+      const float dv = (v - pv) / r;
+      const float e = amp * expf(-1.6f * (du * du + dv * dv));
+      total += e;
+      gx += e * du;
+      gy += e * dv;
+    }
+  }
+  const float inv = 1.0f / fmaxf(total, 1e-4f);
+  *offset = make_float2(gx * inv, gy * inv);
+  return total;
+}
+
+/* Procedural cirrocumulus: small rounded cloudlets (a "mackerel sky") on the cloud layer, where
+ * the cloud map's blue says there are some (and how filled in). Sharp at any zoom; where a cell
+ * would be smaller than a pixel (toward the horizon, blurry bounces) an even veil instead.
+ * Returns the opacity, and the light on the cells' sun side in `relief`. */
+ccl_device float sky_cirrocumulus(const ccl_global SVMNodeTexSkyCloudsData &c,
+                                  const float coverage,
+                                  const float3 dir,
+                                  const float3 sun_dir,
+                                  const float pixel_angle,
+                                  ccl_private float *relief)
+{
+  *relief = 1.0f;
+  const float earth = c.earth_radius;
+  const float h = c.altitude;
+  const float b = earth * dir.z;
+  const float t = -b + sqrtf(b * b + 2.0f * earth * h + h * h);
+  const float cos_incidence = (earth * dir.z + t) / (earth + h);
+  const float footprint = t * pixel_angle / fmaxf(cos_incidence, 0.05f);
+  const float ca = cosf(c.direction);
+  const float sa = sinf(c.direction);
+  const float size = c.cell_size;
+  /* Layer position in cells, along and across the wind; the cells a little longer across it
+   * (rows, as cirrocumulus have). */
+  const float x = dir.x * t + c.offset_x;
+  const float y = dir.y * t + c.offset_y;
+  float u = (x * ca + y * sa) / (size * 1.25f);
+  float v = (-x * sa + y * ca) / size;
+  const float fp = footprint / size;
+
+  /* How filled in: from the map, varied over a few km (denser and sparser parts of a field). */
+  const float big = 0.7f * cirrus_noise(x * 0.25f, y * 0.25f, c.seed + 301u) +
+                    0.3f * cirrus_noise(x * 0.625f, y * 0.625f, c.seed + 302u);
+  /* `amount` (Cell Coverage): how filled in the fields are, from sparse cells to a sheet. */
+  const float fill = saturatef(coverage * (0.3f + 2.4f * c.amount)) *
+                     saturatef(0.75f + 0.6f * big);
+  /* Uneven rows, cells of varied size: warp the lattice. */
+  u += 0.6f * cirrus_noise(u * 0.23f, v * 0.23f, c.seed + 211u);
+  v += 0.6f * cirrus_noise(u * 0.23f + 5.2f, v * 0.23f, c.seed + 223u);
+  float2 off;
+  const float n = cirrus_fbm(u * 2.5f, v * 2.5f, 3, c.seed + 227u, fp * 2.5f);
+  /* Thicker and thinner cells, ragged rims (finer noise, faded where smaller than a pixel), in
+   * gentle wavy rows across the wind. */
+  const float wave = 0.5f + 0.5f * sinf(v * (2.0f * M_PI_F / 2.6f) +
+                                        2.0f * cirrus_noise(u * 0.15f, v * 0.15f, c.seed + 231u));
+  const float cell = cirrus_cells(u, v, c.seed + 199u, &off) * (1.0f + 0.45f * n) *
+                     (0.7f + 0.45f * wave);
+  /* The more filled in the field, the more of each cell shows (and they merge into rows and a
+   * sheet with gaps); softer rims the smaller the cells are on screen. Thin and see-through:
+   * low contrast against the sky. */
+  /* `dapple` (Cell Opacity): how thick the cells are. */
+  /* Above half Cell Coverage the cells also grow into each other: rows, then a sheet with gaps. */
+  const float threshold = 0.6f - (0.6f + 0.8f * fmaxf(c.amount - 0.5f, 0.0f)) * fill;
+  const float soft = 0.6f + 0.8f * fminf(fp, 0.5f);
+  const float thickness = 0.05f + 0.75f * c.dapple;
+  const float sheet = cirrus_smoothstep(threshold, threshold + soft, cell) * thickness *
+                      (0.4f + 0.6f * fill) * (0.6f + 0.8f * saturatef(0.5f + n));
+  const float veil = 0.5f * thickness * fill * fill;
+  const float distant = cirrus_smoothstep(0.25f, 0.8f, fp);
+  const float op = sheet + (veil - sheet) * distant;
+
+  /* Light: each cloudlet is a little dome, brighter on its sun side. */
+  const float2 sun_h = make_float2(sun_dir.x * ca + sun_dir.y * sa, -sun_dir.x * sa + sun_dir.y * ca);
+  const float sun_len = len(sun_h);
+  if (sun_len > 1e-4f) {
+    const float lit = -(off.x * sun_h.x + off.y * sun_h.y) / sun_len;
+    /* Only on the cells themselves, not on their faint rims (a wrinkled look otherwise). */
+    *relief = 1.0f + 0.25f * (1.0f - distant) * cirrus_smoothstep(0.08f, 0.25f, sheet) *
+                         clamp(lit, -1.0f, 1.0f);
+  }
+  return 1.0f - powf(1.0f - saturatef(op * 0.95f), c.layer2);
 }
 
 /* Clouds from a cloud map, made from a photo of real clouds: their shapes (with the perspective of
@@ -388,7 +500,8 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
     slope = make_float2(gx, gy) * (1.0f / (3.0f * radius));
     have_slope = c.edge_softness > 0.0f;
   }
-  if (a <= 0.0f && edge <= 0.0f) {
+  const bool cells = c.cell_size > 0.0f && c.layer2 > 0.0f && m.z > 0.001f;
+  if (a <= 0.0f && edge <= 0.0f && !cells) {
     return sky_rgb;
   }
 
@@ -438,6 +551,16 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
     a = saturatef(a * (1.0f + 2.0f * c.edge_detail * edge * fminf(n, 0.0f)) +
                   0.6f * c.edge_detail * edge * fmaxf(n, 0.0f) * (1.0f - a));
   }
+  /* Procedural cirrocumulus, mixed in by their transmittance. */
+  float cells_relief = 1.0f;
+  float a_cells = 0.0f;
+  if (cells) {
+    const bool unknown = (path_flag & PATH_RAY_IMPORTANCE_BAKE) || !(sd->dI > 0.0f);
+    const float pixel_angle = unknown ? 0.02f : clamp(sd->dI, 1e-5f, 0.05f);
+    a_cells = sky_cirrocumulus(c, saturatef(m.z), dir, sun_dir, pixel_angle, &cells_relief) *
+              horizon;
+    a = 1.0f - (1.0f - a) * (1.0f - a_cells);
+  }
   if (a <= 0.0f) {
     return sky_rgb;
   }
@@ -468,6 +591,10 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
   if (c.map_shading > 0.0f) {
     /* Square root: the sunlight takes the relief squared, the photo's shading not. */
     relief *= sqrtf(clamp(1.0f + c.map_shading * (2.0f * shade - 1.0f), 0.3f, 2.0f));
+  }
+  if (a_cells > 0.0f) {
+    /* The cells' own light, as much as they are of the cloud here. */
+    relief *= 1.0f + (cells_relief - 1.0f) * (a_cells / a);
   }
   return cirrus_light(kg, c, dir, sun_dir, sky_rgb, ambient, alpha, tau, relief);
 }

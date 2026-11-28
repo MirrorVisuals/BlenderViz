@@ -625,7 +625,7 @@ def sharpen_cirrus(op, band10, visible, pixel_m):
     return np.clip(op * gain, 0.0, 1.0).astype(np.float32)
 
 
-def cirrocumulus_from_bands(band10, visible, pixel_m):
+def cirrocumulus_from_bands(band10, visible, pixel_m, coverage=False):
     """Opacity of cirrocumulus (rows of small high cloudlets, "mackerel sky"): where the visible
     bands have a fine cellular texture (cells of 0.3 to 1 km), the cirrus band confirms high cloud,
     and the cloudlets themselves are brighter than the veil around them. Cirrus streaks (smooth)
@@ -649,6 +649,11 @@ def cirrocumulus_from_bands(band10, visible, pixel_m):
     cell = np.maximum(ex - _blur(ex, max(2, int(round(8 * px)))) * 0.6, 0.0)
     inside = cell[(cells_here > 0.5) & (high > 0.5)]
     scale = np.percentile(inside, 96) if inside.size else max(float(cell.max()), 1e-4)
+    if coverage:
+        # Only where the fields are and how filled in, smooth (about 1 km): coherent patches,
+        # nothing between them (the Sky Texture draws the cells).
+        field = _blur(cells_here * high, max(2, int(round(800.0 / pixel_m))))
+        return _smoothstep(0.1, 0.6, field).astype(np.float32)
     op = np.clip(cell / max(scale, 1e-5), 0.0, 1.0) ** 1.1 * cells_here * high
     return np.clip(op * 0.9, 0.0, 1.0).astype(np.float32)
 
@@ -811,12 +816,25 @@ def make_cloud_map_from_satellite(band_image, pixel_m=20.0, name=None, size=8192
     if kind == 'CIRROCUMULUS':
         if not visible:
             raise ValueError("Cirrocumulus needs the visible bands (B03, B04) next to band 10")
-        op = cirrocumulus_from_bands(band, sum(visible) / len(visible), pixel_m)
+        # Only where they are and how filled in: the Sky Texture draws the cells themselves
+        # (Cell Size), sharp at any zoom.
+        op = cirrocumulus_from_bands(band, sum(visible) / len(visible), pixel_m, coverage=True)
+        # The richest part of the scene overhead (a satellite scene is centred on whatever was
+        # in view, often clear sky): fade the fields out at the scene's border (3 km), then shift
+        # it round, so the seam of the shift has nothing in it.
+        h, w = op.shape
+        e = max(1.0, 3000.0 / pixel_m)
+        fy = _smoothstep(0.0, 1.0, np.minimum(np.arange(h), np.arange(h)[::-1]) / e)
+        fx = _smoothstep(0.0, 1.0, np.minimum(np.arange(w), np.arange(w)[::-1]) / e)
+        op = op * fy[:, None] * fx[None, :]
+        rich = _blur(op, max(2, int(round(5000.0 / pixel_m))))
+        y, x = np.unravel_index(int(np.argmax(rich)), rich.shape)
+        op = np.roll(op, (h // 2 - y, w // 2 - x), axis=(0, 1)).astype(np.float32)
     elif visible:
         op = sharpen_cirrus(op, band, sum(visible) / len(visible), pixel_m)
-    # Cirrocumulus: small cloudlets, a few satellite pixels each: crisp edges finer than those.
+    # (Crisp cut edges: off, the Sky Texture draws cirrocumulus cells itself.)
     data = cloud_map_from_planar(op, pixel_m, size=size, altitude_m=altitude_m, rotation=rotation,
-                                 crisp=1.0 if kind == 'CIRROCUMULUS' else 0.0)
+                                 crisp=0.0)
     if layer2_of is not None:
         return put_second_layer(layer2_of, data[..., 0])
     rgba = np.zeros((size, size, 4), dtype=np.float32)
