@@ -1906,11 +1906,15 @@ class CYCLES_OT_world_sky_clouds_add(Operator):
         sky.location = background.location.x - 240, background.location.y
         tree.links.new(sky.outputs["Color"], background.inputs["Color"])
         sky.use_clouds = True
-        # Clouds from a photo, the first that comes with BlenderViz.
+        # Clouds from a photo: Cirrus Streaks (or the first sky there is), as a light veil.
         presets = cloud_map_presets()
         if presets:
-            sky.cloud_map = load_cloud_map(presets[0][1])
+            path = next((p for n, p in presets if n == "Cirrus Streaks"), presets[0][1])
+            sky.cloud_map = load_cloud_map(path)
             sky.cloud_scale = 5.0
+        sky.cloud_density = 0.3
+        sky.cloud_density2 = 0.0
+        sky.cloud_cell_size = 0.0
         return {'FINISHED'}
 
 
@@ -1966,6 +1970,8 @@ class CYCLES_MT_world_cloud_skies(Menu):
 
     def draw(self, context):
         layout = self.layout
+        # Pick straight from the menu (no second search list).
+        layout.operator_context = 'EXEC_DEFAULT'
         presets = cloud_map_presets()
         if not presets:
             layout.label(text="No skies found")
@@ -2173,9 +2179,6 @@ class CYCLES_WORLD_PT_clouds(CyclesButtonsPanel, Panel):
             # Clouds from a photo, lit by this sky's sun.
             col = layout.column(align=True)
             col.prop(sky, "cloud_density", text="Density")
-            if sky.cloud_density2 > 0.0:
-                # Older files with a second layer: still adjustable.
-                col.prop(sky, "cloud_density2", text="Layer 2 Density")
             col.prop(sky, "cloud_map_shading")
             col.prop(sky, "cloud_direction", text="Rotation")
             col = layout.column(align=True)
@@ -2201,6 +2204,7 @@ class CYCLES_WORLD_PT_clouds(CyclesButtonsPanel, Panel):
         col = layout.column(align=True)
         col.prop(sky, "sun_elevation")
         col.prop(sky, "sun_rotation")
+        col.prop(sky, "sun_size", text="Sun Disc Size")
 
 
 class CYCLES_WORLD_PT_cumulus(CyclesButtonsPanel, Panel):

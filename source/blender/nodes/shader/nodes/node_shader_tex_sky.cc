@@ -143,7 +143,7 @@ static void node_shader_init_tex_sky(bNodeTree * /*ntree*/, bNode *node)
   /* BlenderViz: clouds off, these for when they are turned on (also set by RNA for older files).
    */
   tex->cloud_amount = 0.45f;
-  tex->cloud_density = 1.0f;
+  tex->cloud_density = 0.3f;
   tex->cloud_altitude = 9000.0f;
   tex->cloud_direction = DEG2RADF(30.0f);
   tex->cloud_scale = 1.0f;
@@ -159,8 +159,8 @@ static void node_shader_init_tex_sky(bNodeTree * /*ntree*/, bNode *node)
   tex->cumulus_altitude = 1500.0f;
   tex->cumulus_thickness = 2200.0f;
   tex->cumulus_density = 1.0f;
-  tex->cloud_density2 = 1.0f;
-  tex->cloud_cell_size = 250.0f;
+  tex->cloud_density2 = 0.0f;
+  tex->cloud_cell_size = 0.0f;
   node->storage = tex;
 }
 

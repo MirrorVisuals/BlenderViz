@@ -5473,7 +5473,7 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   prop = RNA_def_property(srna, "cloud_density", PROP_FLOAT, PROP_NONE);
   RNA_def_property_range(prop, 0.0f, 10.0f);
   RNA_def_property_ui_range(prop, 0.0f, 4.0f, 10, 2);
-  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_float_default(prop, 0.3f);
   RNA_def_property_ui_text(
       prop, "Cloud Density", "Thickness of the clouds: low is a thin veil, high bright and solid");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");

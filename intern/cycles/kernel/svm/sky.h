@@ -293,11 +293,13 @@ ccl_device_noinline int svm_node_tex_sky(KernelGlobals kg,
         /* The air near the horizon; the sunlit ground is added with the clouds' sun. */
         ambient.below = horizon * (1.0f / 6.0f);
         const float3 view = normalize(dir);
+        /* The haze in front of the cumulus is the clear sky, not the cirrus behind them. */
+        const float3 clear_sky = rgb;
         if (clouds) {
           rgb = sky_cirrus(kg, sd, path_flag, *clouds, view, sun_dir, rgb, ambient);
         }
         if (cumulus) {
-          rgb = sky_cumulus(kg, sd, path_flag, *cumulus, view, sun_dir, rgb, ambient);
+          rgb = sky_cumulus(kg, sd, path_flag, *cumulus, view, sun_dir, rgb, clear_sky, ambient);
         }
       }
     }

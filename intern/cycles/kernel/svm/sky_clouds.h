@@ -297,7 +297,10 @@ ccl_device float3 cirrus_light(KernelGlobals kg,
   /* Only part of the air in front glows with the sky's light (the rest of the sky's light comes
    * from beyond the clouds), so the haze in front is less than the share of air below them. */
   const float haze = 0.5f * c.below;
-  return sky_rgb * (haze + (1.0f - haze) * (1.0f - alpha)) + cloud_rgb * alpha * t_air;
+  /* Behind a dense patch the sun's disc is hidden, not just dimmed. */
+  const float3 no_disc = min(sky_rgb, xyz_to_rgb_clamped(kg, ambient.above) * 1.5f);
+  const float3 behind = mix(sky_rgb, no_disc, cirrus_smoothstep(0.25f, 0.6f, alpha));
+  return behind * (haze + (1.0f - haze) * (1.0f - alpha)) + cloud_rgb * alpha * t_air;
 }
 
 /* Where `dir` falls in the cloud map: a fisheye image of the sky, the zenith in the middle and the
