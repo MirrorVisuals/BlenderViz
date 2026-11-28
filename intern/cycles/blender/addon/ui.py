@@ -1936,10 +1936,46 @@ class CYCLES_OT_world_cloud_map_preset(Operator):
             return {'CANCELLED'}
         sky = world_sky_node(context_world(context))
         sky.cloud_map = load_cloud_map(self.preset)
-        # The detail noise at the size that suits photo clouds.
+        # The detail noise at the size that suits photo clouds; one layer only.
         sky.cloud_scale = 5.0
+        sky.cloud_density2 = 0.0
+        sky.cloud_cell_size = 0.0
+        if sky.cloud_density <= 0.0:
+            sky.cloud_density = 1.0
         sky.use_clouds = True
         return {'FINISHED'}
+
+
+class CYCLES_OT_world_cloud_map_clear(Operator):
+    """No cloud map: the procedural cirrus"""
+    bl_idname = "cycles.world_cloud_map_clear"
+    bl_label = "Clear Sky"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        sky = world_sky_node(context_world(context))
+        if sky is None:
+            return {'CANCELLED'}
+        sky.cloud_map = None
+        return {'FINISHED'}
+
+
+class CYCLES_MT_world_cloud_skies(Menu):
+    """The skies that come with BlenderViz (and yours in presets/cycles/cloud_maps)"""
+    bl_label = "Skies"
+
+    def draw(self, context):
+        layout = self.layout
+        presets = cloud_map_presets()
+        if not presets:
+            layout.label(text="No skies found")
+        for name, path in presets:
+            op = layout.operator("cycles.world_cloud_map_preset", text=name, icon='WORLD')
+            op.preset = path
+        layout.separator()
+        layout.operator("cycles.world_cloud_map_from_hdri", text="Make from HDRI...", icon='IMAGE_DATA')
+        layout.operator("cycles.world_cloud_map_from_satellite",
+                        text="Make from Satellite Image...", icon='WORLD_DATA')
 
 
 class CYCLES_OT_world_cloud_map_from_hdri(Operator):
@@ -2124,11 +2160,12 @@ class CYCLES_WORLD_PT_clouds(CyclesButtonsPanel, Panel):
             return
 
         layout.active = sky.use_clouds
+        # The clouds: one of the skies that come with BlenderViz (no map: procedural cirrus).
+        current = sky.cloud_map.name if sky.cloud_map else "Procedural Cirrus"
         row = layout.row(align=True)
-        row.operator("cycles.world_cloud_map_preset", text="Photo Clouds", icon='IMAGE_DATA')
-        row.operator("cycles.world_cloud_map_from_hdri", text="From HDRI", icon='WORLD')
-        row.operator("cycles.world_cloud_map_from_satellite", text="From Satellite", icon='WORLD_DATA')
-        layout.template_ID(sky, "cloud_map", open="image.open")
+        row.menu("CYCLES_MT_world_cloud_skies", text=current, icon='WORLD')
+        if sky.cloud_map:
+            row.operator("cycles.world_cloud_map_clear", text="", icon='X')
 
         layout.use_property_split = True
         layout.use_property_decorate = False
@@ -2136,11 +2173,9 @@ class CYCLES_WORLD_PT_clouds(CyclesButtonsPanel, Panel):
             # Clouds from a photo, lit by this sky's sun.
             col = layout.column(align=True)
             col.prop(sky, "cloud_density", text="Density")
-            col.prop(sky, "cloud_density2", text="Layer 2 Density")
-            col.prop(sky, "cloud_cell_size")
-            if sky.cloud_cell_size > 0.0:
-                col.prop(sky, "cloud_amount", text="Cell Coverage")
-                col.prop(sky, "cloud_dapple", text="Cell Opacity")
+            if sky.cloud_density2 > 0.0:
+                # Older files with a second layer: still adjustable.
+                col.prop(sky, "cloud_density2", text="Layer 2 Density")
             col.prop(sky, "cloud_map_shading")
             col.prop(sky, "cloud_direction", text="Rotation")
             col = layout.column(align=True)
@@ -3139,6 +3174,8 @@ classes = (
     CYCLES_WORLD_PT_surface,
     CYCLES_OT_world_sky_clouds_add,
     CYCLES_OT_world_cloud_map_preset,
+    CYCLES_OT_world_cloud_map_clear,
+    CYCLES_MT_world_cloud_skies,
     CYCLES_OT_world_cloud_map_from_hdri,
     CYCLES_OT_world_cloud_map_from_satellite,
     CYCLES_WORLD_PT_clouds,

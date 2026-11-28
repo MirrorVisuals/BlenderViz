@@ -711,7 +711,7 @@ def _sat_erode(op, ref, px, py, foot, strength, size_km=0.12):
 
 
 def cloud_map_from_planar(op_src, pixel_m, size=2048, altitude_m=9000.0, rotation=0.0,
-                          horizon_fade=3.0, shading_src=None, crisp=0.0):
+                          horizon_fade=3.0, shading_src=None, crisp=0.0, center_km=(0.0, 0.0)):
     """Fisheye cloud map (as from the photos) of a top-down map of a cloud layer at altitude_m:
     the map is laid out over the sky at that height, repeated mirrored beyond its edges, and
     filtered more where it is seen from far away (toward the horizon)."""
@@ -758,8 +758,9 @@ def cloud_map_from_planar(op_src, pixel_m, size=2048, altitude_m=9000.0, rotatio
                 centre = (cx == 0) & (cy == 0)
                 ox = np.where(centre, 0.0, (_sat_hash(cx, cy, 1) * 2 - 1) * reach_x)
                 oy = np.where(centre, 0.0, (_sat_hash(cx, cy, 2) * 2 - 1) * reach_y)
-                u = 0.5 + (px - cx * cell + ox) / width_km
-                v = 0.5 + (py - cy * cell + oy) / height_km
+                # center_km: the place of the map overhead (from its middle).
+                u = 0.5 + (px - cx * cell + ox + center_km[0]) / width_km
+                v = 0.5 + (py - cy * cell + oy + center_km[1]) / height_km
                 val = np.zeros_like(X)
                 ref = np.zeros_like(X)
                 for L in range(len(pyr) - 1):
@@ -789,7 +790,7 @@ def cloud_map_from_planar(op_src, pixel_m, size=2048, altitude_m=9000.0, rotatio
 
 def make_cloud_map_from_satellite(band_image, pixel_m=20.0, name=None, size=8192,
                                   altitude_m=9000.0, rotation=0.0, layer2_of=None,
-                                  kind='CIRRUS'):
+                                  kind='CIRRUS', rich_overhead=False):
     """New Blender image (packed) with the cirrus of a Sentinel-2 band 10 image (the cirrus band),
     laid out over the sky at altitude_m."""
     import bpy
@@ -833,8 +834,22 @@ def make_cloud_map_from_satellite(band_image, pixel_m=20.0, name=None, size=8192
     elif visible:
         op = sharpen_cirrus(op, band, sum(visible) / len(visible), pixel_m)
     # (Crisp cut edges: off, the Sky Texture draws cirrocumulus cells itself.)
+    center = (0.0, 0.0)
+    if rich_overhead:
+        # The cloudiest part of the scene overhead (a scene is centred on whatever was in view):
+        # the most cloud within about 15 km, not too near the scene's border.
+        h, w = op.shape
+        rich = _blur(op, max(2, int(round(5000.0 / pixel_m))))
+        m = int(round(15000.0 / pixel_m))
+        if h > 3 * m and w > 3 * m:
+            inner = rich[m:h - m, m:w - m]
+            y, x = np.unravel_index(int(np.argmax(inner)), inner.shape)
+            y += m
+            x += m
+            # Rows bottom to top (as Blender images): v grows with the row.
+            center = ((x + 0.5 - w / 2) * pixel_m / 1000.0, (y + 0.5 - h / 2) * pixel_m / 1000.0)
     data = cloud_map_from_planar(op, pixel_m, size=size, altitude_m=altitude_m, rotation=rotation,
-                                 crisp=0.0)
+                                 crisp=0.0, center_km=center)
     if layer2_of is not None:
         return put_second_layer(layer2_of, data[..., 0])
     rgba = np.zeros((size, size, 4), dtype=np.float32)
