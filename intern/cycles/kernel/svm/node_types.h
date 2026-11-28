@@ -879,6 +879,9 @@ struct SVMNodeTexSkyCumulusData {
   uint seed;
   /* The noise volume (scene/image_cloud_noise.h). */
   int noise_id;
+  /* The simulated cumulus field (scene/image_cloud_noise.h), -1 without; its tile in km. */
+  int les_id;
+  float les_tile;
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);

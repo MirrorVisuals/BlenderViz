@@ -66,6 +66,74 @@ ccl_device float4 cumulus_noise(KernelGlobals kg,
   return a + (b - a) * fz;
 }
 
+/* The simulated cumulus field (a large-eddy simulation of shallow cumulus, scene/image_cloud_noise.h):
+ * 256 x 256 cells of 25 m (it tiles), 72 levels of 25 m above the cloud base, four moments of the
+ * run (one per channel) from scattered cumulus to a closed deck. Must match the loader. */
+#define CUMULUS_LES_RES 256
+#define CUMULUS_LES_TILE 258
+#define CUMULUS_LES_NZ 72
+#define CUMULUS_LES_COLS 9
+
+ccl_device_inline float4 cumulus_les_slice(KernelGlobals kg,
+                                           ccl_private ShaderData *sd,
+                                           const int id,
+                                           const float x,
+                                           const float y,
+                                           const int z)
+{
+  const int col = z % CUMULUS_LES_COLS;
+  const int row = z / CUMULUS_LES_COLS;
+  const int rows = (CUMULUS_LES_NZ + CUMULUS_LES_COLS - 1) / CUMULUS_LES_COLS;
+  const float u = (float(col * CUMULUS_LES_TILE) + 1.0f + x * float(CUMULUS_LES_RES)) /
+                  float(CUMULUS_LES_TILE * CUMULUS_LES_COLS);
+  const float v = (float(row * CUMULUS_LES_TILE) + 1.0f + y * float(CUMULUS_LES_RES)) /
+                  float(CUMULUS_LES_TILE * rows);
+  return kernel_image_interp(kg, sd, id, dual2(make_float2(u, v)));
+}
+
+/* The four moments at (x, y) in tiles and `zl` in levels above the base (0..NZ). */
+ccl_device float4 cumulus_les(KernelGlobals kg,
+                              ccl_private ShaderData *sd,
+                              const int id,
+                              const float x,
+                              const float y,
+                              const float zl)
+{
+  const float zf = zl - 0.5f;
+  if (zf <= -1.0f || zf >= float(CUMULUS_LES_NZ)) {
+    return zero_float4();
+  }
+  const float fx = x - floorf(x), fy = y - floorf(y);
+  const float z0f = floorf(zf);
+  const float t = zf - z0f;
+  const int z0 = int(z0f);
+  const float4 a = (z0 >= 0) ? cumulus_les_slice(kg, sd, id, fx, fy, z0) : zero_float4();
+  const float4 b = (z0 + 1 < CUMULUS_LES_NZ) ? cumulus_les_slice(kg, sd, id, fx, fy, z0 + 1) :
+                                               zero_float4();
+  return a + (b - a) * t;
+}
+
+/* Cloud water of the field at a coverage: the moments of the run cover about 24, 46, 74 and 96%
+ * of the sky; in between two are blended, below the first it thins out, above the last it
+ * closes. 0..1 (1 is 2 g/kg). */
+ccl_device_inline float cumulus_les_at_coverage(const float4 m, const float cov)
+{
+  if (cov <= 0.24f) {
+    const float k = saturatef(cov / 0.24f);
+    return saturatef((m.x - 0.25f * (1.0f - k)) / fmaxf(k, 0.05f));
+  }
+  if (cov <= 0.46f) {
+    return mix(m.x, m.y, (cov - 0.24f) / 0.22f);
+  }
+  if (cov <= 0.74f) {
+    return mix(m.y, m.z, (cov - 0.46f) / 0.28f);
+  }
+  if (cov <= 0.96f) {
+    return mix(m.z, m.w, (cov - 0.74f) / 0.22f);
+  }
+  return m.w + (cov - 0.96f) * 2.0f;
+}
+
 ccl_device_inline float cumulus_remap(
     const float x, const float a, const float b, const float c, const float d)
 {
@@ -96,6 +164,51 @@ ccl_device float2 cumulus_weather(const ccl_global SVMNodeTexSkyCumulusData &c,
   return make_float2(cov, h);
 }
 
+/* Density (0..1) at `p` from the simulated cumulus field. */
+ccl_device float cumulus_density_les(KernelGlobals kg,
+                                     ccl_private ShaderData *sd,
+                                     const ccl_global SVMNodeTexSkyCumulusData &c,
+                                     const float3 p,
+                                     const bool detail,
+                                     const float blur)
+{
+  const float T = c.les_tile;
+  /* The simulation's own proportions: 25 m levels, scaled with the cloud size like the cells;
+   * the layer's thickness only caps how tall they grow. */
+  const float above = p.z - c.base;
+  if (above <= 0.0f || above >= c.thickness) {
+    return 0.0f;
+  }
+  const float zl = above / (0.025f * T / 6.4f);
+  if (zl >= float(CUMULUS_LES_NZ)) {
+    return 0.0f;
+  }
+  /* A slow noise that never repeats shifts the field a little from place to place (so the tiles
+   * do not line up into rows) and makes it a little more or less cloudy (regions of the sky). */
+  const float wx = cirrus_fbm(p.x / (3.1f * T), p.y / (3.1f * T), 2, c.seed + 500u, 1e-6f);
+  const float wy = cirrus_fbm(p.x / (3.1f * T), p.y / (3.1f * T), 2, c.seed + 510u, 1e-6f);
+  const float wc = cirrus_fbm(p.x / (4.3f * T), p.y / (4.3f * T), 2, c.seed + 520u, 1e-6f);
+  /* The clouds lean a little with the wind higher up. */
+  const float lean = above * 0.25f;
+  const float x = (p.x + lean + 0.45f * T * wx) / T;
+  const float y = (p.y + 0.45f * T * wy) / T;
+  const float4 m = cumulus_les(kg, sd, c.les_id, x, y, zl);
+  const float cov = saturatef(c.coverage + 0.3f * wc);
+  float d = cumulus_les_at_coverage(m, cov);
+  if (d <= 0.0f) {
+    return 0.0f;
+  }
+  /* Finer than the simulation's 25 m: a touch of billows on the surface, near the eye. */
+  if (detail && c.noise_id >= 0) {
+    const float3 qd = make_float3(p.x * 13.0f / T, p.y * 13.0f / T, p.z * 13.0f / T);
+    const float hf = cumulus_noise(kg, sd, c.noise_id, qd).w;
+    d = saturatef(cumulus_remap(d, (1.0f - hf) * 0.12f * saturatef(1.0f - 3.0f * blur), 1.0f, 0.0f, 1.0f));
+  }
+  /* Cloud water to cloud: dense within a few metres of the edge, softer where the steps are
+   * coarse. */
+  return saturatef(d / (0.08f + blur * 1.2f));
+}
+
 /* Density (0..1) at `p` (x, y along the ground, z height above it). */
 ccl_device float cumulus_density(KernelGlobals kg,
                                  ccl_private ShaderData *sd,
@@ -105,6 +218,9 @@ ccl_device float cumulus_density(KernelGlobals kg,
                                  const bool detail,
                                  const float blur)
 {
+  if (c.les_id >= 0) {
+    return cumulus_density_les(kg, sd, c, p, detail, blur);
+  }
   if (weather.x <= 1e-3f) {
     return 0.0f;
   }
@@ -227,7 +343,9 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     p.x += c.offset_x;
     p.y += c.offset_y;
     /* Edges no sharper than a step can resolve. */
-    const float2 weather = cumulus_weather(c, p.x, p.y);
+    /* The simulated field carries its own coverage and heights. */
+    const float2 weather = (c.les_id >= 0) ? make_float2(1.0f, 0.75f) :
+                                             cumulus_weather(c, p.x, p.y);
     if (weather.x < 1e-3f) {
       continue;
     }

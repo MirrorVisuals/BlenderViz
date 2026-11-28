@@ -28,6 +28,7 @@
 #include "util/log.h"
 #include "util/math_base.h"
 #include "util/math_float3.h"
+#include "util/path.h"
 #include "util/string.h"
 #include "util/transform.h"
 
@@ -973,6 +974,8 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
       .mie = 0.0233f * aerosol_density,
       .seed = uint(cloud_seed),
       .noise_id = cumulus_handle.empty() ? -1 : cumulus_handle.kernel_id(),
+      .les_id = cumulus_les_handle.empty() ? -1 : cumulus_les_handle.kernel_id(),
+      .les_tile = 6.4f * size,
   };
 }
 
@@ -1123,7 +1126,7 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_BOOLEAN(use_cumulus, "Cumulus", false);
   SOCKET_FLOAT(cumulus_coverage, "Cumulus Coverage", 0.4f);
   SOCKET_FLOAT(cumulus_size, "Cumulus Size", 1.0f);
-  SOCKET_FLOAT(cumulus_altitude, "Cumulus Altitude", 1500.0f);
+  SOCKET_FLOAT(cumulus_altitude, "Cumulus Altitude", 2000.0f);
   SOCKET_FLOAT(cumulus_thickness, "Cumulus Thickness", 2200.0f);
   SOCKET_FLOAT(cumulus_density, "Cumulus Density", 0.4f);
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);
@@ -1231,6 +1234,15 @@ void SkyTextureNode::compile(SVMCompiler &compiler)
     noise_params.extension = EXTENSION_EXTEND;
     cumulus_handle = compiler.scene->image_manager->add_image(make_unique<CloudNoiseLoader>(),
                                                               noise_params);
+  }
+  if (cumulus && cumulus_les_handle.empty() && !cumulus_les_path.empty() &&
+      path_exists(cumulus_les_path))
+  {
+    ImageParams les_params;
+    les_params.interpolation = INTERPOLATION_LINEAR;
+    les_params.extension = EXTENSION_EXTEND;
+    cumulus_les_handle = compiler.scene->image_manager->add_image(
+        make_unique<CloudLESLoader>(cumulus_les_path), les_params);
   }
   compiler.add_node(this,
                     NODE_TEX_SKY,

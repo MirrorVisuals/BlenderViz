@@ -9,6 +9,9 @@
 #include "util/math.h"
 #include "util/vector.h"
 
+#include <cstdio>
+#include <cstring>
+
 CCL_NAMESPACE_BEGIN
 
 namespace {
@@ -163,6 +166,87 @@ string CloudNoiseLoader::name() const
 bool CloudNoiseLoader::equals(const ImageLoader & /*other*/) const
 {
   return true;
+}
+
+/* The simulated cumulus: header "LESC", nx, ny, nz, nch (int32), then uint8 [nch][nz][ny][nx]. */
+static bool read_les(const string &path, vector<uint8_t> &data, int dims[4])
+{
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) {
+    return false;
+  }
+  char magic[4];
+  bool ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, "LESC", 4) == 0 &&
+            fread(dims, sizeof(int), 4, f) == 4;
+  ok = ok && dims[0] == CLOUD_LES_RES && dims[1] == CLOUD_LES_RES && dims[2] == CLOUD_LES_NZ &&
+       dims[3] >= 1 && dims[3] <= 4;
+  if (ok) {
+    data.resize(size_t(dims[0]) * dims[1] * dims[2] * dims[3]);
+    ok = fread(data.data(), 1, data.size(), f) == data.size();
+  }
+  fclose(f);
+  return ok;
+}
+
+bool CloudLESLoader::load_metadata(ImageMetaData &metadata,
+                                   const ImageLoaderParams & /*params*/,
+                                   Progress & /*progress*/)
+{
+  FILE *f = fopen(path_.c_str(), "rb");
+  if (!f) {
+    return false;
+  }
+  fclose(f);
+  const int rows = (CLOUD_LES_NZ + CLOUD_LES_COLS - 1) / CLOUD_LES_COLS;
+  metadata.width = CLOUD_LES_TILE * CLOUD_LES_COLS;
+  metadata.height = CLOUD_LES_TILE * rows;
+  metadata.channels = 4;
+  metadata.type = IMAGE_DATA_TYPE_FLOAT4;
+  metadata.is_compressible_as_srgb = false;
+  return true;
+}
+
+bool CloudLESLoader::load_pixels(const ImageMetaData &metadata, void *pixels)
+{
+  vector<uint8_t> data;
+  int dims[4];
+  if (!read_les(path_, data, dims)) {
+    return false;
+  }
+  const int n = CLOUD_LES_RES, nz = CLOUD_LES_NZ, nch = dims[3];
+  const int width = metadata.width;
+  float *out = (float *)pixels;
+  memset(out, 0, sizeof(float) * 4 * size_t(width) * metadata.height);
+  for (int z = 0; z < nz; z++) {
+    const int col = z % CLOUD_LES_COLS;
+    const int row = z / CLOUD_LES_COLS;
+    for (int ty = 0; ty < CLOUD_LES_TILE; ty++) {
+      const int y = wrap(ty - 1, n);
+      for (int tx = 0; tx < CLOUD_LES_TILE; tx++) {
+        const int x = wrap(tx - 1, n);
+        float *px = out + 4 * (size_t(row * CLOUD_LES_TILE + ty) * width +
+                               size_t(col * CLOUD_LES_TILE + tx));
+        for (int c = 0; c < nch; c++) {
+          const float v = float(data[((size_t(c) * nz + z) * n + y) * n + x]) / 255.0f;
+          /* Stored as the square root of the cloud water: undo it. */
+          px[c] = v * v;
+        }
+      }
+    }
+  }
+  metadata.conform_pixels(pixels);
+  return true;
+}
+
+string CloudLESLoader::name() const
+{
+  return "cloud_les";
+}
+
+bool CloudLESLoader::equals(const ImageLoader &other) const
+{
+  const CloudLESLoader &o = static_cast<const CloudLESLoader &>(other);
+  return path_ == o.path_;
 }
 
 CCL_NAMESPACE_END

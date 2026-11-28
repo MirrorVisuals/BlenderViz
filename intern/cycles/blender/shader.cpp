@@ -18,12 +18,14 @@
 
 #include "util/colorspace.h"
 #include "util/log.h"
+#include "util/path.h"
 #include "util/set.h"
 #include "util/string.h"
 #include "util/task.h"
 
 #include "BLI_listbase.h"
 
+#include "BKE_appdir.hh"
 #include "BKE_duplilist.hh"
 #include "BKE_node.hh"
 #include "BKE_node_runtime.hh"
@@ -1142,6 +1144,13 @@ static ShaderNode *add_node(Scene *scene,
     sky->set_cumulus_altitude(storage.cumulus_altitude);
     sky->set_cumulus_thickness(storage.cumulus_thickness);
     sky->set_cumulus_density(storage.cumulus_density);
+    /* The simulated cumulus field that comes with BlenderViz. */
+    static const string les_path = []() {
+      const std::optional<std::string> dir = blender::BKE_appdir_folder_id(blender::BLENDER_SYSTEM_SCRIPTS,
+                                                                  "presets/cycles/cumulus");
+      return dir ? path_join(*dir, "cumulus_les.bin") : string();
+    }();
+    sky->cumulus_les_path = les_path;
     /* BlenderViz: cloud map, made from a photo (the node's image). */
     blender::Image *b_cloud_image = blender::id_cast<blender::Image *>(b_node.id);
     if (b_cloud_image && storage.use_clouds) {

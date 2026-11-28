@@ -225,6 +225,9 @@ class SkyTextureNode : public TextureNode {
   ImageHandle handle;
   /* The noise the cumulus are carved from. */
   ImageHandle cumulus_handle;
+  /* The simulated cumulus field, and the file it is read from (set by the host application). */
+  ImageHandle cumulus_les_handle;
+  string cumulus_les_path;
   /* Cloud map made from a photo (set by the host application); empty: procedural cirrus. */
   ImageHandle cloud_handle;
 
