@@ -389,7 +389,7 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   const float hf_mod = mix(hf, 1.0f - hf, saturatef(h * 8.0f));
   const float er = 0.7f * saturatef(1.0f - 2.5f * blur);
   d = saturatef(cumulus_remap(d, hf_mod * er, 1.0f, 0.0f, 1.0f));
-  return saturatef(d / (0.09f + blur * 1.6f));
+  return saturatef(d / (0.13f + blur * 1.6f));
 }
 
 /* Density (0..1) at `p` (x, y along the ground, z height above it). */
@@ -521,7 +521,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   }
   const float3 sun_xyz = make_float3(c.sun_x, c.sun_y, c.sun_z);
   /* Light from all around: the sky above at the tops, the horizon and the sunlit ground below. */
-  const float3 amb_top = ambient.above * (M_PI_F * 0.5f);
+  const float3 amb_top = ambient.above * (M_PI_F * 0.38f);
   const float3 ground = sun_xyz * (fmaxf(sun_dir.z, 0.0f) * 0.25f);
   const float3 amb_bottom = ground * 0.3f + ambient.below * (M_PI_F * 0.22f);
 
@@ -548,7 +548,8 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     /* Toward the sun: the cloud in between (its shape only), at growing steps. */
     float od = 0.0f, prev = 0.0f;
     for (int j = 0; j < light_steps; j++) {
-      const float f = float(j + 1) / float(light_steps);
+      /* Shifted per pixel, so the shadow edges do not step in bands. */
+      const float f = (float(j) + 0.35f + 0.65f * jitter) / float(light_steps);
       const float ld = 0.015f + 1.985f * f * f;
       const float3 q = p + sun_dir * ld;
       od += cumulus_density(kg, sd, c, q, cumulus_weather(c, q.x, q.y), camera && j < 2 && t < 30.0f,
@@ -568,7 +569,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     }
     /* Edges facing the sun are a little darker: little light has scattered in yet. */
     const float powder = 1.0f - expf(-rho * c.sigma * 0.15f);
-    scatter *= M_PI_F * 1.3f * (0.6f + 0.4f * powder);
+    scatter *= M_PI_F * 0.95f * (0.55f + 0.45f * powder);
     const float hn = saturatef((p.z - c.base) / (c.thickness * weather.y));
     /* Light of the sky around, shaded by the cloud over (and under) the point: bright at open
      * edges and tops, darker deep inside and under thick cloud. */
@@ -587,7 +588,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     const float3 amb = amb_top * ((0.45f + 0.55f * hn) * occ_up) +
                        amb_bottom * ((1.0f - hn) * 0.5f * occ_down);
     /* Deep inside, light that has scattered many times: a soft grey, not a blue shade. */
-    const float3 source = sun_xyz * (scatter + 0.025f * expf(-od * 0.04f)) + amb * (1.0f / M_2PI_F);
+    const float3 source = sun_xyz * (scatter + 0.015f * expf(-od * 0.04f)) + amb * (1.0f / M_2PI_F);
     const float step_t = expf(-rho * c.sigma * dt);
     const float absorbed = transmittance * (1.0f - step_t);
     light += source * absorbed;
