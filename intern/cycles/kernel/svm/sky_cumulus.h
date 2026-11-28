@@ -118,9 +118,19 @@ ccl_device float cumulus_density(KernelGlobals kg,
   const float lean = p.z - c.base;
   const float3 q = make_float3(p.x + 0.35f * lean, p.y, p.z) / c.shape_scale;
   const float4 s = cumulus_noise(kg, sd, c.noise_id, q);
-  /* Perlin-Worley shapes, cut by the low-frequency Worley. */
-  /* The Perlin-Worley spans only part of 0..1: stretch it so shapes and gaps differ. */
-  float base = saturatef(cumulus_remap(s.x - 0.25f * (1.0f - s.y), 0.3f, 0.75f, 0.0f, 1.0f));
+  /* The same noise again, turned 37 degrees and 2.63 times smaller: medium lumps on the shapes,
+   * and the two never line up, so the tiling of the noise does not show. */
+  const float ca = 0.7986f, sa = 0.6018f;
+  const float3 q2 = make_float3(ca * q.x - sa * q.y, sa * q.x + ca * q.y, q.z) * 2.63f +
+                    make_float3(0.31f, 0.67f, 0.13f);
+  const float4 s2 = cumulus_noise(kg, sd, c.noise_id, q2);
+  /* And a slow variation that does not repeat at all. */
+  const float slow = cirrus_fbm(p.x / (2.3f * c.shape_scale), p.y / (2.3f * c.shape_scale), 2,
+                                c.seed + 420u, 1e-6f);
+  /* Perlin-Worley shapes, cut by the low-frequency Worley; the Perlin-Worley spans only part of
+   * 0..1: stretch it so shapes and gaps differ. */
+  float base = saturatef(cumulus_remap(s.x - 0.25f * (1.0f - s.y) + 0.12f * slow, 0.3f, 0.75f, 0.0f, 1.0f));
+  base = saturatef(cumulus_remap(base, 0.3f * (1.0f - s2.x), 1.0f, 0.0f, 1.0f));
   base *= grad;
   /* The coverage cuts the shapes down; thinner at the tops, so they round off. */
   const float cov = weather.x * (1.0f - 0.25f * h);
@@ -168,7 +178,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   const float earth = c.earth_radius;
   const float t0 = cumulus_distance_to(dir.z, c.base, earth);
   /* Far away the layer is a thin line in the haze. */
-  const float max_distance = 120.0f;
+  const float max_distance = 400.0f;
   if (t0 > max_distance) {
     return sky_rgb;
   }
@@ -224,16 +234,35 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
             (ld - prev);
       prev = ld;
     }
-    float scatter = 0.0f;
+    /* Multiple scattering as octaves (Wrenninge 2013): each order carries a little less light
+     * (a), reaches deeper (its extinction scaled by b) and scatters more evenly (g halved), so
+     * thick clouds glow from within instead of going flat. */
+    float scatter = 0.0f, a_k = 1.0f, b_k = 1.0f;
     for (int k = 0; k < 4; k++) {
-      const float g = 1.0f / float(1 << k);
-      scatter += g * phase[k] * expf(-od * g * (k ? 0.4f : 1.0f));
+      scatter += a_k * phase[k] * expf(-od * b_k);
+      a_k *= 0.6f;
+      b_k *= 0.4f;
     }
     /* Edges facing the sun are a little darker: little light has scattered in yet. */
     const float powder = 1.0f - expf(-rho * c.sigma * 0.15f);
     scatter *= M_PI_F * 1.15f * (0.6f + 0.4f * powder);
     const float hn = saturatef((p.z - c.base) / (c.thickness * weather.y));
-    const float3 amb = amb_top * (0.4f + 0.6f * hn) + amb_bottom * ((1.0f - hn) * 0.45f);
+    /* Light of the sky around, shaded by the cloud over (and under) the point: bright at open
+     * edges and tops, darker deep inside and under thick cloud. */
+    float od_up = 0.0f, od_down = 0.0f;
+    {
+      const float3 u1 = p + make_float3(0.0f, 0.0f, 0.12f);
+      const float3 u2 = p + make_float3(0.0f, 0.0f, 0.45f);
+      const float3 d1 = p - make_float3(0.0f, 0.0f, 0.15f);
+      od_up = (cumulus_density(kg, sd, c, u1, cumulus_weather(c, u1.x, u1.y), false, 0.05f) * 0.2f +
+               cumulus_density(kg, sd, c, u2, cumulus_weather(c, u2.x, u2.y), false, 0.1f) * 0.5f) *
+              c.sigma;
+      od_down = cumulus_density(kg, sd, c, d1, weather, false, 0.05f) * 0.25f * c.sigma;
+    }
+    const float occ_up = 0.2f + 0.8f * expf(-0.12f * od_up);
+    const float occ_down = 0.25f + 0.75f * expf(-0.12f * od_down);
+    const float3 amb = amb_top * ((0.45f + 0.55f * hn) * occ_up) +
+                       amb_bottom * ((1.0f - hn) * 0.5f * occ_down);
     const float3 source = sun_xyz * scatter + amb * (1.0f / M_2PI_F);
     const float step_t = expf(-rho * c.sigma * dt);
     const float absorbed = transmittance * (1.0f - step_t);

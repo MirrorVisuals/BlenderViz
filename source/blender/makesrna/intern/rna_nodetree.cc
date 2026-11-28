@@ -5623,7 +5623,7 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   prop = RNA_def_property(srna, "cumulus_density", PROP_FLOAT, PROP_NONE);
   RNA_def_property_range(prop, 0.0f, 10.0f);
   RNA_def_property_ui_range(prop, 0.0f, 4.0f, 10, 2);
-  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_float_default(prop, 0.4f);
   RNA_def_property_ui_text(
       prop, "Density", "Thickness of the cloud material: low is soft and see-through");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");

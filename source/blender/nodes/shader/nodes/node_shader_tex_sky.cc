@@ -158,7 +158,7 @@ static void node_shader_init_tex_sky(bNodeTree * /*ntree*/, bNode *node)
   tex->cumulus_size = 1.0f;
   tex->cumulus_altitude = 1500.0f;
   tex->cumulus_thickness = 2200.0f;
-  tex->cumulus_density = 1.0f;
+  tex->cumulus_density = 0.4f;
   tex->cloud_density2 = 0.0f;
   tex->cloud_cell_size = 0.0f;
   node->storage = tex;
