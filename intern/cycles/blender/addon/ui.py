@@ -2228,6 +2228,7 @@ class CYCLES_WORLD_PT_cumulus(CyclesButtonsPanel, Panel):
         col.prop(sky, "cumulus_coverage")
         col.prop(sky, "cumulus_density")
         col.prop(sky, "cumulus_size")
+        col.prop(sky, "cumulus_clusters")
         col = layout.column(align=True)
         col.prop(sky, "cumulus_altitude")
         col.prop(sky, "cumulus_thickness")

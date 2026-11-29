@@ -1141,6 +1141,7 @@ static ShaderNode *add_node(Scene *scene,
     sky->set_use_cumulus(storage.use_cumulus);
     sky->set_cumulus_coverage(storage.cumulus_coverage);
     sky->set_cumulus_size(storage.cumulus_size);
+    sky->set_cumulus_clusters(storage.cumulus_clusters);
     sky->set_cumulus_altitude(storage.cumulus_altitude);
     sky->set_cumulus_thickness(storage.cumulus_thickness);
     sky->set_cumulus_density(storage.cumulus_density);

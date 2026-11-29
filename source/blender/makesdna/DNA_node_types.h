@@ -2665,6 +2665,9 @@ struct NodeTexSky {
   /** With a cloud map: size of procedural cirrocumulus cells (m), the map's second layer then
    * says where they are. 0: the second layer is their shapes. */
   float cloud_cell_size = 0;
+  /** Cumulus gathered in groups with open sky between, 0..1 (0: spread evenly). */
+  float cumulus_clusters = 0;
+  char _pad_clusters[4] = {};
 };
 
 struct NodeTexImage {

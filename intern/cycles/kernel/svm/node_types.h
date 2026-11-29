@@ -886,6 +886,8 @@ struct SVMNodeTexSkyCumulusData {
    * size 1 in km. */
   int stamp_id;
   float stamp_size;
+  /* Clouds gathered in groups, 0..1. */
+  float clusters;
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);

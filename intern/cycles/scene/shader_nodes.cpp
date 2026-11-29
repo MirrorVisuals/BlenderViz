@@ -978,6 +978,7 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
       .les_tile = 6.4f * size,
       .stamp_id = cumulus_stamp_handle.empty() ? -1 : cumulus_stamp_handle.kernel_id(),
       .stamp_size = 3.8f * size,
+      .clusters = clamp(cumulus_clusters, 0.0f, 1.0f),
   };
 }
 
@@ -1128,6 +1129,7 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_BOOLEAN(use_cumulus, "Cumulus", false);
   SOCKET_FLOAT(cumulus_coverage, "Cumulus Coverage", 0.4f);
   SOCKET_FLOAT(cumulus_size, "Cumulus Size", 1.0f);
+  SOCKET_FLOAT(cumulus_clusters, "Cumulus Clusters", 0.0f);
   SOCKET_FLOAT(cumulus_altitude, "Cumulus Altitude", 2000.0f);
   SOCKET_FLOAT(cumulus_thickness, "Cumulus Thickness", 2200.0f);
   SOCKET_FLOAT(cumulus_density, "Cumulus Density", 0.4f);

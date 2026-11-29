@@ -218,6 +218,7 @@ class SkyTextureNode : public TextureNode {
   NODE_SOCKET_API(bool, use_cumulus)
   NODE_SOCKET_API(float, cumulus_coverage)
   NODE_SOCKET_API(float, cumulus_size)
+  NODE_SOCKET_API(float, cumulus_clusters)
   NODE_SOCKET_API(float, cumulus_altitude)
   NODE_SOCKET_API(float, cumulus_thickness)
   NODE_SOCKET_API(float, cumulus_density)
