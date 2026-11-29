@@ -4141,11 +4141,11 @@ static void rna_ShaderNodeTexSky_clouds_update(Main *bmain, Scene *scene, Pointe
   }
   if (sky->use_cumulus && sky->cumulus_size == 0.0f) {
     sky->cumulus_coverage = 0.4f;
-    sky->cumulus_size = 1.0f;
-    sky->cumulus_clusters = 0.5f;
-    sky->cumulus_altitude = 1500.0f;
+    sky->cumulus_size = 5.3f;
+    sky->cumulus_clusters = 1.0f;
+    sky->cumulus_altitude = 8000.0f;
     sky->cumulus_thickness = 2200.0f;
-    sky->cumulus_density = 1.0f;
+    sky->cumulus_density = 0.06f;
   }
 
   rna_Node_update(bmain, scene, ptr);
@@ -5601,13 +5601,13 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   prop = RNA_def_property(srna, "cumulus_size", PROP_FLOAT, PROP_NONE);
   RNA_def_property_range(prop, 0.05f, 20.0f);
   RNA_def_property_ui_range(prop, 0.25f, 10.0f, 10, 2);
-  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_float_default(prop, 5.3f);
   RNA_def_property_ui_text(prop, "Cloud Size", "Size of the clouds (1: as in nature)");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   prop = RNA_def_property(srna, "cumulus_clusters", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_range(prop, 0.0f, 1.0f);
-  RNA_def_property_float_default(prop, 0.5f);
+  RNA_def_property_float_default(prop, 1.0f);
   RNA_def_property_ui_text(prop,
                            "Clusters",
                            "Gather the clouds in groups with open sky between them (0: spread "
@@ -5616,7 +5616,7 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
 
   prop = RNA_def_property(srna, "cumulus_altitude", PROP_FLOAT, PROP_DISTANCE);
   RNA_def_property_range(prop, 200.0f, 8000.0f);
-  RNA_def_property_float_default(prop, 2000.0f);
+  RNA_def_property_float_default(prop, 8000.0f);
   RNA_def_property_ui_text(
       prop, "Base Height", "Height of the flat bases of the clouds above sea level");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
@@ -5633,7 +5633,7 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   prop = RNA_def_property(srna, "cumulus_density", PROP_FLOAT, PROP_NONE);
   RNA_def_property_range(prop, 0.0f, 10.0f);
   RNA_def_property_ui_range(prop, 0.0f, 4.0f, 10, 2);
-  RNA_def_property_float_default(prop, 0.4f);
+  RNA_def_property_float_default(prop, 0.06f);
   RNA_def_property_ui_text(
       prop, "Density", "Thickness of the cloud material: low is soft and see-through");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
