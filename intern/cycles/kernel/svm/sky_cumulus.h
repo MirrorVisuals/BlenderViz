@@ -313,6 +313,13 @@ ccl_device float cumulus_density_stamps(KernelGlobals kg,
 }
 
 /* Density (0..1) at `p` from the simulated cumulus field. */
+/* How the height of the clouds grows with their size: as the width up to size 2, then slower (at
+ * size 10 towering cumulus of about 11 km, not 22). */
+ccl_device_inline float cumulus_height_scale(const float k)
+{
+  return (k <= 2.0f) ? k : 2.0f + (k - 2.0f) * 0.4f;
+}
+
 ccl_device float cumulus_density_les(KernelGlobals kg,
                                      ccl_private ShaderData *sd,
                                      const ccl_global SVMNodeTexSkyCumulusData &c,
@@ -325,9 +332,12 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
    * the run; within that, Perlin-Worley shapes and billows make the cauliflower heaps. */
   const float T = c.les_tile;
   const float k = T / 6.4f; /* the cloud size */
+  /* Big clouds spread wider faster than they grow taller, and their puffs stay puffs. */
+  const float kv = cumulus_height_scale(k);
+  const float kd = (k <= 1.5f) ? k : 1.5f + (k - 1.5f) * 0.35f;
   /* The bases wander a little from cloud to cloud, so far rows do not line up in stripes. */
   const float bw = cirrus_fbm(p.x / (2.6f * k), p.y / (2.6f * k), 1, c.seed + 530u, 1e-6f);
-  const float above = p.z - c.base - 0.2f * k * saturatef(0.5f + bw);
+  const float above = p.z - c.base - 0.2f * kv * saturatef(0.5f + bw);
   if (above <= 0.0f) {
     return 0.0f;
   }
@@ -342,26 +352,32 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   const float fx = x - floorf(x), fy = y - floorf(y);
   const float4 fp4 = cumulus_les_slice(kg, sd, c.les_id, fx, fy, 70);
   const float4 tp4 = cumulus_les_slice(kg, sd, c.les_id, fx, fy, 71);
-  const float cov = saturatef(c.coverage + 0.3f * wc);
+  /* Clusters: a slow mask gathers the clouds into groups with open sky between them, keeping
+   * about the same coverage overall. */
+  const float GS = 8.3f * sqrtf(k); /* groups of a handful of clouds, at any size */
+  const float cm = saturatef(0.5f + 0.6f * cirrus_fbm(p.x / GS, p.y / GS, 2, c.seed + 540u, 1e-6f));
+  const float cov = saturatef(c.coverage + 0.3f * wc * (1.0f - c.clusters) +
+                              c.clusters * (cm - 0.5f) * 1.3f);
   /* Scattered cumulus from the moment at 46% cover (thinned or swollen), toward a closed deck
    * the one at 96%. Stored as square roots. */
   const float a = cirrus_smoothstep(0.35f, 0.85f, cov);
   float fp = mix(sqr(fp4.y), sqr(fp4.w), a);
-  float top = mix(sqr(tp4.y), sqr(tp4.w), a) * (72.0f * 0.025f * k); /* km above the base */
+  float top = mix(sqr(tp4.y), sqr(tp4.w), a) * (72.0f * 0.025f * kv); /* km above the base */
   const float th = clamp(0.32f - cov * 0.5f, 0.0f, 0.3f);
   fp = saturatef((fp - th - 0.05f) * 2.9f + (cov - 0.45f) * 0.5f);
+  fp *= mix(1.0f, cirrus_smoothstep(0.2f, 0.55f, cm), c.clusters);
   if (fp <= 1e-3f || top <= 0.02f) {
     return 0.0f;
   }
   /* Cumulus profile: a flat base, full in the middle, rounding off toward the simulated tops. */
-  top = fminf(fmaxf(top * 1.6f, 0.4f * k) * 1.15f, 2.2f * k);
+  top = fminf(fmaxf(top * 1.6f, 0.4f * kv) * 1.15f, 2.2f * kv);
   const float h = above / top;
   if (h >= 1.0f) {
     return 0.0f;
   }
   const float grad = cirrus_smoothstep(0.0f, 0.07f, h) * (1.0f - cirrus_smoothstep(0.55f, 1.0f, h));
   /* Perlin-Worley heaps, a few hundred metres to a kilometre across. */
-  const float S = 1.6f * k;
+  const float S = 1.6f * kv;
   const float3 q = make_float3(p.x + lean + 0.45f * T * wx, p.y + 0.45f * T * wy, p.z) / S;
   const float4 s = cumulus_noise(kg, sd, c.noise_id, q);
   float base = saturatef(cumulus_remap(s.x - 0.3f * (1.0f - s.y), 0.15f, 0.65f, 0.0f, 1.0f));
@@ -373,7 +389,7 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
     return 0.0f;
   }
   /* Billows: inverted Worley (round puffs) eat into the surface; wispy right at the base. */
-  const float3 qd = q * 4.0f + make_float3(0.37f, 0.11f, 0.73f);
+  const float3 qd = q * (4.0f * kv / kd) + make_float3(0.37f, 0.11f, 0.73f);
   float hf = cumulus_noise(kg, sd, c.noise_id, qd).w;
   if (detail) {
     const float cb = 0.4226f, sb = 0.9063f;
@@ -501,9 +517,9 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   /* The simulated clouds keep their own height (72 levels of 25 m at Size 1): their tops are
    * not cut by the thickness. */
   const float top = (c.stamp_id >= 0) ? fmaxf(c.thickness, 2.0f * c.stamp_size + 0.4f) :
-                    (c.les_id >= 0)   ? fmaxf(c.thickness, 2.2f * c.les_tile / 6.4f) :
+                    (c.les_id >= 0)   ? fmaxf(c.thickness, 2.2f * cumulus_height_scale(c.les_tile / 6.4f)) :
                                         c.thickness;
-  const float t1 = fminf(cumulus_distance_to(dir.z, c.base + top, earth), t0 + 22.0f);
+  const float t1 = fminf(cumulus_distance_to(dir.z, c.base + top, earth), t0 + 22.0f * fmaxf(1.0f, cumulus_height_scale(c.les_tile / 6.4f) * 0.5f));
 
   /* Full detail, except where the sky is baked for sampling the light it casts. */
   const bool camera = (path_flag & PATH_RAY_IMPORTANCE_BAKE) == 0;
