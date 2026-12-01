@@ -96,12 +96,30 @@ try:
     check(bpy.context.scene.camera == cam, "first scene camera is the active camera")
     # options
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    bpy.ops.import_scene.sketchup(filepath=os.path.join(HERE, "test.skp"), triangulate=False, import_cameras=False, scale=2.0)
+    bpy.ops.import_scene.sketchup(filepath=os.path.join(HERE, "test.skp"), triangulate=False, import_cameras=False)
     geo = bpy.data.objects.get("test Geometry")
     check(geo is not None and len(geo.data.polygons) == 9 and max(len(p.vertices) for p in geo.data.polygons) == 4, "Triangulate off: the wall stays one quad, the floor with its hole is split (%d)" % (geo and len(geo.data.polygons)))
     check(not any(o.type == 'CAMERA' for o in bpy.data.objects), "no cameras when off")
     b = bpy.data.objects.get("Chair B")
-    check(b is not None and abs(b.matrix_world.translation.x - 150 * 0.0254 * 2) < 1e-6, "Scale 2 doubles positions")
+    check(b is not None and abs(b.matrix_world.translation.x - 150 * 0.0254) < 1e-6, "Automatic units: real size")
+    # units
+    from viz_skp_import.importer import unit_scale, file_unit
+    check(file_unit("Meter") == 'METERS' and file_unit("Millimeter") == 'MILLIMETERS' and file_unit("Feet") == 'FEET', "unit names from SketchUp")
+    check(abs(unit_scale('MILLIMETERS', "Meter", 1.0) - 0.001) < 1e-12, "a meter model read as millimeters is 1000x smaller")
+    check(abs(unit_scale('AUTO', "Meter", 0.001) - 1000.0) < 1e-9, "a millimeter scene gets 1000x the numbers")
+    def chair_x(**kw):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        if "length" in kw:
+            bpy.context.scene.unit_settings.scale_length = kw.pop("length")
+        bpy.ops.import_scene.sketchup(filepath=os.path.join(HERE, "test.skp"), import_cameras=False, **kw)
+        ob = bpy.data.objects.get("Chair B")
+        return ob.matrix_world.translation.x if ob else None
+    x = chair_x(length=0.001)
+    check(x is not None and abs(x - 150 * 25.4) < 1e-3, "Match Scene Units: millimeter scene (%s)" % x)
+    x = chair_x(length=0.001, scene_units=False)
+    check(x is not None and abs(x - 150 * 0.0254) < 1e-6, "Match Scene Units off: plain meters (%s)" % x)
+    x = chair_x(units='FEET')
+    check(x is not None and abs(x / (150 * 0.0254) - 12.0) < 1e-6, "File Units Feet on an inch model: 12x (%s)" % x)
 except Exception:
     P(traceback.format_exc())
 fails = [l for l in log if "FAIL" in l or "Traceback" in l]

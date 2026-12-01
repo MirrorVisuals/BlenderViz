@@ -17,6 +17,41 @@ from mathutils import Matrix, Vector
 from mathutils.geometry import tessellate_polygon
 
 INCH = 0.0254
+
+# Length units, in metres. SketchUp keeps geometry in inches and names the unit the model is
+# drawn in (its "Units" setting) in the file.
+UNIT_METRES = {
+    'METERS': 1.0, 'CENTIMETERS': 0.01, 'MILLIMETERS': 0.001,
+    'INCHES': INCH, 'FEET': 0.3048, 'YARDS': 0.9144,
+}
+UNIT_LABELS = {
+    'METERS': "Meters", 'CENTIMETERS': "Centimeters", 'MILLIMETERS': "Millimeters",
+    'INCHES': "Inches", 'FEET': "Feet", 'YARDS': "Yards",
+}
+
+
+def file_unit(name):
+    """SketchUp's unit name ("Meter", "Millimeter", "Feet", ...) -> a UNIT_METRES key, or None."""
+    n = (name or "").strip().lower()
+    for prefix, key in (("milli", 'MILLIMETERS'), ("centi", 'CENTIMETERS'), ("met", 'METERS'),
+                        ("inch", 'INCHES'), ("feet", 'FEET'), ("foot", 'FEET'), ("yard", 'YARDS')):
+        if n.startswith(prefix):
+            return key
+    return None
+
+
+def unit_scale(units, model_units, scene_length):
+    """Multiplier on SketchUp's inches-to-metres, for the chosen file units and the scene's units.
+
+    'AUTO' keeps the model's real size. Any other choice reads the lengths as SketchUp shows them
+    (in the model's own unit) as that unit instead: a 3000 mm wall read as Meters is 3000 m.
+    ``scene_length`` is the scene's Unit Scale, so one Blender unit can be a millimetre, etc.
+    """
+    scale = 1.0
+    if units in UNIT_METRES:
+        shown = UNIT_METRES.get(file_unit(model_units) or 'INCHES')
+        scale = UNIT_METRES[units] / shown
+    return scale / (scene_length if scene_length and scene_length > 0 else 1.0)
 UNTAGGED = {"Layer0", "Untagged", ""}
 
 
@@ -109,8 +144,10 @@ def _xform(mtx, scale):
 
 class Settings:
     def __init__(self, scale=1.0, triangulate=True, cameras=True, hidden=True, edges=False,
-                 smooth=True):
-        self.scale = scale
+                 smooth=True, units='AUTO', scene_units=True):
+        self.scale = scale              # extra multiplier, on top of the units below
+        self.units = units              # 'AUTO' or a UNIT_METRES key
+        self.scene_units = scene_units  # follow the scene's Unit Scale
         self.triangulate = triangulate
         self.cameras = cameras
         self.hidden = hidden
@@ -507,7 +544,12 @@ def import_skp(context, path, settings: Settings):
     import openskp
     skp = openskp.SkpFile.open(path)
     model = skp.parse()
-    imp = SkpImporter(context, path, model, settings)
+    import copy
+    scene_length = context.scene.unit_settings.scale_length if settings.scene_units else 1.0
+    s = copy.copy(settings)
+    s.scale = settings.scale * unit_scale(settings.units, model.units, scene_length)
+    imp = SkpImporter(context, path, model, s)
     result = imp.run()
     result["warnings"] = imp.warnings
+    result["file_units"] = UNIT_LABELS.get(file_unit(model.units), model.units or "unknown")
     return result
