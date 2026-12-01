@@ -152,6 +152,9 @@ options are in the tool settings), **Add > Curve**, and **Shift+Alt+L** for a li
   keeps its own radius: select a rounded corner later to see and change it, switch it between
   fillet and chamfer, or set 0 to make it sharp again. Moving one of its end points makes it an
   ordinary point.
+- **Outline is live too:** drag the Outline value and the offset copy of the selected splines
+  appears and follows the drag; Center and Close Ends update it. It stays adjustable while it is
+  selected and untouched; 0 removes it.
 - The old **maxline** extension is not loaded any more in BlenderViz (it would add everything
   twice): it can be uninstalled.
 

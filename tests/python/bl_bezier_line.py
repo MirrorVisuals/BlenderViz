@@ -217,6 +217,40 @@ if box:
     check(abs(cfg.corner_fillet - 0.25) < 1e-4, "and it reads 0.25 (%.5f)" % cfg.corner_fillet)
     bpy.ops.object.mode_set(mode='OBJECT')
 
+print("Live outline")
+result, ring = new_curve(bpy.ops.curve.bezier_line_rectangle, width=4.0, height=2.0, from_center=True)
+if ring:
+    cfg = scene.bezier_line_settings
+    cfg.outline_center = False
+    cfg.outline_close_ends = True
+    for ob in bpy.context.view_layer.objects:
+        ob.select_set(False)
+    bpy.context.view_layer.objects.active = ring
+    ring.select_set(True)
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.curve.select_all(action='SELECT')
+    check(abs(cfg.outline_live) < 1e-9, "Outline reads 0 before")
+    cfg.outline_live = 0.5
+    sp = ring.data.splines
+    check(len(sp) == 2, "Outline 0.5 adds the offset copy (%d splines)" % len(sp))
+    def width(s):
+        xs = [p.co.x for p in s.bezier_points]
+        return max(xs) - min(xs)
+    widths = sorted(width(s) for s in sp)
+    check(len(widths) == 2 and abs(widths[1] - widths[0] - 1.0) < 1e-4, "0.5 on each side (%s)" % widths)
+    cfg.outline_live = 0.3
+    widths = sorted(width(s) for s in ring.data.splines)
+    check(len(widths) == 2 and abs(widths[1] - widths[0] - 0.6) < 1e-4 and abs(cfg.outline_live - 0.3) < 1e-6,
+          "dragging on changes the same outline, not a new one (%s)" % widths)
+    cfg.outline_center = True
+    widths = sorted(width(s) for s in ring.data.splines)
+    check(len(widths) == 2 and abs(widths[0] - 3.7) < 1e-4 and abs(widths[1] - 4.3) < 1e-4,
+          "Center splits it both ways, live (%s)" % widths)
+    cfg.outline_center = False
+    cfg.outline_live = 0.0
+    check(len(ring.data.splines) == 1 and abs(width(ring.data.splines[0]) - 4.0) < 1e-4, "0 removes it")
+    bpy.ops.object.mode_set(mode='OBJECT')
+
 print("The old extension is not loaded on top of it")
 check(addon_utils.enable("bl_ext.user_default.bezier_line") is None, "enabling the extension is refused")
 check(hasattr(bpy.types, "CURVE_OT_bezier_line_commit"), "built-in tool still there")
