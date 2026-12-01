@@ -182,6 +182,21 @@ def _set_outline(cfg, value):
     tag_view3d_redraw(bpy.context)
 
 
+def _touch_outline_center(self, context):
+    # Center and Close Ends exclude each other: one centred pair, or one closed ring.
+    if self.outline_center and self.outline_close_ends:
+        self.outline_close_ends = False     # runs _touch_outline_options
+        return
+    _touch_outline_options(self, context)
+
+
+def _touch_outline_close(self, context):
+    if self.outline_close_ends and self.outline_center:
+        self.outline_center = False
+        return
+    _touch_outline_options(self, context)
+
+
 def _touch_outline_options(self, context):
     ob = _corner_object()
     if ob is not None:
@@ -340,12 +355,12 @@ class BEZIER_LINE_PG_settings(bpy.types.PropertyGroup):
     outline_center: bpy.props.BoolProperty(
         name="Center", description="Offset both ways by half, keeping the "
                                    "original centred", default=False,
-        update=_touch_outline_options,
+        update=_touch_outline_center,
     )
     outline_close_ends: bpy.props.BoolProperty(
         name="Close Ends", description="On open splines, join the two ends into "
                                        "one closed shape", default=True,
-        update=_touch_outline_options,
+        update=_touch_outline_close,
     )
     outline_live: bpy.props.FloatProperty(
         name="Outline",
@@ -2103,6 +2118,7 @@ class CURVE_OT_bezier_line_refine(bpy.types.Operator):
                     old = self.splines[spline_index]
                     write_spline(self.obj, result, cyclic, old.resolution_u,
                                  select=True, replace=old)
+                    self.obj.data.update_tag()
                     self.inserted += 1
                     self._reload()
                     self.hit = None
@@ -4030,6 +4046,20 @@ class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
             setattr(cfg, key, not getattr(cfg, key))
             bpy.ops.ed.undo_push(message="Outline option")
             return {'FINISHED'}
+        if self.kind == 'BUTTON':
+            # Started after the click is done, so the tool gets the next clicks in the viewport.
+            window, area, region = context.window, context.area, context.region
+            module, name = self.prop.split(".")
+
+            def start_tool():
+                try:
+                    with bpy.context.temp_override(window=window, area=area, region=region):
+                        getattr(getattr(bpy.ops, module), name)('INVOKE_DEFAULT')
+                except (RuntimeError, ReferenceError, TypeError, AttributeError) as ex:
+                    print("Bezier Line:", ex)
+                return None
+            bpy.app.timers.register(start_tool, first_interval=0.0)
+            return {'FINISHED'}
         if self.kind != 'FIELD':
             return {'FINISHED'}
         cfg = settings(context)
@@ -4148,9 +4178,7 @@ class BEZIER_LINE_GGT_corner_panel(bpy.types.GizmoGroup):
             gz = self.gizmos.new(BEZIER_LINE_GT_panel_row.bl_idname)
             gz.kind = kind
             gz.label = label
-            if kind == 'BUTTON':
-                gz.target_set_operator(target)
-            elif kind == 'FIELD':
+            if kind in {'BUTTON', 'FIELD'}:
                 gz.prop = target
             gz.use_draw_modal = True
 
