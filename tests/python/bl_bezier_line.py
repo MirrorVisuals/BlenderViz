@@ -159,7 +159,7 @@ if rect:
     check(result == {'FINISHED'} and len(rect.data.splines) == 2,
           "outline adds a second spline (%d splines)" % len(rect.data.splines))
 
-print("Live, re-editable corners")
+print("Live corners that reset after each drag")
 import viz_bezier_line as _bl
 check(getattr(_bl.BEZIER_LINE_GGT_corner_panel, "bl_rna", None) is not None, "floating panel in the 3D Viewport")
 result, box = new_curve(bpy.ops.curve.bezier_line_rectangle, width=4.0, height=2.0, from_center=True)
@@ -183,38 +183,50 @@ if box:
         best.select_control_point = True
 
     select_near(corners[0])
-    check(abs(cfg.corner_fillet) < 1e-9, "a sharp corner reads 0")
+    check(abs(cfg.corner_fillet) < 1e-9, "Fillet reads 0")
     cfg.corner_fillet = 0.5
-    check(len(pts()) == 5, "Fillet 0.5 rounds one corner (%d points)" % len(pts()))
-    check(abs(cfg.corner_fillet - 0.5) < 1e-4, "its radius reads back 0.5 (%.5f)" % cfg.corner_fillet)
+    check(len(pts()) == 5 and abs(cfg.corner_fillet - 0.5) < 1e-4,
+          "while dragging: 0.5 rounds the corner (%d points, %.4f)" % (len(pts()), cfg.corner_fillet))
     cfg.corner_fillet = 0.2
     check(len(pts()) == 5 and abs(cfg.corner_fillet - 0.2) < 1e-4,
-          "changing it replaces the radius, it does not add to it (%d points, %.5f)" % (len(pts()), cfg.corner_fillet))
+          "each step of one drag replaces the last (%d points, %.4f)" % (len(pts()), cfg.corner_fillet))
+    bl.end_edit_session()
+    check(abs(cfg.corner_fillet) < 1e-9 and len(pts()) == 5, "when the drag ends the value is 0 again, the corner stays round")
+    check(bl.CORNER_KEY not in box.data, "nothing is remembered on the curve")
     select_near(corners[2])
-    cfg.corner_fillet = 0.3
-    check(len(pts()) == 6, "a second corner with its own radius (%d points)" % len(pts()))
-    bpy.ops.object.mode_set(mode='OBJECT')
-    bpy.ops.object.mode_set(mode='EDIT')
-    select_near(corners[0])
-    check(abs(cfg.corner_fillet - 0.2) < 1e-4, "after leaving Edit Mode the first corner still reads 0.2 (%.5f)" % cfg.corner_fillet)
-    select_near(corners[2])
-    check(abs(cfg.corner_fillet - 0.3) < 1e-4, "and the second 0.3 (%.5f)" % cfg.corner_fillet)
-    select_near(corners[0])
-    cfg.corner_chamfer = 0.1
-    check(abs(cfg.corner_chamfer - 0.1) < 1e-4 and abs(cfg.corner_fillet) < 1e-9 and len(pts()) == 6,
-          "Chamfer turns the rounded corner into a cut one (%.5f, %d points)" % (cfg.corner_chamfer, len(pts())))
-    cfg.corner_chamfer = 0.0
-    check(len(pts()) == 5, "0 makes it sharp again (%d points)" % len(pts()))
-    check(any((p.co - corners[0]).length < 1e-4 for p in pts()), "at its original position")
-    cfg.fillet_measure = 'DISTANCE'
-    select_near(corners[2])
-    check(abs(cfg.corner_fillet - 0.3) < 1e-4, "a right angle: distance equals radius (%.5f)" % cfg.corner_fillet)
-    cfg.fillet_measure = 'RADIUS'
+    cfg.corner_chamfer = 0.3
+    bl.end_edit_session()
+    check(len(pts()) == 6 and abs(cfg.corner_chamfer) < 1e-9, "Chamfer on another corner, then 0 again (%d points)" % len(pts()))
     bpy.ops.curve.select_all(action='SELECT')
     r = bpy.ops.curve.bezier_line_fillet(amount=0.25, interactive=False)
-    check(r == {'FINISHED'} and len(pts()) == 8, "Fillet operator on all: re-rounds the rounded one too (%d points)" % len(pts()))
-    select_near(corners[2])
-    check(abs(cfg.corner_fillet - 0.25) < 1e-4, "and it reads 0.25 (%.5f)" % cfg.corner_fillet)
+    check(r == {'FINISHED'} and len(pts()) == 10 and bl.CORNER_KEY not in box.data,
+          "Fillet operator rounds the two sharp corners, nothing remembered (%d points)" % len(pts()))
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+print("Outline in the spline's own plane")
+result, wall = new_curve(bpy.ops.curve.bezier_line_rectangle, width=4.0, height=2.0, from_center=True)
+if wall:
+    cfg = scene.bezier_line_settings
+    cfg.outline_center = False
+    cfg.outline_close_ends = True
+    for ob in bpy.context.view_layer.objects:
+        ob.select_set(False)
+    bpy.context.view_layer.objects.active = wall
+    wall.select_set(True)
+    bpy.ops.object.mode_set(mode='EDIT')
+    # stand the rectangle up in the XZ plane, as if drawn on a wall, with the object unrotated
+    for q in wall.data.splines[0].bezier_points:
+        for attr in ("co", "handle_left", "handle_right"):
+            v = getattr(q, attr).copy()
+            setattr(q, attr, Vector((v.x, 0.0, v.y)))
+    bpy.ops.curve.select_all(action='SELECT')
+    cfg.outline_live = 0.25
+    sp = wall.data.splines
+    ys = [abs(q.co.y) for s_ in sp for q in s_.bezier_points]
+    zs = sorted({round(abs(q.co.z), 4) for s_ in sp for q in s_.bezier_points})
+    check(len(sp) == 2 and max(ys) < 1e-4, "the outline stays in the wall's plane (%d splines, max y %.4f)" % (len(sp), max(ys)))
+    check(zs == [1.0, 1.25] or zs == [0.75, 1.0], "offset by 0.25 within the wall (%s)" % zs)
+    bl.end_edit_session()
     bpy.ops.object.mode_set(mode='OBJECT')
 
 print("Live outline")

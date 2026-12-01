@@ -74,7 +74,49 @@ def _corner_object():
     return ob if ob is not None and ob.type == 'CURVE' else None
 
 
+# Fillet, Chamfer and Outline act live while a value is dragged, then the value goes back to 0
+# and the result is ordinary points. Within one drag every step replaces the previous one; the
+# drag ends when the floating panel's drag ends, or a moment after the last change of a value
+# in the sidebar.
+EDIT_SESSION = {"active": False, "timer": None}
+SESSION_IDLE = 1.0
+
+
+def end_edit_session():
+    EDIT_SESSION["active"] = False
+    OUTLINE_SESSION.clear()
+    ob = bpy.context.edit_object
+    if ob is not None and ob.type == 'CURVE' and CORNER_KEY in ob.data:
+        del ob.data[CORNER_KEY]
+    tag_view3d_redraw(bpy.context)
+
+
+def _session_timeout():
+    EDIT_SESSION["timer"] = None
+    if EDIT_SESSION.get("held"):
+        return None
+    end_edit_session()
+    return None
+
+
+def _touch_session():
+    """A value changed: keep the drag going, and end it once nothing changes for a moment."""
+    if not EDIT_SESSION["active"]:
+        # A new drag starts from scratch: nothing left from an earlier one is re-edited.
+        OUTLINE_SESSION.clear()
+        ob = bpy.context.edit_object
+        if ob is not None and ob.type == 'CURVE' and CORNER_KEY in ob.data:
+            del ob.data[CORNER_KEY]
+        EDIT_SESSION["active"] = True
+    if EDIT_SESSION["timer"] is not None and bpy.app.timers.is_registered(EDIT_SESSION["timer"]):
+        bpy.app.timers.unregister(EDIT_SESSION["timer"])
+    EDIT_SESSION["timer"] = _session_timeout
+    bpy.app.timers.register(_session_timeout, first_interval=SESSION_IDLE)
+
+
 def _get_corner(cfg, chamfer):
+    if not EDIT_SESSION["active"]:
+        return 0.0
     ob = _corner_object()
     if ob is None:
         return 0.0
@@ -89,6 +131,7 @@ def _set_corner(cfg, value, chamfer):
     ob = _corner_object()
     if ob is None:
         return
+    _touch_session()
     apply_corners(ob, max(0.0, value), chamfer, cfg.fillet_measure == 'RADIUS')
     tag_view3d_redraw(bpy.context)
 
@@ -167,6 +210,8 @@ def apply_outline(obj, distance, center, close_ends):
 
 
 def _get_outline(cfg):
+    if not EDIT_SESSION["active"]:
+        return 0.0
     ob = _corner_object()
     if ob is None:
         return 0.0
@@ -178,6 +223,7 @@ def _set_outline(cfg, value):
     ob = _corner_object()
     if ob is None:
         return
+    _touch_session()
     apply_outline(ob, value, cfg.outline_center, cfg.outline_close_ends)
     tag_view3d_redraw(bpy.context)
 
@@ -199,7 +245,7 @@ def _touch_outline_close(self, context):
 
 def _touch_outline_options(self, context):
     ob = _corner_object()
-    if ob is not None:
+    if ob is not None and EDIT_SESSION["active"]:
         ses = outline_session(ob)
         if ses is not None:
             apply_outline(ob, ses["distance"], self.outline_center, self.outline_close_ends)
@@ -323,8 +369,8 @@ class BEZIER_LINE_PG_settings(bpy.types.PropertyGroup):
     )
     corner_fillet: bpy.props.FloatProperty(
         name="Fillet",
-        description="Round the selected corners. Drag to change it live; select a rounded "
-                    "corner to see and change its radius. 0 makes it sharp again",
+        description="Round the selected corners. They change live while you drag; when you let "
+                    "go the value returns to 0",
         min=0.0, soft_max=10.0, step=1, precision=3, subtype='DISTANCE',
         get=lambda self: _get_corner(self, False),
         set=lambda self, value: _set_corner(self, value, False),
@@ -332,8 +378,8 @@ class BEZIER_LINE_PG_settings(bpy.types.PropertyGroup):
     )
     corner_chamfer: bpy.props.FloatProperty(
         name="Chamfer",
-        description="Cut the selected corners straight. Drag to change it live; select a cut "
-                    "corner to see and change it. 0 makes it sharp again",
+        description="Cut the selected corners straight. They change live while you drag; when "
+                    "you let go the value returns to 0",
         min=0.0, soft_max=10.0, step=1, precision=3, subtype='DISTANCE',
         get=lambda self: _get_corner(self, True),
         set=lambda self, value: _set_corner(self, value, True),
@@ -364,9 +410,8 @@ class BEZIER_LINE_PG_settings(bpy.types.PropertyGroup):
     )
     outline_live: bpy.props.FloatProperty(
         name="Outline",
-        description="Make an offset copy of the selected splines (in the object's XY plane). "
-                    "Drag to change it live; it stays adjustable while it is selected. "
-                    "0 removes it",
+        description="Make an offset copy of the selected splines, in their own plane. It "
+                    "changes live while you drag; when you let go the value returns to 0",
         soft_min=-10.0, soft_max=10.0, step=1, precision=3, subtype='DISTANCE',
         get=_get_outline, set=_set_outline, options={'SKIP_SAVE'},
     )
@@ -1712,11 +1757,55 @@ def offset_knots(knots, cyclic, distance, miter_limit=8.0):
     return out
 
 
+def spline_plane_rotation(knots):
+    """Rotation that turns the plane the knots lie in into the XY plane (None: already flat).
+
+    A spline drawn on a wall lies in a vertical plane even when its object is not rotated, so
+    the offset is made in the spline's own plane, not the object's XY.
+    """
+    pts = [k.co for k in knots]
+    if len(pts) < 3:
+        return None
+    n = Vector((0.0, 0.0, 0.0))
+    for i in range(len(pts)):
+        a, b = pts[i], pts[(i + 1) % len(pts)]
+        n.x += (a.y - b.y) * (a.z + b.z)
+        n.y += (a.z - b.z) * (a.x + b.x)
+        n.z += (a.x - b.x) * (a.y + b.y)
+    if n.length < 1e-12:
+        # Open, nearly straight runs: fall back to the plane through three spread points.
+        for i in range(1, len(pts) - 1):
+            n = (pts[i] - pts[0]).cross(pts[-1] - pts[0])
+            if n.length > 1e-12:
+                break
+    if n.length < 1e-12:
+        return None
+    n.normalize()
+    if abs(n.z) > 0.9999:
+        return None if n.z > 0 else Matrix.Rotation(math.pi, 3, 'X')
+    return n.rotation_difference(Vector((0.0, 0.0, 1.0))).to_matrix()
+
+
+def _transform_knots(knots, m):
+    return [Knot(m @ k.co, m @ k.hl, m @ k.hr, k.hlt, k.hrt, k.sel) for k in knots]
+
+
 def outline_result(knots, cyclic, distance, center, close_ends):
     """
     Returns (replacement_for_original_or_None, list_of_new_splines).
-    Each new spline is a (knots, cyclic) pair.
+    Each new spline is a (knots, cyclic) pair. The offset is made in the spline's own plane.
     """
+    rot = spline_plane_rotation(knots)
+    if rot is not None:
+        inv = rot.transposed()
+        rep_, extras = _outline_flat(_transform_knots(knots, rot), cyclic, distance, center, close_ends)
+        if rep_ is not None:
+            rep_ = (_transform_knots(rep_[0], inv), rep_[1])
+        return rep_, [(_transform_knots(k, inv), c) for k, c in extras]
+    return _outline_flat(knots, cyclic, distance, center, close_ends)
+
+
+def _outline_flat(knots, cyclic, distance, center, close_ends):
     if center:
         inner = offset_knots(knots, cyclic, -distance * 0.5)
         outer = offset_knots(knots, cyclic, distance * 0.5)
@@ -1953,7 +2042,10 @@ class _BezierLineFilletShared(BezierLinePreviewMixin):
             self.report({'WARNING'}, "Select some corner points first")
             return {'CANCELLED'}
 
+        end_edit_session()
         totals = apply_corners(obj, self.amount, self.chamfer, self.measure == 'RADIUS')
+        if CORNER_KEY in obj.data:
+            del obj.data[CORNER_KEY]
 
         cfg = settings(context)
         cfg.fillet_measure = self.measure
@@ -3880,8 +3972,8 @@ def draw_corner_tools(layout, context, compact=False):
     if not compact:
         hint = layout.column(align=True)
         hint.scale_y = 0.8
-        hint.label(text="Select corners and drag the value.")
-        hint.label(text="Select a rounded corner to change it.")
+        hint.label(text="Select corners and drag a value;")
+        hint.label(text="it returns to 0 when you let go.")
 
     col = layout.column(align=True)
     col.prop(cfg, "outline_live", text="Outline")
@@ -4063,6 +4155,8 @@ class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
         if self.kind != 'FIELD':
             return {'FINISHED'}
         cfg = settings(context)
+        end_edit_session()
+        EDIT_SESSION["held"] = True
         self.start_x = event.mouse_region_x
         self.start_value = getattr(cfg, self.prop)
         self.moved = False
@@ -4104,12 +4198,15 @@ class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
         except (AttributeError, ReferenceError):
             pass
         cfg = settings(context)
+        EDIT_SESSION["held"] = False
         if self.moved:
             if cancel:
                 setattr(cfg, self.prop, self.start_value)
-            else:
+            end_edit_session()
+            if not cancel:
                 bpy.ops.ed.undo_push(message=self.label)
             return
+        end_edit_session()
         if cancel:
             return
         window, area, region = self.window, self.area, self.region
