@@ -147,14 +147,13 @@ options are in the tool settings), **Add > Curve**, and **Shift+Alt+L** for a li
   while a curve is in Edit Mode (also in the sidebar and the Control Points menu): **Refine**
   (click a segment to add a point), **Fillet** and **Chamfer**, and **Outline** (a second, offset
   spline in the same object).
-- **Fillet and Chamfer are live and re-editable:** select corners and drag the value; they
-  change as you drag (Shift for fine steps, a click without dragging to type it). Every corner
-  keeps its own radius: select a rounded corner later to see and change it, switch it between
-  fillet and chamfer, or set 0 to make it sharp again. Moving one of its end points makes it an
-  ordinary point.
-- **Outline is live too:** drag the Outline value and the offset copy of the selected splines
-  appears and follows the drag; Center and Close Ends update it. It stays adjustable while it is
-  selected and untouched; 0 removes it.
+- **Fillet, Chamfer and Outline act live:** select corners or splines and drag the value; the
+  result follows the drag (Shift for fine steps, a click without dragging to type it). When you
+  let go the value goes back to 0 and the result is ordinary points, as with spinners in other
+  DCCs. Outline offsets in the spline's own plane, so it also works on lines drawn on a wall;
+  Center and Close Ends exclude each other.
+- **Shapes** show the same placement grid on the surface as the Line, with Depth, Orientation
+  and Snap To in the header.
 - The old **maxline** extension is not loaded any more in BlenderViz (it would add everything
   twice): it can be uninstalled.
 

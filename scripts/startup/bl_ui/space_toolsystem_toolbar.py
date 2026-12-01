@@ -514,19 +514,24 @@ def _bezier_line_settings_popover(context, layout):
 
 
 def _bezier_line_shape_tool(idname, label, icon, description, settings=()):
-    def draw_settings(context, layout, _tool):
+    # Like the Line: the placement grid on the surface under the cursor, and the same Depth,
+    # Orientation and Snap To settings as the Add tools.
+    def draw_settings(context, layout, tool, *, extra=False):
+        show_extra = _defs_view3d_add.draw_settings_interactive_add(layout, context.tool_settings, tool, extra)
         cfg = getattr(context.scene, "bezier_line_settings", None)
-        if cfg is None:
-            return
-        for prop in settings:
-            layout.prop(cfg, prop)
-        _bezier_line_settings_popover(context, layout)
+        if cfg is not None and not extra:
+            for prop in settings:
+                layout.prop(cfg, prop)
+            _bezier_line_settings_popover(context, layout)
+        if show_extra:
+            layout.popover("TOPBAR_PT_tool_settings_extra", text="...")
 
     return dict(
         idname="builtin.bezier_line_" + idname,
         label=label,
         icon=icon,
         description=description,
+        widget="VIEW3D_GGT_placement",
         keymap="3D View Tool: Object, Bezier " + label,
         draw_settings=draw_settings,
     )
