@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Slice Plane, as in 3ds Max.
+Slice Plane, as in other DCCs.
 
 A Plane empty (Add > Empty > Plane, or the Add Slice Plane tool in Object Mode) is a helper for
 an infinite plane. In Edit Mode, Mesh > Slice cuts the selected geometry of every object in Edit

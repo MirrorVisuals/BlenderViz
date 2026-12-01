@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Texture Randomizer (BlenderViz), as the V-Ray UVW Randomizer: random offset, rotation, scale and
+# Texture Randomizer (BlenderViz): random offset, rotation, scale and
 # flip of the texture coordinates per object, object index, element, face, particle or UV tile.
 # An emissive plane shows a texture of its own UVs (red = U, green = V), seen from above, so each
 # pixel shows the coordinates the texture was looked up at.
@@ -161,7 +161,7 @@ set_ranges()
 check(difference(render("identity"), reference) < 1e-6, "no variance: the same image")
 set_modes()
 set_ranges(u_offset=(0.0, 1.0))
-check(difference(render("no_mode"), reference) < 1e-6, "no mode checked: no change, as in V-Ray")
+check(difference(render("no_mode"), reference) < 1e-6, "no mode checked: no change")
 
 print("Stochastic tiling")
 mapping.inputs["Scale"].default_value = (4.0, 4.0, 1.0)

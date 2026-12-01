@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-BlenderViz lights, as in V-Ray: the Mesh Light (any mesh made a light, its materials kept) and the
+BlenderViz lights, as in other renderers: the Mesh Light (any mesh made a light, its materials kept) and the
 Cylinder Light (an area light of shape Cylinder: a tube that emits all around). Cycles renders both
 as emissive meshes with the power spread over their surface, as it does for area lights. See
 intern/cycles/blender/shader.cpp (sync_mesh_lights) and light.cpp (sync_light_cylinder_mesh).

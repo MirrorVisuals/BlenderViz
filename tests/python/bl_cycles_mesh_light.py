@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Mesh Light and Cylinder light (BlenderViz, as in V-Ray). A white floor seen from above:
+# Mesh Light and Cylinder light (BlenderViz). A white floor seen from above:
 # - a square Mesh Light lights it as an Area light of the same size and power,
 # - double sided, half of it goes up: half the light,
 # - in Strength units, as an Emission material of that strength, and the materials are kept,

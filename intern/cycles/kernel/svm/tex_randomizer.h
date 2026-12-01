@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
-/* BlenderViz: Texture Randomizer, as the V-Ray UVW Randomizer. Random offset, rotation, scale and
+/* BlenderViz: Texture Randomizer. Random offset, rotation, scale and
  * flip of texture coordinates per object, object index, mesh element, face (material index),
  * particle, or UV tile (stochastic tiling). With Tile Blend, the Image Texture after it is sampled
  * once per neighbouring tile (see #ImageTextureNode::expand) and the results are mixed with the

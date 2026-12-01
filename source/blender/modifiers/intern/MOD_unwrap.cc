@@ -5,7 +5,7 @@
 /** \file
  * \ingroup modifiers
  *
- * Unwrap modifier (experimental, Edit Poly stack), modelled on 3ds Max's Unwrap UVW.
+ * Unwrap modifier (experimental, Edit Mode stack), modelled on the unwrap tools of other DCCs.
  *
  * The UVs edited in a UV session (Tab) are stored per face corner by stable IDs (face ID +
  * vertex ID) and put back on the mesh that arrives, so they stay on the same faces when the

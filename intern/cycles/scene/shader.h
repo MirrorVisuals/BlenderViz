@@ -85,11 +85,11 @@ class Shader : public Node {
   NODE_SOCKET_API(int, volume_interpolation_method)
   NODE_SOCKET_API(float, volume_step_rate)
 
-  /* Quick Caustics: sunlight refracted onto what is below the surface. */
-  NODE_SOCKET_API(bool, use_quick_caustics)
-  NODE_SOCKET_API(float, quick_caustics_strength)
-  NODE_SOCKET_API(float, quick_caustics_depth)
-  NODE_SOCKET_API(float, quick_caustics_ior)
+  /* Sun Caustics: sunlight refracted onto what is below the surface. */
+  NODE_SOCKET_API(bool, use_sun_caustics)
+  NODE_SOCKET_API(float, sun_caustics_strength)
+  NODE_SOCKET_API(float, sun_caustics_depth)
+  NODE_SOCKET_API(float, sun_caustics_ior)
   /* Caustics through this material even when they are off in Light Paths. */
   NODE_SOCKET_API(bool, caustics_reflective)
   NODE_SOCKET_API(bool, caustics_refractive)

@@ -5,7 +5,7 @@
 /** \file
  * \ingroup modifiers
  *
- * Unwrap modifier (Edit Poly stack): UVs stored per face corner by stable IDs.
+ * Unwrap modifier (Edit Mode stack): UVs stored per face corner by stable IDs.
  */
 
 #pragma once

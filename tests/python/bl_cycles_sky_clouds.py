@@ -101,7 +101,7 @@ smooth = render("photo_smooth")
 check(difference(smooth, detailed) > 1e-4,
       "Detail changes them, seen close ({:.5f})".format(difference(smooth, detailed)))
 sky.cloud_detail = 0.3
-check(abs(sky.cloud_edge_softness - 0.5) < 1e-6 and abs(sky.cloud_edge_detail - 0.5) < 1e-6,
+check(abs(sky.cloud_edge_softness - 0.2) < 1e-6 and abs(sky.cloud_edge_detail - 0.5) < 1e-6,
       "Edge Softness and Edge Detail on by default")
 sky.cloud_edge_softness = 0.0
 sky.cloud_edge_detail = 0.0

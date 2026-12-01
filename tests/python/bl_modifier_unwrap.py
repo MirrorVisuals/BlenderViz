@@ -21,7 +21,7 @@ def check(cond, msg):
 
 def tab():
     try:
-        return bpy.ops.object.edit_poly_tab()
+        return bpy.ops.object.edit_mode_tab()
     except RuntimeError as ex:
         print("        (reported:", str(ex).strip().splitlines()[-1], ")")
         return {'CANCELLED'}

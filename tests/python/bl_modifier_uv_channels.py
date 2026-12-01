@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# UV map channels check: Map Channel on UVW Map and Unwrap (1 = default UV map, N = "UVChannel_N";
+# UV map channels check: Map Channel on UVW Projection and Unwrap (1 = default UV map, N = "UVChannel_N";
 # setting it does not change the mesh, the modifier writes the UV map to its result, Add UV Map
-# adds it to the mesh), two UVW Maps on different channels with different sizes, and Connect to
+# adds it to the mesh), two UVW Projections on different channels with different sizes, and Connect to
 # Texture (a UV Map node in front of the selected texture node, the UV map added to the mesh).
 # ./blender.bin --background --factory-startup --python tests/python/bl_modifier_uv_channels.py
 import sys
@@ -27,10 +27,10 @@ for layer in list(me.uv_layers):
     me.uv_layers.remove(layer)
 
 print("Map Channel")
-base = ob.modifiers.new("Base", 'UVW_MAP')
+base = ob.modifiers.new("Base", 'UVW_PROJECTION')
 base.map_type = 'BOX'
-check(base.map_channel == 1, f"a new UVW Map is on channel 1, the default UV map ({base.map_channel})")
-detail = ob.modifiers.new("Detail", 'UVW_MAP')
+check(base.map_channel == 1, f"a new UVW Projection is on channel 1, the default UV map ({base.map_channel})")
+detail = ob.modifiers.new("Detail", 'UVW_PROJECTION')
 detail.map_type = 'BOX'
 detail.map_channel = 2
 check(detail.uv_layer == "UVChannel_2" and detail.map_channel == 2,
