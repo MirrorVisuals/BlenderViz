@@ -3867,6 +3867,9 @@ class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
         self.moved = False
 
     def draw(self, context):
+        pass    # drawn by draw_corner_panel(), full strength
+
+    def draw_row(self, context):
         x0, y0, x1, y1 = self.rect
         if x1 <= x0:
             return
@@ -3976,6 +3979,25 @@ class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
         bpy.app.timers.register(open_popup, first_interval=0.0)
 
 
+PANEL_GIZMOS = {}
+PANEL_STATE = {'handle': None}     # region pointer -> the panel's gizmos, filled by draw_prepare
+
+
+def draw_corner_panel():
+    context = bpy.context
+    region = context.region
+    if region is None or not BEZIER_LINE_GGT_corner_panel.poll(context):
+        return
+    rows = PANEL_GIZMOS.get(region.as_pointer())
+    if not rows:
+        return
+    try:
+        for gz in rows:
+            gz.draw_row(context)
+    except ReferenceError:
+        PANEL_GIZMOS.pop(region.as_pointer(), None)
+
+
 class BEZIER_LINE_GGT_corner_panel(bpy.types.GizmoGroup):
     bl_idname = "BEZIER_LINE_GGT_corner_panel"
     bl_label = "Bezier Line Tools"
@@ -4033,6 +4055,7 @@ class BEZIER_LINE_GGT_corner_panel(bpy.types.GizmoGroup):
         total = sum(heights) + gap * (len(heights) - 1) + pad * 2
         y = margin + 28 * ui + total - pad      # above the bottom edge (and the status text)
         rows = list(self.gizmos)
+        PANEL_GIZMOS[region.as_pointer()] = rows
         rows[0].rect = (x0, y - total + pad, x0 + width, y + pad)
         for gz, h in zip(rows[1:], heights):
             gz.rect = (x0 + pad, y - h, x0 + width - pad, y)
@@ -4046,6 +4069,18 @@ def edit_menu_func(self, context):
     layout.operator(CURVE_OT_bezier_line_fillet.bl_idname, text="Fillet")
     layout.operator(CURVE_OT_bezier_line_chamfer.bl_idname, text="Chamfer")
     layout.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline")
+
+
+def context_menu_func(self, context):
+    ob = context.object
+    if ob is None or ob.type != 'CURVE':
+        return
+    layout = self.layout
+    layout.separator()
+    layout.operator(CURVE_OT_bezier_line_refine.bl_idname, text="Refine", icon='ADD')
+    layout.operator(CURVE_OT_bezier_line_fillet.bl_idname, text="Fillet", icon='SPHERECURVE')
+    layout.operator(CURVE_OT_bezier_line_chamfer.bl_idname, text="Chamfer", icon='LINCURVE')
+    layout.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline", icon='MOD_OFFSET')
 
 
 def menu_func(self, context):
@@ -4101,6 +4136,12 @@ def register():
     edit_menu = getattr(bpy.types, 'VIEW3D_MT_edit_curve_ctrlpoints', None)
     if edit_menu is not None:
         edit_menu.append(edit_menu_func)
+    ctx_menu = getattr(bpy.types, 'VIEW3D_MT_edit_curve_context_menu', None)
+    if ctx_menu is not None:
+        ctx_menu.append(context_menu_func)
+    if PANEL_STATE['handle'] is None:
+        PANEL_STATE['handle'] = bpy.types.SpaceView3D.draw_handler_add(
+            draw_corner_panel, (), 'WINDOW', 'POST_PIXEL')
 
     for handlers in (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.load_post):
         if _snap_cache_invalidate not in handlers:
@@ -4126,6 +4167,13 @@ def unregister():
     edit_menu = getattr(bpy.types, 'VIEW3D_MT_edit_curve_ctrlpoints', None)
     if edit_menu is not None:
         edit_menu.remove(edit_menu_func)
+    ctx_menu = getattr(bpy.types, 'VIEW3D_MT_edit_curve_context_menu', None)
+    if ctx_menu is not None:
+        ctx_menu.remove(context_menu_func)
+    if PANEL_STATE['handle'] is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(PANEL_STATE['handle'], 'WINDOW')
+        PANEL_STATE['handle'] = None
+    PANEL_GIZMOS.clear()
     if hasattr(bpy.types.Scene, "bezier_line_settings"):
         del bpy.types.Scene.bezier_line_settings
 
