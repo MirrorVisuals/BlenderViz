@@ -246,6 +246,10 @@ if ring:
     widths = sorted(width(s) for s in ring.data.splines)
     check(len(widths) == 2 and abs(widths[0] - 3.7) < 1e-4 and abs(widths[1] - 4.3) < 1e-4,
           "Center splits it both ways, live (%s)" % widths)
+    check(not cfg.outline_close_ends, "Center switches Close Ends off")
+    cfg.outline_close_ends = True
+    check(not cfg.outline_center, "and Close Ends switches Center off")
+    cfg.outline_close_ends = False
     cfg.outline_center = False
     cfg.outline_live = 0.0
     check(len(ring.data.splines) == 1 and abs(width(ring.data.splines[0]) - 4.0) < 1e-4, "0 removes it")
