@@ -29,7 +29,7 @@
 #include "ED_undo.hh"
 
 #include "MOD_nodes.hh"
-#include "MOD_uvw_map.hh"
+#include "MOD_uvw_projection.hh"
 #include "NOD_caller_ui.hh"
 #include "NOD_eval_log.hh"
 #include "NOD_geometry.hh"
@@ -902,8 +902,8 @@ static std::string nested_node_display_name(const bNodeTree &tree, const bNested
   return name;
 }
 
-/** Settings of each UVW Map node for this object, as in the UVW Map modifier. */
-static void draw_uvw_map_panel(const bContext &C,
+/** Settings of each UVW Projection node for this object, as in the UVW Projection modifier. */
+static void draw_uvw_projection_panel(const bContext &C,
                                ui::Layout &layout,
                                Object &object,
                                NodesModifierData &nmd,
@@ -915,22 +915,22 @@ static void draw_uvw_map_panel(const bContext &C,
     ui::Layout *panel = refs.size() == 1 ?
                             &layout :
                             layout.panel(
-                                &C, "uvw_map_node_" + std::to_string(ref->id), false, name);
+                                &C, "uvw_projection_node_" + std::to_string(ref->id), false, name);
     if (panel == nullptr) {
       continue;
     }
-    NodesModifierUVWMap *item = nmd.find_uvw_map(ref->id);
+    NodesModifierUVWProjection *item = nmd.find_uvw_projection(ref->id);
     if (item == nullptr || item->data == nullptr) {
       panel->label(RPT_("Not set up yet"), ICON_INFO);
       continue;
     }
     PointerRNA settings_ptr = RNA_pointer_create_discrete(
-        &object.id, RNA_UVWMapModifier, item->data);
-    uvw_map::draw_settings(*panel, &settings_ptr, &ob_ptr, nmd.modifier.name, ref->id);
+        &object.id, RNA_UVWProjectionModifier, item->data);
+    uvw_projection::draw_settings(*panel, &settings_ptr, &ob_ptr, nmd.modifier.name, ref->id);
   }
 }
 
-static void draw_edit_poly_panel(ui::Layout &layout,
+static void draw_edit_mode_panel(ui::Layout &layout,
                                  const NodesModifierData &nmd,
                                  const Span<const bNestedNodeRef *> refs)
 {
@@ -942,8 +942,8 @@ static void draw_edit_poly_panel(ui::Layout &layout,
     const bool muted = node->is_muted() || (top && top->is_muted());
 
     std::string info;
-    const NodesModifierEditPoly *item = nmd.find_edit_poly(ref->id);
-    const EditPolyModifierData *emd = item ? item->data : nullptr;
+    const NodesModifierEditMode *item = nmd.find_edit_mode(ref->id);
+    const EditModeModifierData *emd = item ? item->data : nullptr;
     if (muted) {
       info = RPT_("Muted");
     }
@@ -980,13 +980,13 @@ static void draw_edit_poly_panel(ui::Layout &layout,
 
     ui::Layout &edit_row = row.row(true);
     edit_row.enabled_set(!muted);
-    PointerRNA props = edit_row.op("object.edit_poly_node_edit", "", ICON_GREASEPENCIL);
+    PointerRNA props = edit_row.op("object.edit_mode_node_edit", "", ICON_GREASEPENCIL);
     RNA_string_set(&props, "modifier", nmd.modifier.name);
     RNA_int_set(&props, "node_id", ref->id);
 
     ui::Layout &reset_row = row.row(true);
     reset_row.enabled_set(emd != nullptr);
-    props = reset_row.op("object.edit_poly_node_reset", "", ICON_X);
+    props = reset_row.op("object.edit_mode_node_reset", "", ICON_X);
     RNA_string_set(&props, "modifier", nmd.modifier.name);
     RNA_int_set(&props, "node_id", ref->id);
   }
@@ -1067,23 +1067,23 @@ void draw_geometry_nodes_modifier_ui(const bContext &C,
     }
   }
 
-  const Vector<const bNestedNodeRef *> edit_poly_refs = nested_node_refs_of_type(
-      nmd.node_group, "GeometryNodeEditPoly");
-  if (!edit_poly_refs.is_empty()) {
+  const Vector<const bNestedNodeRef *> edit_mode_refs = nested_node_refs_of_type(
+      nmd.node_group, "GeometryNodeEditMode");
+  if (!edit_mode_refs.is_empty()) {
     if (ui::Layout *panel_layout = layout.panel_prop(
-            &C, modifier_ptr, "open_edit_poly_panel", IFACE_("Edit Poly")))
+            &C, modifier_ptr, "open_edit_mode_panel", IFACE_("Edit Mode")))
     {
-      draw_edit_poly_panel(*panel_layout, nmd, edit_poly_refs);
+      draw_edit_mode_panel(*panel_layout, nmd, edit_mode_refs);
     }
   }
 
-  const Vector<const bNestedNodeRef *> uvw_map_refs = nested_node_refs_of_type(
-      nmd.node_group, "GeometryNodeUVWMap");
-  if (!uvw_map_refs.is_empty()) {
+  const Vector<const bNestedNodeRef *> uvw_projection_refs = nested_node_refs_of_type(
+      nmd.node_group, "GeometryNodeUVWProjection");
+  if (!uvw_projection_refs.is_empty()) {
     if (ui::Layout *panel_layout = layout.panel_prop(
-            &C, modifier_ptr, "open_uvw_map_panel", IFACE_("UVW Map")))
+            &C, modifier_ptr, "open_uvw_projection_panel", IFACE_("UVW Projection")))
     {
-      draw_uvw_map_panel(C, *panel_layout, object, nmd, uvw_map_refs);
+      draw_uvw_projection_panel(C, *panel_layout, object, nmd, uvw_projection_refs);
     }
   }
 

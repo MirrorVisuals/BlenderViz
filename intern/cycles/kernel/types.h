@@ -1837,10 +1837,10 @@ struct KernelShader {
   float cryptomatte_id;
   int flags;
   int pass_id;
-  /* Quick Caustics: sunlight through the surface onto what is below it. Off when depth is 0. */
-  float quick_caustics_strength;
-  float quick_caustics_depth;
-  float quick_caustics_ior;
+  /* Sun Caustics: sunlight through the surface onto what is below it. Off when depth is 0. */
+  float sun_caustics_strength;
+  float sun_caustics_depth;
+  float sun_caustics_ior;
   /* Caustics through this material even when they are off in Light Paths (KernelShaderCaustics).
    */
   int caustics;

@@ -1206,21 +1206,21 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
         min=0.001, max=1000.0, soft_min=0.1, soft_max=10.0, precision=4
     )
 
-    use_quick_caustics: BoolProperty(
-        name="Quick Caustics",
+    use_sun_caustics: BoolProperty(
+        name="Sun Caustics",
         description="Light from the sun (and sky) goes through this surface and makes caustics on what is below "
         "it, as with water. Quick and noise free, without tracing caustic light paths. The ripples must be "
         "geometry (modeled, Displace or Ocean modifier, or true displacement), not bump mapping",
         default=False,
     )
-    quick_caustics_strength: FloatProperty(
+    sun_caustics_strength: FloatProperty(
         name="Strength",
         description="Contrast of the caustics: 0 lets the light through evenly, 1 is as the ripples focus it, "
         "higher exaggerates them",
         default=1.0,
         min=0.0, soft_max=4.0,
     )
-    quick_caustics_depth: FloatProperty(
+    sun_caustics_depth: FloatProperty(
         name="Depth",
         description="Distance below the surface over which the caustics fade out. Deeper, the light arrives "
         "evenly",
@@ -1228,7 +1228,7 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
         min=0.0, soft_max=20.0,
         subtype='DISTANCE',
     )
-    quick_caustics_ior: FloatProperty(
+    sun_caustics_ior: FloatProperty(
         name="IOR",
         description="Index of refraction of the surface, 1.33 for water",
         default=1.33,
@@ -1309,7 +1309,7 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
     map_range_min_distance: FloatProperty(
         name="Min Distance",
         description="Up to this distance from the light there is no falloff: "
-        "the light is as bright as it is at this distance (as Decay Start in 3ds Max)",
+        "the light is as bright as it is at this distance (like Decay Start in other DCCs)",
         min=0.0, soft_max=100.0,
         default=0.0,
         subtype='DISTANCE',
@@ -1819,7 +1819,7 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
         default=False,
     )
 
-    # Mesh Light (BlenderViz): the object becomes a light, as the V-Ray Mesh Light.
+    # Mesh Light (BlenderViz): the object becomes a light.
     is_mesh_light: BoolProperty(
         name="Mesh Light",
         description="Make this object a light: its faces emit light with the settings below instead of "

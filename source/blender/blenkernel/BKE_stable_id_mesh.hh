@@ -30,7 +30,7 @@ int domain_size(const Mesh &mesh, AttrDomain domain);
 
 /**
  * IDs of the elements of a domain. If the mesh has no IDs for the domain, root IDs are made from
- * element indices. That is the right answer for a base mesh with no history: in the Edit Poly
+ * element indices. That is the right answer for a base mesh with no history: in the Edit Mode
  * design the base mesh is never edited directly, so its indices do not change.
  */
 Array<StableID> read_or_make_root_ids(const Mesh &mesh, AttrDomain domain);

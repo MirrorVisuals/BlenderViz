@@ -826,7 +826,7 @@ static Mesh *arrayModifier_doArray(ArrayModifierData *amd,
     bke::mesh_vert_normals_assign(*result, std::move(dst_vert_normals));
   }
 
-  /* Stable IDs (Edit Poly stack): the first copy keeps the input IDs, copy `c` derives them with
+  /* Stable IDs (Edit Mode stack): the first copy keeps the input IDs, copy `c` derives them with
    * its number, caps derive theirs from the cap mesh. Done before merging doubles, so merged
    * vertices keep the ID of the vertex they are merged into. */
   {

@@ -7,7 +7,7 @@
 /** \file
  * \ingroup bke
  *
- * Stable element IDs for the Edit Poly modifier stack (phase 1).
+ * Stable element IDs for the Edit Mode modifier stack (phase 1).
  *
  * A stable ID names a mesh element (vertex, edge or face) independent of its index. Every
  * geometry-creating modifier must follow the ID rule below, so an operation stored against an ID

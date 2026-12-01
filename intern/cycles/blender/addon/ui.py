@@ -2547,8 +2547,8 @@ class CYCLES_MATERIAL_PT_settings_surface(CyclesButtonsPanel, Panel):
         self.draw_shared(self, context.material)
 
 
-class CYCLES_MATERIAL_PT_settings_quick_caustics(CyclesButtonsPanel, Panel):
-    bl_label = "Quick Caustics"
+class CYCLES_MATERIAL_PT_settings_sun_caustics(CyclesButtonsPanel, Panel):
+    bl_label = "Sun Caustics"
     bl_parent_id = "CYCLES_MATERIAL_PT_settings"
     bl_context = "material"
     bl_options = {'DEFAULT_CLOSED'}
@@ -2558,7 +2558,7 @@ class CYCLES_MATERIAL_PT_settings_quick_caustics(CyclesButtonsPanel, Panel):
         return CyclesButtonsPanel.poll(context) and context.material is not None
 
     def draw_header(self, context):
-        self.layout.prop(context.material.cycles, "use_quick_caustics", text="")
+        self.layout.prop(context.material.cycles, "use_sun_caustics", text="")
 
     def draw(self, context):
         layout = self.layout
@@ -2567,14 +2567,14 @@ class CYCLES_MATERIAL_PT_settings_quick_caustics(CyclesButtonsPanel, Panel):
 
         cmat = context.material.cycles
         col = layout.column()
-        col.active = cmat.use_quick_caustics
-        col.prop(cmat, "quick_caustics_strength")
-        col.prop(cmat, "quick_caustics_depth")
-        col.prop(cmat, "quick_caustics_ior", text="IOR")
+        col.active = cmat.use_sun_caustics
+        col.prop(cmat, "sun_caustics_strength")
+        col.prop(cmat, "sun_caustics_depth")
+        col.prop(cmat, "sun_caustics_ior", text="IOR")
 
         # The pattern comes from the smooth normals of the ripple geometry.
         ob = context.object
-        if cmat.use_quick_caustics and ob is not None and ob.type == 'MESH':
+        if cmat.use_sun_caustics and ob is not None and ob.type == 'MESH':
             polygons = ob.data.polygons
             if len(polygons) and not any(p.use_smooth for p in polygons[:1000]):
                 box = layout.box()
@@ -3198,7 +3198,7 @@ classes = (
     CYCLES_MATERIAL_PT_displacement,
     CYCLES_MATERIAL_PT_settings,
     CYCLES_MATERIAL_PT_settings_surface,
-    CYCLES_MATERIAL_PT_settings_quick_caustics,
+    CYCLES_MATERIAL_PT_settings_sun_caustics,
     CYCLES_MATERIAL_PT_settings_volume,
     CYCLES_RENDER_PT_bake,
     CYCLES_RENDER_PT_bake_influence,

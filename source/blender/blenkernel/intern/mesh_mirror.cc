@@ -459,7 +459,7 @@ Mesh *BKE_mesh_mirror_apply_mirror_on_axis_for_modifier(MirrorModifierData *mmd,
     }
   }
 
-  /* Stable IDs (Edit Poly stack): the original half keeps its IDs, the mirrored half derives
+  /* Stable IDs (Edit Mode stack): the original half keeps its IDs, the mirrored half derives
    * them from the original with the axis, so they stay the same when other axes change. */
   {
     namespace sid = blender::bke::stable_id;

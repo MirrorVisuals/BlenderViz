@@ -337,7 +337,7 @@ def _addon_remove(module_name):
 
 # BlenderViz: extension ID -> the built-in module that replaces it.
 _builtin_extensions = {
-    "maxline": "Max Line, scripts/startup/viz_maxline.py",
+    "maxline": "Bezier Line, scripts/startup/viz_bezier_line.py",
     "batch_camera_renderer": "Batch Camera Renderer, scripts/startup/viz_batch_render.py",
     "dwg_importer": "Import AutoCAD DWG, scripts/startup/viz_dwg_import",
 }

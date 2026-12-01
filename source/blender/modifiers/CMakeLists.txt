@@ -33,10 +33,10 @@ set(SRC
   intern/MOD_displace.cc
   intern/MOD_dynamicpaint.cc
   intern/MOD_edgesplit.cc
-  intern/MOD_edit_poly.cc
-  intern/MOD_edit_poly_attrs.cc
-  intern/MOD_edit_poly_ops.cc
-  intern/MOD_edit_poly_patch.cc
+  intern/MOD_edit_mode.cc
+  intern/MOD_edit_mode_attrs.cc
+  intern/MOD_edit_mode_ops.cc
+  intern/MOD_edit_mode_patch.cc
   intern/MOD_explode.cc
   intern/MOD_floor_generator.cc
   intern/MOD_fluid.cc
@@ -105,7 +105,7 @@ set(SRC
   intern/MOD_ui_common.cc
   intern/MOD_util.cc
   intern/MOD_uvproject.cc
-  intern/MOD_uvw_map.cc
+  intern/MOD_uvw_projection.cc
   intern/MOD_unwrap.cc
   intern/MOD_uvwarp.cc
   intern/MOD_volume_displace.cc
@@ -124,12 +124,12 @@ set(SRC
   intern/lineart/lineart_shadow.cc
   intern/lineart/lineart_util.cc
 
-  MOD_edit_poly.hh
-  MOD_uvw_map.hh
-  MOD_edit_poly_attrs.hh
+  MOD_edit_mode.hh
+  MOD_uvw_projection.hh
+  MOD_edit_mode_attrs.hh
   MOD_unwrap.hh
-  intern/MOD_edit_poly_ops.hh
-  intern/MOD_edit_poly_patch.hh
+  intern/MOD_edit_mode_ops.hh
+  intern/MOD_edit_mode_patch.hh
   MOD_modifiertypes.hh
   MOD_nodes.hh
   intern/MOD_grease_pencil_util.hh

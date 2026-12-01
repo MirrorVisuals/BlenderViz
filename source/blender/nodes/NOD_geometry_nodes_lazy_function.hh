@@ -143,14 +143,14 @@ class GeoNodesBakeParams {
 };
 
 /**
- * Evaluation of Edit Poly and UVW Map nodes, whose edits and settings are stored per object by
+ * Evaluation of Edit Mode and UVW Projection nodes, whose edits and settings are stored per object by
  * the caller (the Geometry Nodes modifier).
  */
-class GeoNodesEditPolyParams {
+class GeoNodesEditModeParams {
  public:
-  virtual ~GeoNodesEditPolyParams() = default;
+  virtual ~GeoNodesEditModeParams() = default;
   /**
-   * Apply the edits of the Edit Poly node with the nested node ID `id` to the mesh in `geometry`
+   * Apply the edits of the Edit Mode node with the nested node ID `id` to the mesh in `geometry`
    * (the geometry arriving at the node). `r_warning` gets a message about paused edits.
    * `r_has_selection` is set when the mesh carries the node's selection afterwards
    * (`.select_vert`,
@@ -161,10 +161,10 @@ class GeoNodesEditPolyParams {
                        std::string &r_warning,
                        bool &r_has_selection) const = 0;
   /**
-   * Project UVs for the UVW Map node with the nested node ID `id`, with its settings for this
+   * Project UVs for the UVW Projection node with the nested node ID `id`, with its settings for this
    * object, on the faces of `mesh` in `faces`. `r_warning` gets a message, if any.
    */
-  virtual void uvw_map(int id,
+  virtual void uvw_projection(int id,
                        Mesh &mesh,
                        const IndexMask &faces,
                        std::string &r_warning) const = 0;
@@ -254,9 +254,9 @@ struct GeoNodesCallData {
    */
   GeoNodesBakeParams *bake_params = nullptr;
   /**
-   * Optional injected behavior for Edit Poly nodes. Without it, they pass the geometry through.
+   * Optional injected behavior for Edit Mode nodes. Without it, they pass the geometry through.
    */
-  const GeoNodesEditPolyParams *edit_poly_params = nullptr;
+  const GeoNodesEditModeParams *edit_mode_params = nullptr;
   /**
    * Some nodes should be executed even when their output is not used (e.g. active viewer nodes and
    * the node groups they are contained in).

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Unwrap modifier: UV sessions, as Unwrap UVW in 3ds Max.
+Unwrap modifier: UV sessions, as in other DCCs.
 
 Tab when the active (or hovered) modifier is an Unwrap, or its Edit UVs button: the object
 temporarily uses a copy of the mesh as the Unwrap outputs it, in Edit Mode, and a UV Editor is
@@ -54,7 +54,7 @@ def _open_uv_editor(context):
 
 
 def start_session(context, ob, level, open_editor=True, select_all=False):
-    from bl_operators.edit_poly import evaluated_copy, enter_edit_mode_only
+    from bl_operators.edit_mode import evaluated_copy, enter_edit_mode_only
     mods = ob.modifiers[:]
     k = mods.index(level)
     visible = {mod.name: mod.show_viewport for mod in mods}
@@ -150,7 +150,7 @@ class OBJECT_OT_unwrap_level_edit(_UnwrapOperator, Operator):
     bl_label = "Edit UVs"
 
     def execute(self, context):
-        from bl_operators import edit_poly
+        from bl_operators import edit_mode
         ob, mod = self.get(context)
         if mod is None:
             return {'CANCELLED'}
@@ -160,8 +160,8 @@ class OBJECT_OT_unwrap_level_edit(_UnwrapOperator, Operator):
             warning = commit_session(context, ob)
             if warning:
                 self.report({'WARNING'}, warning)
-        if edit_poly.in_session(ob):
-            self.report({'ERROR'}, rpt_("Leave the Edit Poly level first (Tab)"))
+        if edit_mode.in_session(ob):
+            self.report({'ERROR'}, rpt_("Leave the Edit Mode level first (Tab)"))
             return {'CANCELLED'}
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
@@ -202,11 +202,11 @@ class OBJECT_OT_unwrap_quick(_UnwrapOperator, Operator):
         }.get(properties.method, cls.__doc__)
 
     def execute(self, context):
-        from bl_operators import edit_poly
+        from bl_operators import edit_mode
         ob, mod = self.get(context)
         if mod is None:
             return {'CANCELLED'}
-        if in_session(ob) or edit_poly.in_session(ob):
+        if in_session(ob) or edit_mode.in_session(ob):
             self.report({'ERROR'}, rpt_("Leave the level being edited first (Tab)"))
             return {'CANCELLED'}
         if context.mode != 'OBJECT':

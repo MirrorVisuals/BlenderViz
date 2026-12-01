@@ -127,7 +127,7 @@ struct SubdivMeshContext {
   Array<int> vert_to_edge_indices;
   GroupedSpan<int> vert_to_edge_map;
 
-  /* Stable element IDs for the Edit Poly stack, see BKE_stable_id.hh. The base mesh IDs are read
+  /* Stable element IDs for the Edit Mode stack, see BKE_stable_id.hh. The base mesh IDs are read
    * from its attributes, or made from indices when it has none. Vertex IDs are written by the
    * vertex callbacks; edge and face IDs are derived from them after the traversal. */
   Array<stable_id::StableID> coarse_vert_ids;

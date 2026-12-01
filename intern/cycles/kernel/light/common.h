@@ -66,7 +66,7 @@ ccl_device_inline float light_map_range_factor(
  * point on the light. 1 when neither part is used.
  *
  * Map Range: up to Min Distance there is no falloff, the light is as bright as at Min Distance
- * (as Decay Start in 3ds Max), times To Min. The light falls off as usual (including the Light
+ * (like Decay Start in other DCCs), times To Min. The light falls off as usual (including the Light
  * Falloff) from there, and goes from To Min to To Max between Min and Max Distance with the
  * interpolation type of the Map Range node; from Max Distance it is times To Max.
  *

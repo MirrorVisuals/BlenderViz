@@ -70,10 +70,10 @@ NODE_DEFINE(Shader)
 
   SOCKET_FLOAT(volume_step_rate, "Volume Step Rate", 1.0f);
 
-  SOCKET_BOOLEAN(use_quick_caustics, "Use Quick Caustics", false);
-  SOCKET_FLOAT(quick_caustics_strength, "Quick Caustics Strength", 1.0f);
-  SOCKET_FLOAT(quick_caustics_depth, "Quick Caustics Depth", 2.0f);
-  SOCKET_FLOAT(quick_caustics_ior, "Quick Caustics IOR", 1.33f);
+  SOCKET_BOOLEAN(use_sun_caustics, "Use Sun Caustics", false);
+  SOCKET_FLOAT(sun_caustics_strength, "Sun Caustics Strength", 1.0f);
+  SOCKET_FLOAT(sun_caustics_depth, "Sun Caustics Depth", 2.0f);
+  SOCKET_FLOAT(sun_caustics_ior, "Sun Caustics IOR", 1.33f);
   SOCKET_BOOLEAN(caustics_reflective, "Reflective Caustics", false);
   SOCKET_BOOLEAN(caustics_refractive, "Refractive Caustics", false);
 
@@ -653,7 +653,7 @@ void ShaderManager::device_update_common(Device * /*device*/,
       /* Shadow rays go through what sections cut away. */
       flag |= SD_HAS_TRANSPARENT_SHADOW;
     }
-    if (shader->get_use_quick_caustics()) {
+    if (shader->get_use_sun_caustics()) {
       /* Shadow rays stop at the surface to get the light it refracts. */
       flag |= SD_HAS_TRANSPARENT_SHADOW;
     }
@@ -721,11 +721,11 @@ void ShaderManager::device_update_common(Device * /*device*/,
     kshader->constant_emission[1] = shader->emission_estimate.y;
     kshader->constant_emission[2] = shader->emission_estimate.z;
     kshader->cryptomatte_id = util_hash_to_float(cryptomatte_id);
-    const bool use_quick_caustics = shader->get_use_quick_caustics() &&
-                                    shader->get_quick_caustics_depth() > 0.0f;
-    kshader->quick_caustics_strength = shader->get_quick_caustics_strength();
-    kshader->quick_caustics_depth = use_quick_caustics ? shader->get_quick_caustics_depth() : 0.0f;
-    kshader->quick_caustics_ior = shader->get_quick_caustics_ior();
+    const bool use_sun_caustics = shader->get_use_sun_caustics() &&
+                                    shader->get_sun_caustics_depth() > 0.0f;
+    kshader->sun_caustics_strength = shader->get_sun_caustics_strength();
+    kshader->sun_caustics_depth = use_sun_caustics ? shader->get_sun_caustics_depth() : 0.0f;
+    kshader->sun_caustics_ior = shader->get_sun_caustics_ior();
     kshader->caustics = (shader->get_caustics_reflective() ? SHADER_CAUSTICS_REFLECTIVE : 0) |
                         (shader->get_caustics_refractive() ? SHADER_CAUSTICS_REFRACTIVE : 0);
     kshader->pad2 = kshader->pad3 = 0.0f;

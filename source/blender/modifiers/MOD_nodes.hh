@@ -66,10 +66,10 @@ struct NodesModifierRuntime {
   NodesModifierUsageInferenceCache usage_cache;
 };
 
-namespace edit_poly_node {
+namespace edit_mode_node {
 
 /**
- * Edit Poly node sessions and UVW Map node tools. `object` is the original object, `id` the
+ * Edit Mode node sessions and UVW Projection node tools. `object` is the original object, `id` the
  * nested node ID of the node.
  *
  * At the next evaluation, keep a copy of the mesh arriving at the node and of its result.
@@ -79,7 +79,7 @@ void capture_request(const Object &object, const NodesModifierData &nmd, int id)
 bool capture_take(
     const Object &object, const NodesModifierData &nmd, int id, Mesh **r_input, Mesh **r_result);
 
-}  // namespace edit_poly_node
+}  // namespace edit_mode_node
 
 void nodes_modifier_data_block_destruct(NodesModifierDataBlock *data_block, bool do_id_user);
 void nodes_modifier_packed_bake_copy(NodesModifierBake &bake_dst,

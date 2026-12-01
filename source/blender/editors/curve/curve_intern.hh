@@ -246,9 +246,9 @@ void ED_curve_nurb_vert_selected_find(
 
 void CURVE_OT_draw(wmOperatorType *ot);
 
-/* `editcurve_maxline.cc` */
+/* `editcurve_bezier_line.cc` */
 
-void CURVE_OT_maxline_draw(wmOperatorType *ot);
+void CURVE_OT_bezier_line_draw(wmOperatorType *ot);
 
 /* `editcurve_pen.cc` */
 

@@ -90,10 +90,10 @@ ccl_device_inline bool shadow_intersections_has_remaining(const uint packed_num_
 
 #ifdef __TRANSPARENT_SHADOWS__
 
-/* Quick Caustics
+/* Sun Caustics
  *
  * Sunlight (or light from the sky) through a water surface onto what is below it, without
- * tracing caustic paths, as the quick sun caustics of V-Ray. Shadow rays of distant lights go
+ * tracing caustic paths, as the sun caustics of other renderers. Shadow rays of distant lights go
  * through the surface instead of being blocked by it, carrying the light that the surface
  * refracts towards the shaded point:
  *
@@ -106,9 +106,9 @@ ccl_device_inline bool shadow_intersections_has_remaining(const uint packed_num_
  * shaded point facing the light. */
 
 /* Brightest focus, to keep the focal lines of a ripple (where the area goes to zero) finite. */
-#  define QUICK_CAUSTICS_MAX_FOCUS 24.0f
+#  define SUN_CAUSTICS_MAX_FOCUS 24.0f
 
-ccl_device_inline float3 quick_caustics_normal(KernelGlobals kg,
+ccl_device_inline float3 sun_caustics_normal(KernelGlobals kg,
                                                const ccl_private ShaderData *sd,
                                                const float u,
                                                const float v,
@@ -124,7 +124,7 @@ ccl_device_inline float3 quick_caustics_normal(KernelGlobals kg,
 
 /* Where the light that reaches the surface at `x` (with normal `N`), refracted, crosses the plane
  * facing the light at `height` below `x`. */
-ccl_device_inline float3 quick_caustics_project(
+ccl_device_inline float3 sun_caustics_project(
     const float3 x, const float3 N, const float3 L, const float eta, const float height)
 {
   const float cos_i = dot(L, N);
@@ -134,14 +134,14 @@ ccl_device_inline float3 quick_caustics_project(
   return x + T * (height / down);
 }
 
-ccl_device_inline float3 quick_caustics_on_plane(const float3 a, const float3 L)
+ccl_device_inline float3 sun_caustics_on_plane(const float3 a, const float3 L)
 {
   return a - L * dot(a, L);
 }
 
 /* Brightness of the light refracted by the surface at the receiver `height` below it: 1 for a
  * flat surface, more where it focuses the light, less where it spreads it. */
-ccl_device float quick_caustics_focus(KernelGlobals kg,
+ccl_device float sun_caustics_focus(KernelGlobals kg,
                                       const ccl_private ShaderData *sd,
                                       const float3 L,
                                       const float height,
@@ -159,9 +159,9 @@ ccl_device float quick_caustics_focus(KernelGlobals kg,
   const float3 xu = x0 + sd->dPdu * (eps * flip);
   const float3 xv = x0 + sd->dPdv * (eps * flip);
 
-  const float3 N0 = quick_caustics_normal(kg, sd, sd->u, sd->v, L);
-  const float3 Nu = quick_caustics_normal(kg, sd, sd->u + eps, sd->v, L);
-  const float3 Nv = quick_caustics_normal(kg, sd, sd->u, sd->v + eps, L);
+  const float3 N0 = sun_caustics_normal(kg, sd, sd->u, sd->v, L);
+  const float3 Nu = sun_caustics_normal(kg, sd, sd->u + eps, sd->v, L);
+  const float3 Nv = sun_caustics_normal(kg, sd, sd->u, sd->v + eps, L);
 
   const float hu = height + dot(xu - x0, L);
   const float hv = height + dot(xv - x0, L);
@@ -169,47 +169,47 @@ ccl_device float quick_caustics_focus(KernelGlobals kg,
   /* Cross-section of the beam at the receiver, refracted by the ripples, and by a flat surface
    * there (the face of the triangle): their ratio is the focus of the ripples alone, so a flat
    * surface lets the light through evenly whatever the angle of the light. */
-  const float3 q0 = quick_caustics_project(x0, N0, L, eta, height);
-  const float3 qu = quick_caustics_project(xu, Nu, L, eta, hu);
-  const float3 qv = quick_caustics_project(xv, Nv, L, eta, hv);
+  const float3 q0 = sun_caustics_project(x0, N0, L, eta, height);
+  const float3 qu = sun_caustics_project(xu, Nu, L, eta, hu);
+  const float3 qv = sun_caustics_project(xv, Nv, L, eta, hv);
 
   const float3 Nf = (dot(sd->Ng, L) < 0.0f) ? -sd->Ng : sd->Ng;
-  const float3 f0 = quick_caustics_project(x0, Nf, L, eta, height);
-  const float3 fu = quick_caustics_project(xu, Nf, L, eta, hu);
-  const float3 fv = quick_caustics_project(xv, Nf, L, eta, hv);
+  const float3 f0 = sun_caustics_project(x0, Nf, L, eta, height);
+  const float3 fu = sun_caustics_project(xu, Nf, L, eta, hu);
+  const float3 fv = sun_caustics_project(xv, Nf, L, eta, hv);
 
   const float area_flat = len(
-      cross(quick_caustics_on_plane(fu - f0, L), quick_caustics_on_plane(fv - f0, L)));
+      cross(sun_caustics_on_plane(fu - f0, L), sun_caustics_on_plane(fv - f0, L)));
   const float area_ripples = len(
-      cross(quick_caustics_on_plane(qu - q0, L), quick_caustics_on_plane(qv - q0, L)));
+      cross(sun_caustics_on_plane(qu - q0, L), sun_caustics_on_plane(qv - q0, L)));
   if (!(area_flat > 0.0f)) {
     return 1.0f;
   }
-  if (!(area_ripples * QUICK_CAUSTICS_MAX_FOCUS > area_flat)) {
-    return QUICK_CAUSTICS_MAX_FOCUS;
+  if (!(area_ripples * SUN_CAUSTICS_MAX_FOCUS > area_flat)) {
+    return SUN_CAUSTICS_MAX_FOCUS;
   }
   return area_flat / area_ripples;
 }
 
-/* Light through a Quick Caustics surface, or a negative value when it does not apply (not a
- * distant light, or Quick Caustics off): then the surface casts its shadow as usual. */
-ccl_device float quick_caustics_transmission(KernelGlobals kg,
+/* Light through a Sun Caustics surface, or a negative value when it does not apply (not a
+ * distant light, or Sun Caustics off): then the surface casts its shadow as usual. */
+ccl_device float sun_caustics_transmission(KernelGlobals kg,
                                              const ccl_private ShaderData *sd,
                                              const ccl_private Ray *ray,
                                              const float t)
 {
   const KernelShader kshader = kernel_data_fetch(shaders, sd->shader & SHADER_MASK);
-  const float depth = kshader.quick_caustics_depth;
+  const float depth = kshader.sun_caustics_depth;
   if (!(depth > 0.0f) || ray->tmax != FLT_MAX) {
     return -1.0f;
   }
 
   const float3 L = ray->D;
-  const float ior = max(kshader.quick_caustics_ior, 1.0f);
+  const float ior = max(kshader.sun_caustics_ior, 1.0f);
   const float eta = 1.0f / ior;
 
   /* Light lost to the reflection at the surface. */
-  const float3 N = quick_caustics_normal(kg, sd, sd->u, sd->v, L);
+  const float3 N = sun_caustics_normal(kg, sd, sd->u, sd->v, L);
   const float transmission = 1.0f - fresnel_dielectric_cos(dot(L, N), ior);
 
   /* The pattern fades out towards Depth, deeper the light arrives evenly. */
@@ -217,8 +217,8 @@ ccl_device float quick_caustics_transmission(KernelGlobals kg,
   if (!(fade > 0.0f)) {
     return transmission;
   }
-  const float focus = quick_caustics_focus(kg, sd, L, t, eta);
-  const float brightness = max(1.0f + kshader.quick_caustics_strength * fade * (focus - 1.0f),
+  const float focus = sun_caustics_focus(kg, sd, L, t, eta);
+  const float brightness = max(1.0f + kshader.sun_caustics_strength * fade * (focus - 1.0f),
                                0.0f);
   return transmission * brightness;
 }
@@ -288,8 +288,8 @@ integrate_transparent_surface_shadow(KernelGlobals kg,
   /* Compute transparency from closures. */
   result = SHADER_EVAL_OK;
 
-  /* Quick Caustics: the light that the surface refracts, instead of its shadow. */
-  const float caustics = quick_caustics_transmission(kg, shadow_sd, &ray, isect.t);
+  /* Sun Caustics: the light that the surface refracts, instead of its shadow. */
+  const float caustics = sun_caustics_transmission(kg, shadow_sd, &ray, isect.t);
   if (caustics >= 0.0f) {
     return make_spectrum(caustics);
   }

@@ -3733,12 +3733,12 @@ def _template_node_select(*, type, value, select_passthrough):
     return items
 
 
-def km_3d_view_tool_maxline(params):
-    # BlenderViz: Max Line tools (`editcurve_maxline.cc`, `viz_maxline.py`): a click starts the
+def km_3d_view_tool_bezier_line(params):
+    # BlenderViz: Bezier Line tools (`editcurve_bezier_line.cc`, `viz_bezier_line.py`): a click starts the
     # operator there.
     return [
         (
-            "3D View Tool: Object, Max " + label,
+            "3D View Tool: Object, Bezier " + label,
             {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
             {"items": [
                 (idname, {"type": params.tool_mouse, "value": 'PRESS'},
@@ -3746,12 +3746,12 @@ def km_3d_view_tool_maxline(params):
             ]},
         )
         for label, idname in (
-            ("Line", "curve.maxline_draw"),
-            ("Curve", "curve.maxline_freehand"),
-            ("Circle", "curve.maxline_circle"),
-            ("Arc", "curve.maxline_arc"),
-            ("Rectangle", "curve.maxline_rectangle"),
-            ("NGon", "curve.maxline_ngon"),
+            ("Line", "curve.bezier_line_draw"),
+            ("Curve", "curve.bezier_line_freehand"),
+            ("Circle", "curve.bezier_line_circle"),
+            ("Arc", "curve.bezier_line_arc"),
+            ("Rectangle", "curve.bezier_line_rectangle"),
+            ("NGon", "curve.bezier_line_ngon"),
         )
     ]
 
@@ -3886,7 +3886,7 @@ def generate_keymaps_impl(params=None):
         # Tool System.
         km_3d_view_tool_select(params),
         km_3d_view_tool_interactive_add(params),
-        *km_3d_view_tool_maxline(params),
+        *km_3d_view_tool_bezier_line(params),
         km_image_editor_tool_uv_select(params),
         km_sequencer_editor_tool_select_preview(params),
         km_sequencer_editor_tool_select_timeline(params),

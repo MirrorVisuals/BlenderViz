@@ -594,7 +594,7 @@ add_blender_test(
 )
 
 # ------------------------------------------------------------------------------
-# Edit Poly stack: stable IDs, Edit Poly, UVW Map, Unwrap, Extrude Manifold (solid).
+# Edit Mode stack: stable IDs, Edit Mode, UVW Projection, Unwrap, Extrude Manifold (solid).
 
 add_blender_test(
   stable_ids_subdivision
@@ -602,38 +602,38 @@ add_blender_test(
 )
 
 add_blender_test(
-  modifier_edit_poly
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_poly.py
+  modifier_edit_mode
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_mode.py
 )
 
 add_blender_test(
-  modifier_edit_poly_tab
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_poly_tab.py
+  modifier_edit_mode_tab
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_mode_tab.py
 )
 
 add_blender_test_allow_error(
-  modifier_edit_poly_topology
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_poly_topology.py
+  modifier_edit_mode_topology
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_mode_topology.py
 )
 
 add_blender_test(
-  modifier_edit_poly_operations
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_poly_operations.py
+  modifier_edit_mode_operations
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_mode_operations.py
 )
 
 add_blender_test(
-  modifier_edit_poly_collapse
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_poly_collapse.py
+  modifier_edit_mode_collapse
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_mode_collapse.py
 )
 
 add_blender_test(
-  modifier_edit_poly_attributes
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_poly_attributes.py
+  modifier_edit_mode_attributes
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_mode_attributes.py
 )
 
 add_blender_test(
-  modifier_edit_poly_selection
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_poly_selection.py
+  modifier_edit_mode_selection
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_edit_mode_selection.py
 )
 
 add_blender_test(
@@ -642,8 +642,8 @@ add_blender_test(
 )
 
 add_blender_test(
-  modifier_uvw_map
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_uvw_map.py
+  modifier_uvw_projection
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_uvw_projection.py
 )
 
 add_blender_test(
@@ -662,13 +662,13 @@ add_blender_test(
 )
 
 add_blender_test_allow_error(
-  node_edit_poly
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_node_edit_poly.py
+  node_edit_mode
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_node_edit_mode.py
 )
 
 add_blender_test(
-  node_uvw_map
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_node_uvw_map.py
+  node_uvw_projection
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_node_uvw_projection.py
 )
 
 add_blender_test(
@@ -698,8 +698,8 @@ if(WITH_CYCLES)
   )
 
   add_blender_test(
-    cycles_quick_caustics
-    --python ${CMAKE_CURRENT_LIST_DIR}/bl_cycles_quick_caustics.py
+    cycles_sun_caustics
+    --python ${CMAKE_CURRENT_LIST_DIR}/bl_cycles_sun_caustics.py
   )
 
   add_blender_test(
@@ -719,8 +719,8 @@ if(WITH_CYCLES)
 endif()
 
 add_blender_test(
-  maxline
-  --python ${CMAKE_CURRENT_LIST_DIR}/bl_maxline.py
+  bezier_line
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_bezier_line.py
 )
 
 add_blender_test(

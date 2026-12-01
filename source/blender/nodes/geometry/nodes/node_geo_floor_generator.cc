@@ -5,7 +5,7 @@
 /** \file
  * \ingroup nodes
  *
- * BlenderViz: Floor Generator node, the Floor Generator modifier (as FloorGenerator for 3ds Max)
+ * BlenderViz: Floor Generator node, the Floor Generator modifier
  * in a node tree: fills the flat faces of a mesh, or closed curves, with boards or tiles.
  */
 
@@ -383,7 +383,7 @@ static void node_register()
   ntype.ui_name = "Floor Generator";
   ntype.ui_description =
       "Fill flat faces or closed curves with boards or tiles in a pattern, as the Floor Generator "
-      "modifier (FloorGenerator in 3ds Max)";
+      "modifier";
   ntype.nclass = NODE_CLASS_GEOMETRY;
   ntype.declare = node_declare;
   ntype.geometry_node_execute = node_geo_exec;

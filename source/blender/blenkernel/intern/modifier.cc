@@ -1369,7 +1369,7 @@ static size_t modifier_struct_size(const ModifierType type)
 }
 
 /**
- * The modifier type of a modifier read from a file. The Edit Poly stack modifiers were numbered
+ * The modifier type of a modifier read from a file. The Edit Mode stack modifiers were numbered
  * 87 to 89 in Blender 5.2 builds; no other 5.2 modifier has these numbers.
  */
 static ModifierType modifier_type_from_file(const ModifierType type, const int file_version)
@@ -1377,9 +1377,9 @@ static ModifierType modifier_type_from_file(const ModifierType type, const int f
   if (file_version <= 502) {
     switch (int(type)) {
       case 87:
-        return eModifierType_EditPoly;
+        return eModifierType_EditMode;
       case 88:
-        return eModifierType_UVWMap;
+        return eModifierType_UVWProjection;
       case 89:
         return eModifierType_Unwrap;
       default:

@@ -1819,7 +1819,7 @@ class RadialTilingNode : public ShaderNode {
   NODE_SOCKET_API(float, r_gon_roundness)
 };
 
-/* BlenderViz: Texture Randomizer, as the V-Ray UVW Randomizer (see kernel/svm/tex_randomizer.h).
+/* BlenderViz: Texture Randomizer (see kernel/svm/tex_randomizer.h).
  */
 class TextureRandomizerNode : public ShaderNode {
  public:

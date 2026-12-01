@@ -7,7 +7,7 @@
 /** \file
  * \ingroup geo
  *
- * BlenderViz: Floor Generator, as the FloorGenerator plugin of 3ds Max. Fills the flat faces of a
+ * BlenderViz: Floor Generator. Fills the flat faces of a
  * mesh with boards or tiles in a pattern, cut to the edges of the faces. Used by the Floor
  * Generator modifier and the Floor Generator node.
  */

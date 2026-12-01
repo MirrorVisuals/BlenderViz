@@ -506,28 +506,28 @@ class _defs_view3d_select:
 ToolDefaults = namedtuple("ToolDefaults", ["origin_base", "aspect_base", "origin_depth", "aspect_depth"])
 
 
-# BlenderViz: Max Line tools. The Line is `curve.maxline_draw` (`editcurve_maxline.cc`), the
-# others and the settings are in `viz_maxline.py`. Each tool starts its operator with a click.
-def _maxline_settings_popover(context, layout):
-    if getattr(context.scene, "maxline_settings", None) is not None:
-        layout.popover("VIEW3D_PT_maxline_tool_settings", text="Max Line")
+# BlenderViz: Bezier Line tools. The Line is `curve.bezier_line_draw` (`editcurve_bezier_line.cc`), the
+# others and the settings are in `viz_bezier_line.py`. Each tool starts its operator with a click.
+def _bezier_line_settings_popover(context, layout):
+    if getattr(context.scene, "bezier_line_settings", None) is not None:
+        layout.popover("VIEW3D_PT_bezier_line_tool_settings", text="Bezier Line")
 
 
-def _maxline_shape_tool(idname, label, icon, description, settings=()):
+def _bezier_line_shape_tool(idname, label, icon, description, settings=()):
     def draw_settings(context, layout, _tool):
-        cfg = getattr(context.scene, "maxline_settings", None)
+        cfg = getattr(context.scene, "bezier_line_settings", None)
         if cfg is None:
             return
         for prop in settings:
             layout.prop(cfg, prop)
-        _maxline_settings_popover(context, layout)
+        _bezier_line_settings_popover(context, layout)
 
     return dict(
-        idname="builtin.maxline_" + idname,
+        idname="builtin.bezier_line_" + idname,
         label=label,
         icon=icon,
         description=description,
-        keymap="3D View Tool: Object, Max " + label,
+        keymap="3D View Tool: Object, Bezier " + label,
         draw_settings=draw_settings,
     )
 
@@ -670,43 +670,43 @@ class _defs_view3d_add:
             draw_settings=draw_settings,
         )
 
-    # BlenderViz: Max Line tools, see `_maxline_shape_tool`.
+    # BlenderViz: Bezier Line tools, see `_bezier_line_shape_tool`.
     @ToolDef.from_fn
-    def maxline():
+    def bezier_line():
         def draw_settings(context, layout, tool, *, extra=False):
             show_extra = _defs_view3d_add.draw_settings_interactive_add(layout, context.tool_settings, tool, extra)
             if not extra:
-                _maxline_settings_popover(context, layout)
+                _bezier_line_settings_popover(context, layout)
             if show_extra:
                 layout.popover("TOPBAR_PT_tool_settings_extra", text="...")
 
         return dict(
-            idname="builtin.maxline",
-            label="Max Line",
+            idname="builtin.bezier_line",
+            label="Bezier Line",
             icon="ops.gpencil.primitive_polyline",
             description=(
-                "Draw a spline directly, as the 3ds Max Line tool: click to place points (straight "
+                "Draw a spline directly, as the line tools of other DCCs: click to place points (straight "
                 "segments) on the surface or the placement plane, Ctrl to toggle snapping, the first "
                 "point to close, right-click or Enter to finish"
             ),
             widget="VIEW3D_GGT_placement",
-            keymap="3D View Tool: Object, Max Line",
+            keymap="3D View Tool: Object, Bezier Line",
             draw_settings=draw_settings,
         )
 
-    maxline_curve = ToolDef.from_dict(_maxline_shape_tool(
+    bezier_line_curve = ToolDef.from_dict(_bezier_line_shape_tool(
         "curve", "Curve", "ops.gpencil.primitive_curve",
         "Draw a freehand stroke, fitted to a smooth curve"))
-    maxline_circle = ToolDef.from_dict(_maxline_shape_tool(
+    bezier_line_circle = ToolDef.from_dict(_bezier_line_shape_tool(
         "circle", "Circle", "ops.gpencil.primitive_circle",
         "Drag out a circle from its center"))
-    maxline_arc = ToolDef.from_dict(_maxline_shape_tool(
+    bezier_line_arc = ToolDef.from_dict(_bezier_line_shape_tool(
         "arc", "Arc", "ops.gpencil.primitive_arc",
         "Drag out an arc", ("arc_method", "arc_pie")))
-    maxline_rectangle = ToolDef.from_dict(_maxline_shape_tool(
+    bezier_line_rectangle = ToolDef.from_dict(_bezier_line_shape_tool(
         "rectangle", "Rectangle", "ops.gpencil.primitive_box",
         "Drag out a rectangle", ("shape_corner_radius", "rect_from_center")))
-    maxline_ngon = ToolDef.from_dict(_maxline_shape_tool(
+    bezier_line_ngon = ToolDef.from_dict(_bezier_line_shape_tool(
         "ngon", "NGon", "ops.gpencil.draw.poly",
         "Drag out a regular polygon from its center", ("ngon_sides", "shape_corner_radius", "ngon_inscribed")))
 
@@ -3912,12 +3912,12 @@ class VIEW3D_PT_tools_active(ToolSelectPanelHelper, Panel):
             _tools_view3d_add,
             _defs_view3d_add.slice_plane_add,
             (
-                _defs_view3d_add.maxline,
-                _defs_view3d_add.maxline_curve,
-                _defs_view3d_add.maxline_circle,
-                _defs_view3d_add.maxline_arc,
-                _defs_view3d_add.maxline_rectangle,
-                _defs_view3d_add.maxline_ngon,
+                _defs_view3d_add.bezier_line,
+                _defs_view3d_add.bezier_line_curve,
+                _defs_view3d_add.bezier_line_circle,
+                _defs_view3d_add.bezier_line_arc,
+                _defs_view3d_add.bezier_line_rectangle,
+                _defs_view3d_add.bezier_line_ngon,
             ),
             None,
             _tools_pose,

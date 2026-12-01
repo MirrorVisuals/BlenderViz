@@ -5,7 +5,7 @@
 /** \file
  * \ingroup modifiers
  *
- * BlenderViz: Floor Generator modifier, as FloorGenerator for 3ds Max. Fills the flat faces of
+ * BlenderViz: Floor Generator modifier. Fills the flat faces of
  * the mesh (or the closed outlines of a curve or of edges) with boards or tiles in a pattern. The
  * work is done by #geometry::floor_generate, shared with the Floor Generator node.
  */

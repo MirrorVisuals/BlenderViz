@@ -5,7 +5,7 @@
 /** \file
  * \ingroup edmesh
  *
- * Extrude Manifold, solid version (3ds Max style).
+ * Extrude Manifold, solid version (as in other DCCs).
  *
  * On a closed part of the mesh the extrude is a solid operation:
  * - Pushing faces in removes the volume they sweep through (Boolean Difference): side walls
@@ -383,7 +383,7 @@ void MESH_OT_extrude_manifold_region(wmOperatorType *ot)
                   "Solid",
                   "On a closed mesh, pushing faces in cuts away the volume they pass through "
                   "(opening a hole when they go through) and pulling them out adds it, as in "
-                  "3ds Max. Open meshes extrude as before");
+                  "other DCCs. Open meshes extrude as before");
   RNA_def_boolean(ot->srna, "use_normal_flip", false, "Flip Normals", "");
   RNA_def_boolean(ot->srna,
                   "use_dissolve_ortho_edges",

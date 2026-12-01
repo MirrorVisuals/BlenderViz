@@ -78,11 +78,11 @@
 #include "DEG_depsgraph_query.hh"
 #include "DEG_depsgraph_writeback_sync.hh"
 
-#include "MOD_edit_poly.hh"
+#include "MOD_edit_mode.hh"
 #include "MOD_modifiertypes.hh"
 #include "MOD_nodes.hh"
 #include "MOD_ui_common.hh"
-#include "MOD_uvw_map.hh"
+#include "MOD_uvw_projection.hh"
 
 #include "ED_node.hh"
 #include "ED_object.hh"
@@ -228,17 +228,17 @@ static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphCont
     }
   }
 
-  /* UVW Map nodes: a gizmo object, and real world sizes depend on the object's transform. */
-  for (const NodesModifierUVWMap &item : Span(nmd->uvw_maps, nmd->uvw_maps_num)) {
+  /* UVW Projection nodes: a gizmo object, and real world sizes depend on the object's transform. */
+  for (const NodesModifierUVWProjection &item : Span(nmd->uvw_projections, nmd->uvw_projections_num)) {
     if (item.data == nullptr) {
       continue;
     }
     if (item.data->gizmo_object) {
       DEG_add_object_relation(
-          ctx->node, item.data->gizmo_object, DEG_OB_COMP_TRANSFORM, "Nodes Modifier UVW Map");
+          ctx->node, item.data->gizmo_object, DEG_OB_COMP_TRANSFORM, "Nodes Modifier UVW Projection");
       eval_deps.needs_own_transform = true;
     }
-    if (item.data->size_mode != MOD_UVWMAP_SIZE_GIZMO) {
+    if (item.data->size_mode != MOD_UVWPROJECTION_SIZE_GIZMO) {
       eval_deps.needs_own_transform = true;
     }
   }
@@ -295,7 +295,7 @@ static void foreach_ID_link(ModifierData *md, Object *ob, IDWalkFunc walk, void 
     }
   }
 
-  for (NodesModifierUVWMap &item : MutableSpan(nmd->uvw_maps, nmd->uvw_maps_num)) {
+  for (NodesModifierUVWProjection &item : MutableSpan(nmd->uvw_projections, nmd->uvw_projections_num)) {
     if (item.data) {
       walk(user_data, ob, reinterpret_cast<ID **>(&item.data->gizmo_object), IDWALK_CB_NOP);
     }
@@ -410,18 +410,18 @@ static void update_bakes_from_node_group(NodesModifierData &nmd)
   remove_outdated_bake_caches(nmd);
 }
 
-/** One settings entry for every UVW Map node in the node tree (new ones get the defaults). */
-static void update_uvw_maps_from_node_group(NodesModifierData &nmd)
+/** One settings entry for every UVW Projection node in the node tree (new ones get the defaults). */
+static void update_uvw_projections_from_node_group(NodesModifierData &nmd)
 {
-  Map<int, NodesModifierUVWMap *> old_by_id;
-  for (NodesModifierUVWMap &item : MutableSpan(nmd.uvw_maps, nmd.uvw_maps_num)) {
+  Map<int, NodesModifierUVWProjection *> old_by_id;
+  for (NodesModifierUVWProjection &item : MutableSpan(nmd.uvw_projections, nmd.uvw_projections_num)) {
     old_by_id.add(item.id, &item);
   }
   Vector<int> ids;
   if (nmd.node_group && !ID_MISSING(nmd.node_group)) {
     for (const bNestedNodeRef &ref : nmd.node_group->nested_node_refs_span()) {
       const bNode *node = nmd.node_group->find_nested_node(ref.id);
-      if (node ? STREQ(node->idname, "GeometryNodeUVWMap") : old_by_id.contains(ref.id)) {
+      if (node ? STREQ(node->idname, "GeometryNodeUVWProjection") : old_by_id.contains(ref.id)) {
         /* Missing nodes are kept, in case linked data is missing right now. */
         ids.append(ref.id);
       }
@@ -430,38 +430,38 @@ static void update_uvw_maps_from_node_group(NodesModifierData &nmd)
   else if (nmd.node_group) {
     return;
   }
-  NodesModifierUVWMap *items = ids.is_empty() ?
+  NodesModifierUVWProjection *items = ids.is_empty() ?
                                    nullptr :
-                                   MEM_new_array<NodesModifierUVWMap>(ids.size(), __func__);
+                                   MEM_new_array<NodesModifierUVWProjection>(ids.size(), __func__);
   for (const int i : ids.index_range()) {
     items[i].id = ids[i];
-    if (NodesModifierUVWMap *old = old_by_id.pop_default(ids[i], nullptr)) {
+    if (NodesModifierUVWProjection *old = old_by_id.pop_default(ids[i], nullptr)) {
       items[i].data = old->data;
       old->data = nullptr;
     }
     else {
-      items[i].data = uvw_map::data_new();
+      items[i].data = uvw_projection::data_new();
     }
   }
-  for (NodesModifierUVWMap &item : MutableSpan(nmd.uvw_maps, nmd.uvw_maps_num)) {
-    uvw_map::data_free(item.data);
+  for (NodesModifierUVWProjection &item : MutableSpan(nmd.uvw_projections, nmd.uvw_projections_num)) {
+    uvw_projection::data_free(item.data);
   }
-  MEM_SAFE_DELETE(nmd.uvw_maps);
-  nmd.uvw_maps = items;
-  nmd.uvw_maps_num = ids.size();
+  MEM_SAFE_DELETE(nmd.uvw_projections);
+  nmd.uvw_projections = items;
+  nmd.uvw_projections_num = ids.size();
 }
 
-/** Remove stored edits of Edit Poly nodes that are not in the node tree anymore. */
-static void update_edit_polys_from_node_group(NodesModifierData &nmd)
+/** Remove stored edits of Edit Mode nodes that are not in the node tree anymore. */
+static void update_edit_modes_from_node_group(NodesModifierData &nmd)
 {
-  if (nmd.edit_polys_num == 0) {
+  if (nmd.edit_modes_num == 0) {
     return;
   }
   Set<int> ids;
   if (nmd.node_group && !ID_MISSING(nmd.node_group)) {
     for (const bNestedNodeRef &ref : nmd.node_group->nested_node_refs_span()) {
       const bNode *node = nmd.node_group->find_nested_node(ref.id);
-      if (node == nullptr || STREQ(node->idname, "GeometryNodeEditPoly")) {
+      if (node == nullptr || STREQ(node->idname, "GeometryNodeEditMode")) {
         /* Missing nodes are kept, in case linked data is missing right now. */
         ids.add(ref.id);
       }
@@ -470,20 +470,20 @@ static void update_edit_polys_from_node_group(NodesModifierData &nmd)
   else if (nmd.node_group) {
     return;
   }
-  Vector<NodesModifierEditPoly> kept;
-  for (NodesModifierEditPoly &item : MutableSpan(nmd.edit_polys, nmd.edit_polys_num)) {
+  Vector<NodesModifierEditMode> kept;
+  for (NodesModifierEditMode &item : MutableSpan(nmd.edit_modes, nmd.edit_modes_num)) {
     if (ids.contains(item.id)) {
       kept.append(item);
     }
     else {
-      edit_poly::data_free(item.data);
+      edit_mode::data_free(item.data);
     }
   }
-  MEM_SAFE_DELETE(nmd.edit_polys);
-  nmd.edit_polys_num = kept.size();
+  MEM_SAFE_DELETE(nmd.edit_modes);
+  nmd.edit_modes_num = kept.size();
   if (!kept.is_empty()) {
-    nmd.edit_polys = MEM_new_array<NodesModifierEditPoly>(kept.size(), __func__);
-    std::copy(kept.begin(), kept.end(), nmd.edit_polys);
+    nmd.edit_modes = MEM_new_array<NodesModifierEditMode>(kept.size(), __func__);
+    std::copy(kept.begin(), kept.end(), nmd.edit_modes);
   }
 }
 
@@ -548,8 +548,8 @@ void MOD_nodes_update_interface(Main &bmain, Object *object, NodesModifierData *
 {
   update_system_properties(bmain, *object, *nmd);
   update_bakes_from_node_group(*nmd);
-  update_edit_polys_from_node_group(*nmd);
-  update_uvw_maps_from_node_group(*nmd);
+  update_edit_modes_from_node_group(*nmd);
+  update_uvw_projections_from_node_group(*nmd);
   update_panels_from_node_group(*nmd);
   nmd->runtime->usage_cache.reset();
 
@@ -571,14 +571,14 @@ const NodesModifierBake *NodesModifierData::find_bake(const int id) const
   return nullptr;
 }
 
-NodesModifierEditPoly *NodesModifierData::find_edit_poly(const int id)
+NodesModifierEditMode *NodesModifierData::find_edit_mode(const int id)
 {
-  return const_cast<NodesModifierEditPoly *>(std::as_const(*this).find_edit_poly(id));
+  return const_cast<NodesModifierEditMode *>(std::as_const(*this).find_edit_mode(id));
 }
 
-const NodesModifierEditPoly *NodesModifierData::find_edit_poly(const int id) const
+const NodesModifierEditMode *NodesModifierData::find_edit_mode(const int id) const
 {
-  for (const NodesModifierEditPoly &item : Span{this->edit_polys, this->edit_polys_num}) {
+  for (const NodesModifierEditMode &item : Span{this->edit_modes, this->edit_modes_num}) {
     if (item.id == id) {
       return &item;
     }
@@ -586,14 +586,14 @@ const NodesModifierEditPoly *NodesModifierData::find_edit_poly(const int id) con
   return nullptr;
 }
 
-NodesModifierUVWMap *NodesModifierData::find_uvw_map(const int id)
+NodesModifierUVWProjection *NodesModifierData::find_uvw_projection(const int id)
 {
-  return const_cast<NodesModifierUVWMap *>(std::as_const(*this).find_uvw_map(id));
+  return const_cast<NodesModifierUVWProjection *>(std::as_const(*this).find_uvw_projection(id));
 }
 
-const NodesModifierUVWMap *NodesModifierData::find_uvw_map(const int id) const
+const NodesModifierUVWProjection *NodesModifierData::find_uvw_projection(const int id) const
 {
-  for (const NodesModifierUVWMap &item : Span{this->uvw_maps, this->uvw_maps_num}) {
+  for (const NodesModifierUVWProjection &item : Span{this->uvw_projections, this->uvw_projections_num}) {
     if (item.id == id) {
       return &item;
     }
@@ -1734,16 +1734,16 @@ class NodesModifierBakeParams : public nodes::GeoNodesBakeParams {
 };
 
 /* -------------------------------------------------------------------- */
-/** \name Edit Poly Nodes
+/** \name Edit Mode Nodes
  *
- * The edits of Edit Poly nodes are stored per object in #NodesModifierData::edit_polys. Sessions
+ * The edits of Edit Mode nodes are stored per object in #NodesModifierData::edit_modes. Sessions
  * (editing a node's result in Edit Mode) need the mesh arriving at a node and its result (a
  * capture, requested on the original object and filled during evaluation). While editing, the
  * node outputs the edited mesh, which is the input of the modifier then
- * (#NodesModifierData::edit_poly_session_id).
+ * (#NodesModifierData::edit_mode_session_id).
  * \{ */
 
-namespace edit_poly_node {
+namespace edit_mode_node {
 
 using Key = std::pair<const void *, int>;
 
@@ -1813,27 +1813,27 @@ bool capture_take(const Object &object,
   return true;
 }
 
-}  // namespace edit_poly_node
+}  // namespace edit_mode_node
 
-class NodesModifierEditPolyParams : public nodes::GeoNodesEditPolyParams {
+class NodesModifierEditModeParams : public nodes::GeoNodesEditModeParams {
  private:
   const NodesModifierData &nmd_;
-  /** The evaluated object (for a UVW Map gizmo object and real world sizes). */
+  /** The evaluated object (for a UVW Projection gizmo object and real world sizes). */
   const Object &object_;
-  edit_poly_node::Key key_;
+  edit_mode_node::Key key_;
   int session_id_ = -1;
   /** The input of the modifier, output by the node being edited in a session. */
   bke::GeometrySet session_input_;
 
  public:
-  NodesModifierEditPolyParams(const NodesModifierData &nmd,
+  NodesModifierEditModeParams(const NodesModifierData &nmd,
                               const Object &object,
                               const Object &object_orig,
                               const bke::GeometrySet &input)
-      : nmd_(nmd), object_(object), key_(edit_poly_node::key_of(object_orig, nmd))
+      : nmd_(nmd), object_(object), key_(edit_mode_node::key_of(object_orig, nmd))
   {
-    if (nmd.flag & NODES_MODIFIER_EDIT_POLY_SESSION) {
-      session_id_ = nmd.edit_poly_session_id;
+    if (nmd.flag & NODES_MODIFIER_EDIT_MODE_SESSION) {
+      session_id_ = nmd.edit_mode_session_id;
       session_input_ = input;
     }
   }
@@ -1850,11 +1850,11 @@ class NodesModifierEditPolyParams : public nodes::GeoNodesEditPolyParams {
       r_has_selection = true;
       return;
     }
-    edit_poly_node::Registry &reg = edit_poly_node::registry();
+    edit_mode_node::Registry &reg = edit_mode_node::registry();
     bool capture = false;
     {
       std::scoped_lock lock(reg.mutex);
-      const edit_poly_node::Capture *found = reg.captures.lookup_ptr(key_);
+      const edit_mode_node::Capture *found = reg.captures.lookup_ptr(key_);
       capture = found && found->id == id;
     }
     Mesh *mesh = geometry.get_mesh_for_write();
@@ -1862,12 +1862,12 @@ class NodesModifierEditPolyParams : public nodes::GeoNodesEditPolyParams {
       return;
     }
     /* The session edits the same mesh that the edits are applied to. */
-    edit_poly::remove_repeated_ids(*mesh);
+    edit_mode::remove_repeated_ids(*mesh);
     Mesh *input_copy = capture ? BKE_mesh_copy_for_eval(*mesh) : nullptr;
     Mesh *result = mesh;
-    const NodesModifierEditPoly *item = nmd_.find_edit_poly(id);
+    const NodesModifierEditMode *item = nmd_.find_edit_mode(id);
     if (item && item->data) {
-      result = edit_poly::apply(*item->data, mesh, r_warning, &r_has_selection);
+      result = edit_mode::apply(*item->data, mesh, r_warning, &r_has_selection);
       if (result != mesh) {
         geometry.replace_mesh(result);
       }
@@ -1875,8 +1875,8 @@ class NodesModifierEditPolyParams : public nodes::GeoNodesEditPolyParams {
     if (capture) {
       Mesh *result_copy = BKE_mesh_copy_for_eval(*result);
       std::scoped_lock lock(reg.mutex);
-      edit_poly_node::Capture &found = reg.captures.lookup_or_add_default(key_);
-      edit_poly_node::capture_free(found);
+      edit_mode_node::Capture &found = reg.captures.lookup_or_add_default(key_);
+      edit_mode_node::capture_free(found);
       found.id = id;
       found.done = true;
       found.input = input_copy;
@@ -1884,39 +1884,39 @@ class NodesModifierEditPolyParams : public nodes::GeoNodesEditPolyParams {
     }
   }
 
-  void uvw_map(const int id,
+  void uvw_projection(const int id,
                Mesh &mesh,
                const IndexMask &faces,
                std::string &r_warning) const override
   {
-    edit_poly_node::Registry &reg = edit_poly_node::registry();
+    edit_mode_node::Registry &reg = edit_mode_node::registry();
     bool capture = false;
     {
       std::scoped_lock lock(reg.mutex);
-      const edit_poly_node::Capture *found = reg.captures.lookup_ptr(key_);
+      const edit_mode_node::Capture *found = reg.captures.lookup_ptr(key_);
       capture = found && found->id == id;
     }
     /* Fit and Center need the mesh arriving at the node. */
     Mesh *input_copy = capture ? BKE_mesh_copy_for_eval(mesh) : nullptr;
 
-    const NodesModifierUVWMap *item = nmd_.find_uvw_map(id);
+    const NodesModifierUVWProjection *item = nmd_.find_uvw_projection(id);
     if (item && item->data) {
       /* The node's Selection input replaces Selected Faces Only. */
-      UVWMapModifierData settings = *item->data;
-      settings.flag &= ~MOD_UVWMAP_SELECTION;
-      r_warning = uvw_map::apply(settings, &object_, mesh, &faces);
+      UVWProjectionModifierData settings = *item->data;
+      settings.flag &= ~MOD_UVWPROJECTION_SELECTION;
+      r_warning = uvw_projection::apply(settings, &object_, mesh, &faces);
     }
     else {
       /* Not set up yet (the modifier updates its list when the node tree changes). */
-      static const UVWMapModifierData defaults{};
-      r_warning = uvw_map::apply(defaults, &object_, mesh, &faces);
+      static const UVWProjectionModifierData defaults{};
+      r_warning = uvw_projection::apply(defaults, &object_, mesh, &faces);
     }
 
     if (capture) {
       Mesh *result_copy = BKE_mesh_copy_for_eval(mesh);
       std::scoped_lock lock(reg.mutex);
-      edit_poly_node::Capture &found = reg.captures.lookup_or_add_default(key_);
-      edit_poly_node::capture_free(found);
+      edit_mode_node::Capture &found = reg.captures.lookup_or_add_default(key_);
+      edit_mode_node::capture_free(found);
       found.id = id;
       found.done = true;
       found.input = input_copy;
@@ -2156,9 +2156,9 @@ static void modifyGeometry(ModifierData *md,
   call_data.simulation_params = &simulation_params;
   NodesModifierBakeParams bake_params{*nmd, *ctx};
   call_data.bake_params = &bake_params;
-  NodesModifierEditPolyParams edit_poly_params{
+  NodesModifierEditModeParams edit_mode_params{
       *nmd, *ctx->object, *DEG_get_original(ctx->object), geometry_set};
-  call_data.edit_poly_params = &edit_poly_params;
+  call_data.edit_mode_params = &edit_mode_params;
 
   Set<ComputeContextHash> verbose_log_contexts;
   if (logging_enabled(ctx)) {
@@ -2352,17 +2352,17 @@ static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const Modi
   }
   writer->write_struct_array(nmd->panels_num, nmd->panels);
 
-  writer->write_struct_array(nmd->edit_polys_num, nmd->edit_polys);
-  for (const NodesModifierEditPoly &item : Span(nmd->edit_polys, nmd->edit_polys_num)) {
+  writer->write_struct_array(nmd->edit_modes_num, nmd->edit_modes);
+  for (const NodesModifierEditMode &item : Span(nmd->edit_modes, nmd->edit_modes_num)) {
     if (item.data) {
-      edit_poly::data_blend_write(writer, *item.data);
+      edit_mode::data_blend_write(writer, *item.data);
     }
   }
 
-  writer->write_struct_array(nmd->uvw_maps_num, nmd->uvw_maps);
-  for (const NodesModifierUVWMap &item : Span(nmd->uvw_maps, nmd->uvw_maps_num)) {
+  writer->write_struct_array(nmd->uvw_projections_num, nmd->uvw_projections);
+  for (const NodesModifierUVWProjection &item : Span(nmd->uvw_projections, nmd->uvw_projections_num)) {
     if (item.data) {
-      uvw_map::data_blend_write(writer, *item.data);
+      uvw_projection::data_blend_write(writer, *item.data);
     }
   }
 }
@@ -2427,20 +2427,20 @@ static void blend_read(BlendDataReader *reader, ModifierData *md)
   }
   BLO_read_array_and_validate_size(reader, &nmd->panels, &nmd->panels_num);
 
-  BLO_read_array_and_validate_size(reader, &nmd->edit_polys, &nmd->edit_polys_num);
-  if (nmd->edit_polys == nullptr) {
-    nmd->edit_polys_num = 0;
+  BLO_read_array_and_validate_size(reader, &nmd->edit_modes, &nmd->edit_modes_num);
+  if (nmd->edit_modes == nullptr) {
+    nmd->edit_modes_num = 0;
   }
-  for (NodesModifierEditPoly &item : MutableSpan(nmd->edit_polys, nmd->edit_polys_num)) {
-    edit_poly::data_blend_read(reader, item.data);
+  for (NodesModifierEditMode &item : MutableSpan(nmd->edit_modes, nmd->edit_modes_num)) {
+    edit_mode::data_blend_read(reader, item.data);
   }
 
-  BLO_read_array_and_validate_size(reader, &nmd->uvw_maps, &nmd->uvw_maps_num);
-  if (nmd->uvw_maps == nullptr) {
-    nmd->uvw_maps_num = 0;
+  BLO_read_array_and_validate_size(reader, &nmd->uvw_projections, &nmd->uvw_projections_num);
+  if (nmd->uvw_projections == nullptr) {
+    nmd->uvw_projections_num = 0;
   }
-  for (NodesModifierUVWMap &item : MutableSpan(nmd->uvw_maps, nmd->uvw_maps_num)) {
-    uvw_map::data_blend_read(reader, item.data);
+  for (NodesModifierUVWProjection &item : MutableSpan(nmd->uvw_projections, nmd->uvw_projections_num)) {
+    uvw_projection::data_blend_read(reader, item.data);
   }
 
   nmd->runtime = MEM_new<NodesModifierRuntime>(__func__);
@@ -2481,17 +2481,17 @@ static void copy_data(const ModifierData *md, ModifierData *target, const int fl
     tnmd->panels = MEM_dupalloc(nmd->panels);
   }
 
-  if (nmd->edit_polys) {
-    tnmd->edit_polys = MEM_dupalloc(nmd->edit_polys);
-    for (NodesModifierEditPoly &item : MutableSpan(tnmd->edit_polys, tnmd->edit_polys_num)) {
-      item.data = item.data ? edit_poly::data_copy(*item.data) : nullptr;
+  if (nmd->edit_modes) {
+    tnmd->edit_modes = MEM_dupalloc(nmd->edit_modes);
+    for (NodesModifierEditMode &item : MutableSpan(tnmd->edit_modes, tnmd->edit_modes_num)) {
+      item.data = item.data ? edit_mode::data_copy(*item.data) : nullptr;
     }
   }
 
-  if (nmd->uvw_maps) {
-    tnmd->uvw_maps = MEM_dupalloc(nmd->uvw_maps);
-    for (NodesModifierUVWMap &item : MutableSpan(tnmd->uvw_maps, tnmd->uvw_maps_num)) {
-      item.data = item.data ? uvw_map::data_copy(*item.data) : nullptr;
+  if (nmd->uvw_projections) {
+    tnmd->uvw_projections = MEM_dupalloc(nmd->uvw_projections);
+    for (NodesModifierUVWProjection &item : MutableSpan(tnmd->uvw_projections, tnmd->uvw_projections_num)) {
+      item.data = item.data ? uvw_projection::data_copy(*item.data) : nullptr;
     }
   }
 
@@ -2577,15 +2577,15 @@ static void free_data(ModifierData *md)
 
   MEM_SAFE_DELETE(nmd->panels);
 
-  for (NodesModifierEditPoly &item : MutableSpan(nmd->edit_polys, nmd->edit_polys_num)) {
-    edit_poly::data_free(item.data);
+  for (NodesModifierEditMode &item : MutableSpan(nmd->edit_modes, nmd->edit_modes_num)) {
+    edit_mode::data_free(item.data);
   }
-  MEM_SAFE_DELETE(nmd->edit_polys);
+  MEM_SAFE_DELETE(nmd->edit_modes);
 
-  for (NodesModifierUVWMap &item : MutableSpan(nmd->uvw_maps, nmd->uvw_maps_num)) {
-    uvw_map::data_free(item.data);
+  for (NodesModifierUVWProjection &item : MutableSpan(nmd->uvw_projections, nmd->uvw_projections_num)) {
+    uvw_projection::data_free(item.data);
   }
-  MEM_SAFE_DELETE(nmd->uvw_maps);
+  MEM_SAFE_DELETE(nmd->uvw_projections);
 
   MEM_SAFE_DELETE(nmd->bake_directory);
   MEM_delete(nmd->runtime);

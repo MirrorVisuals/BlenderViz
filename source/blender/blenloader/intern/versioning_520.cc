@@ -914,19 +914,19 @@ void blo_do_versions_520(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
     FOREACH_NODETREE_END;
   }
 
-  /* UVW Map: the Real-World Size option (a flag) became the Pixel Density size mode. */
+  /* UVW Projection: the Real-World Size option (a flag) became the Pixel Density size mode. */
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 46)) {
     for (Object &object : bmain->objects) {
       for (ModifierData &md : object.modifiers) {
-        if (md.type != eModifierType_UVWMap) {
+        if (md.type != eModifierType_UVWProjection) {
           continue;
         }
-        UVWMapModifierData &umd = reinterpret_cast<UVWMapModifierData &>(md);
-        if (umd.flag & MOD_UVWMAP_REAL_WORLD) {
-          if (umd.size_mode == MOD_UVWMAP_SIZE_GIZMO) {
-            umd.size_mode = MOD_UVWMAP_SIZE_PIXEL_DENSITY;
+        UVWProjectionModifierData &umd = reinterpret_cast<UVWProjectionModifierData &>(md);
+        if (umd.flag & MOD_UVWPROJECTION_REAL_WORLD) {
+          if (umd.size_mode == MOD_UVWPROJECTION_SIZE_GIZMO) {
+            umd.size_mode = MOD_UVWPROJECTION_SIZE_PIXEL_DENSITY;
           }
-          umd.flag &= ~MOD_UVWMAP_REAL_WORLD;
+          umd.flag &= ~MOD_UVWPROJECTION_REAL_WORLD;
         }
       }
     }

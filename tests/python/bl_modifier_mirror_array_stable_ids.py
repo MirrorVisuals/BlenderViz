@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Item 3 check: Mirror and Array give stable IDs, so Edit Poly levels above them keep their
+# Item 3 check: Mirror and Array give stable IDs, so Edit Mode levels above them keep their
 # edits when the mirror axes or the array count change.
 # ./blender.bin --background --factory-startup --python tests/python/bl_modifier_mirror_array_stable_ids.py
 import sys
@@ -56,7 +56,7 @@ for v in ob.data.vertices:
     v.co.x += 2.0          # Cube away from the mirror plane: the mirror makes a second cube.
 mir = ob.modifiers.new("Mirror", 'MIRROR')
 pts = unique_ok(ob, "mirror X")
-ep = ob.modifiers.new("Edit Poly", 'EDIT_POLY')
+ep = ob.modifiers.new("Edit Mode", 'EDIT_MODE')
 # A corner of the mirrored cube (x < 0).
 ep.show_viewport = False
 pts, _, _ = points(ob)
@@ -88,7 +88,7 @@ arr = ob3.modifiers.new("Array", 'ARRAY')
 arr.count = 3
 arr.relative_offset_displace = (1.5, 0, 0)  # Gaps between copies, nothing merges.
 unique_ok(ob3, "array of 3")
-ep3 = ob3.modifiers.new("Edit Poly", 'EDIT_POLY')
+ep3 = ob3.modifiers.new("Edit Mode", 'EDIT_MODE')
 ep3.show_viewport = False
 pts, _, _ = points(ob3)
 ep3.show_viewport = True
@@ -120,7 +120,7 @@ ob.select_set(True)
 bpy.context.view_layer.objects.active = ob
 ep.moves_clear()
 ob.modifiers.active = ep
-bpy.ops.object.edit_poly_tab()
+bpy.ops.object.edit_mode_tab()
 bpy.ops.mesh.select_mode(type='FACE')
 bpy.ops.mesh.select_all(action='DESELECT')
 bm = bmesh.from_edit_mesh(ob.data)
@@ -131,7 +131,7 @@ bmesh.update_edit_mesh(ob.data)
 bpy.context.view_layer.update()
 bpy.ops.mesh.extrude_region_move('EXEC_DEFAULT', True, TRANSFORM_OT_translate={"value": (0, 0, 0.6)})
 bpy.context.view_layer.update()
-bpy.ops.object.edit_poly_tab()
+bpy.ops.object.edit_mode_tab()
 _, _, n_x = points(ob)
 mir.use_axis[1] = True
 _, _, n_xy = points(ob)

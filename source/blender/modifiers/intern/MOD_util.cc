@@ -253,8 +253,8 @@ void modifier_type_init(ModifierTypeInfo *types[])
   INIT_TYPE(LaplacianDeform);
   INIT_TYPE(Wireframe);
   INIT_TYPE(Weld);
-  INIT_TYPE(EditPoly);
-  INIT_TYPE(UVWMap);
+  INIT_TYPE(EditMode);
+  INIT_TYPE(UVWProjection);
   INIT_TYPE(Unwrap);
   INIT_TYPE(FloorGenerator);
   INIT_TYPE(DataTransfer);

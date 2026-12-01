@@ -5,7 +5,7 @@
 /** \file
  * \ingroup shdnodes
  *
- * BlenderViz: Texture Randomizer, as the V-Ray UVW Randomizer. Placed before a texture, it gives
+ * BlenderViz: Texture Randomizer. Placed before a texture, it gives
  * the texture coordinates a random offset, rotation, scale and flip per object, object index, mesh
  * element, face (material index), particle or UV tile (stochastic tiling). Before an Image
  * Texture, Tile Blend hides the edges between the tiles. Cycles only; EEVEE passes the coordinates

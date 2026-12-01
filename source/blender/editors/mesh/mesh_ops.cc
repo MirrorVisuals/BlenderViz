@@ -272,7 +272,7 @@ void ED_operatormacros_mesh()
   RNA_boolean_set(otmacro->ptr, "mirror", false);
 
   /* On a closed mesh the extrude is solid (cuts when pushed in, adds when pulled out, as in
-   * 3ds Max); otherwise it dissolves flat side edges and merges and splits where it lands. The
+   * other DCCs); otherwise it dissolves flat side edges and merges and splits where it lands. The
    * merge and split is done by the last step, after the move. */
   ot = WM_operatortype_append_macro(
       "MESH_OT_extrude_manifold",

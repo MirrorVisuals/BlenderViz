@@ -1280,8 +1280,8 @@ def km_property_editor(_params):
         ("object.modifier_copy", {"type": 'D', "value": 'PRESS', "shift": True}, None),
         ("object.add_modifier_menu", {"type": 'A', "value": 'PRESS', "shift": True}, None),
         ("object.modifier_apply", {"type": 'A', "value": 'PRESS', "ctrl": True}, {"properties": [("report", True)]}),
-        # Edit Poly stack: Tab over a modifier panel edits that level.
-        ("object.edit_poly_tab", {"type": 'TAB', "value": 'PRESS'}, None),
+        # Edit Mode stack: Tab over a modifier panel edits that level.
+        ("object.edit_mode_tab", {"type": 'TAB', "value": 'PRESS'}, None),
         # ShaderFX panels
         ("object.shaderfx_remove", {"type": 'X', "value": 'PRESS'}, {"properties": [("report", True)]}),
         ("object.shaderfx_remove", {"type": 'DEL', "value": 'PRESS'}, {"properties": [("report", True)]}),
@@ -2383,8 +2383,8 @@ def km_node_editor(params):
         ("node.group_ungroup", {"type": 'G', "value": 'PRESS', "ctrl": True, "alt": True}, None),
         ("node.group_separate", {"type": 'P', "value": 'PRESS'}, None),
         ("node.group_enter_exit", {"type": 'LEFTMOUSE', "value": 'DOUBLE_CLICK'}, None),
-        # Edit Poly stack: Tab on an active Edit Poly node edits it (passes through otherwise).
-        ("object.edit_poly_tab", {"type": 'TAB', "value": 'PRESS'}, None),
+        # Edit Mode stack: Tab on an active Edit Mode node edits it (passes through otherwise).
+        ("object.edit_mode_tab", {"type": 'TAB', "value": 'PRESS'}, None),
         ("node.group_edit", {"type": 'TAB', "value": 'PRESS'},
          {"properties": [("exit", False)]}),
         ("node.group_edit", {"type": 'TAB', "value": 'PRESS', "ctrl": True},
@@ -4533,8 +4533,8 @@ def km_object_mode(params):
         ("object.select_more", {"type": 'NUMPAD_PLUS', "value": 'PRESS', "ctrl": True, "repeat": True}, None),
         ("object.select_less", {"type": 'NUMPAD_MINUS', "value": 'PRESS', "ctrl": True, "repeat": True}, None),
         ("object.select_linked", {"type": 'L', "value": 'PRESS', "shift": True}, None),
-        # BlenderViz: Max Line, draw a spline directly (`viz_maxline.py`).
-        ("curve.maxline_draw", {"type": 'L', "value": 'PRESS', "shift": True, "alt": True}, None),
+        # BlenderViz: Bezier Line, draw a spline directly (`viz_bezier_line.py`).
+        ("curve.bezier_line_draw", {"type": 'L', "value": 'PRESS', "shift": True, "alt": True}, None),
         ("object.select_grouped", {"type": 'G', "value": 'PRESS', "shift": True}, None),
         ("object.select_hierarchy", {"type": 'LEFT_BRACKET', "value": 'PRESS', "repeat": True},
          {"properties": [("direction", 'PARENT'), ("extend", False)]}),
@@ -4647,19 +4647,19 @@ def km_object_non_modal(params):
 
         if params.use_pie_click_drag:
             items.extend([
-                ("object.edit_poly_tab", {"type": 'TAB', "value": 'CLICK'}, None),
+                ("object.edit_mode_tab", {"type": 'TAB', "value": 'CLICK'}, None),
                 op_menu_pie("VIEW3D_MT_object_mode_pie", {"type": 'TAB', "value": 'CLICK_DRAG'}),
                 ("view3d.object_mode_pie_or_toggle", {"type": 'TAB', "value": 'PRESS', "ctrl": True}, None),
             ])
         elif params.use_v3d_tab_menu:
             # Swap Tab/Ctrl-Tab
             items.extend([
-                ("object.edit_poly_tab", {"type": 'TAB', "value": 'PRESS', "ctrl": True}, None),
+                ("object.edit_mode_tab", {"type": 'TAB', "value": 'PRESS', "ctrl": True}, None),
                 op_menu_pie("VIEW3D_MT_object_mode_pie", {"type": 'TAB', "value": 'PRESS'}),
             ])
         else:
             items.extend([
-                ("object.edit_poly_tab", {"type": 'TAB', "value": 'PRESS'}, None),
+                ("object.edit_mode_tab", {"type": 'TAB', "value": 'PRESS'}, None),
                 ("view3d.object_mode_pie_or_toggle", {"type": 'TAB', "value": 'PRESS', "ctrl": True}, None),
             ])
 
@@ -7754,12 +7754,12 @@ def km_3d_view_tool_edit_armature_extrude_to_cursor(params):
 # ------------------------------------------------------------------------------
 # Tool System (3D View, Object Mode)
 
-def km_3d_view_tool_maxline(params):
-    # BlenderViz: Max Line tools (`editcurve_maxline.cc`, `viz_maxline.py`): a click starts the
+def km_3d_view_tool_bezier_line(params):
+    # BlenderViz: Bezier Line tools (`editcurve_bezier_line.cc`, `viz_bezier_line.py`): a click starts the
     # operator there.
     return [
         (
-            "3D View Tool: Object, Max " + label,
+            "3D View Tool: Object, Bezier " + label,
             {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
             {"items": [
                 (idname, {"type": params.tool_mouse, "value": 'PRESS'},
@@ -7767,12 +7767,12 @@ def km_3d_view_tool_maxline(params):
             ]},
         )
         for label, idname in (
-            ("Line", "curve.maxline_draw"),
-            ("Curve", "curve.maxline_freehand"),
-            ("Circle", "curve.maxline_circle"),
-            ("Arc", "curve.maxline_arc"),
-            ("Rectangle", "curve.maxline_rectangle"),
-            ("NGon", "curve.maxline_ngon"),
+            ("Line", "curve.bezier_line_draw"),
+            ("Curve", "curve.bezier_line_freehand"),
+            ("Circle", "curve.bezier_line_circle"),
+            ("Arc", "curve.bezier_line_arc"),
+            ("Rectangle", "curve.bezier_line_rectangle"),
+            ("NGon", "curve.bezier_line_ngon"),
         )
     ]
 
@@ -9194,7 +9194,7 @@ def generate_keymaps(params=None):
         km_3d_view_tool_bend(params),
         km_3d_view_tool_measure(params),
         km_3d_view_tool_interactive_add(params),
-        *km_3d_view_tool_maxline(params),
+        *km_3d_view_tool_bezier_line(params),
         km_3d_view_tool_pose_breakdowner(params),
         km_3d_view_tool_pose_push(params),
         km_3d_view_tool_pose_relax(params),

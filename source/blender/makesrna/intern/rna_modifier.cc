@@ -50,10 +50,10 @@ const EnumPropertyItem rna_enum_object_modifier_type_items[] = {
      "Generate vertex weights based on distance to object"},
 
     RNA_ENUM_ITEM_HEADING(N_("Modify"), nullptr),
-    {eModifierType_EditPoly,
-     "EDIT_POLY",
+    {eModifierType_EditMode,
+     "EDIT_MODE",
      ICON_EDITMODE_HLT,
-     "Edit Poly",
+     "Edit Mode",
      "Edits stored by stable element ID and replayed on the mesh below (experimental)"},
     {eModifierType_DataTransfer,
      "DATA_TRANSFER",
@@ -86,19 +86,19 @@ const EnumPropertyItem rna_enum_object_modifier_type_items[] = {
      ICON_MOD_UVPROJECT,
      "UV Project",
      "Project the UV map coordinates from the negative Z axis of another object"},
-    {eModifierType_UVWMap,
-     "UVW_MAP",
+    {eModifierType_UVWProjection,
+     "UVW_PROJECTION",
      ICON_MOD_UVPROJECT,
-     "UVW Map",
+     "UVW Projection",
      "Planar, box, cylindrical, spherical, shrink wrap or face mapping from a movable gizmo, "
-     "optionally on selected faces only (as in 3ds Max)"},
+     "optionally on selected faces only (as in other DCCs)"},
     {eModifierType_FloorGenerator,
      "FLOOR_GENERATOR",
      ICON_MESH_GRID,
      "Floor Generator",
      "Fill flat faces or closed outlines with boards or tiles in a pattern: running bond, "
      "stacked, "
-     "herringbone, chevron, basket weave, hexagon or Versailles (as FloorGenerator in 3ds Max)"},
+     "herringbone, chevron, basket weave, hexagon or Versailles"},
     {eModifierType_Unwrap,
      "UNWRAP",
      ICON_UV,
@@ -903,8 +903,8 @@ static const EnumPropertyItem grease_pencil_build_time_mode_items[] = {
 
 #  include "BKE_mesh.h"
 
-#  include "MOD_edit_poly.hh"
-#  include "MOD_edit_poly_attrs.hh"
+#  include "MOD_edit_mode.hh"
+#  include "MOD_edit_mode_attrs.hh"
 #  include "MOD_nodes.hh"
 #  include "MOD_unwrap.hh"
 
@@ -1116,11 +1116,11 @@ static void rna_ExplodeModifier_vgroup_set(PointerRNA *ptr, const char *value)
 
 RNA_MOD_UVLAYER_NAME_SET(MappingInfo, uvlayer_name);
 RNA_MOD_UVLAYER_NAME_SET(UVProject, uvlayer_name);
-RNA_MOD_UVLAYER_NAME_SET(UVWMap, uvmap_name);
+RNA_MOD_UVLAYER_NAME_SET(UVWProjection, uvmap_name);
 RNA_MOD_UVLAYER_NAME_SET(Unwrap, uvmap_name);
 
 /**
- * Map channels, as in 3ds Max: channel 1 is the default UV map (an empty name), channel N the UV
+ * Map channels, as in other DCCs: channel 1 is the default UV map (an empty name), channel N the UV
  * map "UVChannel_N". 0 means another UV map, chosen by name.
  */
 static int rna_uv_map_channel_from_name(const PointerRNA *ptr, const char *name)
@@ -1162,15 +1162,15 @@ static void rna_uv_map_channel_to_name(const int channel, char *name, const int 
   BLI_snprintf(name, maxncpy, "UVChannel_%d", channel);
 }
 
-static int rna_UVWMapModifier_map_channel_get(PointerRNA *ptr)
+static int rna_UVWProjectionModifier_map_channel_get(PointerRNA *ptr)
 {
   return rna_uv_map_channel_from_name(ptr,
-                                      static_cast<UVWMapModifierData *>(ptr->data)->uvmap_name);
+                                      static_cast<UVWProjectionModifierData *>(ptr->data)->uvmap_name);
 }
 
-static void rna_UVWMapModifier_map_channel_set(PointerRNA *ptr, int value)
+static void rna_UVWProjectionModifier_map_channel_set(PointerRNA *ptr, int value)
 {
-  UVWMapModifierData *umd = static_cast<UVWMapModifierData *>(ptr->data);
+  UVWProjectionModifierData *umd = static_cast<UVWProjectionModifierData *>(ptr->data);
   rna_uv_map_channel_to_name(value, umd->uvmap_name, sizeof(umd->uvmap_name));
 }
 
@@ -1189,9 +1189,9 @@ static void rna_UnwrapModifier_map_channel_set(PointerRNA *ptr, int value)
 static const int uvw_texture_sizes[] = {512, 1024, 2048, 4096, 8192};
 static const int uvw_densities[] = {128, 256, 512, 1024, 2048, 4096};
 
-static int rna_UVWMapModifier_texture_size_preset_get(PointerRNA *ptr)
+static int rna_UVWProjectionModifier_texture_size_preset_get(PointerRNA *ptr)
 {
-  const UVWMapModifierData *umd = static_cast<const UVWMapModifierData *>(ptr->data);
+  const UVWProjectionModifierData *umd = static_cast<const UVWProjectionModifierData *>(ptr->data);
   for (const int size : uvw_texture_sizes) {
     if (umd->texture_size == size) {
       return size;
@@ -1200,17 +1200,17 @@ static int rna_UVWMapModifier_texture_size_preset_get(PointerRNA *ptr)
   return 0;
 }
 
-static void rna_UVWMapModifier_texture_size_preset_set(PointerRNA *ptr, int value)
+static void rna_UVWProjectionModifier_texture_size_preset_set(PointerRNA *ptr, int value)
 {
-  UVWMapModifierData *umd = static_cast<UVWMapModifierData *>(ptr->data);
+  UVWProjectionModifierData *umd = static_cast<UVWProjectionModifierData *>(ptr->data);
   if (value > 0) {
     umd->texture_size = value;
   }
 }
 
-static int rna_UVWMapModifier_texel_density_preset_get(PointerRNA *ptr)
+static int rna_UVWProjectionModifier_texel_density_preset_get(PointerRNA *ptr)
 {
-  const UVWMapModifierData *umd = static_cast<const UVWMapModifierData *>(ptr->data);
+  const UVWProjectionModifierData *umd = static_cast<const UVWProjectionModifierData *>(ptr->data);
   for (const int density : uvw_densities) {
     if (umd->texel_density == float(density)) {
       return density;
@@ -1219,26 +1219,26 @@ static int rna_UVWMapModifier_texel_density_preset_get(PointerRNA *ptr)
   return 0;
 }
 
-static void rna_UVWMapModifier_texel_density_preset_set(PointerRNA *ptr, int value)
+static void rna_UVWProjectionModifier_texel_density_preset_set(PointerRNA *ptr, int value)
 {
-  UVWMapModifierData *umd = static_cast<UVWMapModifierData *>(ptr->data);
+  UVWProjectionModifierData *umd = static_cast<UVWProjectionModifierData *>(ptr->data);
   if (value > 0) {
     umd->texel_density = float(value);
   }
 }
 
-static int rna_UVWMapModifier_material_id_get(PointerRNA *ptr)
+static int rna_UVWProjectionModifier_material_id_get(PointerRNA *ptr)
 {
-  return static_cast<const UVWMapModifierData *>(ptr->data)->material_index + 1;
+  return static_cast<const UVWProjectionModifierData *>(ptr->data)->material_index + 1;
 }
 
-static void rna_UVWMapModifier_material_id_set(PointerRNA *ptr, int value)
+static void rna_UVWProjectionModifier_material_id_set(PointerRNA *ptr, int value)
 {
-  static_cast<UVWMapModifierData *>(ptr->data)->material_index = std::max(value - 1, 0);
+  static_cast<UVWProjectionModifierData *>(ptr->data)->material_index = std::max(value - 1, 0);
 }
 
-/* Material slots of the object, as material IDs in 3ds Max. */
-static const EnumPropertyItem *rna_UVWMapModifier_material_slot_itemf(bContext * /*C*/,
+/* Material slots of the object, as material IDs. */
+static const EnumPropertyItem *rna_UVWProjectionModifier_material_slot_itemf(bContext * /*C*/,
                                                                       PointerRNA *ptr,
                                                                       PropertyRNA * /*prop*/,
                                                                       bool *r_free)
@@ -1252,7 +1252,7 @@ static const EnumPropertyItem *rna_UVWMapModifier_material_slot_itemf(bContext *
   for (int i = 0; i < slots; i++) {
     SNPRINTF(identifiers[i], "SLOT_%d", i + 1);
     const Material *ma = ob ? BKE_object_material_get(ob, short(i + 1)) : nullptr;
-    /* Slot number first, as the material ID in 3ds Max. */
+    /* Slot number first, as a material ID. */
     SNPRINTF(names[i], "%d: %s", i + 1, ma ? ma->id.name + 2 : "(empty)");
     tmp_item.value = i;
     tmp_item.identifier = identifiers[i];
@@ -1264,11 +1264,11 @@ static const EnumPropertyItem *rna_UVWMapModifier_material_slot_itemf(bContext *
   return item;
 }
 
-/* As the X / Y / Z alignment buttons in 3ds Max: picking an axis turns the gizmo back to it
+/* As the X / Y / Z alignment buttons in other DCCs: picking an axis turns the gizmo back to it
  * (undoing View Align or a manual rotation). */
-static void rna_UVWMapModifier_axis_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+static void rna_UVWProjectionModifier_axis_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
-  UVWMapModifierData *umd = static_cast<UVWMapModifierData *>(ptr->data);
+  UVWProjectionModifierData *umd = static_cast<UVWProjectionModifierData *>(ptr->data);
   umd->gizmo_rotation[0] = umd->gizmo_rotation[1] = umd->gizmo_rotation[2] = 0.0f;
   rna_Modifier_update(bmain, scene, ptr);
 }
@@ -1307,7 +1307,7 @@ RNA_MOD_OBJECT_SET(Array, end_cap, OB_MESH);
 RNA_MOD_OBJECT_SET(Array, curve_ob, OB_CURVES_LEGACY);
 RNA_MOD_OBJECT_SET(Boolean, object, OB_MESH);
 RNA_MOD_OBJECT_SET(Cast, object, OB_EMPTY);
-RNA_MOD_OBJECT_SET(UVWMap, gizmo_object, OB_EMPTY);
+RNA_MOD_OBJECT_SET(UVWProjection, gizmo_object, OB_EMPTY);
 RNA_MOD_OBJECT_SET(Curve, object, OB_CURVES_LEGACY);
 RNA_MOD_OBJECT_SET(DataTransfer, ob_source, OB_MESH);
 RNA_MOD_OBJECT_SET(Lattice, object, OB_LATTICE);
@@ -1407,7 +1407,7 @@ static void rna_HookModifier_vertex_indices_get(PointerRNA *ptr, int *values)
   }
 }
 
-static int rna_EditPolyModifier_move_find(const EditPolyModifierData *emd, const int stable_id[2])
+static int rna_EditModeModifier_move_find(const EditModeModifierData *emd, const int stable_id[2])
 {
   for (int i = 0; i < emd->moves_num; i++) {
     if (emd->move_ids[2 * i] == stable_id[0] && emd->move_ids[2 * i + 1] == stable_id[1]) {
@@ -1417,17 +1417,17 @@ static int rna_EditPolyModifier_move_find(const EditPolyModifierData *emd, const
   return -1;
 }
 
-static void rna_EditPolyModifier_move_set(ID *id,
-                                          EditPolyModifierData *emd,
+static void rna_EditModeModifier_move_set(ID *id,
+                                          EditModeModifierData *emd,
                                           const int stable_id[2],
                                           const float offset[3])
 {
-  int i = rna_EditPolyModifier_move_find(emd, stable_id);
+  int i = rna_EditModeModifier_move_find(emd, stable_id);
   if (i == -1) {
     /* Grow both arrays by one. */
     const int num = emd->moves_num + 1;
-    int *ids = MEM_new_array_uninitialized<int>(size_t(num) * 2, "EditPoly move_ids");
-    float *offsets = MEM_new_array_uninitialized<float>(size_t(num) * 3, "EditPoly move_offsets");
+    int *ids = MEM_new_array_uninitialized<int>(size_t(num) * 2, "EditMode move_ids");
+    float *offsets = MEM_new_array_uninitialized<float>(size_t(num) * 3, "EditMode move_offsets");
     if (emd->moves_num > 0) {
       memcpy(ids, emd->move_ids, sizeof(int) * 2 * emd->moves_num);
       memcpy(offsets, emd->move_offsets, sizeof(float) * 3 * emd->moves_num);
@@ -1448,31 +1448,31 @@ static void rna_EditPolyModifier_move_set(ID *id,
   WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
 }
 
-static void rna_EditPolyModifier_session_prepare(EditPolyModifierData * /*emd*/,
+static void rna_EditModeModifier_session_prepare(EditModeModifierData * /*emd*/,
                                                  Mesh *input,
                                                  Mesh *mesh)
 {
-  blender::edit_poly::session_prepare(*input, *mesh);
+  blender::edit_mode::session_prepare(*input, *mesh);
 }
 
-static void rna_EditPolyModifier_session_check(EditPolyModifierData *emd,
+static void rna_EditModeModifier_session_check(EditModeModifierData *emd,
                                                ReportList *reports,
                                                Mesh *input)
 {
-  const std::string reason = blender::edit_poly::session_check(*emd, *input);
+  const std::string reason = blender::edit_mode::session_check(*emd, *input);
   if (!reason.empty()) {
     BKE_report(reports, RPT_ERROR, reason.c_str());
   }
 }
 
-static bool rna_EditPolyModifier_session_commit(ID *id,
-                                                EditPolyModifierData *emd,
+static bool rna_EditModeModifier_session_commit(ID *id,
+                                                EditModeModifierData *emd,
                                                 ReportList *reports,
                                                 Mesh *input,
                                                 Mesh *mesh,
                                                 const char *operations)
 {
-  const std::string error = blender::edit_poly::session_commit(
+  const std::string error = blender::edit_mode::session_commit(
       *emd, *input, *mesh, operations ? operations : "");
   if (!error.empty()) {
     BKE_report(reports, RPT_ERROR, error.c_str());
@@ -1483,31 +1483,31 @@ static bool rna_EditPolyModifier_session_commit(ID *id,
   return true;
 }
 
-static int rna_EditPolyModifier_patch_header(const PointerRNA *ptr, const int field)
+static int rna_EditModeModifier_patch_header(const PointerRNA *ptr, const int field)
 {
-  const EditPolyModifierData *emd = static_cast<const EditPolyModifierData *>(ptr->data);
+  const EditModeModifierData *emd = static_cast<const EditModeModifierData *>(ptr->data);
   if (emd->patch_ints == nullptr || emd->patch_ints_num < 6) {
     return 0;
   }
   return emd->patch_ints[field];
 }
 
-static void rna_EditPolyModifier_operations_text_get(PointerRNA *ptr, char *value)
+static void rna_EditModeModifier_operations_text_get(PointerRNA *ptr, char *value)
 {
-  const EditPolyModifierData *emd = static_cast<const EditPolyModifierData *>(ptr->data);
+  const EditModeModifierData *emd = static_cast<const EditModeModifierData *>(ptr->data);
   const char *text = emd->ops_text ? emd->ops_text : "";
   strcpy(value, text);
 }
 
-static int rna_EditPolyModifier_operations_text_length(PointerRNA *ptr)
+static int rna_EditModeModifier_operations_text_length(PointerRNA *ptr)
 {
-  const EditPolyModifierData *emd = static_cast<const EditPolyModifierData *>(ptr->data);
+  const EditModeModifierData *emd = static_cast<const EditModeModifierData *>(ptr->data);
   return emd->ops_text ? int(strlen(emd->ops_text)) : 0;
 }
 
-static int rna_EditPolyModifier_operations_num_get(PointerRNA *ptr)
+static int rna_EditModeModifier_operations_num_get(PointerRNA *ptr)
 {
-  const EditPolyModifierData *emd = static_cast<const EditPolyModifierData *>(ptr->data);
+  const EditModeModifierData *emd = static_cast<const EditModeModifierData *>(ptr->data);
   int count = 0;
   for (const char *c = emd->ops_text; c && *c; c++) {
     count += (*c == '\n');
@@ -1515,19 +1515,19 @@ static int rna_EditPolyModifier_operations_num_get(PointerRNA *ptr)
   return count;
 }
 
-static int rna_EditPolyModifier_patch_new_vertices_get(PointerRNA *ptr)
+static int rna_EditModeModifier_patch_new_vertices_get(PointerRNA *ptr)
 {
-  return rna_EditPolyModifier_patch_header(ptr, 3);
+  return rna_EditModeModifier_patch_header(ptr, 3);
 }
 
-static int rna_EditPolyModifier_patch_new_faces_get(PointerRNA *ptr)
+static int rna_EditModeModifier_patch_new_faces_get(PointerRNA *ptr)
 {
-  return rna_EditPolyModifier_patch_header(ptr, 4);
+  return rna_EditModeModifier_patch_header(ptr, 4);
 }
 
-static int rna_EditPolyModifier_patch_removed_faces_get(PointerRNA *ptr)
+static int rna_EditModeModifier_patch_removed_faces_get(PointerRNA *ptr)
 {
-  return rna_EditPolyModifier_patch_header(ptr, 2);
+  return rna_EditModeModifier_patch_header(ptr, 2);
 }
 
 static int rna_UnwrapModifier_session_commit(ID *id, UnwrapModifierData *umd, Mesh *mesh)
@@ -1538,13 +1538,13 @@ static int rna_UnwrapModifier_session_commit(ID *id, UnwrapModifierData *umd, Me
   return count;
 }
 
-static int rna_EditPolyModifier_attribute_edits_num_get(PointerRNA *ptr)
+static int rna_EditModeModifier_attribute_edits_num_get(PointerRNA *ptr)
 {
-  const EditPolyModifierData *emd = static_cast<const EditPolyModifierData *>(ptr->data);
+  const EditModeModifierData *emd = static_cast<const EditModeModifierData *>(ptr->data);
   if (!emd->attr_ints) {
     return 0;
   }
-  return blender::edit_poly::attrs_count(blender::Span<int>(emd->attr_ints, emd->attr_ints_num));
+  return blender::edit_mode::attrs_count(blender::Span<int>(emd->attr_ints, emd->attr_ints_num));
 }
 
 static void rna_UnwrapModifier_clear(ID *id, UnwrapModifierData *umd)
@@ -1554,7 +1554,7 @@ static void rna_UnwrapModifier_clear(ID *id, UnwrapModifierData *umd)
   WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
 }
 
-static void rna_EditPolyModifier_patch_clear(ID *id, EditPolyModifierData *emd)
+static void rna_EditModeModifier_patch_clear(ID *id, EditModeModifierData *emd)
 {
   MEM_SAFE_DELETE(emd->patch_ints);
   MEM_SAFE_DELETE(emd->patch_floats);
@@ -1564,7 +1564,7 @@ static void rna_EditPolyModifier_patch_clear(ID *id, EditPolyModifierData *emd)
   WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
 }
 
-static void rna_EditPolyModifier_moves_clear(ID *id, EditPolyModifierData *emd)
+static void rna_EditModeModifier_moves_clear(ID *id, EditModeModifierData *emd)
 {
   MEM_SAFE_DELETE(emd->move_ids);
   MEM_SAFE_DELETE(emd->move_offsets);
@@ -2436,7 +2436,7 @@ static bool rna_NodesModifier_is_input_used(PointerRNA nmd_ptr,
   return false;
 }
 
-/* Edit Poly nodes: sessions on a node's edits, stored per object in the modifier. */
+/* Edit Mode nodes: sessions on a node's edits, stored per object in the modifier. */
 
 /** The node of a type that Tab edits: the active node of the node tree if it has that type, else
  * the one closest to the output. Muted nodes are skipped. -1 if none. */
@@ -2474,50 +2474,50 @@ static int nodes_modifier_pick(const NodesModifierData *nmd, const char *idname)
   return best_id;
 }
 
-static int rna_NodesModifier_edit_poly_pick(NodesModifierData *nmd)
+static int rna_NodesModifier_edit_mode_pick(NodesModifierData *nmd)
 {
-  return nodes_modifier_pick(nmd, "GeometryNodeEditPoly");
+  return nodes_modifier_pick(nmd, "GeometryNodeEditMode");
 }
 
-static int rna_NodesModifier_uvw_map_pick(NodesModifierData *nmd)
+static int rna_NodesModifier_uvw_projection_pick(NodesModifierData *nmd)
 {
-  return nodes_modifier_pick(nmd, "GeometryNodeUVWMap");
+  return nodes_modifier_pick(nmd, "GeometryNodeUVWProjection");
 }
 
-static UVWMapModifierData *rna_NodesModifier_uvw_map_settings(NodesModifierData *nmd,
+static UVWProjectionModifierData *rna_NodesModifier_uvw_projection_settings(NodesModifierData *nmd,
                                                               const int node_id)
 {
-  NodesModifierUVWMap *item = nmd->find_uvw_map(node_id);
+  NodesModifierUVWProjection *item = nmd->find_uvw_projection(node_id);
   return item ? item->data : nullptr;
 }
 
-static bool rna_NodesModifier_edit_poly_has_edits(NodesModifierData *nmd, const int node_id)
+static bool rna_NodesModifier_edit_mode_has_edits(NodesModifierData *nmd, const int node_id)
 {
-  const NodesModifierEditPoly *item = nmd->find_edit_poly(node_id);
+  const NodesModifierEditMode *item = nmd->find_edit_mode(node_id);
   return item && item->data;
 }
 
-static void rna_NodesModifier_edit_poly_reset(ID *id, NodesModifierData *nmd, const int node_id)
+static void rna_NodesModifier_edit_mode_reset(ID *id, NodesModifierData *nmd, const int node_id)
 {
-  NodesModifierEditPoly *item = nmd->find_edit_poly(node_id);
+  NodesModifierEditMode *item = nmd->find_edit_mode(node_id);
   if (item == nullptr) {
     return;
   }
-  blender::edit_poly::data_free(item->data);
+  blender::edit_mode::data_free(item->data);
   item->data = nullptr;
   DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
   WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
 }
 
-static void rna_NodesModifier_edit_poly_capture_request(ID *id,
+static void rna_NodesModifier_edit_mode_capture_request(ID *id,
                                                         NodesModifierData *nmd,
                                                         const int node_id)
 {
-  blender::edit_poly_node::capture_request(*id_cast<Object *>(id), *nmd, node_id);
+  blender::edit_mode_node::capture_request(*id_cast<Object *>(id), *nmd, node_id);
   DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
 }
 
-static Mesh *edit_poly_mesh_to_main(Main *bmain, Mesh *mesh, const char *name)
+static Mesh *edit_mode_mesh_to_main(Main *bmain, Mesh *mesh, const char *name)
 {
   Mesh *result = BKE_mesh_add(bmain, name);
   id_us_min(&result->id);
@@ -2525,7 +2525,7 @@ static Mesh *edit_poly_mesh_to_main(Main *bmain, Mesh *mesh, const char *name)
   return result;
 }
 
-static void rna_NodesModifier_edit_poly_capture_take(ID *id,
+static void rna_NodesModifier_edit_mode_capture_take(ID *id,
                                                      NodesModifierData *nmd,
                                                      Main *bmain,
                                                      ReportList *reports,
@@ -2537,61 +2537,61 @@ static void rna_NodesModifier_edit_poly_capture_take(ID *id,
   Mesh *result = nullptr;
   *r_input = nullptr;
   *r_result = nullptr;
-  if (!blender::edit_poly_node::capture_take(
+  if (!blender::edit_mode_node::capture_take(
           *id_cast<Object *>(id), *nmd, node_id, &input, &result))
   {
     BKE_report(reports,
                RPT_ERROR,
-               "The Edit Poly node was not evaluated (is its result used by the node tree?)");
+               "The Edit Mode node was not evaluated (is its result used by the node tree?)");
     return;
   }
-  *r_input = edit_poly_mesh_to_main(bmain, input, "Edit Poly input");
-  *r_result = edit_poly_mesh_to_main(bmain, result, "Edit Poly");
+  *r_input = edit_mode_mesh_to_main(bmain, input, "Edit Mode input");
+  *r_result = edit_mode_mesh_to_main(bmain, result, "Edit Mode");
 }
 
-static void rna_NodesModifier_edit_poly_session_set(ID *id,
+static void rna_NodesModifier_edit_mode_session_set(ID *id,
                                                     NodesModifierData *nmd,
                                                     const int node_id)
 {
   if (node_id == -1) {
-    nmd->flag &= ~NODES_MODIFIER_EDIT_POLY_SESSION;
-    nmd->edit_poly_session_id = 0;
+    nmd->flag &= ~NODES_MODIFIER_EDIT_MODE_SESSION;
+    nmd->edit_mode_session_id = 0;
   }
   else {
-    nmd->flag |= NODES_MODIFIER_EDIT_POLY_SESSION;
-    nmd->edit_poly_session_id = node_id;
+    nmd->flag |= NODES_MODIFIER_EDIT_MODE_SESSION;
+    nmd->edit_mode_session_id = node_id;
   }
   DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
 }
 
-static int rna_NodesModifier_edit_poly_session_get(NodesModifierData *nmd)
+static int rna_NodesModifier_edit_mode_session_get(NodesModifierData *nmd)
 {
-  return (nmd->flag & NODES_MODIFIER_EDIT_POLY_SESSION) ? nmd->edit_poly_session_id : -1;
+  return (nmd->flag & NODES_MODIFIER_EDIT_MODE_SESSION) ? nmd->edit_mode_session_id : -1;
 }
 
-static void rna_NodesModifier_edit_poly_session_prepare(NodesModifierData * /*nmd*/,
+static void rna_NodesModifier_edit_mode_session_prepare(NodesModifierData * /*nmd*/,
                                                         Mesh *input,
                                                         Mesh *mesh)
 {
-  blender::edit_poly::session_prepare(*input, *mesh);
+  blender::edit_mode::session_prepare(*input, *mesh);
 }
 
-static void rna_NodesModifier_edit_poly_session_check(NodesModifierData *nmd,
+static void rna_NodesModifier_edit_mode_session_check(NodesModifierData *nmd,
                                                       ReportList *reports,
                                                       const int node_id,
                                                       Mesh *input)
 {
-  const NodesModifierEditPoly *item = nmd->find_edit_poly(node_id);
+  const NodesModifierEditMode *item = nmd->find_edit_mode(node_id);
   if (item == nullptr || item->data == nullptr) {
     return;
   }
-  const std::string reason = blender::edit_poly::session_check(*item->data, *input);
+  const std::string reason = blender::edit_mode::session_check(*item->data, *input);
   if (!reason.empty()) {
     BKE_report(reports, RPT_ERROR, reason.c_str());
   }
 }
 
-static bool rna_NodesModifier_edit_poly_session_commit(ID *id,
+static bool rna_NodesModifier_edit_mode_session_commit(ID *id,
                                                        NodesModifierData *nmd,
                                                        ReportList *reports,
                                                        const int node_id,
@@ -2599,21 +2599,21 @@ static bool rna_NodesModifier_edit_poly_session_commit(ID *id,
                                                        Mesh *mesh,
                                                        const char *operations)
 {
-  NodesModifierEditPoly *item = nmd->find_edit_poly(node_id);
+  NodesModifierEditMode *item = nmd->find_edit_mode(node_id);
   if (item == nullptr) {
-    NodesModifierEditPoly *items = MEM_new_array<NodesModifierEditPoly>(nmd->edit_polys_num + 1,
+    NodesModifierEditMode *items = MEM_new_array<NodesModifierEditMode>(nmd->edit_modes_num + 1,
                                                                         __func__);
-    std::copy_n(nmd->edit_polys, nmd->edit_polys_num, items);
-    MEM_SAFE_DELETE(nmd->edit_polys);
-    nmd->edit_polys = items;
-    item = &items[nmd->edit_polys_num];
+    std::copy_n(nmd->edit_modes, nmd->edit_modes_num, items);
+    MEM_SAFE_DELETE(nmd->edit_modes);
+    nmd->edit_modes = items;
+    item = &items[nmd->edit_modes_num];
     item->id = node_id;
-    nmd->edit_polys_num++;
+    nmd->edit_modes_num++;
   }
   if (item->data == nullptr) {
-    item->data = blender::edit_poly::data_new();
+    item->data = blender::edit_mode::data_new();
   }
-  const std::string error = blender::edit_poly::session_commit(
+  const std::string error = blender::edit_mode::session_commit(
       *item->data, *input, *mesh, operations ? operations : "");
   if (!error.empty()) {
     BKE_report(reports, RPT_ERROR, error.c_str());
@@ -5669,7 +5669,7 @@ static void rna_def_modifier_bevel(BlenderRNA *brna)
        "SELECTION",
        0,
        "Selection",
-       "Only the selected vertices or edges (e.g. passed up by an Edit Poly level below)"},
+       "Only the selected vertices or edges (e.g. passed up by an Edit Mode level below)"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -7895,19 +7895,19 @@ static void rna_def_modifier_laplaciandeform(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 }
 
-static void rna_def_modifier_edit_poly(BlenderRNA *brna)
+static void rna_def_modifier_edit_mode(BlenderRNA *brna)
 {
   StructRNA *srna;
   PropertyRNA *prop;
   FunctionRNA *func;
   PropertyRNA *parm;
 
-  srna = RNA_def_struct(brna, "EditPolyModifier", "Modifier");
+  srna = RNA_def_struct(brna, "EditModeModifier", "Modifier");
   RNA_def_struct_ui_text(
       srna,
-      "Edit Poly Modifier",
+      "Edit Mode Modifier",
       "Edits stored by stable element ID and replayed on the mesh below (experimental)");
-  RNA_def_struct_sdna(srna, "EditPolyModifierData");
+  RNA_def_struct_sdna(srna, "EditModeModifierData");
   RNA_def_struct_ui_icon(srna, ICON_EDITMODE_HLT);
 
   RNA_define_lib_overridable(true);
@@ -7917,7 +7917,7 @@ static void rna_def_modifier_edit_poly(BlenderRNA *brna)
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "Moves", "Number of stored vertex moves");
 
-  func = RNA_def_function(srna, "move_set", "rna_EditPolyModifier_move_set");
+  func = RNA_def_function(srna, "move_set", "rna_EditModeModifier_move_set");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID);
   RNA_def_function_ui_description(
       func, "Store a move for the vertex with this stable ID, replacing an earlier one");
@@ -7938,17 +7938,17 @@ static void rna_def_modifier_edit_poly(BlenderRNA *brna)
 
   prop = RNA_def_property(srna, "patch_new_vertices", PROP_INT, PROP_UNSIGNED);
   RNA_def_property_int_funcs(
-      prop, "rna_EditPolyModifier_patch_new_vertices_get", nullptr, nullptr);
+      prop, "rna_EditModeModifier_patch_new_vertices_get", nullptr, nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "New Vertices", "Vertices added by topology edits");
 
   prop = RNA_def_property(srna, "patch_new_faces", PROP_INT, PROP_UNSIGNED);
-  RNA_def_property_int_funcs(prop, "rna_EditPolyModifier_patch_new_faces_get", nullptr, nullptr);
+  RNA_def_property_int_funcs(prop, "rna_EditModeModifier_patch_new_faces_get", nullptr, nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "New Faces", "Faces added or rebuilt by topology edits");
 
   prop = RNA_def_property(srna, "operations_num", PROP_INT, PROP_UNSIGNED);
-  RNA_def_property_int_funcs(prop, "rna_EditPolyModifier_operations_num_get", nullptr, nullptr);
+  RNA_def_property_int_funcs(prop, "rna_EditModeModifier_operations_num_get", nullptr, nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(
       prop,
@@ -7957,20 +7957,20 @@ static void rna_def_modifier_edit_poly(BlenderRNA *brna)
 
   prop = RNA_def_property(srna, "operations_text", PROP_STRING, PROP_NONE);
   RNA_def_property_string_funcs(prop,
-                                "rna_EditPolyModifier_operations_text_get",
-                                "rna_EditPolyModifier_operations_text_length",
+                                "rna_EditModeModifier_operations_text_get",
+                                "rna_EditModeModifier_operations_text_length",
                                 nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "Operation Log", "Re-runnable operation log (read-only)");
 
   prop = RNA_def_property(srna, "patch_removed_faces", PROP_INT, PROP_UNSIGNED);
   RNA_def_property_int_funcs(
-      prop, "rna_EditPolyModifier_patch_removed_faces_get", nullptr, nullptr);
+      prop, "rna_EditModeModifier_patch_removed_faces_get", nullptr, nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(
       prop, "Removed Faces", "Faces of the mesh below removed or rebuilt by topology edits");
 
-  func = RNA_def_function(srna, "session_prepare", "rna_EditPolyModifier_session_prepare");
+  func = RNA_def_function(srna, "session_prepare", "rna_EditModeModifier_session_prepare");
   RNA_def_function_ui_description(
       func,
       "Start an Edit Mode session: give the input mesh stable IDs and stamp the mesh to edit");
@@ -7979,14 +7979,14 @@ static void rna_def_modifier_edit_poly(BlenderRNA *brna)
   parm = RNA_def_pointer(func, "mesh", "Mesh", "", "Copy of this modifier's result, to edit");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
 
-  func = RNA_def_function(srna, "session_check", "rna_EditPolyModifier_session_check");
+  func = RNA_def_function(srna, "session_check", "rna_EditModeModifier_session_check");
   RNA_def_function_flag(func, FUNC_USE_REPORTS);
   RNA_def_function_ui_description(
       func, "Raise an error if this level cannot be edited (its topology edits are paused)");
   parm = RNA_def_pointer(func, "input", "Mesh", "", "Mesh as it arrives at this modifier");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
 
-  func = RNA_def_function(srna, "session_commit", "rna_EditPolyModifier_session_commit");
+  func = RNA_def_function(srna, "session_commit", "rna_EditModeModifier_session_commit");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_REPORTS);
   RNA_def_function_ui_description(
       func, "Record the edits of a session mesh as moves and a topology patch");
@@ -8010,11 +8010,11 @@ static void rna_def_modifier_edit_poly(BlenderRNA *brna)
       prop,
       "Selected Faces",
       "Faces selected when this level was last edited; they are passed up the stack (e.g. to "
-      "UVW Map with Selected Faces Only)");
+      "UVW Projection with Selected Faces Only)");
 
   prop = RNA_def_property(srna, "attribute_edits_num", PROP_INT, PROP_UNSIGNED);
   RNA_def_property_int_funcs(
-      prop, "rna_EditPolyModifier_attribute_edits_num_get", nullptr, nullptr);
+      prop, "rna_EditModeModifier_attribute_edits_num_get", nullptr, nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop,
                            "Edited Data",
@@ -8022,44 +8022,44 @@ static void rna_def_modifier_edit_poly(BlenderRNA *brna)
                            "and flat shading stored in this level");
 
   prop = RNA_def_property(srna, "use_selection", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_EDITPOLY_HAS_SELECTION);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_EDITMODE_HAS_SELECTION);
   RNA_def_property_ui_text(prop,
                            "Pass Selection",
                            "Pass this level's face selection up the stack instead of the "
                            "selection that arrives from below");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
-  func = RNA_def_function(srna, "patch_clear", "rna_EditPolyModifier_patch_clear");
+  func = RNA_def_function(srna, "patch_clear", "rna_EditModeModifier_patch_clear");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID);
   RNA_def_function_ui_description(func, "Remove all topology edits");
 
-  func = RNA_def_function(srna, "moves_clear", "rna_EditPolyModifier_moves_clear");
+  func = RNA_def_function(srna, "moves_clear", "rna_EditModeModifier_moves_clear");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID);
   RNA_def_function_ui_description(func, "Remove all stored moves");
 
   RNA_define_lib_overridable(false);
 }
 
-static void rna_def_modifier_uvw_map(BlenderRNA *brna)
+static void rna_def_modifier_uvw_projection(BlenderRNA *brna)
 {
   StructRNA *srna;
   PropertyRNA *prop;
 
   static const EnumPropertyItem map_type_items[] = {
-      {MOD_UVWMAP_PLANAR, "PLANAR", 0, "Planar", "Project from one side of the gizmo"},
-      {MOD_UVWMAP_CYLINDRICAL,
+      {MOD_UVWPROJECTION_PLANAR, "PLANAR", 0, "Planar", "Project from one side of the gizmo"},
+      {MOD_UVWPROJECTION_CYLINDRICAL,
        "CYLINDRICAL",
        0,
        "Cylindrical",
        "Wrap around the gizmo axis (optionally with planar caps)"},
-      {MOD_UVWMAP_SPHERICAL, "SPHERICAL", 0, "Spherical", "Wrap as a sphere with two poles"},
-      {MOD_UVWMAP_SHRINKWRAP,
+      {MOD_UVWPROJECTION_SPHERICAL, "SPHERICAL", 0, "Spherical", "Wrap as a sphere with two poles"},
+      {MOD_UVWPROJECTION_SHRINKWRAP,
        "SHRINK_WRAP",
        0,
        "Shrink Wrap",
        "Wrap as a sphere gathered into a single pole, without a seam"},
-      {MOD_UVWMAP_BOX, "BOX", 0, "Box", "Project each face from the side of the gizmo it faces"},
-      {MOD_UVWMAP_FACE, "FACE", 0, "Face", "Map every face to the whole texture"},
+      {MOD_UVWPROJECTION_BOX, "BOX", 0, "Box", "Project each face from the side of the gizmo it faces"},
+      {MOD_UVWPROJECTION_FACE, "FACE", 0, "Face", "Map every face to the whole texture"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   static const EnumPropertyItem axis_items[] = {
@@ -8069,10 +8069,10 @@ static void rna_def_modifier_uvw_map(BlenderRNA *brna)
       {0, nullptr, 0, nullptr, nullptr},
   };
 
-  srna = RNA_def_struct(brna, "UVWMapModifier", "Modifier");
+  srna = RNA_def_struct(brna, "UVWProjectionModifier", "Modifier");
   RNA_def_struct_ui_text(
-      srna, "UVW Map Modifier", "Projected texture coordinates from a movable gizmo");
-  RNA_def_struct_sdna(srna, "UVWMapModifierData");
+      srna, "UVW Projection Modifier", "Projected texture coordinates from a movable gizmo");
+  RNA_def_struct_sdna(srna, "UVWProjectionModifierData");
   RNA_def_struct_ui_icon(srna, ICON_MOD_UVPROJECT);
 
   RNA_define_lib_overridable(true);
@@ -8088,23 +8088,23 @@ static void rna_def_modifier_uvw_map(BlenderRNA *brna)
       prop,
       "Alignment",
       "Gizmo axis the projection is aligned to; picking one resets the gizmo rotation");
-  RNA_def_property_update(prop, 0, "rna_UVWMapModifier_axis_update");
+  RNA_def_property_update(prop, 0, "rna_UVWProjectionModifier_axis_update");
 
   prop = RNA_def_property(srna, "uv_layer", PROP_STRING, PROP_NONE);
   RNA_def_property_string_sdna(prop, nullptr, "uvmap_name");
   RNA_def_property_ui_text(
       prop, "UV Map", "UV map to write (empty: the active one, or a new \"UVMap\")");
-  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_UVWMapModifier_uvmap_name_set");
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_UVWProjectionModifier_uvmap_name_set");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "map_channel", PROP_INT, PROP_NONE);
   RNA_def_property_int_funcs(
-      prop, "rna_UVWMapModifier_map_channel_get", "rna_UVWMapModifier_map_channel_set", nullptr);
+      prop, "rna_UVWProjectionModifier_map_channel_get", "rna_UVWProjectionModifier_map_channel_set", nullptr);
   RNA_def_property_range(prop, 0, 99);
   RNA_def_property_ui_range(prop, 1, 99, 1, -1);
   RNA_def_property_ui_text(prop,
                            "Map Channel",
-                           "UV map to write, as a channel like in 3ds Max: 1 is the default UV "
+                           "UV map to write, as a map channel, like in other DCCs: 1 is the default UV "
                            "map, 2 and up the UV maps \"UVChannel_2\" and so on. 0: another UV "
                            "map, chosen by name");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
@@ -8139,37 +8139,37 @@ static void rna_def_modifier_uvw_map(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "use_flip_u", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWMAP_FLIP_U);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWPROJECTION_FLIP_U);
   RNA_def_property_ui_text(prop, "Flip U", "");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "use_flip_v", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWMAP_FLIP_V);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWPROJECTION_FLIP_V);
   RNA_def_property_ui_text(prop, "Flip V", "");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "use_cap", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWMAP_CAP);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWPROJECTION_CAP);
   RNA_def_property_ui_text(
       prop, "Cap", "Cylindrical: faces looking along the axis get a planar map");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "use_selection", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWMAP_SELECTION);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWPROJECTION_SELECTION);
   RNA_def_property_ui_text(prop,
                            "Selected Faces Only",
-                           "Map only the faces selected in the Edit Poly level below (or the "
+                           "Map only the faces selected in the Edit Mode level below (or the "
                            "mesh); other faces keep their UVs");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   static const EnumPropertyItem size_mode_items[] = {
-      {MOD_UVWMAP_SIZE_GIZMO, "GIZMO", 0, "Gizmo", "One texture tile fills the gizmo"},
-      {MOD_UVWMAP_SIZE_REAL_WORLD,
+      {MOD_UVWPROJECTION_SIZE_GIZMO, "GIZMO", 0, "Gizmo", "One texture tile fills the gizmo"},
+      {MOD_UVWPROJECTION_SIZE_REAL_WORLD,
        "REAL_WORLD",
        0,
        "Real-World Size",
        "One texture tile covers a width and height in meters; the gizmo only places the map"},
-      {MOD_UVWMAP_SIZE_PIXEL_DENSITY,
+      {MOD_UVWPROJECTION_SIZE_PIXEL_DENSITY,
        "PIXEL_DENSITY",
        0,
        "Pixel Density",
@@ -8218,8 +8218,8 @@ static void rna_def_modifier_uvw_map(BlenderRNA *brna)
   prop = RNA_def_property(srna, "texture_size_preset", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, texture_size_items);
   RNA_def_property_enum_funcs(prop,
-                              "rna_UVWMapModifier_texture_size_preset_get",
-                              "rna_UVWMapModifier_texture_size_preset_set",
+                              "rna_UVWProjectionModifier_texture_size_preset_get",
+                              "rna_UVWProjectionModifier_texture_size_preset_set",
                               nullptr);
   RNA_def_property_ui_text(prop, "Texture Resolution", "Width / height of the texture");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
@@ -8227,33 +8227,33 @@ static void rna_def_modifier_uvw_map(BlenderRNA *brna)
   prop = RNA_def_property(srna, "texel_density_preset", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, density_items);
   RNA_def_property_enum_funcs(prop,
-                              "rna_UVWMapModifier_texel_density_preset_get",
-                              "rna_UVWMapModifier_texel_density_preset_set",
+                              "rna_UVWProjectionModifier_texel_density_preset_get",
+                              "rna_UVWProjectionModifier_texel_density_preset_set",
                               nullptr);
   RNA_def_property_ui_text(prop, "Pixel Density", "Texture pixels per meter");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "use_material", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWMAP_MATERIAL);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_UVWPROJECTION_MATERIAL);
   RNA_def_property_ui_text(
-      prop, "Material", "Map only the faces of one material (as a material ID in 3ds Max)");
+      prop, "Material", "Map only the faces of one material (by material ID, as in other DCCs)");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "material_slot", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "material_index");
   RNA_def_property_enum_items(prop, material_slot_items);
-  RNA_def_property_enum_funcs(prop, nullptr, nullptr, "rna_UVWMapModifier_material_slot_itemf");
+  RNA_def_property_enum_funcs(prop, nullptr, nullptr, "rna_UVWProjectionModifier_material_slot_itemf");
   RNA_def_property_ui_text(prop, "Material Slot", "Material whose faces are mapped");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "material_id", PROP_INT, PROP_NONE);
   RNA_def_property_int_funcs(
-      prop, "rna_UVWMapModifier_material_id_get", "rna_UVWMapModifier_material_id_set", nullptr);
+      prop, "rna_UVWProjectionModifier_material_id_get", "rna_UVWProjectionModifier_material_id_set", nullptr);
   RNA_def_property_range(prop, 1, 32767);
   RNA_def_property_ui_text(prop,
                            "Material ID",
                            "Number of the object's material slot whose faces are mapped (1 is the "
-                           "first slot), as material IDs in 3ds Max");
+                           "first slot)");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "material_index", PROP_INT, PROP_NONE);
@@ -8280,7 +8280,7 @@ static void rna_def_modifier_uvw_map(BlenderRNA *brna)
       "Gizmo Object",
       "Object whose transform (and empty size) is the gizmo, instead of the values above");
   RNA_def_property_pointer_funcs(
-      prop, nullptr, "rna_UVWMapModifier_gizmo_object_set", nullptr, nullptr);
+      prop, nullptr, "rna_UVWProjectionModifier_gizmo_object_set", nullptr, nullptr);
   RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_SELF_CHECK);
   RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
 
@@ -8608,7 +8608,7 @@ static void rna_def_modifier_unwrap(BlenderRNA *brna)
   RNA_def_property_ui_range(prop, 1, 99, 1, -1);
   RNA_def_property_ui_text(prop,
                            "Map Channel",
-                           "UV map to write, as a channel like in 3ds Max: 1 is the default UV "
+                           "UV map to write, as a map channel, like in other DCCs: 1 is the default UV "
                            "map, 2 and up the UV maps \"UVChannel_2\" and so on. 0: another UV "
                            "map, chosen by name");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
@@ -9736,59 +9736,59 @@ static void rna_def_modifier_nodes(BlenderRNA *brna)
   parm = RNA_def_boolean(func, "result", false, "Result", "");
   RNA_def_function_return(func, parm);
 
-  /* Edit Poly nodes. */
-  func = RNA_def_function(srna, "edit_poly_pick", "rna_NodesModifier_edit_poly_pick");
+  /* Edit Mode nodes. */
+  func = RNA_def_function(srna, "edit_mode_pick", "rna_NodesModifier_edit_mode_pick");
   RNA_def_function_ui_description(func,
-                                  "The Edit Poly node that Tab edits: the active node if it is "
+                                  "The Edit Mode node that Tab edits: the active node if it is "
                                   "one, else the one closest to the output (-1 if none)");
   parm = RNA_def_int(func, "id", -1, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_function_return(func, parm);
 
-  func = RNA_def_function(srna, "uvw_map_pick", "rna_NodesModifier_uvw_map_pick");
+  func = RNA_def_function(srna, "uvw_projection_pick", "rna_NodesModifier_uvw_projection_pick");
   RNA_def_function_ui_description(func,
-                                  "The UVW Map node whose gizmo Tab edits: the active node if it "
+                                  "The UVW Projection node whose gizmo Tab edits: the active node if it "
                                   "is one, else the one closest to the output; muted nodes are "
                                   "skipped (-1 if none)");
   parm = RNA_def_int(func, "id", -1, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_function_return(func, parm);
 
-  func = RNA_def_function(srna, "uvw_map_settings", "rna_NodesModifier_uvw_map_settings");
+  func = RNA_def_function(srna, "uvw_projection_settings", "rna_NodesModifier_uvw_projection_settings");
   RNA_def_function_ui_description(
-      func, "The settings of a UVW Map node for this object (None if the node is not known yet)");
+      func, "The settings of a UVW Projection node for this object (None if the node is not known yet)");
   parm = RNA_def_int(func, "id", 0, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
-  parm = RNA_def_pointer(func, "settings", "UVWMapModifier", "", "");
+  parm = RNA_def_pointer(func, "settings", "UVWProjectionModifier", "", "");
   RNA_def_function_return(func, parm);
 
-  func = RNA_def_function(srna, "edit_poly_has_edits", "rna_NodesModifier_edit_poly_has_edits");
-  RNA_def_function_ui_description(func, "Whether edits are stored for an Edit Poly node");
+  func = RNA_def_function(srna, "edit_mode_has_edits", "rna_NodesModifier_edit_mode_has_edits");
+  RNA_def_function_ui_description(func, "Whether edits are stored for an Edit Mode node");
   parm = RNA_def_int(func, "id", 0, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
   parm = RNA_def_boolean(func, "result", false, "", "");
   RNA_def_function_return(func, parm);
 
-  func = RNA_def_function(srna, "edit_poly_reset", "rna_NodesModifier_edit_poly_reset");
+  func = RNA_def_function(srna, "edit_mode_reset", "rna_NodesModifier_edit_mode_reset");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID);
-  RNA_def_function_ui_description(func, "Remove the stored edits of an Edit Poly node");
+  RNA_def_function_ui_description(func, "Remove the stored edits of an Edit Mode node");
   parm = RNA_def_int(func, "id", 0, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
 
   func = RNA_def_function(
-      srna, "edit_poly_capture_request", "rna_NodesModifier_edit_poly_capture_request");
+      srna, "edit_mode_capture_request", "rna_NodesModifier_edit_mode_capture_request");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID);
   RNA_def_function_ui_description(
       func,
-      "Keep a copy of the mesh arriving at an Edit Poly node and of its result at the next "
-      "evaluation (see edit_poly_capture_take)");
+      "Keep a copy of the mesh arriving at an Edit Mode node and of its result at the next "
+      "evaluation (see edit_mode_capture_take)");
   parm = RNA_def_int(func, "id", 0, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
 
   func = RNA_def_function(
-      srna, "edit_poly_capture_take", "rna_NodesModifier_edit_poly_capture_take");
+      srna, "edit_mode_capture_take", "rna_NodesModifier_edit_mode_capture_take");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
   RNA_def_function_ui_description(func,
-                                  "New meshes with the captured input and result of an Edit Poly "
-                                  "node (after edit_poly_capture_request and an evaluation)");
+                                  "New meshes with the captured input and result of an Edit Mode "
+                                  "node (after edit_mode_capture_request and an evaluation)");
   parm = RNA_def_int(func, "id", 0, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
   parm = RNA_def_pointer(func, "input", "Mesh", "", "Mesh arriving at the node");
@@ -9797,32 +9797,32 @@ static void rna_def_modifier_nodes(BlenderRNA *brna)
   RNA_def_function_output(func, parm);
 
   func = RNA_def_function(
-      srna, "edit_poly_session_set", "rna_NodesModifier_edit_poly_session_set");
+      srna, "edit_mode_session_set", "rna_NodesModifier_edit_mode_session_set");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID);
   RNA_def_function_ui_description(
       func,
-      "While an Edit Poly node is edited, it outputs the input of the modifier (the edited mesh). "
+      "While an Edit Mode node is edited, it outputs the input of the modifier (the edited mesh). "
       "-1 ends the session");
   parm = RNA_def_int(func, "id", 0, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
 
   func = RNA_def_function(
-      srna, "edit_poly_session_get", "rna_NodesModifier_edit_poly_session_get");
-  RNA_def_function_ui_description(func, "The Edit Poly node being edited, or -1");
+      srna, "edit_mode_session_get", "rna_NodesModifier_edit_mode_session_get");
+  RNA_def_function_ui_description(func, "The Edit Mode node being edited, or -1");
   parm = RNA_def_int(func, "id", -1, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_function_return(func, parm);
 
   func = RNA_def_function(
-      srna, "edit_poly_session_prepare", "rna_NodesModifier_edit_poly_session_prepare");
+      srna, "edit_mode_session_prepare", "rna_NodesModifier_edit_mode_session_prepare");
   RNA_def_function_ui_description(
-      func, "Give the input mesh stable IDs and stamp the mesh to edit (see Edit Poly modifier)");
+      func, "Give the input mesh stable IDs and stamp the mesh to edit (see Edit Mode modifier)");
   parm = RNA_def_pointer(func, "input", "Mesh", "", "Mesh arriving at the node");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
   parm = RNA_def_pointer(func, "mesh", "Mesh", "", "Copy of the node's result, to edit");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
 
   func = RNA_def_function(
-      srna, "edit_poly_session_check", "rna_NodesModifier_edit_poly_session_check");
+      srna, "edit_mode_session_check", "rna_NodesModifier_edit_mode_session_check");
   RNA_def_function_flag(func, FUNC_USE_REPORTS);
   RNA_def_function_ui_description(
       func, "Raise an error if the node cannot be edited (its topology edits are paused)");
@@ -9832,10 +9832,10 @@ static void rna_def_modifier_nodes(BlenderRNA *brna)
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
 
   func = RNA_def_function(
-      srna, "edit_poly_session_commit", "rna_NodesModifier_edit_poly_session_commit");
+      srna, "edit_mode_session_commit", "rna_NodesModifier_edit_mode_session_commit");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_REPORTS);
   RNA_def_function_ui_description(func,
-                                  "Record the edits of a session mesh for an Edit Poly node");
+                                  "Record the edits of a session mesh for an Edit Mode node");
   parm = RNA_def_int(func, "id", 0, INT_MIN, INT_MAX, "", "Nested node ID", INT_MIN, INT_MAX);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
   parm = RNA_def_pointer(func, "input", "Mesh", "", "Input mesh of the session");
@@ -9854,8 +9854,8 @@ static void rna_def_modifier_nodes(BlenderRNA *brna)
   rna_def_modifier_panel_open_prop(
       srna, "open_output_attributes_panel", NODES_MODIFIER_PANEL_OUTPUT_ATTRIBUTES);
   rna_def_modifier_panel_open_prop(srna, "open_manage_panel", NODES_MODIFIER_PANEL_MANAGE);
-  rna_def_modifier_panel_open_prop(srna, "open_edit_poly_panel", NODES_MODIFIER_PANEL_EDIT_POLY);
-  rna_def_modifier_panel_open_prop(srna, "open_uvw_map_panel", NODES_MODIFIER_PANEL_UVW_MAP);
+  rna_def_modifier_panel_open_prop(srna, "open_edit_mode_panel", NODES_MODIFIER_PANEL_EDIT_MODE);
+  rna_def_modifier_panel_open_prop(srna, "open_uvw_projection_panel", NODES_MODIFIER_PANEL_UVW_PROJECTION);
   rna_def_modifier_panel_open_prop(srna, "open_bake_panel", NODES_MODIFIER_PANEL_BAKE);
   rna_def_modifier_panel_open_prop(
       srna, "open_named_attributes_panel", NODES_MODIFIER_PANEL_NAMED_ATTRIBUTES);
@@ -13118,8 +13118,8 @@ void RNA_def_modifier(BlenderRNA *brna)
   rna_def_modifier_meshcache(brna);
   rna_def_modifier_laplaciandeform(brna);
   rna_def_modifier_weld(brna);
-  rna_def_modifier_edit_poly(brna);
-  rna_def_modifier_uvw_map(brna);
+  rna_def_modifier_edit_mode(brna);
+  rna_def_modifier_uvw_projection(brna);
   rna_def_modifier_unwrap(brna);
   rna_def_modifier_floor_generator(brna);
   rna_def_modifier_wireframe(brna);

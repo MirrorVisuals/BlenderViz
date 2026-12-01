@@ -1804,10 +1804,10 @@ void BlenderSync::sync_materials(blender::Depsgraph &b_depsgraph,
       shader->set_volume_interpolation_method(get_volume_interpolation(cmat));
       shader->set_volume_step_rate(get_float(cmat, "volume_step_rate"));
       shader->set_displacement_method(get_displacement_method(b_mat));
-      shader->set_use_quick_caustics(get_boolean(cmat, "use_quick_caustics"));
-      shader->set_quick_caustics_strength(get_float(cmat, "quick_caustics_strength"));
-      shader->set_quick_caustics_depth(get_float(cmat, "quick_caustics_depth"));
-      shader->set_quick_caustics_ior(get_float(cmat, "quick_caustics_ior"));
+      shader->set_use_sun_caustics(get_boolean(cmat, "use_sun_caustics"));
+      shader->set_sun_caustics_strength(get_float(cmat, "sun_caustics_strength"));
+      shader->set_sun_caustics_depth(get_float(cmat, "sun_caustics_depth"));
+      shader->set_sun_caustics_ior(get_float(cmat, "sun_caustics_ior"));
       shader->set_caustics_reflective(get_boolean(cmat, "use_caustics_reflective"));
       shader->set_caustics_refractive(get_boolean(cmat, "use_caustics_refractive"));
 
@@ -2142,8 +2142,7 @@ void BlenderSync::sync_shaders(blender::Depsgraph &b_depsgraph,
   sync_mesh_lights(b_depsgraph, update_all);
 }
 
-/* BlenderViz: Mesh Light. Any mesh made a light (Object > Cycles > Mesh Light), as the V-Ray Mesh
- * Light: its faces get this emission instead of their materials, the materials are kept. */
+/* BlenderViz: Mesh Light. Any mesh made a light (Object > Cycles > Mesh Light): its faces get this emission instead of their materials, the materials are kept. */
 static float object_surface_area(blender::Object &b_ob)
 {
   const blender::Mesh *mesh = blender::BKE_object_get_evaluated_mesh(&b_ob);

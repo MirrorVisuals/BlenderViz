@@ -125,11 +125,11 @@ enum ModifierType : int {
   eModifierType_GreasePencilBuild = 84,
   eModifierType_GreasePencilSimplify = 85,
   eModifierType_GreasePencilTexture = 86,
-  /* Modifiers of the Edit Poly stack (experimental). Numbered apart from the other modifiers so
+  /* Modifiers of the Edit Mode stack (experimental). Numbered apart from the other modifiers so
    * that modifiers added later keep their own numbers. Files saved by Blender 5.2 builds that
    * numbered them 87 to 89 are converted when read, see #BKE_modifier_blend_read_data. */
-  eModifierType_EditPoly = 200,
-  eModifierType_UVWMap = 201,
+  eModifierType_EditMode = 200,
+  eModifierType_UVWProjection = 201,
   eModifierType_Unwrap = 202,
   eModifierType_FloorGenerator = 203,
   NUM_MODIFIER_TYPES,
@@ -519,7 +519,7 @@ enum BevelModifierFlag : short {
   MOD_BEVEL_ANGLE = (1 << 3),
   MOD_BEVEL_WEIGHT = (1 << 4),
   MOD_BEVEL_VGROUP = (1 << 5),
-  /** Only the selected vertices / edges (e.g. passed up by an Edit Poly level). */
+  /** Only the selected vertices / edges (e.g. passed up by an Edit Mode level). */
   MOD_BEVEL_SELECTION = (1 << 6),
 #ifdef DNA_DEPRECATED_ALLOW
   MOD_BEVEL_CUSTOM_PROFILE_DEPRECATED = (1 << 7),
@@ -2206,20 +2206,20 @@ struct WeldModifierData {
 };
 
 /**
- * Edit Poly stack (experimental): edits stored against stable element IDs and replayed on the
+ * Edit Mode stack (experimental): edits stored against stable element IDs and replayed on the
  * mesh that arrives at the modifier. Phase 2 only stores vertex moves.
  */
-struct EditPolyModifierData {
+struct EditModeModifierData {
   ModifierData modifier;
 
   /** Stable vertex IDs, two ints per move (see BKE_stable_id.hh). */
   int *move_ids = nullptr;
   /** Offsets in object space, three floats per move. */
   float *move_offsets = nullptr;
-  /** Topology patch, encoded (see MOD_edit_poly_patch.hh). */
+  /** Topology patch, encoded (see MOD_edit_mode_patch.hh). */
   int *patch_ints = nullptr;
   float *patch_floats = nullptr;
-  /** Re-runnable operation log, text (see MOD_edit_poly_ops.hh). */
+  /** Re-runnable operation log, text (see MOD_edit_mode_ops.hh). */
   char *ops_text = nullptr;
   /** Face selection passed up the stack, stable face IDs, two ints per face. */
   int *sel_face_ids = nullptr;
@@ -2227,14 +2227,14 @@ struct EditPolyModifierData {
   int *sel_vert_ids = nullptr;
   /** Edge selection: stable IDs of the two vertices, four ints each. */
   int *sel_edge_ids = nullptr;
-  /** Edited element data (bevel weights, creases...), see MOD_edit_poly_attrs.hh. */
+  /** Edited element data (bevel weights, creases...), see MOD_edit_mode_attrs.hh. */
   int *attr_ints = nullptr;
   float *attr_floats = nullptr;
   int moves_num = 0;
   int patch_ints_num = 0;
   int patch_floats_num = 0;
   int sel_faces_num = 0;
-  /** #EditPolyModifierFlag. */
+  /** #EditModeModifierFlag. */
   int flag = 0;
   int attr_ints_num = 0;
   int attr_floats_num = 0;
@@ -2250,46 +2250,46 @@ struct EditPolyModifierData {
   char _pad[4] = {};
 };
 
-enum EditPolyModifierFlag {
+enum EditModeModifierFlag {
   /** The level passes its own face selection up the stack (stored at the last commit). */
-  MOD_EDITPOLY_HAS_SELECTION = (1 << 0),
+  MOD_EDITMODE_HAS_SELECTION = (1 << 0),
   /** The stored selection includes vertices and edges (not only faces). */
-  MOD_EDITPOLY_SELECTION_ELEMENTS = (1 << 1),
+  MOD_EDITMODE_SELECTION_ELEMENTS = (1 << 1),
 };
 
-/** UVW Map modifier: projections as in 3ds Max. */
-enum UVWMapModifierType {
-  MOD_UVWMAP_PLANAR = 0,
-  MOD_UVWMAP_CYLINDRICAL = 1,
-  MOD_UVWMAP_SPHERICAL = 2,
-  MOD_UVWMAP_SHRINKWRAP = 3,
-  MOD_UVWMAP_BOX = 4,
-  MOD_UVWMAP_FACE = 5,
+/** UVW Projection modifier: projections as in other DCCs. */
+enum UVWProjectionModifierType {
+  MOD_UVWPROJECTION_PLANAR = 0,
+  MOD_UVWPROJECTION_CYLINDRICAL = 1,
+  MOD_UVWPROJECTION_SPHERICAL = 2,
+  MOD_UVWPROJECTION_SHRINKWRAP = 3,
+  MOD_UVWPROJECTION_BOX = 4,
+  MOD_UVWPROJECTION_FACE = 5,
 };
 
-enum UVWMapModifierFlag {
-  MOD_UVWMAP_FLIP_U = (1 << 0),
-  MOD_UVWMAP_FLIP_V = (1 << 1),
-  MOD_UVWMAP_CAP = (1 << 2),
-  MOD_UVWMAP_SELECTION = (1 << 3),
+enum UVWProjectionModifierFlag {
+  MOD_UVWPROJECTION_FLIP_U = (1 << 0),
+  MOD_UVWPROJECTION_FLIP_V = (1 << 1),
+  MOD_UVWPROJECTION_CAP = (1 << 2),
+  MOD_UVWPROJECTION_SELECTION = (1 << 3),
 #ifdef DNA_DEPRECATED_ALLOW
-  /** Deprecated: became #MOD_UVWMAP_SIZE_PIXEL_DENSITY of #UVWMapModifierData.size_mode. */
-  MOD_UVWMAP_REAL_WORLD = (1 << 4),
+  /** Deprecated: became #MOD_UVWPROJECTION_SIZE_PIXEL_DENSITY of #UVWProjectionModifierData.size_mode. */
+  MOD_UVWPROJECTION_REAL_WORLD = (1 << 4),
 #endif
-  /** Only faces with #UVWMapModifierData.material_index. */
-  MOD_UVWMAP_MATERIAL = (1 << 5),
+  /** Only faces with #UVWProjectionModifierData.material_index. */
+  MOD_UVWPROJECTION_MATERIAL = (1 << 5),
 };
 
-enum UVWMapModifierSizeMode {
+enum UVWProjectionModifierSizeMode {
   /** The gizmo is one texture tile. */
-  MOD_UVWMAP_SIZE_GIZMO = 0,
-  /** One tile is #UVWMapModifierData.real_size meters. */
-  MOD_UVWMAP_SIZE_REAL_WORLD = 1,
+  MOD_UVWPROJECTION_SIZE_GIZMO = 0,
+  /** One tile is #UVWProjectionModifierData.real_size meters. */
+  MOD_UVWPROJECTION_SIZE_REAL_WORLD = 1,
   /** One tile is texture_size / texel_density meters. */
-  MOD_UVWMAP_SIZE_PIXEL_DENSITY = 2,
+  MOD_UVWPROJECTION_SIZE_PIXEL_DENSITY = 2,
 };
 
-struct UVWMapModifierData {
+struct UVWProjectionModifierData {
   ModifierData modifier;
   /** Optional object that is the gizmo (its transform and empty size). */
   struct Object *gizmo_object = nullptr;
@@ -2299,19 +2299,19 @@ struct UVWMapModifierData {
   float gizmo_size[3] = {2.0f, 2.0f, 2.0f};
   float tile[3] = {1.0f, 1.0f, 1.0f};
   float offset[2] = {0.0f, 0.0f};
-  /** #UVWMapModifierType. */
+  /** #UVWProjectionModifierType. */
   int map_type = 0;
   /** Alignment: 0 = X, 1 = Y, 2 = Z. */
   int axis = 2;
-  /** #UVWMapModifierFlag. */
+  /** #UVWProjectionModifierFlag. */
   int flag = 0;
   /** Real-world size: texture pixels per meter (world space). */
   float texel_density = 1024.0f;
   /** Real-world size: texture width / height in pixels. */
   int texture_size = 1024;
-  /** #UVWMapModifierSizeMode. */
+  /** #UVWProjectionModifierSizeMode. */
   int size_mode = 0;
-  /** Material slot index (0 based) mapped with #MOD_UVWMAP_MATERIAL. */
+  /** Material slot index (0 based) mapped with #MOD_UVWPROJECTION_MATERIAL. */
   int material_index = 0;
   /** Real-world size: width and height one texture tile covers, in meters. */
   float real_size[2] = {1.0f, 1.0f};
@@ -2327,7 +2327,7 @@ enum UnwrapModifierNewFaces {
 };
 
 /**
- * Unwrap modifier (experimental, Edit Poly stack): UVs stored per face corner by stable IDs.
+ * Unwrap modifier (experimental, Edit Mode stack): UVs stored per face corner by stable IDs.
  * Per stored face, `face_ints` holds: face ID (2), parent face ID (2), corner count n, has layout
  * (0/1), then n vertex IDs (2 each); `face_floats` holds n UVs (2 each), then n subdivision
  * layout positions (2 each) if it has a layout.
@@ -2345,7 +2345,7 @@ struct UnwrapModifierData {
   char _pad[4] = {};
 };
 
-/** Floor Generator modifier: boards or tiles in a pattern, as FloorGenerator for 3ds Max. */
+/** Floor Generator modifier: boards or tiles in a pattern. */
 enum FloorGeneratorPattern {
   MOD_FLOORGEN_STANDARD = 0,
   MOD_FLOORGEN_STACKED = 1,
@@ -2665,15 +2665,15 @@ enum GeometryNodesModifierPanel : int {
   NODES_MODIFIER_PANEL_NAMED_ATTRIBUTES = 3,
   NODES_MODIFIER_PANEL_BAKE_DATA_BLOCKS = 4,
   NODES_MODIFIER_PANEL_WARNINGS = 5,
-  NODES_MODIFIER_PANEL_EDIT_POLY = 6,
-  NODES_MODIFIER_PANEL_UVW_MAP = 7,
+  NODES_MODIFIER_PANEL_EDIT_MODE = 6,
+  NODES_MODIFIER_PANEL_UVW_PROJECTION = 7,
 };
 
 enum NodesModifierFlag : int8_t {
   NODES_MODIFIER_HIDE_DATABLOCK_SELECTOR = (1 << 0),
   NODES_MODIFIER_HIDE_MANAGE_PANEL = (1 << 1),
-  /** An Edit Poly node is being edited, see #NodesModifierData::edit_poly_session_id. */
-  NODES_MODIFIER_EDIT_POLY_SESSION = (1 << 2),
+  /** An Edit Mode node is being edited, see #NodesModifierData::edit_mode_session_id. */
+  NODES_MODIFIER_EDIT_MODE_SESSION = (1 << 2),
 };
 ENUM_OPERATORS(NodesModifierFlag);
 
@@ -2775,22 +2775,22 @@ struct NodesModifierPanel {
   NodesModifierPanelFlag flag = {};
 };
 
-/** Edits of an Edit Poly node, stored per object (see #NodesModifierData::edit_polys). */
-struct NodesModifierEditPoly {
-  /** An id that references a nested Edit Poly node in the node tree (#bNestedNodeRef). */
+/** Edits of an Edit Mode node, stored per object (see #NodesModifierData::edit_modes). */
+struct NodesModifierEditMode {
+  /** An id that references a nested Edit Mode node in the node tree (#bNestedNodeRef). */
   int id = 0;
   char _pad[4] = {};
-  /** The edits, in the format of an Edit Poly modifier level (its modifier header is unused). */
-  EditPolyModifierData *data = nullptr;
+  /** The edits, in the format of an Edit Mode modifier level (its modifier header is unused). */
+  EditModeModifierData *data = nullptr;
 };
 
-/** Settings of a UVW Map node, stored per object (see #NodesModifierData::uvw_maps). */
-struct NodesModifierUVWMap {
-  /** An id that references a nested UVW Map node in the node tree (#bNestedNodeRef). */
+/** Settings of a UVW Projection node, stored per object (see #NodesModifierData::uvw_projections). */
+struct NodesModifierUVWProjection {
+  /** An id that references a nested UVW Projection node in the node tree (#bNestedNodeRef). */
   int id = 0;
   char _pad[4] = {};
-  /** The settings of a UVW Map modifier (its modifier header is unused). */
-  UVWMapModifierData *data = nullptr;
+  /** The settings of a UVW Projection modifier (its modifier header is unused). */
+  UVWProjectionModifierData *data = nullptr;
 };
 
 struct NodesModifierData {
@@ -2813,29 +2813,29 @@ struct NodesModifierData {
   NodesModifierPanel *panels = nullptr;
 
   /**
-   * Nested node ID of the Edit Poly node being edited (with #NODES_MODIFIER_EDIT_POLY_SESSION):
+   * Nested node ID of the Edit Mode node being edited (with #NODES_MODIFIER_EDIT_MODE_SESSION):
    * it outputs the input of the modifier, which is the mesh being edited. Stored with the
    * modifier so that it follows undo and saving like the rest of a session.
    */
-  int edit_poly_session_id = 0;
-  int edit_polys_num = 0;
-  /** Edits of the Edit Poly nodes in the node tree, for this object. */
-  NodesModifierEditPoly *edit_polys = nullptr;
+  int edit_mode_session_id = 0;
+  int edit_modes_num = 0;
+  /** Edits of the Edit Mode nodes in the node tree, for this object. */
+  NodesModifierEditMode *edit_modes = nullptr;
 
   char _pad4[4] = {};
-  int uvw_maps_num = 0;
-  /** Settings of the UVW Map nodes in the node tree, for this object. */
-  NodesModifierUVWMap *uvw_maps = nullptr;
+  int uvw_projections_num = 0;
+  /** Settings of the UVW Projection nodes in the node tree, for this object. */
+  NodesModifierUVWProjection *uvw_projections = nullptr;
 
   NodesModifierRuntime *runtime = nullptr;
 
 #ifdef __cplusplus
   NodesModifierBake *find_bake(int id);
   const NodesModifierBake *find_bake(int id) const;
-  NodesModifierEditPoly *find_edit_poly(int id);
-  const NodesModifierEditPoly *find_edit_poly(int id) const;
-  NodesModifierUVWMap *find_uvw_map(int id);
-  const NodesModifierUVWMap *find_uvw_map(int id) const;
+  NodesModifierEditMode *find_edit_mode(int id);
+  const NodesModifierEditMode *find_edit_mode(int id) const;
+  NodesModifierUVWProjection *find_uvw_projection(int id);
+  const NodesModifierUVWProjection *find_uvw_projection(int id) const;
 #endif
 };
 

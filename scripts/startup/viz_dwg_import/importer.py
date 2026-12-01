@@ -440,7 +440,10 @@ class DXFImporter:
         mat = bpy.data.materials.new(f"DWG {rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}")
         linear = tuple(_srgb_to_linear(c / 255.0) for c in rgb)
         mat.diffuse_color = (*linear, 1.0)
-        mat.use_nodes = True
+        if mat.node_tree is None:
+            # Blender 5 gives every new material its nodes; `use_nodes` is
+            # deprecated and goes away in 6.0, so only touch it if they are missing.
+            mat.use_nodes = True
         principled = mat.node_tree.nodes.get("Principled BSDF")
         if principled is not None:
             try:
