@@ -159,6 +159,64 @@ if rect:
     check(result == {'FINISHED'} and len(rect.data.splines) == 2,
           "outline adds a second spline (%d splines)" % len(rect.data.splines))
 
+print("Live, re-editable corners")
+import viz_bezier_line as _bl
+check(getattr(_bl.BEZIER_LINE_GGT_corner_panel, "bl_rna", None) is not None, "floating panel in the 3D Viewport")
+result, box = new_curve(bpy.ops.curve.bezier_line_rectangle, width=4.0, height=2.0, from_center=True)
+if box:
+    import viz_bezier_line as bl
+    cfg = scene.bezier_line_settings
+    cfg.fillet_measure = 'RADIUS'
+    for ob in bpy.context.view_layer.objects:
+        ob.select_set(False)
+    bpy.context.view_layer.objects.active = box
+    box.select_set(True)
+    corners = [p.co.copy() for p in box.data.splines[0].bezier_points]
+    bpy.ops.object.mode_set(mode='EDIT')
+
+    def pts():
+        return box.data.splines[0].bezier_points
+
+    def select_near(co):
+        bpy.ops.curve.select_all(action='DESELECT')
+        best = min(pts(), key=lambda p: (p.co - co).length)
+        best.select_control_point = True
+
+    select_near(corners[0])
+    check(abs(cfg.corner_fillet) < 1e-9, "a sharp corner reads 0")
+    cfg.corner_fillet = 0.5
+    check(len(pts()) == 5, "Fillet 0.5 rounds one corner (%d points)" % len(pts()))
+    check(abs(cfg.corner_fillet - 0.5) < 1e-4, "its radius reads back 0.5 (%.5f)" % cfg.corner_fillet)
+    cfg.corner_fillet = 0.2
+    check(len(pts()) == 5 and abs(cfg.corner_fillet - 0.2) < 1e-4,
+          "changing it replaces the radius, it does not add to it (%d points, %.5f)" % (len(pts()), cfg.corner_fillet))
+    select_near(corners[2])
+    cfg.corner_fillet = 0.3
+    check(len(pts()) == 6, "a second corner with its own radius (%d points)" % len(pts()))
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.object.mode_set(mode='EDIT')
+    select_near(corners[0])
+    check(abs(cfg.corner_fillet - 0.2) < 1e-4, "after leaving Edit Mode the first corner still reads 0.2 (%.5f)" % cfg.corner_fillet)
+    select_near(corners[2])
+    check(abs(cfg.corner_fillet - 0.3) < 1e-4, "and the second 0.3 (%.5f)" % cfg.corner_fillet)
+    select_near(corners[0])
+    cfg.corner_chamfer = 0.1
+    check(abs(cfg.corner_chamfer - 0.1) < 1e-4 and abs(cfg.corner_fillet) < 1e-9 and len(pts()) == 6,
+          "Chamfer turns the rounded corner into a cut one (%.5f, %d points)" % (cfg.corner_chamfer, len(pts())))
+    cfg.corner_chamfer = 0.0
+    check(len(pts()) == 5, "0 makes it sharp again (%d points)" % len(pts()))
+    check(any((p.co - corners[0]).length < 1e-4 for p in pts()), "at its original position")
+    cfg.fillet_measure = 'DISTANCE'
+    select_near(corners[2])
+    check(abs(cfg.corner_fillet - 0.3) < 1e-4, "a right angle: distance equals radius (%.5f)" % cfg.corner_fillet)
+    cfg.fillet_measure = 'RADIUS'
+    bpy.ops.curve.select_all(action='SELECT')
+    r = bpy.ops.curve.bezier_line_fillet(amount=0.25, interactive=False)
+    check(r == {'FINISHED'} and len(pts()) == 8, "Fillet operator on all: re-rounds the rounded one too (%d points)" % len(pts()))
+    select_near(corners[2])
+    check(abs(cfg.corner_fillet - 0.25) < 1e-4, "and it reads 0.25 (%.5f)" % cfg.corner_fillet)
+    bpy.ops.object.mode_set(mode='OBJECT')
+
 print("The old extension is not loaded on top of it")
 check(addon_utils.enable("bl_ext.user_default.bezier_line") is None, "enabling the extension is refused")
 check(hasattr(bpy.types, "CURVE_OT_bezier_line_commit"), "built-in tool still there")

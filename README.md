@@ -143,9 +143,15 @@ options are in the tool settings), **Add > Curve**, and **Shift+Alt+L** for a li
   snapping. The spline takes the space of the object it was drawn on (Bezier Line settings).
 - **Shapes:** Circle, Arc, Rectangle (with corner radius) and NGon, dragged out on the surface or
   plane, all adjustable afterwards in the Adjust Last Operation panel.
-- **Edit Mode tools** (sidebar and Control Points menu): **Refine** (click a segment to add a
-  point), **Fillet** and **Chamfer** on the selected corners, and **Outline** (a second, offset
-  spline in the same object), by dragging in the viewport or by typing the amount.
+- **Edit Mode tools**, in a floating panel in the corner of the 3D Viewport that shows by itself
+  while a curve is in Edit Mode (also in the sidebar and the Control Points menu): **Refine**
+  (click a segment to add a point), **Fillet** and **Chamfer**, and **Outline** (a second, offset
+  spline in the same object).
+- **Fillet and Chamfer are live and re-editable:** select corners and drag the value; they
+  change as you drag (Shift for fine steps, a click without dragging to type it). Every corner
+  keeps its own radius: select a rounded corner later to see and change it, switch it between
+  fillet and chamfer, or set 0 to make it sharp again. Moving one of its end points makes it an
+  ordinary point.
 - The old **maxline** extension is not loaded any more in BlenderViz (it would add everything
   twice): it can be uninstalled.
 

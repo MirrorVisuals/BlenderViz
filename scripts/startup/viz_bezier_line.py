@@ -69,6 +69,30 @@ def _touch_outline(self, context):
     tag_view3d_redraw(context)
 
 
+def _corner_object():
+    ob = bpy.context.edit_object
+    return ob if ob is not None and ob.type == 'CURVE' else None
+
+
+def _get_corner(cfg, chamfer):
+    ob = _corner_object()
+    if ob is None:
+        return 0.0
+    use_radius = cfg.fillet_measure == 'RADIUS'
+    for r in selected_corners(ob):
+        if r["chamfer"] == chamfer:
+            return corner_amount(r, use_radius)
+    return 0.0
+
+
+def _set_corner(cfg, value, chamfer):
+    ob = _corner_object()
+    if ob is None:
+        return
+    apply_corners(ob, max(0.0, value), chamfer, cfg.fillet_measure == 'RADIUS')
+    tag_view3d_redraw(bpy.context)
+
+
 MEASURE_ITEMS = [
     ('RADIUS', "Radius", "Amount is the radius of the fillet arc"),
     ('DISTANCE', "Distance", "Amount is the distance trimmed back along each "
@@ -183,6 +207,30 @@ class BEZIER_LINE_PG_settings(bpy.types.PropertyGroup):
     fillet_measure: bpy.props.EnumProperty(
         name="Measure", description="How the amount is interpreted",
         items=MEASURE_ITEMS, default='RADIUS', update=_touch_fillet,
+    )
+    corner_fillet: bpy.props.FloatProperty(
+        name="Fillet",
+        description="Round the selected corners. Drag to change it live; select a rounded "
+                    "corner to see and change its radius. 0 makes it sharp again",
+        min=0.0, soft_max=10.0, step=1, precision=3, subtype='DISTANCE',
+        get=lambda self: _get_corner(self, False),
+        set=lambda self, value: _set_corner(self, value, False),
+        options={'SKIP_SAVE'},
+    )
+    corner_chamfer: bpy.props.FloatProperty(
+        name="Chamfer",
+        description="Cut the selected corners straight. Drag to change it live; select a cut "
+                    "corner to see and change it. 0 makes it sharp again",
+        min=0.0, soft_max=10.0, step=1, precision=3, subtype='DISTANCE',
+        get=lambda self: _get_corner(self, True),
+        set=lambda self, value: _set_corner(self, value, True),
+        options={'SKIP_SAVE'},
+    )
+    show_corner_panel: bpy.props.BoolProperty(
+        name="Floating Panel",
+        description="Show the Bezier Line tools in the corner of the 3D Viewport when editing "
+                    "a curve",
+        default=True, update=_touch_preview,
     )
     outline_distance: bpy.props.FloatProperty(
         name="Distance",
@@ -1049,7 +1097,7 @@ def arc_knots(p_a, t_a, p_b, t_b, segments_max_angle=math.pi / 2.0):
     center = p_a + normal.cross(t_a).normalized() * radius
     start_vec = p_a - center
 
-    count = max(1, int(math.ceil(alpha / segments_max_angle - 1e-9)))
+    count = max(1, int(math.ceil(alpha / segments_max_angle - 1e-4)))   # 90.001 degrees is one arc
     beta = alpha / count
     handle = (4.0 / 3.0) * math.tan(beta / 4.0) * radius
 
@@ -1158,6 +1206,8 @@ def fillet_knots(knots, cyclic, amount, chamfer=False, use_radius=True,
            for i, p in seg_pts.items()}
 
     out = []
+    groups = []     # (first knot, last knot, corner position, chamfer) per rounded corner
+    info['groups'] = groups
     for i, k in enumerate(knots):
         prev_i = (i - 1) % n
         incoming = sub.get(prev_i)
@@ -1185,6 +1235,7 @@ def fillet_knots(knots, cyclic, amount, chamfer=False, use_radius=True,
         linear_out = is_linear(seg_pts[i])
 
         if chamfer:
+            groups.append((len(out), len(out) + 1, k.co.copy(), True))
             out.append(Knot(p_a, incoming[2], p_a + (p_b - p_a) / 3.0,
                             'VECTOR' if linear_in else 'FREE', 'VECTOR', True))
             out.append(Knot(p_b, p_b - (p_b - p_a) / 3.0, outgoing[1],
@@ -1198,6 +1249,7 @@ def fillet_knots(knots, cyclic, amount, chamfer=False, use_radius=True,
 
         samples, handle, _radius, _alpha = arc
         last = len(samples) - 1
+        groups.append((len(out), len(out) + last, k.co.copy(), False))
         for j, (pos, tangent) in enumerate(samples):
             hl = incoming[2] if j == 0 else pos - tangent * handle
             hr = outgoing[1] if j == last else pos + tangent * handle
@@ -1207,6 +1259,182 @@ def fillet_knots(knots, cyclic, amount, chamfer=False, use_radius=True,
 
     info['filleted'] = len(corners)
     return out, info
+
+
+# ---------------------------------------------------------------------------
+# Re-editable corners
+#
+# A rounded or cut corner is a run of knots on the spline. Each one is remembered on the curve
+# data (local coordinates of its first and last knot, the sharp corner, fillet or chamfer), so
+# selecting it later finds it again: it is turned back into its sharp corner and rounded anew
+# with the new amount. Records are matched by position, so moving one of a corner's end points
+# makes it an ordinary point again; undo and deleted points simply leave records unmatched.
+# ---------------------------------------------------------------------------
+
+CORNER_KEY = "bezier_line_corners"
+
+
+def _close(p, q):
+    return (p - q).length <= 1e-5 + 1e-5 * max(p.length, q.length)
+
+
+def corner_records(curve):
+    out = []
+    for r in curve.get(CORNER_KEY, ()):
+        try:
+            out.append({"a": Vector(r["a"]), "b": Vector(r["b"]), "c": Vector(r["c"]),
+                        "chamfer": r["k"] == "C"})
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
+
+
+def store_corner_records(curve, records):
+    curve[CORNER_KEY] = [{"a": list(r["a"]), "b": list(r["b"]), "c": list(r["c"]),
+                          "k": "C" if r["chamfer"] else "F"} for r in records]
+
+
+def _group_indices(ia, ib, n):
+    out = [ia]
+    i = ia
+    while i != ib:
+        i = (i + 1) % n
+        out.append(i)
+    return out
+
+
+def find_corner_groups(knots, cyclic, records):
+    """[(first knot, last knot, record)] for the remembered corners found on these knots."""
+    n = len(knots)
+    found = []
+    taken = set()
+    for r in records:
+        for ia in range(n):
+            if ia in taken or not _close(knots[ia].co, r["a"]):
+                continue
+            hit = None
+            for step in range(1, 5):
+                ib = ia + step
+                if ib >= n:
+                    if not cyclic:
+                        break
+                    ib %= n
+                    if ib == ia:
+                        break
+                if _close(knots[ib].co, r["b"]):
+                    hit = ib
+                    break
+            if hit is not None:
+                found.append((ia, hit, r))
+                taken.update(_group_indices(ia, hit, n))
+                break
+    return found
+
+
+def corner_amount(r, use_radius=True):
+    """The amount a remembered corner was made with, read back from its shape."""
+    c, a, b = r["c"], r["a"], r["b"]
+    da, db = a - c, b - c
+    d = (da.length + db.length) * 0.5
+    if not use_radius or da.length < 1e-12 or db.length < 1e-12:
+        return d
+    alpha = math.pi - da.angle(db)       # how far the path turns at the corner
+    t = math.tan(alpha / 2.0)
+    return d / t if t > 1e-9 else d
+
+
+def _side_is_linear(p, q, p_handle, p_type, q_handle, q_type):
+    hp = p_handle if p_type != 'VECTOR' else p + (q - p) / 3.0
+    hq = q_handle if q_type != 'VECTOR' else q + (p - q) / 3.0
+    return is_linear([p, hp, hq, q])
+
+
+def unround_knots(knots, cyclic, groups):
+    """Put the sharp corner back for each group. The corner knots come back selected."""
+    from mathutils.geometry import intersect_line_line
+    n = len(knots)
+    replace = {}
+    skip = set()
+    for ia, ib, r in groups:
+        idx = _group_indices(ia, ib, n)
+        prev = knots[(ia - 1) % n] if (cyclic or ia > 0) else None
+        nxt = knots[(ib + 1) % n] if (cyclic or ib < n - 1) else None
+        a, b = knots[ia], knots[ib]
+        c = r["c"].copy()
+        lin_in = prev is None or _side_is_linear(prev.co, a.co, prev.hr, prev.hrt, a.hl, a.hlt)
+        lin_out = nxt is None or _side_is_linear(b.co, nxt.co, b.hr, b.hrt, nxt.hl, nxt.hlt)
+        if lin_in and lin_out and prev is not None and nxt is not None:
+            # Straight sides: the corner is where they meet, even if a neighbour has moved.
+            hit = intersect_line_line(prev.co, a.co, b.co, nxt.co)
+            if hit is not None and (hit[0] - hit[1]).length < 1e-4 + 1e-3 * (a.co - b.co).length:
+                c = (hit[0] + hit[1]) * 0.5
+        hl, hlt = (c.copy(), 'VECTOR') if lin_in else (c + (a.hl - a.co), 'FREE')
+        hr, hrt = (c.copy(), 'VECTOR') if lin_out else (c + (b.hr - b.co), 'FREE')
+        replace[ia] = Knot(c, hl, hr, hlt, hrt, True)
+        skip.update(idx)
+    out = []
+    for i, k in enumerate(knots):
+        if i in replace:
+            out.append(replace[i])
+        elif i not in skip:
+            out.append(k)
+    return out
+
+
+def selected_corners(obj):
+    """Remembered corners that have a selected knot, on a curve in Edit Mode."""
+    out = []
+    records = corner_records(obj.data)
+    if not records:
+        return out
+    for spline in obj.data.splines:
+        if spline.type != 'BEZIER':
+            continue
+        knots, cyclic = read_spline(spline)
+        for ia, ib, r in find_corner_groups(knots, cyclic, records):
+            if any(knots[i].sel for i in _group_indices(ia, ib, len(knots))):
+                out.append(r)
+    return out
+
+
+def apply_corners(obj, amount, chamfer=False, use_radius=True):
+    """Round (or cut) the selected corners with this amount; 0 makes them sharp again.
+
+    Selected corners that were rounded before go back to their sharp corner first, so the
+    amount replaces the old one instead of adding to it. Returns fillet_knots' counters.
+    """
+    curve = obj.data
+    records = corner_records(curve)
+    kept = []
+    totals = {key: 0 for key in FILLET_COUNTERS}
+    totals['zero_amount'] = amount <= 0.0
+    totals['unrounded'] = 0
+    for spline in list(curve.splines):
+        if spline.type != 'BEZIER':
+            continue
+        knots, cyclic = read_spline(spline)
+        n = len(knots)
+        groups = find_corner_groups(knots, cyclic, records)
+        targets = [g for g in groups if any(knots[i].sel for i in _group_indices(g[0], g[1], n))]
+        kept.extend(g[2] for g in groups if g not in targets)
+        if not any(k.sel for k in knots):
+            continue
+        base = unround_knots(knots, cyclic, targets) if targets else knots
+        totals['unrounded'] += len(targets)
+        result, info = fillet_knots(base, cyclic, amount, chamfer, use_radius)
+        for key in FILLET_COUNTERS:
+            totals[key] += info.get(key, 0)
+        if result is None:
+            result = base
+        else:
+            for ia, ib, c, ch in info.get('groups', []):
+                kept.append({"a": result[ia].co.copy(), "b": result[ib].co.copy(),
+                             "c": c, "chamfer": ch})
+        if result is not knots:
+            write_spline(obj, result, cyclic, spline.resolution_u, select=True, replace=spline)
+    store_corner_records(curve, kept)
+    curve.update_tag()
+    return totals
 
 
 # ---------------------------------------------------------------------------
@@ -1604,20 +1832,7 @@ class _BezierLineFilletShared(BezierLinePreviewMixin):
             self.report({'WARNING'}, "Select some corner points first")
             return {'CANCELLED'}
 
-        totals = {key: 0 for key in FILLET_COUNTERS}
-        totals['zero_amount'] = False
-        for spline in list(splines):
-            knots, cyclic = read_spline(spline)
-            result, info = fillet_knots(knots, cyclic, self.amount,
-                                        self.chamfer,
-                                        self.measure == 'RADIUS')
-            for key in FILLET_COUNTERS:
-                totals[key] += info.get(key, 0)
-            totals['zero_amount'] = totals['zero_amount'] or info['zero_amount']
-            if result is None:
-                continue
-            write_spline(obj, result, cyclic, spline.resolution_u,
-                         select=True, replace=spline)
+        totals = apply_corners(obj, self.amount, self.chamfer, self.measure == 'RADIUS')
 
         cfg = settings(context)
         cfg.fillet_measure = self.measure
@@ -3531,6 +3746,35 @@ class VIEW3D_PT_bezier_line_tool_settings(bpy.types.Panel):
         draw_bezier_line_settings(self.layout, context)
 
 
+def draw_corner_tools(layout, context, compact=False):
+    """Refine, live Fillet and Chamfer, Outline. Shared by the sidebar and the typing popup."""
+    cfg = settings(context)
+    layout.operator(CURVE_OT_bezier_line_refine.bl_idname, text="Refine", icon='ADD')
+
+    col = layout.column(align=True)
+    col.prop(cfg, "corner_fillet", text="Fillet")
+    col.prop(cfg, "corner_chamfer", text="Chamfer")
+    layout.row().prop(cfg, "fillet_measure", expand=True)
+    if not compact:
+        hint = layout.column(align=True)
+        hint.scale_y = 0.8
+        hint.label(text="Select corners and drag the value.")
+        hint.label(text="Select a rounded corner to change it.")
+
+    box = layout.box()
+    box.label(text="Outline")
+    box.prop(cfg, "outline_distance")
+    row = box.row(align=True)
+    row.prop(cfg, "outline_center", toggle=True)
+    row.prop(cfg, "outline_close_ends", toggle=True)
+    sub = box.column()
+    sub.operator_context = 'EXEC_DEFAULT'
+    props = sub.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline", icon='MOD_OFFSET')
+    props.distance = cfg.outline_distance
+    props.center = cfg.outline_center
+    props.close_ends = cfg.outline_close_ends
+
+
 class VIEW3D_PT_bezier_line_edit(bpy.types.Panel):
     bl_label = "Bezier Line Edit"
     bl_idname = "VIEW3D_PT_bezier_line_edit"
@@ -3545,51 +3789,254 @@ class VIEW3D_PT_bezier_line_edit(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
+        draw_corner_tools(layout, context)
         cfg = settings(context)
-        drag = cfg.use_drag
-
-        layout.operator(CURVE_OT_bezier_line_refine.bl_idname,
-                        text="Refine", icon='ADD')
-
-        box = layout.box()
-        box.label(text="Fillet / Chamfer")
-        box.prop(cfg, "fillet_amount")
-        box.prop(cfg, "fillet_measure", text="")
-        row = box.row(align=True)
-        # EXEC_DEFAULT skips invoke(), so no modal can start and one click
-        # applies. INVOKE_DEFAULT is only used when the drag is asked for.
-        row.operator_context = 'INVOKE_DEFAULT' if drag else 'EXEC_DEFAULT'
-        for idname, label, icon in (
-                (CURVE_OT_bezier_line_fillet.bl_idname, "Fillet", 'SPHERECURVE'),
-                (CURVE_OT_bezier_line_chamfer.bl_idname, "Chamfer", 'LINCURVE')):
-            props = row.operator(idname, text=label, icon=icon)
-            props.amount = cfg.fillet_amount
-            props.measure = cfg.fillet_measure
-
-        box = layout.box()
-        box.label(text="Outline")
-        box.prop(cfg, "outline_distance")
-        row = box.row(align=True)
-        row.prop(cfg, "outline_center", toggle=True)
-        row.prop(cfg, "outline_close_ends", toggle=True)
-        sub = box.column()
-        sub.operator_context = 'INVOKE_DEFAULT' if drag else 'EXEC_DEFAULT'
-        props = sub.operator(CURVE_OT_bezier_line_outline.bl_idname,
-                             text="Outline", icon='MOD_OFFSET')
-        props.distance = cfg.outline_distance
-        props.center = cfg.outline_center
-        props.close_ends = cfg.outline_close_ends
-
-        adjust = layout.row()
-        adjust.operator_context = 'INVOKE_DEFAULT'
-        adjust.operator("screen.redo_last", text="Adjust Last Operation",
-                        icon='RECOVER_LAST')
-
         row = layout.row(align=True)
         row.prop(cfg, "show_preview", toggle=True,
                  icon='HIDE_OFF' if cfg.show_preview else 'HIDE_ON')
-        row.prop(cfg, "preview_mode", text="")
-        layout.prop(cfg, "use_drag")
+        layout.prop(cfg, "show_corner_panel")
+
+
+class VIEW3D_PT_bezier_line_corners_popup(bpy.types.Panel):
+    """Opened by a click (without dragging) on a value in the floating panel, to type it."""
+    bl_label = "Bezier Line"
+    bl_idname = "VIEW3D_PT_bezier_line_corners_popup"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'HEADER'
+    bl_ui_units_x = 11
+
+    def draw(self, context):
+        draw_corner_tools(self.layout, context, compact=True)
+
+
+# ---------------------------------------------------------------------------
+# Floating panel: the edit tools in the corner of the 3D Viewport while a curve is in Edit Mode.
+# Built from gizmos, so it shows without the sidebar: buttons run their tool, values are
+# dragged left and right (Shift for fine steps), a click without dragging opens a box to type.
+# ---------------------------------------------------------------------------
+
+PANEL_BG = (0.11, 0.11, 0.11, 0.86)
+PANEL_ROW = (0.20, 0.20, 0.20, 1.0)
+PANEL_ROW_HI = (0.30, 0.30, 0.30, 1.0)
+PANEL_FIELD = (0.08, 0.08, 0.08, 1.0)
+PANEL_ACCENT = (0.10, 0.75, 0.66, 1.0)
+PANEL_TEXT = (0.90, 0.90, 0.90, 1.0)
+PANEL_DIM = (0.62, 0.62, 0.62, 1.0)
+
+
+def _rect(x0, y0, x1, y1, color):
+    shader = gpu.shader.from_builtin('UNIFORM_COLOR')
+    batch = batch_for_shader(shader, 'TRIS', {"pos": [(x0, y0), (x1, y0), (x1, y1),
+                                                      (x0, y0), (x1, y1), (x0, y1)]})
+    shader.bind()
+    shader.uniform_float("color", color)
+    batch.draw(shader)
+
+
+def _text(x, y, text, size, color, align='LEFT', width=0.0):
+    blf.size(0, size)
+    blf.color(0, *color)
+    w, h = blf.dimensions(0, text)
+    if align == 'CENTER':
+        x += (width - w) * 0.5
+    elif align == 'RIGHT':
+        x += width - w
+    blf.position(0, x, y, 0)
+    blf.draw(0, text)
+
+
+def _length_text(context, value):
+    try:
+        return bpy.utils.units.to_string(context.scene.unit_settings.system, 'LENGTH',
+                                         value * context.scene.unit_settings.scale_length,
+                                         precision=3, split_unit=False, compatible_unit=False)
+    except (AttributeError, TypeError, ValueError):
+        return "%.3f" % value
+
+
+class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
+    bl_idname = "BEZIER_LINE_GT_panel_row"
+    __slots__ = ("kind", "label", "prop", "rect", "start_x", "start_value", "moved", "wpp",
+                 "area", "region", "window")
+
+    def setup(self):
+        self.kind = 'BUTTON'
+        self.label = ""
+        self.prop = ""
+        self.rect = (0.0, 0.0, 0.0, 0.0)
+        self.moved = False
+
+    def draw(self, context):
+        x0, y0, x1, y1 = self.rect
+        if x1 <= x0:
+            return
+        ui = context.preferences.system.ui_scale
+        size = 11.0 * ui
+        ty = y0 + (y1 - y0 - size * 0.72) * 0.5
+        gpu.state.blend_set('ALPHA')
+        if self.kind == 'BG':
+            _rect(x0, y0, x1, y1, PANEL_BG)
+            _rect(x0, y1 - 2.0 * ui, x1, y1, PANEL_ACCENT)
+        elif self.kind == 'TITLE':
+            _text(x0 + 2 * ui, ty, self.label, size, PANEL_DIM)
+        elif self.kind == 'BUTTON':
+            _rect(x0, y0, x1, y1, PANEL_ROW_HI if self.is_highlight else PANEL_ROW)
+            _text(x0, ty, self.label, size, PANEL_TEXT, 'CENTER', x1 - x0)
+        elif self.kind == 'MEASURE':
+            cfg = settings(context)
+            mid = (x0 + x1) * 0.5
+            for i, (key, name) in enumerate((('RADIUS', "Radius"), ('DISTANCE', "Distance"))):
+                a, b = (x0, mid - 1) if i == 0 else (mid + 1, x1)
+                on = cfg.fillet_measure == key
+                _rect(a, y0, b, y1, PANEL_ACCENT if on else (PANEL_ROW_HI if self.is_highlight else PANEL_ROW))
+                _text(a, ty, name, size, (0.05, 0.05, 0.05, 1.0) if on else PANEL_TEXT, 'CENTER', b - a)
+        elif self.kind == 'FIELD':
+            cfg = settings(context)
+            value = getattr(cfg, self.prop)
+            _rect(x0, y0, x1, y1, PANEL_ROW_HI if self.is_highlight else PANEL_ROW)
+            split = x0 + (x1 - x0) * 0.42
+            _rect(split, y0 + 2 * ui, x1 - 2 * ui, y1 - 2 * ui, PANEL_FIELD)
+            _text(x0 + 6 * ui, ty, self.label, size, PANEL_TEXT)
+            _text(split, ty, _length_text(context, value), size,
+                  PANEL_ACCENT if value > 0.0 else PANEL_DIM, 'CENTER', x1 - 2 * ui - split)
+        gpu.state.blend_set('NONE')
+
+    def test_select(self, context, location):
+        if self.kind in {'BG', 'TITLE'}:
+            return -1
+        x0, y0, x1, y1 = self.rect
+        return 0 if (x0 <= location[0] <= x1 and y0 <= location[1] <= y1) else -1
+
+    def invoke(self, context, event):
+        if self.kind == 'MEASURE':
+            cfg = settings(context)
+            x0, _y0, x1, _y1 = self.rect
+            cfg.fillet_measure = 'RADIUS' if event.mouse_region_x < (x0 + x1) * 0.5 else 'DISTANCE'
+            return {'FINISHED'}
+        if self.kind != 'FIELD':
+            return {'FINISHED'}
+        cfg = settings(context)
+        self.start_x = event.mouse_region_x
+        self.start_value = getattr(cfg, self.prop)
+        self.moved = False
+        ob = context.edit_object
+        rv3d = context.region_data
+        self.wpp = 0.01
+        if ob is not None and rv3d is not None:
+            self.wpp = world_per_pixel(context.region, rv3d, ob.matrix_world.translation)
+            scale = max(ob.matrix_world.to_scale())
+            if scale > 1e-9:
+                self.wpp /= scale
+        self.window, self.area, self.region = context.window, context.area, context.region
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event, tweak):
+        if self.kind != 'FIELD':
+            return {'RUNNING_MODAL'}
+        dx = event.mouse_region_x - self.start_x
+        if not self.moved and abs(dx) < 4:
+            return {'RUNNING_MODAL'}
+        self.moved = True
+        delta = dx * self.wpp * (0.1 if 'PRECISE' in tweak else 1.0)
+        value = max(0.0, self.start_value + delta)
+        if 'SNAP' in tweak:
+            step = 10.0 ** math.floor(math.log10(max(self.wpp * 10.0, 1e-6)))
+            value = round(value / step) * step
+        setattr(settings(context), self.prop, value)
+        context.area.header_text_set("%s: %s   |   Shift: fine   Ctrl: round values"
+                                     % (self.label, _length_text(context, value)))
+        return {'RUNNING_MODAL'}
+
+    def exit(self, context, cancel):
+        if self.kind != 'FIELD':
+            return
+        try:
+            context.area.header_text_set(None)
+        except (AttributeError, ReferenceError):
+            pass
+        cfg = settings(context)
+        if self.moved:
+            if cancel:
+                setattr(cfg, self.prop, self.start_value)
+            else:
+                bpy.ops.ed.undo_push(message=self.label)
+            return
+        if cancel:
+            return
+        window, area, region = self.window, self.area, self.region
+
+        def open_popup():
+            try:
+                with bpy.context.temp_override(window=window, area=area, region=region):
+                    bpy.ops.wm.call_panel(name=VIEW3D_PT_bezier_line_corners_popup.bl_idname,
+                                          keep_open=False)
+            except (RuntimeError, ReferenceError, TypeError):
+                pass
+            return None
+        bpy.app.timers.register(open_popup, first_interval=0.0)
+
+
+class BEZIER_LINE_GGT_corner_panel(bpy.types.GizmoGroup):
+    bl_idname = "BEZIER_LINE_GGT_corner_panel"
+    bl_label = "Bezier Line Tools"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'WINDOW'
+    bl_options = {'PERSISTENT', 'SHOW_MODAL_ALL'}
+
+    ROWS = (
+        ('BG', "", ""),
+        ('TITLE', "Bezier Line", ""),
+        ('BUTTON', "Refine", "curve.bezier_line_refine"),
+        ('FIELD', "Fillet", "corner_fillet"),
+        ('FIELD', "Chamfer", "corner_chamfer"),
+        ('MEASURE', "", ""),
+        ('BUTTON', "Outline", "curve.bezier_line_outline"),
+    )
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        if ob is None or ob.type != 'CURVE' or ob.mode != 'EDIT':
+            return False
+        scene = context.scene
+        cfg = getattr(scene, "bezier_line_settings", None)
+        if cfg is None or not cfg.show_corner_panel:
+            return False
+        return any(s.type == 'BEZIER' for s in ob.data.splines)
+
+    def setup(self, context):
+        for kind, label, target in self.ROWS:
+            gz = self.gizmos.new(BEZIER_LINE_GT_panel_row.bl_idname)
+            gz.kind = kind
+            gz.label = label
+            if kind == 'BUTTON':
+                gz.target_set_operator(target)
+            elif kind == 'FIELD':
+                gz.prop = target
+            gz.use_draw_modal = True
+
+    def draw_prepare(self, context):
+        region = context.region
+        ui = context.preferences.system.ui_scale
+        right = region.width
+        if context.preferences.system.use_region_overlap:
+            for r in context.area.regions:
+                if r.type == 'UI' and r.width > 1 and r.x > region.x + region.width * 0.5:
+                    right -= r.width
+        margin = 12 * ui
+        width = 176 * ui
+        row_h = 22 * ui
+        gap = 4 * ui
+        pad = 6 * ui
+        x0 = right - margin - width
+        heights = [row_h * 0.8 if kind == 'TITLE' else row_h for kind, _l, _t in self.ROWS[1:]]
+        total = sum(heights) + gap * (len(heights) - 1) + pad * 2
+        y = margin + 28 * ui + total - pad      # above the bottom edge (and the status text)
+        rows = list(self.gizmos)
+        rows[0].rect = (x0, y - total + pad, x0 + width, y + pad)
+        for gz, h in zip(rows[1:], heights):
+            gz.rect = (x0 + pad, y - h, x0 + width - pad, y)
+            y -= h + gap
 
 
 def edit_menu_func(self, context):
@@ -3638,6 +4085,9 @@ classes = (
     VIEW3D_PT_bezier_line,
     VIEW3D_PT_bezier_line_edit,
     VIEW3D_PT_bezier_line_tool_settings,
+    VIEW3D_PT_bezier_line_corners_popup,
+    BEZIER_LINE_GT_panel_row,
+    BEZIER_LINE_GGT_corner_panel,
 )
 
 
