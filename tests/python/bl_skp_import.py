@@ -13,7 +13,10 @@ def check(c, msg):
     P(("  ok    " if c else "  FAIL  ") + msg)
 try:
     import viz_skp_import
+    from viz_skp_import import ops as skp_ops
     P("module", viz_skp_import.__file__)
+    # The importer remembers the last options: keep the test's own out of the user's settings.
+    skp_ops._options_file = lambda: os.path.join(HERE, "skp_import.json")
     import openskp
     # A small model made with openskp's own writer: a floor with a hole (textured), a wall,
     # a component placed twice (one turned and recolored), a group on a hidden tag and a scene.
