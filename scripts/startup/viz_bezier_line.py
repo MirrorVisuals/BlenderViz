@@ -93,6 +93,104 @@ def _set_corner(cfg, value, chamfer):
     tag_view3d_redraw(bpy.context)
 
 
+# ---------------------------------------------------------------------------
+# Live outline: dragging the Outline value makes the offset copy of the selected splines and
+# updates it while dragging. The outline stays adjustable while it is untouched and still
+# selected (the same splines, the same selection); 0 removes it again.
+# ---------------------------------------------------------------------------
+
+OUTLINE_SESSION = {}
+
+
+def _outline_fingerprint(curve, base):
+    out = []
+    for s in list(curve.splines)[base:]:
+        pts = s.bezier_points
+        if not len(pts):
+            out.append((0,))
+            continue
+        out.append((len(pts), s.use_cyclic_u,
+                    tuple(round(c, 5) for c in pts[0].co), tuple(round(c, 5) for c in pts[-1].co),
+                    tuple(p.select_control_point for p in pts)))
+    return tuple(out)
+
+
+def outline_session(obj):
+    """The live outline still being adjusted on this curve, or None."""
+    ses = OUTLINE_SESSION.get("current")
+    if not ses or ses["object"] != obj.name or ses["data"] != obj.data.name:
+        return None
+    curve = obj.data
+    if len(curve.splines) < ses["base"] or _outline_fingerprint(curve, ses["base"]) != ses["fp"]:
+        return None
+    return ses
+
+
+def apply_outline(obj, distance, center, close_ends):
+    curve = obj.data
+    ses = outline_session(obj)
+    if ses is None:
+        chosen = selected_bezier_splines(obj)
+        if not chosen:
+            return False
+        sources = []
+        for spline in chosen:
+            knots, cyclic = read_spline(spline)
+            sources.append((knots, cyclic, spline.resolution_u))
+        # The sources move to the end of the curve, so everything this session writes is there.
+        for spline in chosen:
+            curve.splines.remove(spline)
+        ses = {"object": obj.name, "data": curve.name, "base": len(curve.splines),
+               "sources": sources}
+    while len(curve.splines) > ses["base"]:
+        curve.splines.remove(curve.splines[len(curve.splines) - 1])
+    made = 0
+    for knots, cyclic, res in ses["sources"]:
+        replacement, extras = (None, [])
+        if abs(distance) > 1e-9:
+            replacement, extras = outline_result(knots, cyclic, distance, center, close_ends)
+        if not extras and replacement is None:
+            write_spline(obj, knots, cyclic, res, select=True)
+            continue
+        if replacement is not None:
+            write_spline(obj, replacement[0], replacement[1], res, select=False)
+        elif not (not cyclic and close_ends and not center):
+            write_spline(obj, knots, cyclic, res, select=False)
+        for new_knots, new_cyclic in extras:
+            write_spline(obj, new_knots, new_cyclic, res, select=True)
+            made += 1
+    ses["distance"] = distance
+    ses["fp"] = _outline_fingerprint(curve, ses["base"])
+    OUTLINE_SESSION["current"] = ses
+    curve.update_tag()
+    return made > 0
+
+
+def _get_outline(cfg):
+    ob = _corner_object()
+    if ob is None:
+        return 0.0
+    ses = outline_session(ob)
+    return ses["distance"] if ses else 0.0
+
+
+def _set_outline(cfg, value):
+    ob = _corner_object()
+    if ob is None:
+        return
+    apply_outline(ob, value, cfg.outline_center, cfg.outline_close_ends)
+    tag_view3d_redraw(bpy.context)
+
+
+def _touch_outline_options(self, context):
+    ob = _corner_object()
+    if ob is not None:
+        ses = outline_session(ob)
+        if ses is not None:
+            apply_outline(ob, ses["distance"], self.outline_center, self.outline_close_ends)
+    tag_view3d_redraw(context)
+
+
 MEASURE_ITEMS = [
     ('RADIUS', "Radius", "Amount is the radius of the fillet arc"),
     ('DISTANCE', "Distance", "Amount is the distance trimmed back along each "
@@ -242,12 +340,20 @@ class BEZIER_LINE_PG_settings(bpy.types.PropertyGroup):
     outline_center: bpy.props.BoolProperty(
         name="Center", description="Offset both ways by half, keeping the "
                                    "original centred", default=False,
-        update=_touch_outline,
+        update=_touch_outline_options,
     )
     outline_close_ends: bpy.props.BoolProperty(
         name="Close Ends", description="On open splines, join the two ends into "
                                        "one closed shape", default=True,
-        update=_touch_outline,
+        update=_touch_outline_options,
+    )
+    outline_live: bpy.props.FloatProperty(
+        name="Outline",
+        description="Make an offset copy of the selected splines (in the object's XY plane). "
+                    "Drag to change it live; it stays adjustable while it is selected. "
+                    "0 removes it",
+        soft_min=-10.0, soft_max=10.0, step=1, precision=3, subtype='DISTANCE',
+        get=_get_outline, set=_set_outline, options={'SKIP_SAVE'},
     )
     ngon_sides: bpy.props.IntProperty(
         name="Sides", description="Number of corners for a new NGon",
@@ -3761,18 +3867,11 @@ def draw_corner_tools(layout, context, compact=False):
         hint.label(text="Select corners and drag the value.")
         hint.label(text="Select a rounded corner to change it.")
 
-    box = layout.box()
-    box.label(text="Outline")
-    box.prop(cfg, "outline_distance")
-    row = box.row(align=True)
+    col = layout.column(align=True)
+    col.prop(cfg, "outline_live", text="Outline")
+    row = col.row(align=True)
     row.prop(cfg, "outline_center", toggle=True)
     row.prop(cfg, "outline_close_ends", toggle=True)
-    sub = box.column()
-    sub.operator_context = 'EXEC_DEFAULT'
-    props = sub.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline", icon='MOD_OFFSET')
-    props.distance = cfg.outline_distance
-    props.center = cfg.outline_center
-    props.close_ends = cfg.outline_close_ends
 
 
 class VIEW3D_PT_bezier_line_edit(bpy.types.Panel):
@@ -3901,7 +4000,15 @@ class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
             _rect(split, y0 + 2 * ui, x1 - 2 * ui, y1 - 2 * ui, PANEL_FIELD)
             _text(x0 + 6 * ui, ty, self.label, size, PANEL_TEXT)
             _text(split, ty, _length_text(context, value), size,
-                  PANEL_ACCENT if value > 0.0 else PANEL_DIM, 'CENTER', x1 - 2 * ui - split)
+                  PANEL_ACCENT if abs(value) > 0.0 else PANEL_DIM, 'CENTER', x1 - 2 * ui - split)
+        elif self.kind == 'TOGGLES':
+            cfg = settings(context)
+            mid = (x0 + x1) * 0.5
+            for i, (key, name) in enumerate((('outline_center', "Center"), ('outline_close_ends', "Close Ends"))):
+                a, b = (x0, mid - 1) if i == 0 else (mid + 1, x1)
+                on = getattr(cfg, key)
+                _rect(a, y0, b, y1, PANEL_ACCENT if on else (PANEL_ROW_HI if self.is_highlight else PANEL_ROW))
+                _text(a, ty, name, size, (0.05, 0.05, 0.05, 1.0) if on else PANEL_TEXT, 'CENTER', b - a)
         gpu.state.blend_set('NONE')
 
     def test_select(self, context, location):
@@ -3915,6 +4022,13 @@ class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
             cfg = settings(context)
             x0, _y0, x1, _y1 = self.rect
             cfg.fillet_measure = 'RADIUS' if event.mouse_region_x < (x0 + x1) * 0.5 else 'DISTANCE'
+            return {'FINISHED'}
+        if self.kind == 'TOGGLES':
+            cfg = settings(context)
+            x0, _y0, x1, _y1 = self.rect
+            key = 'outline_center' if event.mouse_region_x < (x0 + x1) * 0.5 else 'outline_close_ends'
+            setattr(cfg, key, not getattr(cfg, key))
+            bpy.ops.ed.undo_push(message="Outline option")
             return {'FINISHED'}
         if self.kind != 'FIELD':
             return {'FINISHED'}
@@ -3941,7 +4055,9 @@ class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
             return {'RUNNING_MODAL'}
         self.moved = True
         delta = dx * self.wpp * (0.1 if 'PRECISE' in tweak else 1.0)
-        value = max(0.0, self.start_value + delta)
+        value = self.start_value + delta
+        if self.prop != "outline_live":
+            value = max(0.0, value)
         if 'SNAP' in tweak:
             step = 10.0 ** math.floor(math.log10(max(self.wpp * 10.0, 1e-6)))
             value = round(value / step) * step
@@ -4012,7 +4128,8 @@ class BEZIER_LINE_GGT_corner_panel(bpy.types.GizmoGroup):
         ('FIELD', "Fillet", "corner_fillet"),
         ('FIELD', "Chamfer", "corner_chamfer"),
         ('MEASURE', "", ""),
-        ('BUTTON', "Outline", "curve.bezier_line_outline"),
+        ('FIELD', "Outline", "outline_live"),
+        ('TOGGLES', "", ""),
     )
 
     @classmethod
