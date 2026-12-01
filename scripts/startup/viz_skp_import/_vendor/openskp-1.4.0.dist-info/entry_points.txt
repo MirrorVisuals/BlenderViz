@@ -1,0 +1,2 @@
+[console_scripts]
+openskp = openskp.__init__:main
