@@ -73,15 +73,38 @@ def _uv_mapper(n, uvm, W, H):
 
 
 def _xform(mtx, scale):
-    """openskp's 13-number instance matrix (row-major 3x3, translation, scale) -> Matrix."""
+    """openskp's 13-number instance matrix (row-major 3x3, translation, scale) -> Matrix.
+
+    Returns (matrix, skewed). Blender objects hold location, rotation and scale only, so a
+    skewed SketchUp transform is straightened (axis lengths and handedness kept).
+    """
     m = list(mtx or ())
     if len(m) < 13:
-        return Matrix.Identity(4)
+        return Matrix.Identity(4), False
     s = m[12] or 1.0
-    return Matrix(((s * m[0], s * m[1], s * m[2], s * m[9] * INCH * scale),
-                   (s * m[3], s * m[4], s * m[5], s * m[10] * INCH * scale),
-                   (s * m[6], s * m[7], s * m[8], s * m[11] * INCH * scale),
-                   (0.0, 0.0, 0.0, 1.0)))
+    cols = [Vector((s * m[c], s * m[3 + c], s * m[6 + c])) for c in range(3)]
+    lens = [max(c.length, 1e-9) for c in cols]
+    dirs = [c / l if c.length > 1e-9 else None for c, l in zip(cols, lens)]
+    skewed = None in dirs or any(abs(dirs[i].dot(dirs[j])) > 1e-4
+                                  for i, j in ((0, 1), (0, 2), (1, 2)))
+    if skewed:
+        flip = cols[0].cross(cols[1]).dot(cols[2]) < 0
+        x = dirs[0] or Vector((1.0, 0.0, 0.0))
+        y = dirs[1] or (Vector((0.0, 1.0, 0.0)) if abs(x.y) < 0.9 else Vector((0.0, 0.0, 1.0)))
+        y = y - x * y.dot(x)
+        if y.length < 1e-6:
+            y = Vector((0.0, 1.0, 0.0)) if abs(x.y) < 0.9 else Vector((0.0, 0.0, 1.0))
+            y = y - x * y.dot(x)
+        y.normalize()
+        z = x.cross(y)
+        if flip:
+            z.negate()
+        cols = [x * lens[0], y * lens[1], z * lens[2]]
+    t = Vector((m[9], m[10], m[11])) * (s * INCH * scale)
+    return Matrix(((cols[0].x, cols[1].x, cols[2].x, t.x),
+                   (cols[0].y, cols[1].y, cols[2].y, t.y),
+                   (cols[0].z, cols[1].z, cols[2].z, t.z),
+                   (0.0, 0.0, 0.0, 1.0))), skewed
 
 
 class Settings:
@@ -110,6 +133,7 @@ class SkpImporter:
         self.objects = []
         self.n_tris = 0
         self.warnings = []
+        self.n_skewed = 0
 
     # -- materials ---------------------------------------------------------------------------
 
@@ -272,7 +296,7 @@ class SkpImporter:
                     uv = _uv_mapper(n, uvm, W, H)
                 except (ValueError, ZeroDivisionError):
                     uv = None
-            if not self.s.triangulate and len(loops) == 1:
+            if not self.s.triangulate and len(loops) == 1 and len(set(loops[0])) == len(loops[0]):
                 tris = [loops[0] if _newell([coords[i] for i in loops[0]]).dot(n) >= 0
                         else list(reversed(loops[0]))]
             else:
@@ -284,6 +308,8 @@ class SkpImporter:
                 tris = []
                 for t in found:
                     tri = [flat[t[0]], flat[t[1]], flat[t[2]]]
+                    if tri[0] == tri[1] or tri[1] == tri[2] or tri[0] == tri[2]:
+                        continue        # a loop that visits a vertex twice: skip the sliver
                     a, b, c = (coords[i] for i in tri)
                     if (b - a).cross(c - a).dot(n) < 0:
                         tri.reverse()
@@ -361,7 +387,10 @@ class SkpImporter:
         self.link(ob, col)
         ob.parent = parent
         ob.matrix_parent_inverse = Matrix.Identity(4)
-        ob.matrix_basis = _xform(inst.matrix, self.s.scale)
+        mtx, skewed = _xform(inst.matrix, self.s.scale)
+        ob.matrix_basis = mtx
+        if skewed:
+            self.n_skewed += 1
         if inst.hidden:
             ob.hide_viewport = True
             ob.hide_render = True
@@ -457,6 +486,8 @@ class SkpImporter:
                 lc = root_lc.children.get(col.name)
                 if lc is not None:
                     lc.hide_viewport = True
+        if self.n_skewed:
+            self.warnings.append(f"{self.n_skewed} skewed component copies were straightened")
         for ob in self.context.selected_objects:
             ob.select_set(False)
         top.select_set(True)
