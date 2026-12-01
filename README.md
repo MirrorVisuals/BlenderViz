@@ -330,6 +330,37 @@ stains, cracks. Add > Decal (Cylindrical, Spherical), or the Decals tab of the 3
   the sidebar lists only the selected ones.
 - Cycles only for now, without displacement.
 
+### Import: AutoCAD DWG
+
+File > Import > **AutoCAD DWG** (.dwg, .dxf), or drag a file into the 3D Viewport. Built in
+(`scripts/startup/viz_dwg_import`), it reads the drawing with the bundled ezdxf library.
+
+- **DWG through the ODA File Converter,** a free program from the Open Design Alliance that
+  each user installs once (it may not be redistributed). The first import without it opens a
+  window with a link to the download, and carries on once it is installed. Its location is in
+  Preferences > File Paths > Applications > **ODA File Converter**, found automatically in the
+  usual install folders. DXF files import without it.
+- **Options:** mesh or curves, text, dimensions, hatches, points, paper space, blocks as
+  instances or exploded, external references, units and placement. The options of the last
+  import are remembered between sessions.
+
+### Import: SketchUp (.skp)
+
+File > Import > **SketchUp (.skp)**, or drag a file into the 3D Viewport. Built in
+(`scripts/startup/viz_skp_import`), it reads the file with the bundled openskp library (MIT), so
+neither SketchUp nor its SDK is needed.
+
+- **Faces** become triangles (holes included), or single polygons where they have no holes
+  with Triangulate off. Soft and smooth edges shade smooth, the others stay crisp.
+- **Materials and textures** come with their color, opacity and texture placement as UVs; the
+  images are packed into the .blend file.
+- **Components** share one mesh between their copies; groups and components keep their nesting
+  as parented objects, and a component painted as a whole passes its material to its faces.
+- **Tags** become collections (hidden tags start hidden), **scenes** become cameras.
+- Everything goes in a collection named after the file, under an empty that moves it all.
+  Scale, Triangulate, Soft Edges as Smooth, Scenes as Cameras, Hidden Objects and Loose Edges
+  are remembered between sessions.
+
 ### Preferences: Scene Selector Position
 
 Interface > Editors > **Scene Selector Position** puts the Scene and View Layer selectors at

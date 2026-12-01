@@ -749,6 +749,11 @@ add_blender_test(
 )
 
 add_blender_test(
+  skp_import
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_skp_import.py
+)
+
+add_blender_test(
   batch_render
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_batch_render.py
 )
