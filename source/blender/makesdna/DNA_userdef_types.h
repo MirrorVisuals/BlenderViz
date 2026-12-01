@@ -941,6 +941,8 @@ struct UserDef {
   char text_editor[/*FILE_MAX*/ 1024] = "";
   char text_editor_args[256] = "";
   char anim_player[/*FILE_MAX*/ 1024] = "";
+  /** BlenderViz: the ODA File Converter, used to import AutoCAD DWG drawings. */
+  char oda_file_converter[/*FILE_MAX*/ 1024] = "";
   int anim_player_preset = 0;
 
   /** Minimum spacing between grid-lines in View2D grids. */

@@ -1687,6 +1687,12 @@ class USERPREF_PT_file_paths_applications(FilePathsPanel, Panel):
         if paths.animation_player_preset == 'CUSTOM':
             col.prop(paths, "animation_player", text="Player")
 
+        # BlenderViz: AutoCAD DWG import (`viz_dwg_import`).
+        row = col.row(align=True)
+        row.prop(paths, "oda_file_converter", text="ODA File Converter")
+        if hasattr(bpy.ops.dwg, "detect_converter"):
+            row.operator("dwg.detect_converter", text="", icon='VIEWZOOM')
+
 
 class USERPREF_PT_text_editor(FilePathsPanel, Panel):
     bl_label = "Text Editor"

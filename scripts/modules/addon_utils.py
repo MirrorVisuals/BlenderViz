@@ -339,6 +339,7 @@ def _addon_remove(module_name):
 _builtin_extensions = {
     "maxline": "Max Line, scripts/startup/viz_maxline.py",
     "batch_camera_renderer": "Batch Camera Renderer, scripts/startup/viz_batch_render.py",
+    "dwg_importer": "Import AutoCAD DWG, scripts/startup/viz_dwg_import",
 }
 
 # BlenderViz: legacy add-ons that are now built in.

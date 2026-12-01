@@ -7451,6 +7451,15 @@ static void rna_def_userdef_filepaths(BlenderRNA *brna)
   RNA_def_property_string_sdna(prop, nullptr, "image_editor");
   RNA_def_property_ui_text(prop, "Image Editor", "Path to an image editor");
 
+  /* BlenderViz: File > Import > AutoCAD DWG (scripts/startup/viz_dwg_import). */
+  prop = RNA_def_property(srna, "oda_file_converter", PROP_STRING, PROP_FILEPATH);
+  RNA_def_property_string_sdna(prop, nullptr, "oda_file_converter");
+  RNA_def_property_ui_text(prop,
+                           "ODA File Converter",
+                           "Path to the ODA File Converter (a free download from the Open Design "
+                           "Alliance), used to import AutoCAD DWG drawings. Empty: found "
+                           "automatically in the usual install folders");
+
   prop = RNA_def_property(srna, "text_editor", PROP_STRING, PROP_FILEPATH);
   RNA_def_property_string_sdna(prop, nullptr, "text_editor");
   RNA_def_property_ui_text(prop,
