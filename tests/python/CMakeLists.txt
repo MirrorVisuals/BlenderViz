@@ -754,6 +754,11 @@ add_blender_test(
 )
 
 add_blender_test(
+  viz_roundtrip
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_viz_roundtrip.py
+)
+
+add_blender_test(
   batch_render
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_batch_render.py
 )
