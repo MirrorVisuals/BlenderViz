@@ -10,11 +10,11 @@ import traceback
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, FloatProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ImportHelper
 
-REMEMBERED = ("scale", "triangulate", "import_cameras", "import_hidden", "import_edges", "smooth")
+REMEMBERED = ("units", "scene_units", "triangulate", "import_cameras", "import_hidden", "import_edges", "smooth")
 
 
 def _options_file() -> str:
@@ -58,9 +58,32 @@ class SKP_OT_import(Operator, ImportHelper):
     files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
     directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
 
+    units: EnumProperty(
+        name="File Units",
+        description="What the lengths in the file mean",
+        items=(
+            ('AUTO', "Automatic", "Real size, from the unit the model is drawn in (recommended)"),
+            (None),
+            ('METERS', "Meters", "Read the model's lengths as meters"),
+            ('CENTIMETERS', "Centimeters", "Read the model's lengths as centimeters"),
+            ('MILLIMETERS', "Millimeters", "Read the model's lengths as millimeters"),
+            (None),
+            ('INCHES', "Inches", "Read the model's lengths as inches"),
+            ('FEET', "Feet", "Read the model's lengths as feet"),
+            ('YARDS', "Yards", "Read the model's lengths as yards"),
+        ),
+        default='AUTO',
+    )
+    scene_units: BoolProperty(
+        name="Match Scene Units",
+        description="Follow the scene's Unit Scale, so the model keeps its size when one Blender "
+        "unit is, for example, a millimeter",
+        default=True,
+    )
     scale: FloatProperty(
-        name="Scale", description="Extra multiplier on top of SketchUp's inches to metres",
+        name="Scale", description="Extra multiplier on top of the file units",
         default=1.0, min=1e-6, max=1e6, soft_min=0.001, soft_max=1000.0,
+        options={'HIDDEN', 'SKIP_SAVE'},
     )
     triangulate: BoolProperty(
         name="Triangulate",
@@ -94,7 +117,12 @@ class SKP_OT_import(Operator, ImportHelper):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
-        layout.prop(self, "scale")
+        col = layout.column(heading="Units")
+        col.prop(self, "units")
+        col.prop(self, "scene_units")
+        us = context.scene.unit_settings
+        if self.scene_units and abs(us.scale_length - 1.0) > 1e-9:
+            col.label(text=f"Scene: 1 unit = {us.scale_length:g} m", icon='INFO')
         col = layout.column(heading="Geometry")
         col.prop(self, "triangulate")
         col.prop(self, "smooth")
@@ -124,7 +152,7 @@ class SKP_OT_import(Operator, ImportHelper):
             self.report({'ERROR'}, "No SketchUp file selected")
             return {'CANCELLED'}
         save_options(self)
-        settings = Settings(scale=self.scale, triangulate=self.triangulate, cameras=self.import_cameras,
+        settings = Settings(scale=self.scale, units=self.units, scene_units=self.scene_units, triangulate=self.triangulate, cameras=self.import_cameras,
                             hidden=self.import_hidden, edges=self.import_edges, smooth=self.smooth)
         done = 0
         for path in paths:
@@ -138,8 +166,8 @@ class SKP_OT_import(Operator, ImportHelper):
             done += 1
             for w in res["warnings"][:5]:
                 self.report({'WARNING'}, w)
-            self.report({'INFO'}, "{}: {} objects, {} triangles, {} materials, {} cameras in {:.1f}s".format(
-                path.name, res["objects"], res["triangles"], res["materials"], res["cameras"],
+            self.report({'INFO'}, "{} ({}): {} objects, {} triangles, {} materials, {} cameras in {:.1f}s".format(
+                path.name, res["file_units"], res["objects"], res["triangles"], res["materials"], res["cameras"],
                 time.perf_counter() - started))
         return {'FINISHED'} if done else {'CANCELLED'}
 

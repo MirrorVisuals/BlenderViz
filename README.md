@@ -357,9 +357,12 @@ neither SketchUp nor its SDK is needed.
 - **Components** share one mesh between their copies; groups and components keep their nesting
   as parented objects, and a component painted as a whole passes its material to its faces.
 - **Tags** become collections (hidden tags start hidden), **scenes** become cameras.
+- **Units**: File Units is Automatic by default, which keeps the model's real size from the
+  unit it is drawn in (meters, millimeters, inches, ...). Picking a unit instead reads the
+  lengths as that unit, for a model drawn at the wrong scale. Match Scene Units follows the
+  scene's Unit Scale, so a model keeps its size in a scene where one unit is a millimeter.
 - Everything goes in a collection named after the file, under an empty that moves it all.
-  Scale, Triangulate, Soft Edges as Smooth, Scenes as Cameras, Hidden Objects and Loose Edges
-  are remembered between sessions.
+  The import options are remembered between sessions.
 
 ### Preferences: Scene Selector Position
 
