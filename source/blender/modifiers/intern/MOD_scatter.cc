@@ -34,6 +34,7 @@
 #include "BLT_translation.hh"
 
 #include "DNA_collection_types.h"
+#include "DNA_color_types.h"
 #include "DNA_curve_types.h"
 #include "DNA_image_types.h"
 #include "DNA_layer_types.h"
@@ -45,6 +46,7 @@
 #include "BKE_attribute.hh"
 #include "BKE_bvhutils.hh"
 #include "BKE_collection.hh"
+#include "BKE_colortools.hh"
 #include "BKE_curve_legacy_convert.hh"
 #include "BKE_curves.hh"
 #include "BKE_geometry_set.hh"
@@ -86,6 +88,8 @@ static void init_data(ModifierData *md)
 {
   ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
   INIT_DEFAULT_STRUCT_AFTER(smd, modifier);
+  smd->falloff_density_curve = BKE_curvemapping_add(1, 0.0f, 0.0f, 1.0f, 1.0f);
+  smd->falloff_scale_curve = BKE_curvemapping_add(1, 0.0f, 0.0f, 1.0f, 1.0f);
 }
 
 template<typename T> static T *dup_array(const T *src)
@@ -101,6 +105,12 @@ static void copy_data(const ModifierData *md, ModifierData *target, const int fl
   tsmd->items = dup_array(smd->items);
   tsmd->areas = dup_array(smd->areas);
   tsmd->surfaces = dup_array(smd->surfaces);
+  tsmd->falloff_density_curve = smd->falloff_density_curve ?
+                                    BKE_curvemapping_copy(smd->falloff_density_curve) :
+                                    nullptr;
+  tsmd->falloff_scale_curve = smd->falloff_scale_curve ?
+                                  BKE_curvemapping_copy(smd->falloff_scale_curve) :
+                                  nullptr;
 }
 
 static void free_data(ModifierData *md)
@@ -110,6 +120,14 @@ static void free_data(ModifierData *md)
   MEM_SAFE_DELETE(smd->areas);
   MEM_SAFE_DELETE(smd->surfaces);
   smd->items_num = smd->areas_num = smd->surfaces_num = 0;
+  if (smd->falloff_density_curve) {
+    BKE_curvemapping_free(smd->falloff_density_curve);
+    smd->falloff_density_curve = nullptr;
+  }
+  if (smd->falloff_scale_curve) {
+    BKE_curvemapping_free(smd->falloff_scale_curve);
+    smd->falloff_scale_curve = nullptr;
+  }
 }
 
 static void foreach_ID_link(ModifierData *md, Object *ob, IDWalkFunc walk, void *user_data)
@@ -135,6 +153,12 @@ static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const Modi
   writer->write_struct_array(smd->items_num, smd->items);
   writer->write_struct_array(smd->areas_num, smd->areas);
   writer->write_struct_array(smd->surfaces_num, smd->surfaces);
+  if (smd->falloff_density_curve) {
+    BKE_curvemapping_blend_write(writer, smd->falloff_density_curve);
+  }
+  if (smd->falloff_scale_curve) {
+    BKE_curvemapping_blend_write(writer, smd->falloff_scale_curve);
+  }
 }
 
 static void blend_read(BlendDataReader *reader, ModifierData *md)
@@ -143,6 +167,16 @@ static void blend_read(BlendDataReader *reader, ModifierData *md)
   BLO_read_array_and_validate_size(reader, &smd->items, &smd->items_num);
   BLO_read_array_and_validate_size(reader, &smd->areas, &smd->areas_num);
   BLO_read_array_and_validate_size(reader, &smd->surfaces, &smd->surfaces_num);
+  for (CurveMapping **curve : {&smd->falloff_density_curve, &smd->falloff_scale_curve}) {
+    BLO_read_struct(reader, CurveMapping, curve);
+    if (*curve) {
+      BKE_curvemapping_blend_read(reader, *curve);
+    }
+    else {
+      /* Files from before the falloff. */
+      *curve = BKE_curvemapping_add(1, 0.0f, 0.0f, 1.0f, 1.0f);
+    }
+  }
 }
 
 static bool is_disabled(const Scene * /*scene*/, ModifierData *md, bool /*use_render_params*/)
@@ -301,7 +335,8 @@ static float area_depth(const Area2D &area, const float2 &p)
         }
       }
     }
-    return -1.0f;
+    /* Outside: no distance to the edge is known, so no falloff around mesh areas. */
+    return -1.0e6f;
   }
   float depth = -FLT_MAX;
   if (!area.rings.is_empty()) {
@@ -523,6 +558,79 @@ static std::optional<Bounds<float3>> collection_bounds(Collection *collection)
 /** \name Placement
  * \{ */
 
+/** Pick an item by its weight, from a random number in [0, 1). */
+static int pick_item(const Span<ItemInfo> items, const float weight_total, const float r)
+{
+  float pick = r * weight_total;
+  int item = -1;
+  for (const int i : items.index_range()) {
+    if (items[i].weight <= 0.0f || !items[i].valid) {
+      continue;
+    }
+    item = i;
+    if (pick < items[i].weight) {
+      break;
+    }
+    pick -= items[i].weight;
+  }
+  return item;
+}
+
+/**
+ * Clusters: the plane is split in patches (Voronoi cells of the cluster size), each with one
+ * item. Roughness bends the patch borders with noise, the blur mixes the two nearest patches
+ * near their border, and the noise mixes in items picked at random.
+ */
+static int pick_clustered(const ScatterModifierData &smd,
+                          const Span<ItemInfo> items,
+                          const float weight_total,
+                          const float2 &p,
+                          const CellRandom &rnd,
+                          const uint32_t seed)
+{
+  if (rnd.get(15) < smd.cluster_noise) {
+    return pick_item(items, weight_total, rnd.get(3));
+  }
+  const float size = std::max(smd.cluster_size, 1e-3f);
+  float2 q = p / size;
+  if (smd.cluster_roughness > 0.0f) {
+    const float z = float(seed % 1024u) * 0.37f;
+    const float2 warp(noise::perlin_signed(float3(q * 2.0f, z)),
+                      noise::perlin_signed(float3(q * 2.0f + float2(17.3f, 5.1f), z)));
+    q += warp * (0.6f * smd.cluster_roughness);
+  }
+  const int cx = int(std::floor(q.x)), cy = int(std::floor(q.y));
+  float d1 = FLT_MAX, d2 = FLT_MAX;
+  uint32_t h1 = 0, h2 = 0;
+  for (int ox = -1; ox <= 1; ox++) {
+    for (int oy = -1; oy <= 1; oy++) {
+      const uint32_t h = noise::hash(uint32_t(cx + ox), uint32_t(cy + oy), seed ^ 0x5bd1e995u);
+      const float2 center(float(cx + ox) + noise::hash_to_float(h, 1u, 2u),
+                          float(cy + oy) + noise::hash_to_float(h, 3u, 4u));
+      const float d = math::distance(q, center);
+      if (d < d1) {
+        d2 = d1;
+        h2 = h1;
+        d1 = d;
+        h1 = h;
+      }
+      else if (d < d2) {
+        d2 = d;
+        h2 = h;
+      }
+    }
+  }
+  uint32_t cell = h1;
+  const float blur = std::clamp(smd.cluster_blur, 0.0f, 1.0f) * 0.5f;
+  if (blur > 0.0f && d2 - d1 < blur) {
+    const float mix = 0.5f * (1.0f - (d2 - d1) / blur);
+    if (rnd.get(14) < mix) {
+      cell = h2;
+    }
+  }
+  return pick_item(items, weight_total, noise::hash_to_float(cell, 7u, 11u));
+}
+
 struct Placed {
   float4x4 transform;
   int item;
@@ -556,6 +664,11 @@ static float map_value(const ImBuf *ibuf, const ScatterModifierData &smd, const 
   }
   value = std::clamp(value, 0.0f, 1.0f);
   return (smd.flag & MOD_SCATTER_MAP_INVERT) ? 1.0f - value : value;
+}
+
+static float curve_value(const CurveMapping *curve, const float t)
+{
+  return curve ? BKE_curvemapping_evaluateF(curve, 0, t) : t;
 }
 
 static float4x4 item_frame(const float3 &up_in, const float3 &translate)
@@ -721,6 +834,21 @@ static void modify_geometry_set(ModifierData *md,
   }
 
   const uint32_t seed = uint32_t(smd->seed) * 2654435761u + 17u;
+  const bool use_falloff = smd->flag & (MOD_SCATTER_FALLOFF_DENSITY | MOD_SCATTER_FALLOFF_SCALE);
+  const float falloff_include = use_falloff ? std::max(smd->falloff_include, 0.0f) : 0.0f;
+  const float falloff_exclude = use_falloff ? std::max(smd->falloff_exclude, 0.0f) : 0.0f;
+  const float falloff_strength = std::clamp(smd->falloff_strength, 0.0f, 1.0f);
+  const CurveMapping *density_curve = smd->falloff_density_curve;
+  const CurveMapping *scale_curve = smd->falloff_scale_curve;
+  if (use_falloff) {
+    /* Before the threads read them. */
+    if (smd->falloff_density_curve) {
+      BKE_curvemapping_init(smd->falloff_density_curve);
+    }
+    if (smd->falloff_scale_curve) {
+      BKE_curvemapping_init(smd->falloff_scale_curve);
+    }
+  }
   const bool size_check = smd->boundary == MOD_SCATTER_BOUNDARY_SIZE;
   const float slope_min = smd->slope_min, slope_max = smd->slope_max;
 
@@ -749,18 +877,9 @@ static void modify_geometry_set(ModifierData *md,
       }
 
       /* Which item. */
-      float pick = rnd.get(3) * weight_total;
-      int item = -1;
-      for (const int i : items.index_range()) {
-        if (items[i].weight <= 0.0f || !items[i].valid) {
-          continue;
-        }
-        item = i;
-        if (pick < items[i].weight) {
-          break;
-        }
-        pick -= items[i].weight;
-      }
+      const int item = smd->diversity == MOD_SCATTER_DIVERSITY_CLUSTERS ?
+                           pick_clustered(*smd, items, weight_total, p, rnd, seed) :
+                           pick_item(items, weight_total, rnd.get(3));
       if (item < 0 || items[item].disabled) {
         continue;
       }
@@ -780,38 +899,69 @@ static void modify_geometry_set(ModifierData *md,
       const float radius = items[item].radius * std::max(std::abs(scale.x), std::abs(scale.y));
       const float need = size_check ? radius : 0.0f;
 
-      /* Areas. */
+      /* Areas: how deep inside the includes, how far from the excludes. */
+      float inside_depth = FLT_MAX;
       if (!includes.is_empty()) {
-        bool inside = false;
+        inside_depth = -FLT_MAX;
         for (const Area2D &area : includes) {
           if (p.x < area.bounds.min.x || p.x > area.bounds.max.x || p.y < area.bounds.min.y ||
               p.y > area.bounds.max.y)
           {
             continue;
           }
-          if (area_depth(area, p) > need) {
-            inside = true;
+          inside_depth = std::max(inside_depth, area_depth(area, p));
+          if (inside_depth > need + falloff_include) {
             break;
           }
         }
-        if (!inside) {
+        if (inside_depth <= need) {
           continue;
         }
       }
-      bool excluded = false;
+      float outside_distance = FLT_MAX;
+      const float reach = std::max(need, falloff_exclude);
       for (const Area2D &area : excludes) {
-        if (p.x < area.bounds.min.x - need || p.x > area.bounds.max.x + need ||
-            p.y < area.bounds.min.y - need || p.y > area.bounds.max.y + need)
+        if (p.x < area.bounds.min.x - reach || p.x > area.bounds.max.x + reach ||
+            p.y < area.bounds.min.y - reach || p.y > area.bounds.max.y + reach)
         {
           continue;
         }
-        if (area_depth(area, p) > -need) {
-          excluded = true;
+        outside_distance = std::min(outside_distance, -area_depth(area, p));
+        if (outside_distance < need) {
           break;
         }
       }
-      if (excluded) {
+      if (outside_distance < need) {
         continue;
+      }
+
+      /* Falloff: 0 at the edge, 1 at the falloff distance and beyond. */
+      if (use_falloff) {
+        float t = 1.0f;
+        if (falloff_include > 0.0f && inside_depth < FLT_MAX) {
+          t = std::min(t, std::clamp((inside_depth - need) / falloff_include, 0.0f, 1.0f));
+        }
+        if (falloff_exclude > 0.0f && outside_distance < FLT_MAX) {
+          t = std::min(t, std::clamp((outside_distance - need) / falloff_exclude, 0.0f, 1.0f));
+        }
+        if (t < 1.0f) {
+          if (smd->flag & MOD_SCATTER_FALLOFF_DENSITY) {
+            const float f = lerp(1.0f, curve_value(density_curve, t), falloff_strength);
+            if (rnd.get(16) >= f) {
+              continue;
+            }
+          }
+          if (smd->flag & MOD_SCATTER_FALLOFF_SCALE) {
+            const float f = std::max(lerp(1.0f, curve_value(scale_curve, t), falloff_strength),
+                                     0.0f);
+            if (smd->flag & MOD_SCATTER_FALLOFF_HEIGHT_ONLY) {
+              scale.z *= f;
+            }
+            else {
+              scale *= f;
+            }
+          }
+        }
       }
 
       /* Random translation, in the scatter plane before dropping. */
