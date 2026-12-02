@@ -534,6 +534,135 @@ try:
     bpy.data.collections.remove(real)
     mod.show_viewport = mod.show_render = True
 
+    print("Path mode")
+    saved_rot = (tuple(mod.rotate_min), tuple(mod.rotate_max))
+    mod.rotate_min = (0, 0, 0)
+    mod.rotate_max = (0, 0, 0)
+    cu = bpy.data.curves.new("Road", 'CURVE')
+    cu.dimensions = '3D'
+    sp = cu.splines.new('POLY')
+    sp.points.add(4)
+    road_pts = [(-8.0, 4.0, 3.0), (-4.0, 4.0, 3.0), (0.0, 4.0, 3.0), (4.0, 4.0, 3.0), (8.0, 4.0, 3.0)]
+    for pt, co in zip(sp.points, road_pts):
+        pt.co = (*co, 1.0)
+    road = bpy.data.objects.new("Road", cu)
+    scene.collection.objects.link(road)
+    mod.distribution_mode = 'PATH'
+    ri = mod.area_add(object=road, mode='INCLUDE')
+    mod.path_spacing = 2.0
+    inst = instances(scatter)
+    check(len(inst) == 9, "spacing 2 on a 16 m road: 9 items (%d)" % len(inst))
+    check(all(abs(m.translation.y - 4.0) < 1e-4 and abs(m.translation.z - 3.0) < 1e-4 for _n, m in inst),
+          "on the road, at its height (not dropped)")
+    mod.use_on_surfaces = True
+    inst = instances(scatter)
+    check(all(abs(m.translation.z - terrain_height(terrain, m.translation.x, m.translation.y)) < 1e-3 for _n, m in inst),
+          "Drop on Surfaces: on the terrain")
+    mod.use_on_surfaces = False
+    mod.use_path_vertices = True
+    inst = instances(scatter)
+    got = sorted((round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in inst)
+    check(got == sorted((round(x, 3), round(y, 3)) for x, y, _z in road_pts), "On Points: one item on every point of the curve (%d)" % len(inst))
+    mod.use_path_vertices = False
+    mod.path_rows = 3
+    mod.path_row_spacing = 1.5
+    inst = instances(scatter)
+    ys = sorted({round(m.translation.y, 3) for _n, m in inst})
+    check(len(inst) == 27 and ys == [2.5, 4.0, 5.5], "3 rows 1.5 m apart (%d items, rows at %s)" % (len(inst), ys))
+    mod.path_rows = 1
+    mod.path_lateral = 2.0
+    inst = instances(scatter)
+    check(inst and all(abs(abs(m.translation.y - 4.0) - 2.0) < 1e-3 for _n, m in inst), "side offset 2 m")
+    mod.path_lateral = 0.0
+    mod.use_path_align = True
+    road.rotation_euler = (0.0, 0.0, math.radians(30))
+    inst = instances(scatter)
+    want = Vector((math.cos(math.radians(30)), math.sin(math.radians(30)), 0.0))
+    check(inst and all(abs(m.to_3x3().normalized().col[0].dot(want)) > 0.999 for _n, m in inst),
+          "Align to Path: X along the (rotated) road")
+    road.rotation_euler = (0.0, 0.0, 0.0)
+    mod.use_path_align = False
+    mod.area_remove(index=ri)
+
+    print("Reference mode")
+    markers = bpy.data.collections.new("Markers")
+    scene.collection.children.link(markers)
+    marks = []
+    for k, (x, y, rz, sc) in enumerate(((-5, -5, 0.3, 1.0), (5, -5, 1.2, 2.0), (-5, 5, 2.0, 0.5), (5, 5, 0.0, 1.5))):
+        e = bpy.data.objects.new("Mark%d" % k, None)
+        e.location = (x, y, 1.0)
+        e.rotation_euler = (0.0, 0.0, rz)
+        e.scale = (sc, sc, sc)
+        markers.objects.link(e)
+        marks.append(e)
+    mod.distribution_mode = 'REFERENCE'
+    mod.reference_collection = markers
+    mod.scale_min, mod.scale_max = (1, 1, 1), (1, 1, 1)
+    bpy.context.view_layer.update()
+    inst = instances(scatter)
+    got = sorted((round(m.translation.x, 3), round(m.translation.y, 3), round(m.translation.z, 3)) for _n, m in inst)
+    check(got == sorted((float(e.location.x), float(e.location.y), 1.0) for e in marks), "one item on every marker (%d)" % len(inst))
+    mod.use_reference_rotation = True
+    mod.use_reference_scale = True
+    inst = instances(scatter)
+    ok = True
+    for e in marks:
+        m = min((m for _n, m in inst), key=lambda m: (m.translation - e.location).length)
+        ok &= abs(m.to_euler().z - e.rotation_euler.z) < 1e-3 and abs(m.to_scale().x - e.scale.x) < 1e-3
+    check(ok, "with the markers' rotation and scale")
+    marks[0].location.x = -7.0
+    bpy.context.view_layer.update()
+    inst = instances(scatter)
+    check(any(abs(m.translation.x + 7.0) < 1e-3 for _n, m in inst), "moving a marker moves its item")
+    mod.use_on_surfaces = True
+    inst = instances(scatter)
+    check(all(abs(m.translation.z - terrain_height(terrain, m.translation.x, m.translation.y)) < 1e-3 for _n, m in inst),
+          "Drop on Surfaces: markers' items on the terrain")
+    mod.use_on_surfaces = False
+    mod.use_reference_rotation = mod.use_reference_scale = False
+    mod.reference_collection = None
+    mod.distribution_mode = 'AREA'
+
+    print("UV mode")
+    bpy.ops.mesh.primitive_plane_add(size=4.0, location=(0.0, 12.0, 2.0), rotation=(math.radians(90), 0.0, 0.0))
+    wall = bpy.context.object
+    wall.name = "Wall"
+    terrain_surface = mod.scatter_surfaces[0].object
+    mod.surface_remove(index=0)
+    mod.surface_add(object=wall)
+    mod.surface_mode = 'UV'
+    mod.density = 4.0
+    inst = instances(scatter)
+    check(abs(len(inst) - 64) < 64 * 0.25, "a 4 x 4 m wall at 4 per m²: about 64 items (%d)" % len(inst))
+    normal = (wall.matrix_world.to_3x3() @ Vector((0, 0, 1))).normalized()
+    check(inst and all(abs(m.translation.y - 12.0) < 1e-3 and abs(m.translation.x) <= 2.0 + 1e-3 and
+                       abs(m.translation.z - 2.0) <= 2.0 + 1e-3 for _n, m in inst),
+          "on the wall itself")
+    check(all(m.to_3x3().normalized().col[2].dot(normal) > 0.999 for _n, m in inst),
+          "standing out of the wall, along its normal")
+    left = sum(1 for _n, m in inst if m.translation.x < 0)
+    check(0.35 * len(inst) < left < 0.65 * len(inst), "spread over the whole wall (%d of %d on the left)" % (left, len(inst)))
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=2.0, location=(0.0, -14.0, 3.0))
+    ball = bpy.context.object
+    ball.name = "Ball"
+    mod.surface_remove(index=0)
+    mod.surface_add(object=ball)
+    inst = instances(scatter)
+    center = Vector((0.0, -14.0, 3.0))
+    dist_err = max(abs((m.translation - center).length - 2.0) for _n, m in inst) if inst else 1.0
+    out_ok = all(m.to_3x3().normalized().col[2].dot((m.translation - center).normalized()) > 0.95 for _n, m in inst)
+    below = sum(1 for _n, m in inst if m.translation.z < 3.0)
+    check(inst and dist_err < 0.05 and out_ok, "on a sphere, all round, pointing outwards (%d items, err %.3f)" % (len(inst), dist_err))
+    check(0.2 * len(inst) < below < 0.8 * len(inst), "also under it (%d of %d)" % (below, len(inst)))
+    mod.surface_mode = 'XY'
+    mod.surface_remove(index=0)
+    mod.surface_add(object=terrain_surface)
+    mod.density = 0.5
+    mod.rotate_min, mod.rotate_max = saved_rot
+    mod.scale_min, mod.scale_max = (0.8, 0.8, 0.8), (1.2, 1.2, 1.2)
+    for o in (wall, ball):
+        bpy.data.objects.remove(o)
+
     print("Viewport display")
     n_full = len(instances(scatter))
     mod.display_percent = 25.0

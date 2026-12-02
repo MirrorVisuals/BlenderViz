@@ -9328,6 +9328,93 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Far Scale", "Scale of the items at the end distance");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
+  static const EnumPropertyItem mode_items[] = {
+      {MOD_SCATTER_MODE_AREA, "AREA", 0, "Area", "Fill the areas (or the surfaces)"},
+      {MOD_SCATTER_MODE_PATH,
+       "PATH",
+       0,
+       "Path",
+       "Along the include curves, at a spacing or on their points"},
+      {MOD_SCATTER_MODE_REFERENCE,
+       "REFERENCE",
+       0,
+       "Reference",
+       "On the objects of a collection (markers)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "distribution_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, mode_items);
+  RNA_def_property_ui_text(prop, "Mode", "Where the positions come from");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  static const EnumPropertyItem surface_mode_items[] = {
+      {MOD_SCATTER_SURFACE_XY,
+       "XY",
+       0,
+       "XY",
+       "Placed in the scatter's XY plane, then dropped onto the surfaces"},
+      {MOD_SCATTER_SURFACE_UV,
+       "UV",
+       0,
+       "UV",
+       "Spread over the surfaces themselves by their UVs, along their normals (walls, round "
+       "shapes)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "surface_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, surface_mode_items);
+  RNA_def_property_ui_text(prop, "Surface Mode", "How the items go onto the surfaces");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  def_flag("use_path_vertices",
+           MOD_SCATTER_PATH_VERTICES,
+           "On Points",
+           "One item on every point of the curves, instead of at the spacing");
+  def_flag("use_path_align",
+           MOD_SCATTER_PATH_ALIGN,
+           "Align to Path",
+           "The items' X axis follows the curve");
+  def_flag("use_reference_rotation",
+           MOD_SCATTER_REFERENCE_ROTATION,
+           "Use Rotation",
+           "The items take the rotation of their marker");
+  def_flag("use_reference_scale",
+           MOD_SCATTER_REFERENCE_SCALE,
+           "Use Scale",
+           "The items take the scale of their marker");
+  def_flag("use_on_surfaces",
+           MOD_SCATTER_ON_SURFACES,
+           "Drop on Surfaces",
+           "Path and Reference: the items drop onto the surfaces (else they stay at the curve or "
+           "marker)");
+
+  prop = RNA_def_property(srna, "reference_collection", PROP_POINTER, PROP_NONE);
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Markers", "One item on every object of this collection");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  prop = RNA_def_property(srna, "path_spacing", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.001f, FLT_MAX);
+  RNA_def_property_ui_text(prop, "Spacing", "Distance between items along the path");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "path_offset", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_ui_text(prop, "Start", "Where the first item is, along the path");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "path_lateral", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_ui_text(prop, "Side Offset", "Move the items sideways from the path");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "path_spacing_random", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Random Spacing", "Random change of the spacing");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "path_rows", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 1000);
+  RNA_def_property_ui_text(prop, "Rows", "Parallel rows along the path");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "path_row_spacing", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_ui_text(prop, "Row Spacing", "Distance between the rows");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
   prop = RNA_def_property(srna, "tint_color_a", PROP_FLOAT, PROP_COLOR_GAMMA);
   RNA_def_property_array(prop, 3);
   RNA_def_property_range(prop, 0.0f, 1.0f);

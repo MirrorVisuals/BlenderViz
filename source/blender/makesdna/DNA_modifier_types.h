@@ -2526,6 +2526,32 @@ enum ScatterModifierFlag {
   MOD_SCATTER_LOD = (1 << 14),
   /** No items beyond the far distance from the camera. */
   MOD_SCATTER_CAMERA_FAR = (1 << 15),
+  /** Path mode: one item on every point of the curves, instead of the spacing. */
+  MOD_SCATTER_PATH_VERTICES = (1 << 16),
+  /** Path mode: the items' X axis follows the curve. */
+  MOD_SCATTER_PATH_ALIGN = (1 << 17),
+  /** Reference mode: the items take the rotation of their marker. */
+  MOD_SCATTER_REFERENCE_ROTATION = (1 << 18),
+  /** Reference mode: the items take the scale of their marker. */
+  MOD_SCATTER_REFERENCE_SCALE = (1 << 19),
+  /** Reference and path modes: the items drop onto the surfaces (else they stay where they are). */
+  MOD_SCATTER_ON_SURFACES = (1 << 20),
+};
+
+enum ScatterDistributionMode {
+  /** Fill the areas (or the surfaces). */
+  MOD_SCATTER_MODE_AREA = 0,
+  /** Along the include curves, at a spacing or on their points. */
+  MOD_SCATTER_MODE_PATH = 1,
+  /** On the objects of the reference collection (markers). */
+  MOD_SCATTER_MODE_REFERENCE = 2,
+};
+
+enum ScatterSurfaceMode {
+  /** Placed in the scatter's XY plane, then dropped onto the surfaces. */
+  MOD_SCATTER_SURFACE_XY = 0,
+  /** Spread over the surfaces themselves by their UVs (walls, round shapes). */
+  MOD_SCATTER_SURFACE_UV = 1,
 };
 
 enum ScatterDiversity {
@@ -2561,6 +2587,8 @@ struct ScatterModifierData {
   struct CurveMapping *falloff_scale_curve = nullptr;
   /** Camera for clipping, distance falloff and LOD; none: the scene camera. */
   struct Object *camera = nullptr;
+  /** Reference mode: one item on every object of this collection. */
+  struct Collection *reference_collection = nullptr;
 
   int items_num = 0;
   int active_item = 0;
@@ -2658,6 +2686,20 @@ struct ScatterModifierData {
   float tint_hue = 0.02f;
   float tint_saturation = 0.1f;
   float tint_value = 0.15f;
+
+  /** #ScatterDistributionMode. */
+  int distribution_mode = MOD_SCATTER_MODE_AREA;
+  /** #ScatterSurfaceMode. */
+  int surface_mode = MOD_SCATTER_SURFACE_XY;
+  /** Path mode: distance between items, where the first one is, and a sideways offset. */
+  float path_spacing = 2.0f;
+  float path_offset = 0.0f;
+  float path_lateral = 0.0f;
+  /** Path mode: random change of the spacing, as a fraction of it. */
+  float path_spacing_random = 0.0f;
+  /** Path mode: parallel rows, and the distance between them. */
+  int path_rows = 1;
+  float path_row_spacing = 2.0f;
 };
 
 /** \} */

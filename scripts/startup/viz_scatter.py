@@ -619,9 +619,33 @@ class VIEW3D_PT_scatter_distribution(_ScatterPanel, Panel):
         layout = self.layout
         layout.use_property_split = True
         _ob, mod = current_scatter(context)
+        layout.prop(mod, "distribution_mode", expand=True)
+        if mod.distribution_mode == 'PATH':
+            box = layout.box()
+            box.label(text="Along the include curves (Areas).", icon='CURVE_DATA')
+            box.prop(mod, "use_path_vertices")
+            col = box.column(align=True)
+            col.active = not mod.use_path_vertices
+            col.prop(mod, "path_spacing")
+            col.prop(mod, "path_offset")
+            col.prop(mod, "path_spacing_random")
+            col = box.column(align=True)
+            col.prop(mod, "path_rows")
+            if mod.path_rows > 1:
+                col.prop(mod, "path_row_spacing")
+            col.prop(mod, "path_lateral")
+            box.prop(mod, "use_path_align")
+            box.prop(mod, "use_on_surfaces")
+        elif mod.distribution_mode == 'REFERENCE':
+            box = layout.box()
+            box.prop(mod, "reference_collection")
+            box.prop(mod, "use_reference_rotation")
+            box.prop(mod, "use_reference_scale")
+            box.prop(mod, "use_on_surfaces")
         col = layout.column(align=True)
-        col.prop(mod, "density")
-        col.prop(mod, "randomness")
+        if mod.distribution_mode == 'AREA':
+            col.prop(mod, "density")
+            col.prop(mod, "randomness")
         col.prop(mod, "seed")
         col.prop(mod, "max_items")
         layout.separator()
@@ -737,8 +761,12 @@ class VIEW3D_PT_scatter_surfaces(_ScatterPanel, Panel):
         surfaces = mod.scatter_surfaces
         if len(surfaces) and 0 <= mod.active_surface_index < len(surfaces):
             layout.prop(surfaces[mod.active_surface_index], "object")
-        layout.prop(mod, "use_surfaces_as_area")
-        layout.prop(mod, "direction", slider=True)
+        layout.prop(mod, "surface_mode", expand=True)
+        if mod.surface_mode == 'UV':
+            layout.label(text="Over the surfaces by their UVs, along the normals.", icon='INFO')
+        else:
+            layout.prop(mod, "use_surfaces_as_area")
+            layout.prop(mod, "direction", slider=True)
         layout.prop(mod, "use_altitude_limit")
         sub = layout.column(align=True)
         sub.active = mod.use_altitude_limit
