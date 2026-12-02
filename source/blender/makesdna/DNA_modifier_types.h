@@ -2439,6 +2439,8 @@ enum ScatterItemFlag {
 struct ScatterItem {
   struct Object *object = nullptr;
   struct Collection *collection = nullptr;
+  /** Level of detail: used instead of the item beyond the LOD distance from the camera. */
+  struct Object *lod_object = nullptr;
   /** Weight for picking this item; the weights of all items are normalized. */
   float probability = 100.0f;
   /** Size of this item, on top of the random scale. */
@@ -2512,6 +2514,18 @@ enum ScatterModifierFlag {
   MOD_SCATTER_FALLOFF_SCALE = (1 << 8),
   /** The scale falloff changes the height only. */
   MOD_SCATTER_FALLOFF_HEIGHT_ONLY = (1 << 9),
+  /** Only items the camera sees (with a margin), and those just behind it. */
+  MOD_SCATTER_CAMERA_CLIP = (1 << 10),
+  /** The camera options also act in the viewport (else in renders only). */
+  MOD_SCATTER_CAMERA_VIEWPORT = (1 << 11),
+  /** Fewer items far from the camera. */
+  MOD_SCATTER_DISTANCE_DENSITY = (1 << 12),
+  /** Smaller (or bigger) items far from the camera. */
+  MOD_SCATTER_DISTANCE_SCALE = (1 << 13),
+  /** Items far from the camera use their LOD object. */
+  MOD_SCATTER_LOD = (1 << 14),
+  /** No items beyond the far distance from the camera. */
+  MOD_SCATTER_CAMERA_FAR = (1 << 15),
 };
 
 enum ScatterDiversity {
@@ -2545,6 +2559,8 @@ struct ScatterModifierData {
   /** Falloff near the area edges: 0 at the edge, 1 at the falloff distance. */
   struct CurveMapping *falloff_density_curve = nullptr;
   struct CurveMapping *falloff_scale_curve = nullptr;
+  /** Camera for clipping, distance falloff and LOD; none: the scene camera. */
+  struct Object *camera = nullptr;
 
   int items_num = 0;
   int active_item = 0;
@@ -2616,6 +2632,22 @@ struct ScatterModifierData {
   float falloff_exclude = 2.0f;
   /** Strength of the falloff (0: none, 1: the full curve). */
   float falloff_strength = 1.0f;
+
+  /** Camera: margin around the view, as a fraction of its size. */
+  float camera_expand = 0.1f;
+  /** Camera: no items further than this. */
+  float camera_far = 500.0f;
+  /** Camera: items this far behind the camera stay (for their shadows). */
+  float camera_back_offset = 5.0f;
+  /** Distance falloff from #distance_min (no change) to #distance_max (the far values). */
+  float distance_min = 20.0f;
+  float distance_max = 200.0f;
+  /** Share of the items kept at #distance_max and beyond. */
+  float distance_density = 0.25f;
+  /** Scale of the items at #distance_max and beyond. */
+  float distance_scale = 1.0f;
+  /** Items further than this from the camera use their LOD object. */
+  float lod_distance = 50.0f;
 };
 
 /** \} */

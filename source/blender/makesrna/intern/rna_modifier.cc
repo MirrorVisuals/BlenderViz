@@ -8914,6 +8914,14 @@ static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
       prop, "Collection", "Collection to scatter as one item (used when no object is set)");
   RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
 
+  prop = RNA_def_property(srna, "lod_object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Scatter_not_self_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "LOD Object",
+                           "Simpler object used instead beyond the LOD distance from the camera");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
   prop = RNA_def_property(srna, "probability", PROP_FLOAT, PROP_PERCENTAGE);
   RNA_def_property_range(prop, 0.0f, FLT_MAX);
   RNA_def_property_ui_range(prop, 0.0f, 100.0f, 10, 1);
@@ -9259,6 +9267,65 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   prop = RNA_def_property(srna, "falloff_strength", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_range(prop, 0.0f, 1.0f);
   RNA_def_property_ui_text(prop, "Falloff Affect", "Strength of the falloff curves (0: none)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  def_flag("use_camera_clip",
+           MOD_SCATTER_CAMERA_CLIP,
+           "Limit to Visibility",
+           "Only the items the camera sees (with the expand margin), and those just behind it");
+  def_flag("use_camera_viewport",
+           MOD_SCATTER_CAMERA_VIEWPORT,
+           "Also in Viewport",
+           "The camera options also act in the viewport (else in renders only)");
+  def_flag("use_distance_density",
+           MOD_SCATTER_DISTANCE_DENSITY,
+           "Distance Density",
+           "Fewer items far from the camera");
+  def_flag("use_distance_scale",
+           MOD_SCATTER_DISTANCE_SCALE,
+           "Distance Scale",
+           "Scale the items far from the camera");
+  def_flag("use_lod", MOD_SCATTER_LOD, "LOD", "Items far from the camera use their LOD object");
+  def_flag("use_camera_far",
+           MOD_SCATTER_CAMERA_FAR,
+           "Far Clipping",
+           "No items beyond the far distance from the camera");
+
+  prop = RNA_def_property(srna, "camera", PROP_POINTER, PROP_NONE);
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Camera", "Camera for clipping, distance falloff and LOD (empty: the scene camera)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  auto def_dist = [&](const char *identifier, const char *name, const char *desc) {
+    prop = RNA_def_property(srna, identifier, PROP_FLOAT, PROP_DISTANCE);
+    RNA_def_property_range(prop, 0.0f, FLT_MAX);
+    RNA_def_property_ui_text(prop, name, desc);
+    RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  };
+  def_dist("camera_far", "Far Distance", "No items further than this from the camera");
+  def_dist("camera_back_offset",
+           "Back Offset",
+           "Items this far behind the camera stay, for their shadows and reflections");
+  def_dist("distance_min", "Start", "Distance where the distance falloff begins");
+  def_dist("distance_max", "End", "Distance where the far density and scale are reached");
+  def_dist("lod_distance", "LOD Distance", "Items further than this use their LOD object");
+
+  prop = RNA_def_property(srna, "camera_expand", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 1, 2);
+  RNA_def_property_ui_text(prop, "Expand", "Margin around the camera view, as a fraction");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "distance_density", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Far Density", "Share of the items kept at the end distance");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "distance_scale", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 4.0f, 10, 2);
+  RNA_def_property_ui_text(prop, "Far Scale", "Scale of the items at the end distance");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "falloff_density_curve", PROP_POINTER, PROP_NONE);
