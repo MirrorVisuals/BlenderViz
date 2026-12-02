@@ -178,6 +178,31 @@ continues across a floor made of several faces; walls get their own.
   `board_id` and `board_random` attributes per face (an Attribute node gives each board its own
   color), and Random Materials over the first material slots.
 
+### Scatter: forests, plants and rocks over surfaces, as scatter tools in other DCCs
+
+A built-in scatter (`MOD_scatter.cc` with its sidebar in `viz_scatter.py`), not an add-on.
+Work in the **Scatter** tab of the 3D Viewport sidebar (N): select the items, then the surface
+(active), and click **New Scatter** (also Add > Scatter). The scatter is an object with the
+Scatter modifier, which places instances, so large scatters stay light.
+
+- **Geometry:** objects or collections, each with a probability, scale, Z offset and collision
+  radius, and Disabled (keeps its share as gaps). Global Scale.
+- **Distribution:** density in items per square meter, randomness (grid to random), a seed, Max
+  Items; a distribution map (an image laid over the plane, with size, offset, rotation, threshold,
+  or used as a density map); collisions with a radius factor. The positions come from a grid
+  anchored at the scatter object, each with its own random values, so adding an area or a surface
+  does not shuffle the items elsewhere.
+- **Areas:** curves (closed: their inside, open: a band of the thickness along them) and meshes
+  (their footprint, with a margin), each Include or Exclude; Boundary Check by point or by the
+  item's whole radius.
+- **Surfaces:** meshes the items drop onto, along the scatter's -Z; Direction from the surface
+  normal to straight up; altitude and slope limits. Without include areas the surfaces are the
+  area.
+- **Transform:** random translation, rotation and scale per axis, Lock Aspect Ratio.
+- **Display:** the viewport shows a percentage of the items, at most a maximum, as the items, boxes
+  or points; renders always use all of them in full. Each instance has `scatter_item` and
+  `scatter_random` attributes for materials.
+
 ### Slice Plane, as in other DCCs
 
 - **Plane empty:** Add > Empty > Plane, or the **Add Slice Plane** tool in the Object Mode

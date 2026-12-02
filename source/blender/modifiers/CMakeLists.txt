@@ -39,6 +39,7 @@ set(SRC
   intern/MOD_edit_mode_patch.cc
   intern/MOD_explode.cc
   intern/MOD_floor_generator.cc
+  intern/MOD_scatter.cc
   intern/MOD_fluid.cc
   intern/MOD_grease_pencil_armature.cc
   intern/MOD_grease_pencil_array.cc
