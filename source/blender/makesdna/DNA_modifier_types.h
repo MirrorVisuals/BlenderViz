@@ -2648,6 +2648,16 @@ struct ScatterModifierData {
   float distance_scale = 1.0f;
   /** Items further than this from the camera use their LOD object. */
   float lod_distance = 50.0f;
+
+  /** Tint per item (the `scatter_color` attribute): a random color between these two. */
+  float tint_color_a[3] = {1.0f, 1.0f, 1.0f};
+  float tint_color_b[3] = {0.75f, 0.85f, 0.55f};
+  /** 0: white (no tint), 1: the full tint. */
+  float tint_strength = 1.0f;
+  /** Random hue, saturation and value changes on top. */
+  float tint_hue = 0.02f;
+  float tint_saturation = 0.1f;
+  float tint_value = 0.15f;
 };
 
 /** \} */

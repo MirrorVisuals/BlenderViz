@@ -405,6 +405,102 @@ class SCATTER_OT_paint_clear(_ScatterOperator, Operator):
 
 
 # ---------------------------------------------------------------------------
+# Materials and Make Real
+# ---------------------------------------------------------------------------
+
+TINT_LABEL = "Scatter Tint"
+
+
+def _item_objects(mod):
+    seen = []
+    for item in mod.scatter_items:
+        obs = [item.object] if item.object else (list(item.collection.all_objects) if item.collection else [])
+        if item.lod_object:
+            obs.append(item.lod_object)
+        for ob in obs:
+            if ob is not None and ob not in seen:
+                seen.append(ob)
+    return seen
+
+
+def tint_material(mat):
+    """Multiply the Base Color by the scatter tint. Returns True when it was added."""
+    if mat is None or not mat.use_nodes or mat.node_tree is None:
+        return False
+    nt = mat.node_tree
+    if any(n.label == TINT_LABEL for n in nt.nodes):
+        return False
+    bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    if bsdf is None:
+        return False
+    base = bsdf.inputs["Base Color"]
+    attr = nt.nodes.new("ShaderNodeAttribute")
+    attr.attribute_type = 'INSTANCER'
+    attr.attribute_name = "scatter_color"
+    attr.label = TINT_LABEL
+    attr.location = (bsdf.location.x - 520, bsdf.location.y - 180)
+    mix = nt.nodes.new("ShaderNodeMix")
+    mix.data_type = 'RGBA'
+    mix.blend_type = 'MULTIPLY'
+    mix.label = TINT_LABEL
+    mix.location = (bsdf.location.x - 260, bsdf.location.y - 60)
+    if base.is_linked:
+        nt.links.new(base.links[0].from_socket, mix.inputs["A"])
+    else:
+        mix.inputs["A"].default_value = base.default_value
+    nt.links.new(attr.outputs["Color"], mix.inputs["B"])
+    # Alpha is 1 on scattered items and 0 elsewhere: the source objects keep their color.
+    nt.links.new(attr.outputs["Alpha"], mix.inputs["Factor"])
+    nt.links.new(mix.outputs["Result"], base)
+    return True
+
+
+class SCATTER_OT_tint_materials(_ScatterOperator, Operator):
+    """Make the materials of the items use the scatter tint (the scatter_color attribute)"""
+    bl_idname = "scatter.tint_materials"
+    bl_label = "Tint Materials"
+
+    def execute(self, context):
+        _ob, mod = current_scatter(context)
+        done = 0
+        for ob in _item_objects(mod):
+            for slot in ob.material_slots:
+                done += tint_material(slot.material)
+        self.report({'INFO'}, "Tint added to %d material%s" % (done, "" if done == 1 else "s"))
+        return {'FINISHED'}
+
+
+class SCATTER_OT_make_real(_ScatterOperator, Operator):
+    """Turn the scattered items into real objects (instances of the item data) and switch the """ \
+        """scatter off"""
+    bl_idname = "scatter.make_real"
+    bl_label = "Make Real"
+
+    def execute(self, context):
+        ob, mod = current_scatter(context)
+        for o in context.selected_objects:
+            o.select_set(False)
+        ob.select_set(True)
+        context.view_layer.objects.active = ob
+        before = set(context.scene.objects)
+        result = bpy.ops.object.duplicates_make_real(use_base_parent=False, use_hierarchy=False)
+        made = [o for o in context.scene.objects if o not in before]
+        if result != {'FINISHED'} or not made:
+            self.report({'WARNING'}, "Nothing to make real")
+            return {'CANCELLED'}
+        collection = bpy.data.collections.new(ob.name + " Real")
+        context.scene.collection.children.link(collection)
+        for o in made:
+            for c in list(o.users_collection):
+                c.objects.unlink(o)
+            collection.objects.link(o)
+        mod.show_viewport = False
+        mod.show_render = False
+        self.report({'INFO'}, "%d objects in %s; the scatter is switched off" % (len(made), collection.name))
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
 # Lists
 # ---------------------------------------------------------------------------
 
@@ -722,6 +818,27 @@ class VIEW3D_PT_scatter_camera(_ScatterPanel, Panel):
             sub.label(text="Set LOD objects on the items (Geometry).", icon='INFO')
 
 
+class VIEW3D_PT_scatter_material(_ScatterPanel, Panel):
+    bl_label = "Material"
+    bl_parent_id = "VIEW3D_PT_scatter"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        _ob, mod = current_scatter(context)
+        col = layout.column(align=True)
+        col.prop(mod, "tint_color_a")
+        col.prop(mod, "tint_color_b")
+        layout.prop(mod, "tint_strength", slider=True)
+        col = layout.column(align=True)
+        col.prop(mod, "tint_hue", slider=True)
+        col.prop(mod, "tint_saturation", slider=True)
+        col.prop(mod, "tint_value", slider=True)
+        layout.operator("scatter.tint_materials", icon='MATERIAL')
+        layout.label(text="Or use the Attribute node: Instancer, scatter_color.", icon='INFO')
+
+
 class VIEW3D_PT_scatter_display(_ScatterPanel, Panel):
     bl_label = "Display"
     bl_parent_id = "VIEW3D_PT_scatter"
@@ -734,6 +851,8 @@ class VIEW3D_PT_scatter_display(_ScatterPanel, Panel):
         layout.prop(mod, "display_percent")
         layout.prop(mod, "display_max")
         layout.label(text="Renders always use all items, in full.", icon='INFO')
+        layout.separator()
+        layout.operator("scatter.make_real", icon='DUPLICATE')
 
 
 def add_menu_func(self, context):
@@ -753,6 +872,8 @@ classes = (
     SCATTER_OT_select,
     SCATTER_OT_paint,
     SCATTER_OT_paint_clear,
+    SCATTER_OT_tint_materials,
+    SCATTER_OT_make_real,
     SCATTER_UL_items,
     SCATTER_UL_areas,
     SCATTER_UL_surfaces,
@@ -764,6 +885,7 @@ classes = (
     VIEW3D_PT_scatter_surfaces,
     VIEW3D_PT_scatter_transform,
     VIEW3D_PT_scatter_camera,
+    VIEW3D_PT_scatter_material,
     VIEW3D_PT_scatter_display,
 )
 

@@ -25,6 +25,7 @@
 #include "BLI_bounds.hh"
 #include "BLI_kdopbvh.hh"
 #include "BLI_map.hh"
+#include "BLI_math_color.h"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_noise.hh"
@@ -830,7 +831,27 @@ struct Placed {
   float radius;
   float random;
   uint32_t order;
+  float4 color;
 };
+
+/** The tint of one item: a color between the two tints, jittered in HSV, towards white. */
+static float4 item_tint(const ScatterModifierData &smd, const CellRandom &rnd)
+{
+  const float t = rnd.get(18);
+  float3 rgb = float3(smd.tint_color_a) * (1.0f - t) + float3(smd.tint_color_b) * t;
+  float h, s, v;
+  rgb_to_hsv(rgb.x, rgb.y, rgb.z, &h, &s, &v);
+  h += (rnd.get(19) - 0.5f) * 2.0f * smd.tint_hue;
+  h -= std::floor(h);
+  s = std::clamp(s * (1.0f + (rnd.get(20) - 0.5f) * 2.0f * smd.tint_saturation), 0.0f, 1.0f);
+  v = std::max(v * (1.0f + (rnd.get(21) - 0.5f) * 2.0f * smd.tint_value), 0.0f);
+  hsv_to_rgb(h, s, v, &rgb.x, &rgb.y, &rgb.z);
+  const float k = std::clamp(smd.tint_strength, 0.0f, 1.0f);
+  rgb = float3(1.0f) * (1.0f - k) + rgb * k;
+  /* Alpha 1 marks a tinted instance: materials mix by it, so objects outside the scatter (with
+   * no such attribute, read as 0) keep their color. */
+  return float4(rgb, 1.0f);
+}
 
 static float map_value(const ImBuf *ibuf, const ScatterModifierData &smd, const float2 &p)
 {
@@ -1264,6 +1285,7 @@ static void modify_geometry_set(ModifierData *md,
       placed.radius = radius * smd->collision_scale;
       placed.random = rnd.get(13);
       placed.order = noise::hash(uint32_t(gx), uint32_t(gy), seed ^ 0xA511E9B3u);
+      placed.color = item_tint(*smd, rnd);
       candidates[index] = placed;
     }
   });
@@ -1383,13 +1405,18 @@ static void modify_geometry_set(ModifierData *md,
       attributes.lookup_or_add_for_write_only_span<int>("scatter_item", bke::AttrDomain::Instance);
   bke::SpanAttributeWriter<float> randoms = attributes.lookup_or_add_for_write_only_span<float>(
       "scatter_random", bke::AttrDomain::Instance);
+  bke::SpanAttributeWriter<ColorGeometry4f> colors =
+      attributes.lookup_or_add_for_write_only_span<ColorGeometry4f>("scatter_color",
+                                                                   bke::AttrDomain::Instance);
   for (const int i : kept.index_range()) {
     const ItemInfo &info = items[kept[i].item];
     handles[i] = (kept[i].lod && info.lod_reference >= 0) ? info.lod_reference : info.reference;
     transforms[i] = kept[i].transform;
     item_ids.span[i] = kept[i].item;
     randoms.span[i] = kept[i].random;
+    colors.span[i] = ColorGeometry4f(static_cast<const float *>(kept[i].color));
   }
+  colors.finish();
   item_ids.finish();
   randoms.finish();
   geometry_set->replace_instances(instances.release());

@@ -509,6 +509,31 @@ try:
     mod.use_camera_viewport = False
     mod.density = 0.5
 
+    print("Material tint")
+    geom = scatter.evaluated_get(bpy.context.evaluated_depsgraph_get()).evaluated_geometry()
+    ipc = geom.instances_pointcloud() if hasattr(geom, "instances_pointcloud") else None
+    cols = ipc.attributes.get("scatter_color") if ipc else None
+    if cols is not None:
+        vals = [tuple(d.color) for d in cols.data]
+        check(vals and all(abs(v[3] - 1.0) < 1e-6 for v in vals) and len({round(v[0], 3) for v in vals}) > 5,
+              "every item has its own tint (alpha 1)")
+    del cols, ipc, geom
+    print("Make Real")
+    n_inst = len(instances(scatter))
+    ref_pos = sorted((round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in instances(scatter))
+    bpy.context.view_layer.objects.active = scatter
+    r = bpy.ops.scatter.make_real()
+    real = bpy.data.collections.get("Scatter Real")
+    objs = list(real.objects) if real else []
+    check(r == {'FINISHED'} and len(objs) == n_inst, "Make Real: one object per item (%d of %d)" % (len(objs), n_inst))
+    check(sorted((round(o.matrix_world.translation.x, 3), round(o.matrix_world.translation.y, 3)) for o in objs) == ref_pos,
+          "in the same places")
+    check(not mod.show_viewport and not mod.show_render and len(instances(scatter)) == 0, "and the scatter is switched off")
+    for o in objs:
+        bpy.data.objects.remove(o)
+    bpy.data.collections.remove(real)
+    mod.show_viewport = mod.show_render = True
+
     print("Viewport display")
     n_full = len(instances(scatter))
     mod.display_percent = 25.0
@@ -550,6 +575,54 @@ try:
     check(arr[..., :3].std() > 0.01, "the render shows the scattered trees")
     mod.display_mode = 'FULL'
     mod.display_percent = 100.0
+
+    print("Tint in a render")
+    bpy.ops.mesh.primitive_cube_add(size=0.6, location=(0.0, -6.0, 0.5))
+    white = bpy.context.object
+    white.name = "WhiteCube"
+    wm = bpy.data.materials.new("White")
+    wm.use_nodes = True
+    wm.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (1, 1, 1, 1)
+    white.data.materials.append(wm)
+    tint_scatter_ob = bpy.data.objects.new("TintScatter", bpy.data.meshes.new("TintScatter"))
+    scene.collection.objects.link(tint_scatter_ob)
+    tm = tint_scatter_ob.modifiers.new("Scatter", 'SCATTER')
+    tm.item_add(object=white)
+    tm.surface_add(object=bpy.data.objects["Terrain"])
+    tm.density = 0.3
+    tm.tint_color_a = tm.tint_color_b = (1.0, 0.0, 0.0)
+    tm.tint_hue = tm.tint_saturation = tm.tint_value = 0.0
+    bpy.context.view_layer.objects.active = tint_scatter_ob
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    tint_scatter_ob.select_set(True)
+    bpy.ops.scatter.tint_materials()
+    check(any(n.label == "Scatter Tint" for n in wm.node_tree.nodes), "Tint Materials adds the tint nodes")
+    scatter.modifiers["Scatter"].show_render = False
+    cam2 = bpy.data.objects.new("TopCam", bpy.data.cameras.new("TopCam"))
+    scene.collection.objects.link(cam2)
+    cam2.data.type = 'ORTHO'
+    cam2.data.ortho_scale = 21.0
+    cam2.location = (0, 0, 30)
+    cam2.rotation_euler = (0, 0, 0)
+    scene.camera = cam2
+    scene.render.engine = 'CYCLES'
+    scene.cycles.samples = 4
+    scene.render.resolution_x = scene.render.resolution_y = 128
+    scene.view_settings.view_transform = 'Standard'
+    scene.render.filepath = os.path.join(TMP, "tint.png")
+    bpy.ops.render.render(write_still=True)
+    img = bpy.data.images.load(scene.render.filepath)
+    px = np.array(img.pixels[:]).reshape(128, 128, 4)
+    # the white cube at (0, -6): pixel column 64, row (−6 + 10.5) / 21 * 128
+    row = int((-6.0 + 10.5) / 21.0 * 128)
+    cube_px = px[row - 1:row + 2, 63:66, :3].mean(axis=(0, 1))
+    reds = ((px[..., 0] > 0.3) & (px[..., 1] < 0.5 * px[..., 0]) & (px[..., 2] < 0.5 * px[..., 0])).sum()
+    check(reds > 20, "the scattered cubes render red (%d red pixels)" % reds)
+    check(cube_px[1] > 0.6 * cube_px[0], "the original cube stays white (%s)" % np.round(cube_px, 2))
+    bpy.data.objects.remove(tint_scatter_ob)
+    bpy.data.objects.remove(white)
+    scatter.modifiers["Scatter"].show_render = True
 
     print("Save, open, copy and paste")
     ref = sorted((n, tuple(round(c, 4) for c in m.translation)) for n, m in instances(scatter))

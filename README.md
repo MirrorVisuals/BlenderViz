@@ -213,6 +213,11 @@ Scatter modifier, which places instances, so large scatters stay light.
   drops items beyond a distance, Distance Density and Scale thin out or resize items between a
   start and an end distance, and LOD swaps each item for its LOD object beyond the LOD distance.
   In renders only, unless Also in Viewport is on.
+- **Material:** every instance gets a tint (`scatter_color`): a random color between Tint A and B,
+  with random hue, saturation and brightness, and a strength. Tint Materials multiplies the items'
+  Base Color by it (the source objects keep their color), or use an Attribute node (Instancer,
+  scatter_color) yourself.
+- **Make Real:** turns the items into real objects in a collection and switches the scatter off.
 - **Display:** the viewport shows a percentage of the items, at most a maximum, as the items, boxes
   or points; renders always use all of them in full. Each instance has `scatter_item` and
   `scatter_random` attributes for materials.
