@@ -1,0 +1,395 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Scatter (BlenderViz): the Scatter modifier and its sidebar. Items over surfaces and areas,
+# distribution maps, altitude and slope limits, transforms, collisions, viewport display, the
+# operators, and save / open / copy and paste / append.
+# ./blender.bin --background --factory-startup --python tests/python/bl_scatter.py
+import math
+import os
+import random
+import sys
+import tempfile
+import traceback
+
+import bpy
+import numpy as np
+from mathutils import Vector
+
+failures = []
+
+
+def check(cond, msg):
+    print(("  ok    " if cond else "  FAIL  ") + msg)
+    if not cond:
+        failures.append(msg)
+
+
+TMP = tempfile.mkdtemp(prefix="scatter_")
+
+
+def instances(scatter, render=False):
+    """[(item index, matrix_world)] of the evaluated scatter."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    dg.update()
+    out = []
+    ev = scatter.evaluated_get(dg)
+    for inst in dg.object_instances:
+        if inst.is_instance and inst.parent and inst.parent.original == scatter:
+            out.append((inst.instance_object.original.name if inst.instance_object else "?",
+                        inst.matrix_world.copy()))
+    return out
+
+
+def instance_attr(scatter, name):
+    dg = bpy.context.evaluated_depsgraph_get()
+    ev = scatter.evaluated_get(dg)
+    geom = ev.evaluated_geometry()
+    inst = geom.instances_pointcloud() if hasattr(geom, "instances_pointcloud") else None
+    if inst is None:
+        return None
+    attr = inst.attributes.get(name)
+    return None if attr is None else [d.value for d in attr.data]
+
+
+def make_tree(name, height=2.0, radius=0.5, loc=(0, 0, -50)):
+    bpy.ops.mesh.primitive_cone_add(radius1=radius, depth=height, location=loc)
+    ob = bpy.context.object
+    ob.name = name
+    # pivot at the base
+    for v in ob.data.vertices:
+        v.co.z += height / 2.0
+    return ob
+
+
+def make_terrain(size=20.0, cuts=40, bump=1.5):
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=cuts, y_subdivisions=cuts, size=size)
+    ob = bpy.context.object
+    ob.name = "Terrain"
+    for v in ob.data.vertices:
+        v.co.z = bump * math.sin(v.co.x * 0.4) * math.cos(v.co.y * 0.3)
+    ob.data.update()
+    return ob
+
+
+def terrain_height(terrain, x, y):
+    hit, loc, _n, _i = terrain.ray_cast(Vector((x, y, 100.0)), Vector((0, 0, -1)))
+    return loc.z if hit else None
+
+
+def circle_curve(name, radius, center=(0, 0), closed=True):
+    bpy.ops.curve.primitive_bezier_circle_add(radius=radius, location=(center[0], center[1], 3.0))
+    ob = bpy.context.object
+    ob.name = name
+    ob.data.splines[0].use_cyclic_u = closed
+    return ob
+
+
+def new_scatter(surface, items):
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    for it in items:
+        it.select_set(True)
+    surface.select_set(True)
+    bpy.context.view_layer.objects.active = surface
+    r = bpy.ops.object.scatter_new()
+    return r, bpy.context.object
+
+
+try:
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+
+    print("Built in")
+    check(hasattr(bpy.types, "ScatterModifier"), "ScatterModifier type")
+    check(hasattr(bpy.ops.object, "scatter_new") and hasattr(bpy.types, "VIEW3D_PT_scatter"),
+          "New Scatter operator and the Scatter tab")
+
+    terrain = make_terrain()
+    tree = make_tree("Tree")
+    bush = make_tree("Bush", height=0.6, radius=0.4)
+
+    print("New Scatter from the selection")
+    r, scatter = new_scatter(terrain, [tree, bush])
+    mod = scatter.modifiers.get("Scatter")
+    check(r == {'FINISHED'} and mod is not None and mod.type == 'SCATTER', "a scatter object with the modifier")
+    check([s.object for s in mod.scatter_surfaces] == [terrain], "the active mesh is the surface")
+    check(sorted(i.object.name for i in mod.scatter_items) == ["Bush", "Tree"], "the others are the items")
+    check(scene.scatter_target == scatter, "it is the scatter the sidebar edits")
+
+    mod.density = 0.5
+    mod.seed = 1
+    inst = instances(scatter)
+    area = 20.0 * 20.0
+    check(abs(len(inst) - area * mod.density) < area * mod.density * 0.15,
+          "density 0.5/m² on 400 m² gives about 200 items (%d)" % len(inst))
+    names = [n for n, _m in inst]
+    check(set(names) == {"Tree", "Bush"} and abs(names.count("Tree") - names.count("Bush")) < 0.3 * len(names),
+          "both items, about half each (%d trees, %d bushes)" % (names.count("Tree"), names.count("Bush")))
+    errs = [abs(m.translation.z - terrain_height(terrain, m.translation.x, m.translation.y))
+            for _n, m in inst if terrain_height(terrain, m.translation.x, m.translation.y) is not None]
+    check(errs and max(errs) < 1e-3, "every item stands on the terrain (max error %.5f)" % (max(errs) if errs else -1))
+    ups = [m.to_3x3().normalized().col[2] for _n, m in inst]
+    check(all(u.z > 0.999 for u in ups), "Direction 1: items stand straight up")
+    mod.direction = 0.0
+    inst_n = instances(scatter)
+    tilted = sum(1 for _n, m in inst_n if m.to_3x3().normalized().col[2].z < 0.99)
+    check(tilted > len(inst_n) * 0.3, "Direction 0: items follow the slope of the terrain (%d tilted)" % tilted)
+    mod.direction = 1.0
+
+    print("Probability")
+    mod.scatter_items[0].probability = 300.0
+    mod.scatter_items[1].probability = 100.0
+    first = mod.scatter_items[0].object.name
+    names = [n for n, _m in instances(scatter)]
+    share = names.count(first) / max(len(names), 1)
+    check(0.65 < share < 0.85, "probability 300:100 gives about 75%% %s (%.2f)" % (first, share))
+    mod.scatter_items[0].probability = 100.0
+
+    print("Seed and stable positions")
+    base = sorted((round(m.translation.x, 4), round(m.translation.y, 4)) for _n, m in instances(scatter))
+    mod.seed = 2
+    other = sorted((round(m.translation.x, 4), round(m.translation.y, 4)) for _n, m in instances(scatter))
+    check(base != other, "another seed, another layout")
+    mod.seed = 1
+
+    print("Areas")
+    inc = circle_curve("Garden", 5.0)
+    idx = mod.area_add(object=inc, mode='INCLUDE')
+    inst = instances(scatter)
+    inside = all(math.hypot(m.translation.x, m.translation.y) <= 5.0 + 1e-3 for _n, m in inst)
+    check(inst and inside, "include circle: all %d items inside it" % len(inst))
+    check(abs(len(inst) - math.pi * 25 * 0.5) < math.pi * 25 * 0.5 * 0.3,
+          "about density x area of the circle (%d)" % len(inst))
+    before_exclude = {(round(m.translation.x, 4), round(m.translation.y, 4)) for _n, m in inst}
+    exc = circle_curve("Pond", 2.0, center=(1.0, 1.0))
+    mod.area_add(object=exc, mode='EXCLUDE')
+    inst = instances(scatter)
+    out = all(math.hypot(m.translation.x - 1.0, m.translation.y - 1.0) >= 2.0 - 1e-3 for _n, m in inst)
+    check(out, "exclude circle: no items in the pond")
+    after = {(round(m.translation.x, 4), round(m.translation.y, 4)) for _n, m in inst}
+    check(after <= before_exclude, "excluding does not move the other items")
+    mod.boundary = 'SIZE'
+    inst = instances(scatter)
+    # cones have radius 0.5 (tree) or 0.4 (bush), scaled 0.8-1.2
+    ok = all(math.hypot(m.translation.x, m.translation.y) <= 5.0 - 0.3 for _n, m in inst)
+    check(ok, "Boundary Size: items keep their radius inside the edge")
+    mod.boundary = 'POINT'
+
+    print("Open curve as a path")
+    bpy.ops.curve.primitive_bezier_curve_add(location=(0, 0, 2))
+    path = bpy.context.object
+    path.name = "Path"
+    path.scale = (4.0, 4.0, 1.0)
+    mod.area_remove(index=0)
+    mod.area_remove(index=0)
+    mod.area_add(object=path, mode='INCLUDE')
+    mod.scatter_areas[0].thickness = 1.0
+    inst = instances(scatter)
+    check(len(inst) > 0, "items along an open curve (%d)" % len(inst))
+    mod.area_remove(index=0)
+
+    print("Mesh as exclude area")
+    bpy.ops.mesh.primitive_cube_add(size=4.0, location=(-5.0, -5.0, 0.0))
+    house = bpy.context.object
+    house.name = "House"
+    mod.area_add(object=house, mode='EXCLUDE')
+    inst = instances(scatter)
+    inside_house = [m for _n, m in inst if abs(m.translation.x + 5) < 2 and abs(m.translation.y + 5) < 2]
+    check(not inside_house, "no items under the house")
+    mod.scatter_areas[0].margin = 1.0
+    inst = instances(scatter)
+    near = [m for _n, m in inst if abs(m.translation.x + 5) < 2.9 and abs(m.translation.y + 5) < 2.9]
+    check(not near, "margin keeps them a meter away")
+    mod.area_remove(index=0)
+
+    print("Altitude and slope")
+    mod.use_altitude_limit = True
+    mod.altitude_min, mod.altitude_max = 0.0, 10.0
+    inst = instances(scatter)
+    check(inst and all(m.translation.z >= -1e-4 for _n, m in inst), "altitude limit: only above 0 (%d)" % len(inst))
+    mod.use_altitude_limit = False
+    mod.use_slope_limit = True
+    mod.slope_min, mod.slope_max = 0.0, math.radians(10)
+    inst = instances(scatter)
+    n_flat = len(inst)
+    mod.slope_max = math.radians(60)
+    check(len(instances(scatter)) > n_flat, "a steeper limit allows more items (%d then %d)" % (n_flat, len(instances(scatter))))
+    mod.use_slope_limit = False
+
+    print("Transform")
+    mod.scale_min = (2.0, 2.0, 2.0)
+    mod.scale_max = (2.0, 2.0, 2.0)
+    inst = instances(scatter)
+    sizes = [m.to_scale().x for _n, m in inst]
+    check(sizes and all(abs(s - 2.0) < 1e-4 for s in sizes), "scale 2")
+    mod.global_scale = 0.5
+    sizes = [m.to_scale().x for _n, m in instances(scatter)]
+    check(sizes and all(abs(s - 1.0) < 1e-4 for s in sizes), "global scale 0.5 halves it")
+    mod.global_scale = 1.0
+    mod.scale_min, mod.scale_max = (0.8, 0.8, 0.8), (1.2, 1.2, 1.2)
+    mod.rotate_min = (0, 0, 0)
+    mod.rotate_max = (0, 0, 0)
+    inst = instances(scatter)
+    check(all(abs(m.to_euler().z) < 1e-4 for _n, m in inst), "no random rotation when the range is 0")
+    mod.rotate_max = (0, 0, math.tau)
+    mod.scatter_items[0].z_offset = 0.5
+    name0 = mod.scatter_items[0].object.name
+    inst = instances(scatter)
+    off = [m.translation.z - terrain_height(terrain, m.translation.x, m.translation.y)
+           for n, m in inst if n == name0]
+    check(off and all(abs(o - 0.5 * m) < 0.61 for o, m in zip(off, [1.0] * len(off))) and min(off) > 0.39,
+          "Z offset lifts that item (%.3f to %.3f)" % (min(off), max(off)))
+    mod.scatter_items[0].z_offset = 0.0
+    mod.translate_min = (-0.3, -0.3, 0)
+    mod.translate_max = (0.3, 0.3, 0)
+    inst = instances(scatter)
+    errs = [abs(m.translation.z - terrain_height(terrain, m.translation.x, m.translation.y)) for _n, m in inst]
+    check(max(errs) < 1e-3, "random translation still lands on the terrain")
+    mod.translate_min = mod.translate_max = (0, 0, 0)
+
+    print("Collisions")
+    mod.density = 4.0
+    mod.use_collisions = True
+    inst = instances(scatter)
+    pts = [m.translation for _n, m in inst]
+    closest = min((pts[i] - pts[j]).length for i in range(len(pts)) for j in range(i + 1, min(i + 60, len(pts)))) if len(pts) > 1 else 0
+    check(len(pts) > 10 and closest > 0.6, "collisions keep items apart (closest %.3f, %d items)" % (closest, len(pts)))
+    mod.use_collisions = False
+    mod.density = 0.5
+
+    print("Disabled item leaves gaps")
+    n_all = len(instances(scatter))
+    mod.scatter_items[1].use_disabled = True
+    inst = instances(scatter)
+    check(0 < len(inst) < n_all and {n for n, _m in inst} == {mod.scatter_items[0].object.name},
+          "only the enabled item, at its own share (%d of %d)" % (len(inst), n_all))
+    mod.scatter_items[1].use_disabled = False
+
+    print("Collection as an item")
+    coll = bpy.data.collections.new("Rocks")
+    # In the scene, as usual. (A collection outside the scene is evaluated as a temporary copy
+    # whose Python handle a debug build with WITH_PYTHON_SAFETY reports at exit, the same as for
+    # the Collection Info node.)
+    scene.collection.children.link(coll)
+    bpy.ops.mesh.primitive_ico_sphere_add(radius=0.3, location=(0, 0, -50))
+    rock = bpy.context.object
+    for c in rock.users_collection:
+        c.objects.unlink(rock)
+    coll.objects.link(rock)
+    mod.item_add(collection=coll)
+    n_items = len(mod.scatter_items)
+    dg = bpy.context.evaluated_depsgraph_get()
+    dg.update()
+    got_rock = any([inst.is_instance and inst.object.original == rock for inst in dg.object_instances
+                    if inst.parent and inst.parent.original == scatter])
+    check(n_items == 3 and got_rock, "a collection is scattered too")
+    mod.item_remove(index=2)
+
+    print("Distribution map")
+    img = bpy.data.images.new("Half", 64, 64)
+    px = np.zeros((64, 64, 4), dtype=np.float32)
+    px[:, 32:, :3] = 1.0     # right half white
+    px[:, :, 3] = 1.0
+    img.pixels.foreach_set(px.ravel())
+    img.update()
+    mod.distribution_map = img
+    mod.map_size = (20.0, 20.0)
+    inst = instances(scatter)
+    check(inst and all(m.translation.x > -0.6 for _n, m in inst),
+          "black half of the map: no items there (%d items)" % len(inst))
+    mod.use_map_invert = True
+    inst = instances(scatter)
+    check(inst and all(m.translation.x < 0.6 for _n, m in inst), "inverted: only on the other half")
+    mod.use_map_invert = False
+    mod.distribution_map = None
+
+    print("Viewport display")
+    n_full = len(instances(scatter))
+    mod.display_percent = 25.0
+    n_part = len(instances(scatter))
+    check(0.15 * n_full < n_part < 0.35 * n_full, "viewport density 25%% shows about a quarter (%d of %d)" % (n_part, n_full))
+    mod.display_percent = 100.0
+    mod.display_mode = 'BOUNDS'
+    dg = bpy.context.evaluated_depsgraph_get()
+    dg.update()
+    boxes = [i for i in dg.object_instances if i.is_instance and i.parent and i.parent.original == scatter]
+    check(len(boxes) == n_full, "boxes: one per item (%d)" % len(boxes))
+    mod.display_mode = 'POINTS'
+    dg.update()
+    geom = scatter.evaluated_get(dg).evaluated_geometry()
+    pc = geom.pointcloud
+    n_pts = len(pc.points) if pc is not None else None
+    check(n_pts == n_full, "points: one per item (%s)" % n_pts)
+    del pc, geom
+    mod.display_mode = 'FULL'
+
+    print("Render uses everything")
+    scene.render.engine = 'CYCLES'
+    scene.cycles.samples = 4
+    scene.render.resolution_x, scene.render.resolution_y = 64, 48
+    cam_data = bpy.data.cameras.new("Cam")
+    cam = bpy.data.objects.new("Cam", cam_data)
+    scene.collection.objects.link(cam)
+    cam.location = (0, -30, 18)
+    cam.rotation_euler = (math.radians(60), 0, 0)
+    scene.camera = cam
+    sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", 'SUN'))
+    scene.collection.objects.link(sun)
+    mod.display_mode = 'POINTS'
+    mod.display_percent = 10.0
+    scene.render.filepath = os.path.join(TMP, "scatter.png")
+    bpy.ops.render.render(write_still=True)
+    img = bpy.data.images.load(scene.render.filepath)
+    arr = np.array(img.pixels[:]).reshape(48, 64, 4)
+    check(arr[..., :3].std() > 0.01, "the render shows the scattered trees")
+    mod.display_mode = 'FULL'
+    mod.display_percent = 100.0
+
+    print("Save, open, copy and paste")
+    ref = sorted((n, tuple(round(c, 4) for c in m.translation)) for n, m in instances(scatter))
+    path_blend = os.path.join(TMP, "scatter.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path_blend)
+    bpy.ops.wm.open_mainfile(filepath=path_blend)
+    scatter = bpy.data.objects["Scatter"]
+    got = sorted((n, tuple(round(c, 4) for c in m.translation)) for n, m in instances(scatter))
+    check(got == ref, "save and open: the same %d items in the same places" % len(ref))
+    for o in bpy.context.scene.objects:
+        o.select_set(True)
+    bpy.ops.view3d.copybuffer()
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.view3d.pastebuffer()
+    scatter = bpy.data.objects["Scatter"]
+    got = sorted((n, tuple(round(c, 4) for c in m.translation)) for n, m in instances(scatter))
+    check(got == ref, "copy and paste into another file: the same items")
+    m2 = scatter.modifiers["Scatter"]
+    check(all(s.object is not None and s.object.name in bpy.context.scene.objects for s in m2.scatter_surfaces),
+          "the pasted scatter uses the pasted terrain")
+    bpy.ops.view3d.pastebuffer()
+    s2 = bpy.data.objects.get("Scatter.001")
+    m3 = s2.modifiers["Scatter"] if s2 else None
+    check(m3 is not None and m3.scatter_surfaces[0].object.name == "Terrain.001" and
+          sorted(i.object.name for i in m3.scatter_items) == ["Bush.001", "Tree.001"],
+          "a second paste uses its own pasted terrain and items")
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    with bpy.data.libraries.load(path_blend, link=False) as (src, dst):
+        dst.objects = ["Scatter"]
+    for o in dst.objects:
+        bpy.context.scene.collection.objects.link(o)
+    scatter = bpy.data.objects["Scatter"]
+    m4 = scatter.modifiers["Scatter"]
+    check(m4.scatter_surfaces[0].object is not None and len(m4.scatter_items) == 2,
+          "appending the scatter brings its terrain and items along")
+    dg = bpy.context.evaluated_depsgraph_get()
+    dg.update()
+except Exception:
+    check(False, "the test ran to the end:\n" + traceback.format_exc())
+
+if failures:
+    print("\n%d FAILED:" % len(failures))
+    for f in failures:
+        print("  " + f.splitlines()[0][:300])
+    print("RESULT: FAILED")
+    sys.exit(1)
+print("\nRESULT: ALL PASSED")

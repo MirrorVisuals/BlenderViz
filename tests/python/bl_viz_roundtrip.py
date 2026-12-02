@@ -264,6 +264,33 @@ def build():
     bez.data.bevel_depth = 0.03
     made["Bezier"] = bez
 
+    # Scatter: a scatter of two items over the floor,
+    # excluding the water, with collisions and a distribution map
+    try:
+        bpy.ops.mesh.primitive_cone_add(radius1=0.2, depth=0.6, location=(0.0, 0.0, -30.0))
+        bpy.context.object.name = "ScatterTree"
+        bpy.ops.mesh.primitive_ico_sphere_add(radius=0.15, location=(0.0, 0.0, -30.0))
+        bpy.context.object.name = "ScatterRock"
+        for o in bpy.context.view_layer.objects:
+            o.select_set(o.name in {"ScatterTree", "ScatterRock", "Floor"})
+        bpy.context.view_layer.objects.active = floor
+        bpy.ops.object.scatter_new()
+        scatter = bpy.context.object
+        smod = scatter.modifiers["Scatter"]
+        smod.density = 0.6
+        smod.use_collisions = True
+        smod.area_add(object=water, mode='EXCLUDE')
+        smod.scatter_items[0].probability = 70.0
+        smap = bpy.data.images.new("ScatterMap", 16, 16)
+        px = (np.tile([1.0, 1.0, 1.0, 1.0], 256) * np.repeat(np.arange(256) % 3 != 0, 4)).astype(np.float32)
+        px[3::4] = 1.0
+        smap.pixels.foreach_set(px)
+        smap.pack()
+        smod.distribution_map = smap
+        made["Scatter"] = scatter
+    except Exception as ex:
+        check(False, "Scatter (%s)" % ex)
+
     # Light Mix: groups from a scan, and a saved setup
     activate(cam)
     try:
@@ -429,6 +456,16 @@ def geometry(ob, scene=None):
             sig["attr:%s:%s" % (attr.domain, attr.name)] = round(float(np.abs(buf).sum()), 2)
     sig["uv"] = sorted(uv.name for uv in me.uv_layers)
     ev.to_mesh_clear()
+    if any(m.type == 'SCATTER' for m in ob.modifiers):
+        counts = {}
+        total = Vector((0.0, 0.0, 0.0))
+        for inst in dg.object_instances:   # read to the end, see bl_scatter.py
+            if inst.is_instance and inst.parent and inst.parent.original == ob:
+                key = inst.object.original.name.split(".")[0]
+                counts[key] = counts.get(key, 0) + 1
+                total += inst.matrix_world.translation - ob.matrix_world.translation
+        sig["instances"] = tuple(sorted(counts.items()))
+        sig["instance_positions"] = tuple(round(c, 2) for c in total)
     return sig
 
 
@@ -618,7 +655,7 @@ try:
 
     print("Duplicate inside the file")
     bpy.ops.wm.open_mainfile(filepath=SRC)
-    for name in ("EditCube", "NodeCube", "Floor", "Bezier"):
+    for name in ("EditCube", "NodeCube", "Floor", "Bezier", "Scatter"):
         ob = bpy.data.objects.get(name)
         if ob is None:
             continue

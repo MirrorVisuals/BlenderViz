@@ -69,6 +69,7 @@ extern ModifierTypeInfo modifierType_EditMode;
 extern ModifierTypeInfo modifierType_UVWProjection;
 extern ModifierTypeInfo modifierType_Unwrap;
 extern ModifierTypeInfo modifierType_FloorGenerator;
+extern ModifierTypeInfo modifierType_Scatter;
 extern ModifierTypeInfo modifierType_DataTransfer;
 extern ModifierTypeInfo modifierType_NormalEdit;
 extern ModifierTypeInfo modifierType_CorrectiveSmooth;

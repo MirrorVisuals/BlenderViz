@@ -1,0 +1,1061 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup modifiers
+ *
+ * BlenderViz: Scatter modifier. Places instances of objects and collections over areas
+ * (curves, objects) and surfaces, as scatter tools in other DCCs do. The settings are edited in
+ * the Scatter tab of the 3D Viewport sidebar (`viz_scatter.py`); this file does the placement.
+ *
+ * Positions come from a grid anchored at the scatter object's origin, one candidate per cell,
+ * each with its own random numbers taken from its cell: adding or moving an area does not shuffle
+ * the items elsewhere. A candidate is kept when it is inside the include areas and outside the
+ * exclude areas, passes the distribution map, lands on a surface within the altitude and slope
+ * limits, and (with collisions) does not overlap an item kept before it.
+ */
+
+#include <algorithm>
+#include <cmath>
+#include <optional>
+
+#include "MEM_guardedalloc.h"
+
+#include "BLI_bounds.hh"
+#include "BLI_kdopbvh.hh"
+#include "BLI_map.hh"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_vector.hh"
+#include "BLI_noise.hh"
+#include "BLI_task.hh"
+#include "BLI_vector.hh"
+
+#include "BLT_translation.hh"
+
+#include "DNA_collection_types.h"
+#include "DNA_curve_types.h"
+#include "DNA_image_types.h"
+#include "DNA_layer_types.h"
+#include "DNA_mesh_types.h"
+#include "DNA_object_types.h"
+#include "DNA_pointcloud_types.h"
+#include "DNA_screen_types.h"
+
+#include "BKE_attribute.hh"
+#include "BKE_bvhutils.hh"
+#include "BKE_collection.hh"
+#include "BKE_curve_legacy_convert.hh"
+#include "BKE_curves.hh"
+#include "BKE_geometry_set.hh"
+#include "BKE_geometry_set_instances.hh"
+#include "BKE_image.hh"
+#include "BKE_instances.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_lib_query.hh"
+#include "BKE_mesh.hh"
+#include "BKE_modifier.hh"
+#include "BKE_object.hh"
+#include "BKE_pointcloud.hh"
+
+#include "BLO_read_write.hh"
+
+#include "DEG_depsgraph_build.hh"
+#include "DEG_depsgraph_query.hh"
+
+#include "IMB_imbuf_types.hh"
+
+#include "UI_interface_layout.hh"
+#include "UI_resources.hh"
+
+#include "RNA_access.hh"
+#include "RNA_prototypes.hh"
+
+#include "GEO_mesh_primitive_cuboid.hh"
+
+#include "MOD_modifiertypes.hh"
+#include "MOD_ui_common.hh"
+
+namespace blender {
+
+/* -------------------------------------------------------------------- */
+/** \name Data
+ * \{ */
+
+static void init_data(ModifierData *md)
+{
+  ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
+  INIT_DEFAULT_STRUCT_AFTER(smd, modifier);
+}
+
+template<typename T> static T *dup_array(const T *src)
+{
+  return src ? static_cast<T *>(MEM_dupalloc(src)) : nullptr;
+}
+
+static void copy_data(const ModifierData *md, ModifierData *target, const int flag)
+{
+  const ScatterModifierData *smd = reinterpret_cast<const ScatterModifierData *>(md);
+  ScatterModifierData *tsmd = reinterpret_cast<ScatterModifierData *>(target);
+  BKE_modifier_copydata_generic(md, target, flag);
+  tsmd->items = dup_array(smd->items);
+  tsmd->areas = dup_array(smd->areas);
+  tsmd->surfaces = dup_array(smd->surfaces);
+}
+
+static void free_data(ModifierData *md)
+{
+  ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
+  MEM_SAFE_DELETE(smd->items);
+  MEM_SAFE_DELETE(smd->areas);
+  MEM_SAFE_DELETE(smd->surfaces);
+  smd->items_num = smd->areas_num = smd->surfaces_num = 0;
+}
+
+static void foreach_ID_link(ModifierData *md, Object *ob, IDWalkFunc walk, void *user_data)
+{
+  ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
+  for (ScatterItem &item : MutableSpan(smd->items, smd->items_num)) {
+    walk(user_data, ob, reinterpret_cast<ID **>(&item.object), IDWALK_CB_NOP);
+    walk(user_data, ob, reinterpret_cast<ID **>(&item.collection), IDWALK_CB_USER);
+  }
+  for (ScatterArea &area : MutableSpan(smd->areas, smd->areas_num)) {
+    walk(user_data, ob, reinterpret_cast<ID **>(&area.object), IDWALK_CB_NOP);
+  }
+  for (ScatterSurface &surface : MutableSpan(smd->surfaces, smd->surfaces_num)) {
+    walk(user_data, ob, reinterpret_cast<ID **>(&surface.object), IDWALK_CB_NOP);
+  }
+  walk(user_data, ob, reinterpret_cast<ID **>(&smd->distribution_map), IDWALK_CB_USER);
+}
+
+static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const ModifierData *md)
+{
+  const ScatterModifierData *smd = reinterpret_cast<const ScatterModifierData *>(md);
+  writer->write_struct(smd);
+  writer->write_struct_array(smd->items_num, smd->items);
+  writer->write_struct_array(smd->areas_num, smd->areas);
+  writer->write_struct_array(smd->surfaces_num, smd->surfaces);
+}
+
+static void blend_read(BlendDataReader *reader, ModifierData *md)
+{
+  ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
+  BLO_read_array_and_validate_size(reader, &smd->items, &smd->items_num);
+  BLO_read_array_and_validate_size(reader, &smd->areas, &smd->areas_num);
+  BLO_read_array_and_validate_size(reader, &smd->surfaces, &smd->surfaces_num);
+}
+
+static bool is_disabled(const Scene * /*scene*/, ModifierData *md, bool /*use_render_params*/)
+{
+  const ScatterModifierData *smd = reinterpret_cast<const ScatterModifierData *>(md);
+  return smd->items_num == 0;
+}
+
+static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphContext *ctx)
+{
+  ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
+  for (const ScatterItem &item : Span(smd->items, smd->items_num)) {
+    if (item.object && item.object != ctx->object) {
+      DEG_add_object_relation(ctx->node, item.object, DEG_OB_COMP_GEOMETRY, "Scatter Item");
+    }
+    if (item.collection) {
+      DEG_add_collection_geometry_relation(ctx->node, item.collection, "Scatter Item");
+    }
+  }
+  for (const ScatterArea &area : Span(smd->areas, smd->areas_num)) {
+    if (area.object && area.object != ctx->object) {
+      DEG_add_object_relation(ctx->node, area.object, DEG_OB_COMP_GEOMETRY, "Scatter Area");
+      DEG_add_object_relation(ctx->node, area.object, DEG_OB_COMP_TRANSFORM, "Scatter Area");
+    }
+  }
+  for (const ScatterSurface &surface : Span(smd->surfaces, smd->surfaces_num)) {
+    if (surface.object && surface.object != ctx->object) {
+      DEG_add_object_relation(ctx->node, surface.object, DEG_OB_COMP_GEOMETRY, "Scatter Surface");
+      DEG_add_object_relation(
+          ctx->node, surface.object, DEG_OB_COMP_TRANSFORM, "Scatter Surface");
+    }
+  }
+  if (smd->distribution_map) {
+    DEG_add_generic_id_relation(ctx->node, &smd->distribution_map->id, "Scatter Map");
+  }
+  DEG_add_depends_on_transform_relation(ctx->node, "Scatter Modifier");
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Random numbers per grid cell
+ * \{ */
+
+struct CellRandom {
+  uint32_t a, b, c;
+  float get(const uint32_t channel) const
+  {
+    return noise::hash_to_float(a ^ (channel * 0x9E3779B9u), b, c + channel * 7919u);
+  }
+};
+
+static float lerp(const float a, const float b, const float t)
+{
+  return a + (b - a) * t;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Areas
+ * \{ */
+
+/** An area in the scatter object's XY plane. */
+struct Area2D {
+  bool exclude = false;
+  /** Closed rings: the inside, by even-odd, so rings inside rings are holes. */
+  Vector<Vector<float2>> rings;
+  /** Open lines: a band of #half_width on both sides. */
+  Vector<Vector<float2>> lines;
+  float half_width = 0.5f;
+  /** Mesh objects: the footprint seen from above (a vertical ray hits it). */
+  const BVHTree *tree = nullptr;
+  bke::BVHTreeFromMesh tree_data;
+  float4x4 local_from_scatter;
+  float margin = 0.0f;
+  Bounds<float2> bounds = {float2(FLT_MAX), float2(-FLT_MAX)};
+};
+
+static float dist_to_segment(const float2 &p, const float2 &a, const float2 &b)
+{
+  const float2 ab = b - a;
+  const float len2 = math::dot(ab, ab);
+  const float t = len2 > 0.0f ? std::clamp(math::dot(p - a, ab) / len2, 0.0f, 1.0f) : 0.0f;
+  return math::distance(p, a + ab * t);
+}
+
+static bool ring_contains(const Span<float2> ring, const float2 &p)
+{
+  bool inside = false;
+  for (int i = 0, j = ring.size() - 1; i < ring.size(); j = i++) {
+    const float2 &a = ring[i];
+    const float2 &b = ring[j];
+    if (((a.y > p.y) != (b.y > p.y)) && (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+static float ring_edge_distance(const Span<float2> ring, const float2 &p)
+{
+  float d = FLT_MAX;
+  for (int i = 0, j = ring.size() - 1; i < ring.size(); j = i++) {
+    d = std::min(d, dist_to_segment(p, ring[j], ring[i]));
+  }
+  return d;
+}
+
+static float line_distance(const Span<float2> line, const float2 &p)
+{
+  float d = FLT_MAX;
+  for (int i = 1; i < line.size(); i++) {
+    d = std::min(d, dist_to_segment(p, line[i - 1], line[i]));
+  }
+  return d;
+}
+
+static bool footprint_hit(const Area2D &area, const float2 &p)
+{
+  const float3 origin = math::transform_point(area.local_from_scatter, float3(p, 1.0e5f));
+  float3 dir = math::transform_direction(area.local_from_scatter, float3(0.0f, 0.0f, -1.0f));
+  const float len = math::length(dir);
+  if (len < 1e-12f) {
+    return false;
+  }
+  dir /= len;
+  BVHTreeRayHit hit;
+  hit.index = -1;
+  hit.dist = FLT_MAX;
+  BLI_bvhtree_ray_cast(area.tree,
+                       origin,
+                       dir,
+                       0.0f,
+                       &hit,
+                       area.tree_data.raycast_callback,
+                       const_cast<bke::BVHTreeFromMesh *>(&area.tree_data));
+  return hit.index != -1;
+}
+
+/**
+ * How far inside the area the point is: > 0 inside (the distance to its edge), <= 0 outside.
+ * Areas from objects only say in (a large value) or out.
+ */
+static float area_depth(const Area2D &area, const float2 &p)
+{
+  if (area.tree) {
+    if (footprint_hit(area, p)) {
+      return 1.0e6f;
+    }
+    if (area.margin > 0.0f) {
+      for (int k = 0; k < 8; k++) {
+        const float angle = float(k) * float(M_PI) / 4.0f;
+        if (footprint_hit(area, p + area.margin * float2(std::cos(angle), std::sin(angle)))) {
+          return 1.0e6f;
+        }
+      }
+    }
+    return -1.0f;
+  }
+  float depth = -FLT_MAX;
+  if (!area.rings.is_empty()) {
+    bool inside = false;
+    float edge = FLT_MAX;
+    for (const Vector<float2> &ring : area.rings) {
+      if (ring_contains(ring, p)) {
+        inside = !inside;
+      }
+      edge = std::min(edge, ring_edge_distance(ring, p));
+    }
+    depth = inside ? edge : -edge;
+  }
+  for (const Vector<float2> &line : area.lines) {
+    depth = std::max(depth, area.half_width - line_distance(line, p));
+  }
+  return depth;
+}
+
+static void add_polylines(Area2D &area,
+                          const bke::CurvesGeometry &curves,
+                          const float4x4 &scatter_from_local,
+                          const bool force_open)
+{
+  const Span<float3> positions = curves.evaluated_positions();
+  const OffsetIndices<int> points_by_curve = curves.evaluated_points_by_curve();
+  const VArray<bool> cyclic = curves.cyclic();
+  for (const int curve : curves.curves_range()) {
+    const IndexRange points = points_by_curve[curve];
+    if (points.size() < 2) {
+      continue;
+    }
+    Vector<float2> poly;
+    for (const int i : points) {
+      const float2 p = math::transform_point(scatter_from_local, positions[i]).xy();
+      poly.append(p);
+      math::min_max(p, area.bounds.min, area.bounds.max);
+    }
+    if (cyclic[curve] && !force_open && points.size() >= 3) {
+      area.rings.append(std::move(poly));
+    }
+    else {
+      if (cyclic[curve]) {
+        poly.append(poly.first());
+      }
+      area.lines.append(std::move(poly));
+    }
+  }
+  if (!area.lines.is_empty()) {
+    area.bounds.min -= float2(area.half_width);
+    area.bounds.max += float2(area.half_width);
+  }
+}
+
+static std::optional<Area2D> build_area(const ScatterArea &src, const float4x4 &scatter_from_world)
+{
+  Object *ob = src.object;
+  if (ob == nullptr || (src.flag & MOD_SCATTER_AREA_DISABLED)) {
+    return std::nullopt;
+  }
+  Area2D area;
+  area.exclude = src.mode == MOD_SCATTER_AREA_EXCLUDE;
+  area.half_width = std::max(src.thickness, 0.0f) * 0.5f;
+  area.margin = std::max(src.margin, 0.0f);
+  const float4x4 scatter_from_local = scatter_from_world * ob->object_to_world();
+  const bool force_open = src.flag & MOD_SCATTER_AREA_FORCE_OPEN;
+  if (ob->type == OB_CURVES_LEGACY && ob->data) {
+    Curves *curves_id = bke::curve_legacy_to_curves(*reinterpret_cast<const Curve *>(ob->data));
+    if (curves_id) {
+      add_polylines(area, curves_id->geometry.wrap(), scatter_from_local, force_open);
+      BKE_id_free(nullptr, &curves_id->id);
+    }
+  }
+  else if (ob->type == OB_CURVES) {
+    const bke::GeometrySet geometry = bke::object_get_evaluated_geometry_set(*ob);
+    if (const Curves *curves_id = geometry.get_curves()) {
+      add_polylines(area, curves_id->geometry.wrap(), scatter_from_local, force_open);
+    }
+  }
+  else if (ob->type == OB_MESH) {
+    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+    if (mesh == nullptr || mesh->faces_num == 0) {
+      return std::nullopt;
+    }
+    area.tree_data = mesh->bvh_corner_tris();
+    area.tree = area.tree_data.tree;
+    if (area.tree == nullptr) {
+      return std::nullopt;
+    }
+    area.local_from_scatter = math::invert(scatter_from_local);
+    if (const std::optional<Bounds<float3>> b = mesh->bounds_min_max()) {
+      for (const int k : IndexRange(8)) {
+        const float3 corner((k & 1) ? b->max.x : b->min.x,
+                            (k & 2) ? b->max.y : b->min.y,
+                            (k & 4) ? b->max.z : b->min.z);
+        math::min_max(math::transform_point(scatter_from_local, corner).xy(),
+                      area.bounds.min,
+                      area.bounds.max);
+      }
+      area.bounds.min -= float2(area.margin);
+      area.bounds.max += float2(area.margin);
+    }
+  }
+  else {
+    return std::nullopt;
+  }
+  if (area.rings.is_empty() && area.lines.is_empty() && area.tree == nullptr) {
+    return std::nullopt;
+  }
+  return area;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Surfaces
+ * \{ */
+
+struct Surface {
+  bke::BVHTreeFromMesh tree_data;
+  float4x4 local_from_scatter;
+  float4x4 scatter_from_local;
+  float3x3 normal_to_scatter;
+  Bounds<float3> bounds;
+};
+
+struct SurfaceHit {
+  float3 position;
+  float3 normal;
+};
+
+static std::optional<SurfaceHit> drop_on_surfaces(const Span<Surface> surfaces,
+                                                  const float2 &p,
+                                                  const float top)
+{
+  std::optional<SurfaceHit> best;
+  for (const Surface &surface : surfaces) {
+    if (p.x < surface.bounds.min.x || p.x > surface.bounds.max.x || p.y < surface.bounds.min.y ||
+        p.y > surface.bounds.max.y)
+    {
+      continue;
+    }
+    const float3 origin = math::transform_point(surface.local_from_scatter, float3(p, top));
+    float3 dir = math::transform_direction(surface.local_from_scatter, float3(0, 0, -1));
+    const float len = math::length(dir);
+    if (len < 1e-12f) {
+      continue;
+    }
+    dir /= len;
+    BVHTreeRayHit hit;
+    hit.index = -1;
+    hit.dist = FLT_MAX;
+    BLI_bvhtree_ray_cast(surface.tree_data.tree,
+                         origin,
+                         dir,
+                         0.0f,
+                         &hit,
+                         surface.tree_data.raycast_callback,
+                         const_cast<bke::BVHTreeFromMesh *>(&surface.tree_data));
+    if (hit.index == -1) {
+      continue;
+    }
+    const float3 position = math::transform_point(surface.scatter_from_local, float3(hit.co));
+    if (best && best->position.z >= position.z) {
+      continue;
+    }
+    float3 normal = math::normalize(surface.normal_to_scatter * float3(hit.no));
+    if (normal.z < 0.0f) {
+      normal = -normal;
+    }
+    best = SurfaceHit{position, normal};
+  }
+  return best;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Items
+ * \{ */
+
+struct ItemInfo {
+  bool valid = false;
+  bool disabled = false;
+  /** Bounds of the item's geometry, in its own space. */
+  Bounds<float3> bounds = {float3(-0.5f), float3(0.5f)};
+  float radius = 0.5f;
+  float weight = 0.0f;
+  int reference = -1;
+};
+
+static std::optional<Bounds<float3>> collection_bounds(Collection *collection)
+{
+  std::optional<Bounds<float3>> result;
+  FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (collection, ob) {
+    if (const std::optional<Bounds<float3>> b = BKE_object_boundbox_get(ob)) {
+      for (const int k : IndexRange(8)) {
+        const float3 corner((k & 1) ? b->max.x : b->min.x,
+                            (k & 2) ? b->max.y : b->min.y,
+                            (k & 4) ? b->max.z : b->min.z);
+        const float3 p = math::transform_point(ob->object_to_world(), corner) -
+                         float3(collection->instance_offset);
+        if (result) {
+          math::min_max(p, result->min, result->max);
+        }
+        else {
+          result = Bounds<float3>{p, p};
+        }
+      }
+    }
+  }
+  FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
+  return result;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Placement
+ * \{ */
+
+struct Placed {
+  float4x4 transform;
+  int item;
+  float radius;
+  float random;
+  uint32_t order;
+};
+
+static float map_value(const ImBuf *ibuf, const ScatterModifierData &smd, const float2 &p)
+{
+  const float c = std::cos(-smd.map_rotation), s = std::sin(-smd.map_rotation);
+  const float2 q = p - float2(smd.map_offset);
+  const float2 r(q.x * c - q.y * s, q.x * s + q.y * c);
+  float u = r.x / std::max(smd.map_size[0], 1e-6f) + 0.5f;
+  float v = r.y / std::max(smd.map_size[1], 1e-6f) + 0.5f;
+  u -= std::floor(u);
+  v -= std::floor(v);
+  const int x = std::clamp(int(u * ibuf->x), 0, ibuf->x - 1);
+  const int y = std::clamp(int(v * ibuf->y), 0, ibuf->y - 1);
+  float value;
+  if (ibuf->float_buffer.data) {
+    const float *px = ibuf->float_buffer.data + (size_t(y) * ibuf->x + x) * ibuf->channels;
+    value = ibuf->channels >= 3 ? (px[0] * 0.2126f + px[1] * 0.7152f + px[2] * 0.0722f) : px[0];
+  }
+  else if (ibuf->byte_buffer.data) {
+    const uchar *px = ibuf->byte_buffer.data + (size_t(y) * ibuf->x + x) * 4;
+    value = (px[0] * 0.2126f + px[1] * 0.7152f + px[2] * 0.0722f) / 255.0f;
+  }
+  else {
+    value = 1.0f;
+  }
+  value = std::clamp(value, 0.0f, 1.0f);
+  return (smd.flag & MOD_SCATTER_MAP_INVERT) ? 1.0f - value : value;
+}
+
+static float4x4 item_frame(const float3 &up_in, const float3 &translate)
+{
+  const float3 z = math::normalize(up_in);
+  float3 x = float3(1, 0, 0) - z * z.x;
+  if (math::length_squared(x) < 1e-8f) {
+    x = float3(0, 1, 0) - z * z.y;
+  }
+  x = math::normalize(x);
+  const float3 y = math::cross(z, x);
+  float4x4 m = float4x4::identity();
+  m.x_axis() = x;
+  m.y_axis() = y;
+  m.z_axis() = z;
+  m.location() = translate;
+  return m;
+}
+
+static float3x3 euler_xyz(const float3 &r)
+{
+  const float cx = std::cos(r.x), sx = std::sin(r.x);
+  const float cy = std::cos(r.y), sy = std::sin(r.y);
+  const float cz = std::cos(r.z), sz = std::sin(r.z);
+  float3x3 rx = float3x3::identity(), ry = float3x3::identity(), rz = float3x3::identity();
+  rx.y_axis() = float3(0, cx, sx);
+  rx.z_axis() = float3(0, -sx, cx);
+  ry.x_axis() = float3(cy, 0, -sy);
+  ry.z_axis() = float3(sy, 0, cy);
+  rz.x_axis() = float3(cz, sz, 0);
+  rz.y_axis() = float3(-sz, cz, 0);
+  return rz * ry * rx;
+}
+
+static void modify_geometry_set(ModifierData *md,
+                                const ModifierEvalContext *ctx,
+                                bke::GeometrySet *geometry_set)
+{
+  ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
+  Object *self = ctx->object;
+  const bool for_render = ctx->flag & MOD_APPLY_RENDER;
+  const float4x4 scatter_from_world = math::invert(self->object_to_world());
+
+  /* Items. */
+  Array<ItemInfo> items(smd->items_num);
+  float weight_total = 0.0f;
+  float max_radius = 0.0f;
+  for (const int i : items.index_range()) {
+    const ScatterItem &src = smd->items[i];
+    ItemInfo &info = items[i];
+    std::optional<Bounds<float3>> bounds;
+    if (src.object && src.object != self) {
+      bounds = BKE_object_boundbox_get(src.object);
+      info.valid = true;
+    }
+    else if (src.collection) {
+      bounds = collection_bounds(src.collection);
+      info.valid = true;
+    }
+    if (!info.valid) {
+      continue;
+    }
+    if (bounds) {
+      info.bounds = *bounds;
+    }
+    const float3 size = info.bounds.max - info.bounds.min;
+    info.radius = src.collision_radius > 0.0f ? src.collision_radius :
+                                                 0.5f * std::max(size.x, size.y);
+    info.weight = std::max(src.probability, 0.0f);
+    info.disabled = src.flag & MOD_SCATTER_ITEM_DISABLED;
+    weight_total += info.weight;
+    max_radius = std::max(max_radius, info.radius * std::max(src.scale, 0.0f));
+  }
+  if (weight_total <= 0.0f) {
+    return;
+  }
+
+  /* Areas and surfaces, in the scatter object's space. */
+  Vector<Area2D> includes, excludes;
+  for (const ScatterArea &src : Span(smd->areas, smd->areas_num)) {
+    if (src.object == self) {
+      continue;
+    }
+    if (std::optional<Area2D> area = build_area(src, scatter_from_world)) {
+      (area->exclude ? excludes : includes).append(std::move(*area));
+    }
+  }
+  Vector<Surface> surfaces;
+  float top = -FLT_MAX;
+  for (const ScatterSurface &src : Span(smd->surfaces, smd->surfaces_num)) {
+    Object *ob = src.object;
+    if (ob == nullptr || ob == self || ob->type != OB_MESH ||
+        (src.flag & MOD_SCATTER_SURFACE_DISABLED))
+    {
+      continue;
+    }
+    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+    if (mesh == nullptr || mesh->faces_num == 0) {
+      continue;
+    }
+    Surface surface;
+    surface.tree_data = mesh->bvh_corner_tris();
+    if (surface.tree_data.tree == nullptr) {
+      continue;
+    }
+    surface.scatter_from_local = scatter_from_world * ob->object_to_world();
+    surface.local_from_scatter = math::invert(surface.scatter_from_local);
+    surface.normal_to_scatter = math::transpose(
+        math::invert(float3x3(surface.scatter_from_local)));
+    std::optional<Bounds<float3>> b = mesh->bounds_min_max();
+    if (!b) {
+      continue;
+    }
+    surface.bounds = {float3(FLT_MAX), float3(-FLT_MAX)};
+    for (const int k : IndexRange(8)) {
+      const float3 corner((k & 1) ? b->max.x : b->min.x,
+                          (k & 2) ? b->max.y : b->min.y,
+                          (k & 4) ? b->max.z : b->min.z);
+      math::min_max(math::transform_point(surface.scatter_from_local, corner),
+                    surface.bounds.min,
+                    surface.bounds.max);
+    }
+    top = std::max(top, surface.bounds.max.z + 1.0f);
+    surfaces.append(std::move(surface));
+  }
+
+  /* Where to try positions. */
+  Bounds<float2> domain = {float2(FLT_MAX), float2(-FLT_MAX)};
+  for (const Area2D &area : includes) {
+    math::min_max(area.bounds.min, domain.min, domain.max);
+    math::min_max(area.bounds.max, domain.min, domain.max);
+  }
+  const bool surfaces_are_area = includes.is_empty() && (smd->flag & MOD_SCATTER_SURFACES_AS_AREA);
+  if (surfaces_are_area) {
+    for (const Surface &surface : surfaces) {
+      math::min_max(surface.bounds.min.xy(), domain.min, domain.max);
+      math::min_max(surface.bounds.max.xy(), domain.min, domain.max);
+    }
+  }
+  if (domain.min.x > domain.max.x) {
+    if (includes.is_empty() && surfaces.is_empty()) {
+      BKE_modifier_set_warning(self, md, "Add a surface or an area to scatter on");
+    }
+    return;
+  }
+
+  float cell = 1.0f / std::sqrt(std::max(smd->density, 1e-6f));
+  const float2 extent = domain.max - domain.min;
+  const double cells_wanted = double(extent.x / cell + 1.0) * double(extent.y / cell + 1.0);
+  if (cells_wanted > double(std::max(smd->max_items, 1))) {
+    cell *= float(std::sqrt(cells_wanted / double(std::max(smd->max_items, 1))));
+    BKE_modifier_set_warning(self, md, "Density limited by Max Items");
+  }
+  const int x0 = int(std::floor(domain.min.x / cell)), x1 = int(std::floor(domain.max.x / cell));
+  const int y0 = int(std::floor(domain.min.y / cell)), y1 = int(std::floor(domain.max.y / cell));
+  const int nx = x1 - x0 + 1, ny = y1 - y0 + 1;
+
+  /* The distribution map. */
+  ImBuf *ibuf = nullptr;
+  void *lock = nullptr;
+  if (smd->distribution_map) {
+    ibuf = BKE_image_acquire_ibuf(smd->distribution_map, nullptr, &lock);
+  }
+
+  const uint32_t seed = uint32_t(smd->seed) * 2654435761u + 17u;
+  const bool size_check = smd->boundary == MOD_SCATTER_BOUNDARY_SIZE;
+  const float slope_min = smd->slope_min, slope_max = smd->slope_max;
+
+  /* Every cell is tried independently, then the kept ones are gathered in grid order. */
+  Array<std::optional<Placed>> candidates(int64_t(nx) * ny);
+  threading::parallel_for(IndexRange(int64_t(nx) * ny), 4096, [&](const IndexRange range) {
+    for (const int64_t index : range) {
+      const int gx = x0 + int(index % nx);
+      const int gy = y0 + int(index / nx);
+      const CellRandom rnd{uint32_t(gx), uint32_t(gy), seed};
+      const float jitter = std::clamp(smd->randomness, 0.0f, 1.0f);
+      float2 p((float(gx) + 0.5f + (rnd.get(0) - 0.5f) * jitter) * cell,
+               (float(gy) + 0.5f + (rnd.get(1) - 0.5f) * jitter) * cell);
+
+      /* Distribution map. */
+      if (ibuf) {
+        const float value = map_value(ibuf, *smd, p);
+        if (smd->flag & MOD_SCATTER_MAP_DENSITY) {
+          if (rnd.get(2) >= value) {
+            continue;
+          }
+        }
+        else if (value <= smd->map_threshold) {
+          continue;
+        }
+      }
+
+      /* Which item. */
+      float pick = rnd.get(3) * weight_total;
+      int item = -1;
+      for (const int i : items.index_range()) {
+        if (items[i].weight <= 0.0f || !items[i].valid) {
+          continue;
+        }
+        item = i;
+        if (pick < items[i].weight) {
+          break;
+        }
+        pick -= items[i].weight;
+      }
+      if (item < 0 || items[item].disabled) {
+        continue;
+      }
+      const ScatterItem &src = smd->items[item];
+
+      /* Random scale (needed for the size check). */
+      float3 scale;
+      if (smd->flag & MOD_SCATTER_LOCK_SCALE) {
+        scale = float3(lerp(smd->scale_min[0], smd->scale_max[0], rnd.get(4)));
+      }
+      else {
+        scale = float3(lerp(smd->scale_min[0], smd->scale_max[0], rnd.get(4)),
+                       lerp(smd->scale_min[1], smd->scale_max[1], rnd.get(5)),
+                       lerp(smd->scale_min[2], smd->scale_max[2], rnd.get(6)));
+      }
+      scale *= src.scale * smd->global_scale;
+      const float radius = items[item].radius * std::max(std::abs(scale.x), std::abs(scale.y));
+      const float need = size_check ? radius : 0.0f;
+
+      /* Areas. */
+      if (!includes.is_empty()) {
+        bool inside = false;
+        for (const Area2D &area : includes) {
+          if (p.x < area.bounds.min.x || p.x > area.bounds.max.x || p.y < area.bounds.min.y ||
+              p.y > area.bounds.max.y)
+          {
+            continue;
+          }
+          if (area_depth(area, p) > need) {
+            inside = true;
+            break;
+          }
+        }
+        if (!inside) {
+          continue;
+        }
+      }
+      bool excluded = false;
+      for (const Area2D &area : excludes) {
+        if (p.x < area.bounds.min.x - need || p.x > area.bounds.max.x + need ||
+            p.y < area.bounds.min.y - need || p.y > area.bounds.max.y + need)
+        {
+          continue;
+        }
+        if (area_depth(area, p) > -need) {
+          excluded = true;
+          break;
+        }
+      }
+      if (excluded) {
+        continue;
+      }
+
+      /* Random translation, in the scatter plane before dropping. */
+      const float3 translate(
+          lerp(smd->translate_min[0], smd->translate_max[0], rnd.get(7)),
+          lerp(smd->translate_min[1], smd->translate_max[1], rnd.get(8)),
+          lerp(smd->translate_min[2], smd->translate_max[2], rnd.get(9)));
+      p += translate.xy();
+
+      /* Surfaces. */
+      float3 position(p, 0.0f);
+      float3 normal(0.0f, 0.0f, 1.0f);
+      if (!surfaces.is_empty()) {
+        const std::optional<SurfaceHit> hit = drop_on_surfaces(surfaces, p, top);
+        if (!hit) {
+          continue;
+        }
+        position = hit->position;
+        normal = hit->normal;
+      }
+      if ((smd->flag & MOD_SCATTER_LIMIT_ALTITUDE) &&
+          (position.z < smd->altitude_min || position.z > smd->altitude_max))
+      {
+        continue;
+      }
+      if (smd->flag & MOD_SCATTER_LIMIT_SLOPE) {
+        const float slope = std::acos(std::clamp(normal.z, -1.0f, 1.0f));
+        if (slope < slope_min || slope > slope_max) {
+          continue;
+        }
+      }
+
+      /* Orientation: between the surface normal and straight up (or down). */
+      const float d = std::clamp(smd->direction, -1.0f, 1.0f);
+      const float3 target = d >= 0.0f ? float3(0, 0, 1) : float3(0, 0, -1);
+      float3 up = normal * (1.0f - std::abs(d)) + target * std::abs(d);
+      if (math::length_squared(up) < 1e-10f) {
+        up = normal;
+      }
+      float4x4 frame = item_frame(up, position);
+      frame.location() += math::normalize(up) * (translate.z + src.z_offset * scale.z);
+      const float3 rotation(lerp(smd->rotate_min[0], smd->rotate_max[0], rnd.get(10)),
+                            lerp(smd->rotate_min[1], smd->rotate_max[1], rnd.get(11)),
+                            lerp(smd->rotate_min[2], smd->rotate_max[2], rnd.get(12)));
+      float3x3 basis = float3x3(frame) * euler_xyz(rotation);
+      basis.x_axis() *= scale.x;
+      basis.y_axis() *= scale.y;
+      basis.z_axis() *= scale.z;
+      float4x4 transform(basis);
+      transform.location() = frame.location();
+
+      Placed placed;
+      placed.transform = transform;
+      placed.item = item;
+      placed.radius = radius * smd->collision_scale;
+      placed.random = rnd.get(13);
+      placed.order = noise::hash(uint32_t(gx), uint32_t(gy), seed ^ 0xA511E9B3u);
+      candidates[index] = placed;
+    }
+  });
+  if (ibuf) {
+    BKE_image_release_ibuf(smd->distribution_map, ibuf, lock);
+  }
+
+  Vector<Placed> kept;
+  for (const std::optional<Placed> &c : candidates) {
+    if (c) {
+      kept.append(*c);
+    }
+  }
+
+  /* Collisions: in a random order, an item stays when it does not overlap one kept before. */
+  if ((smd->flag & MOD_SCATTER_COLLISIONS) && kept.size() > 1) {
+    std::sort(kept.begin(), kept.end(), [](const Placed &a, const Placed &b) {
+      return a.order < b.order;
+    });
+    float cell_size = 0.0f;
+    for (const Placed &p : kept) {
+      cell_size = std::max(cell_size, p.radius);
+    }
+    cell_size = std::max(cell_size * 2.0f, 1e-4f);
+    Map<std::pair<int, int>, Vector<int>> grid;
+    Vector<Placed> result;
+    for (const Placed &p : kept) {
+      const float3 c = p.transform.location();
+      const int cx = int(std::floor(c.x / cell_size)), cy = int(std::floor(c.y / cell_size));
+      bool hit = false;
+      for (int ox = -1; ox <= 1 && !hit; ox++) {
+        for (int oy = -1; oy <= 1 && !hit; oy++) {
+          if (const Vector<int> *list = grid.lookup_ptr({cx + ox, cy + oy})) {
+            for (const int j : *list) {
+              const Placed &q = result[j];
+              if (math::distance(q.transform.location(), c) < q.radius + p.radius) {
+                hit = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!hit) {
+        grid.lookup_or_add_default({cx, cy}).append(result.size());
+        result.append(p);
+      }
+    }
+    kept = std::move(result);
+  }
+
+  /* The viewport shows a part of them. */
+  if (!for_render) {
+    const float keep = std::clamp(smd->display_percent, 0.0f, 100.0f) / 100.0f;
+    if (keep < 1.0f) {
+      Vector<Placed> shown;
+      for (const Placed &p : kept) {
+        if (p.random < keep) {
+          shown.append(p);
+        }
+      }
+      kept = std::move(shown);
+    }
+    if (kept.size() > smd->display_max) {
+      kept.resize(std::max(smd->display_max, 0));
+    }
+  }
+
+  const int display = for_render ? MOD_SCATTER_DISPLAY_FULL : smd->display_mode;
+  if (display == MOD_SCATTER_DISPLAY_POINTS) {
+    PointCloud *points = BKE_pointcloud_new_nomain(kept.size());
+    MutableSpan<float3> positions = points->positions_for_write();
+    bke::SpanAttributeWriter<float> radii =
+        points->attributes_for_write().lookup_or_add_for_write_only_span<float>(
+            "radius", bke::AttrDomain::Point);
+    for (const int i : kept.index_range()) {
+      positions[i] = kept[i].transform.location();
+      radii.span[i] = std::max(kept[i].radius * 0.15f, 0.02f);
+    }
+    radii.finish();
+    geometry_set->replace_pointcloud(points);
+    return;
+  }
+
+  std::unique_ptr<bke::Instances> instances = std::make_unique<bke::Instances>();
+  for (const int i : items.index_range()) {
+    if (!items[i].valid) {
+      continue;
+    }
+    const ScatterItem &src = smd->items[i];
+    if (display == MOD_SCATTER_DISPLAY_BOUNDS) {
+      const float3 size = math::max(items[i].bounds.max - items[i].bounds.min, float3(1e-3f));
+      Mesh *box = geometry::create_cuboid_mesh(size, 2, 2, 2);
+      const float3 center = (items[i].bounds.min + items[i].bounds.max) * 0.5f;
+      for (float3 &co : box->vert_positions_for_write()) {
+        co += center;
+      }
+      box->tag_positions_changed();
+      items[i].reference = instances->add_reference(
+          bke::InstanceReference(bke::GeometrySet::from_mesh(box)));
+    }
+    else if (src.object && src.object != self) {
+      items[i].reference = instances->add_reference(bke::InstanceReference(*src.object));
+    }
+    else if (src.collection) {
+      items[i].reference = instances->add_reference(bke::InstanceReference(*src.collection));
+    }
+  }
+  instances->resize(kept.size());
+  MutableSpan<int> handles = instances->reference_handles_for_write();
+  MutableSpan<float4x4> transforms = instances->transforms_for_write();
+  bke::MutableAttributeAccessor attributes = instances->attributes_for_write();
+  bke::SpanAttributeWriter<int> item_ids =
+      attributes.lookup_or_add_for_write_only_span<int>("scatter_item", bke::AttrDomain::Instance);
+  bke::SpanAttributeWriter<float> randoms = attributes.lookup_or_add_for_write_only_span<float>(
+      "scatter_random", bke::AttrDomain::Instance);
+  for (const int i : kept.index_range()) {
+    handles[i] = items[kept[i].item].reference;
+    transforms[i] = kept[i].transform;
+    item_ids.span[i] = kept[i].item;
+    randoms.span[i] = kept[i].random;
+  }
+  item_ids.finish();
+  randoms.finish();
+  geometry_set->replace_instances(instances.release());
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Panel
+ * \{ */
+
+static void panel_draw(const bContext * /*C*/, Panel *panel)
+{
+  ui::Layout &layout = *panel->layout;
+  PointerRNA *ptr = modifier_panel_get_property_pointers(panel, nullptr);
+  layout.use_property_split_set(true);
+  ui::Layout &col = layout.column(false);
+  col.label(IFACE_("Edit it in the Scatter tab of the 3D Viewport sidebar (N)"), ICON_INFO);
+  layout.prop(ptr, "density", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  layout.prop(ptr, "seed", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  layout.prop(ptr, "display_mode", UI_ITEM_NONE, IFACE_("Viewport"), ICON_NONE);
+  modifier_error_message_draw(layout, ptr);
+}
+
+static void panel_register(ARegionType *region_type)
+{
+  modifier_panel_register(region_type, eModifierType_Scatter, panel_draw);
+}
+
+/** \} */
+
+ModifierTypeInfo modifierType_Scatter = {
+    /*idname*/ "Scatter",
+    /*name*/ N_("Scatter"),
+    /*struct_name*/ "ScatterModifierData",
+    /*struct_size*/ sizeof(ScatterModifierData),
+    /*srna*/ &RNA_ScatterModifier,
+    /*type*/ ModifierTypeType::Constructive,
+    /*flags*/ (eModifierTypeFlag_AcceptsMesh | eModifierTypeFlag_AcceptsCVs),
+    /*icon*/ ICON_OUTLINER_OB_POINTCLOUD,
+
+    /*copy_data*/ copy_data,
+
+    /*deform_verts*/ nullptr,
+    /*deform_matrices*/ nullptr,
+    /*deform_verts_EM*/ nullptr,
+    /*deform_matrices_EM*/ nullptr,
+    /*modify_mesh*/ nullptr,
+    /*modify_geometry_set*/ modify_geometry_set,
+
+    /*init_data*/ init_data,
+    /*required_data_mask*/ nullptr,
+    /*free_data*/ free_data,
+    /*is_disabled*/ is_disabled,
+    /*update_depsgraph*/ update_depsgraph,
+    /*depends_on_time*/ nullptr,
+    /*depends_on_normals*/ nullptr,
+    /*foreach_ID_link*/ foreach_ID_link,
+    /*foreach_tex_link*/ nullptr,
+    /*free_runtime_data*/ nullptr,
+    /*panel_register*/ panel_register,
+    /*blend_write*/ blend_write,
+    /*blend_read*/ blend_read,
+    /*foreach_cache*/ nullptr,
+    /*foreach_working_space_color*/ nullptr,
+};
+
+}  // namespace blender

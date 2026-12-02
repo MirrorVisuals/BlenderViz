@@ -132,6 +132,7 @@ enum ModifierType : int {
   eModifierType_UVWProjection = 201,
   eModifierType_Unwrap = 202,
   eModifierType_FloorGenerator = 203,
+  eModifierType_Scatter = 204,
   NUM_MODIFIER_TYPES,
 };
 
@@ -2423,6 +2424,162 @@ struct FloorGeneratorModifierData {
   /** Rotation of the UVs of every board (radians). */
   float uv_rotation = 0.0f;
 };
+
+
+/* -------------------------------------------------------------------- */
+/** \name Scatter Modifier (BlenderViz)
+ * \{ */
+
+enum ScatterItemFlag {
+  /** Kept in the distribution (so it still takes its share), but nothing is placed. */
+  MOD_SCATTER_ITEM_DISABLED = (1 << 0),
+};
+
+/** One kind of item to scatter: an object or a collection. */
+struct ScatterItem {
+  struct Object *object = nullptr;
+  struct Collection *collection = nullptr;
+  /** Weight for picking this item; the weights of all items are normalized. */
+  float probability = 100.0f;
+  /** Size of this item, on top of the random scale. */
+  float scale = 1.0f;
+  /** Moves the item up or down along its own Z, in meters. */
+  float z_offset = 0.0f;
+  /** Radius for collisions and the Size boundary check. 0: from the item's bounds. */
+  float collision_radius = 0.0f;
+  /** #ScatterItemFlag. */
+  int flag = 0;
+  char _pad[4] = {};
+};
+
+enum ScatterAreaMode {
+  MOD_SCATTER_AREA_INCLUDE = 0,
+  MOD_SCATTER_AREA_EXCLUDE = 1,
+};
+
+enum ScatterAreaFlag {
+  MOD_SCATTER_AREA_DISABLED = (1 << 0),
+  /** Every spline of the curve is a band of #ScatterArea.thickness, even closed ones. */
+  MOD_SCATTER_AREA_FORCE_OPEN = (1 << 1),
+};
+
+/** Where items may go: a curve (closed: its inside, open: a band along it) or an object. */
+struct ScatterArea {
+  struct Object *object = nullptr;
+  /** #ScatterAreaMode. */
+  int mode = MOD_SCATTER_AREA_INCLUDE;
+  /** #ScatterAreaFlag. */
+  int flag = 0;
+  /** Width of the band along an open curve. */
+  float thickness = 1.0f;
+  /** Exclude areas from objects: extra distance kept around the object. */
+  float margin = 0.0f;
+};
+
+enum ScatterSurfaceFlag {
+  MOD_SCATTER_SURFACE_DISABLED = (1 << 0),
+};
+
+/** A mesh the items are dropped onto, along the scatter object's -Z. */
+struct ScatterSurface {
+  struct Object *object = nullptr;
+  /** #ScatterSurfaceFlag. */
+  int flag = 0;
+  char _pad[4] = {};
+};
+
+enum ScatterModifierFlag {
+  MOD_SCATTER_LIMIT_ALTITUDE = (1 << 0),
+  MOD_SCATTER_LIMIT_SLOPE = (1 << 1),
+  /** One random scale for all three axes (from the X range). */
+  MOD_SCATTER_LOCK_SCALE = (1 << 2),
+  MOD_SCATTER_COLLISIONS = (1 << 3),
+  /** The distribution map is a density (grey: fewer items) instead of a black and white mask. */
+  MOD_SCATTER_MAP_DENSITY = (1 << 4),
+  MOD_SCATTER_MAP_INVERT = (1 << 5),
+  /** Without include areas, the surfaces themselves are the area. */
+  MOD_SCATTER_SURFACES_AS_AREA = (1 << 6),
+};
+
+enum ScatterBoundary {
+  /** An item stays when its position is inside the area. */
+  MOD_SCATTER_BOUNDARY_POINT = 0,
+  /** An item stays when it fits inside the area with its whole radius. */
+  MOD_SCATTER_BOUNDARY_SIZE = 1,
+};
+
+enum ScatterDisplay {
+  MOD_SCATTER_DISPLAY_FULL = 0,
+  MOD_SCATTER_DISPLAY_BOUNDS = 1,
+  MOD_SCATTER_DISPLAY_POINTS = 2,
+};
+
+struct ScatterModifierData {
+  ModifierData modifier;
+
+  ScatterItem *items = nullptr;
+  ScatterArea *areas = nullptr;
+  ScatterSurface *surfaces = nullptr;
+  /** Optional distribution map, laid over the scatter object's XY plane. */
+  struct Image *distribution_map = nullptr;
+
+  int items_num = 0;
+  int active_item = 0;
+  int areas_num = 0;
+  int active_area = 0;
+  int surfaces_num = 0;
+  int active_surface = 0;
+
+  /** #ScatterModifierFlag. */
+  int flag = MOD_SCATTER_LOCK_SCALE | MOD_SCATTER_SURFACES_AS_AREA;
+  int seed = 0;
+
+  /** Items per square meter. */
+  float density = 1.0f;
+  /** 0: a regular grid, 1: a random position in each cell. */
+  float randomness = 1.0f;
+  /** No more positions than this are tried. */
+  int max_items = 2000000;
+  /** #ScatterBoundary. */
+  int boundary = MOD_SCATTER_BOUNDARY_POINT;
+
+  /** The distribution map: its size and position in the scatter object's XY plane. */
+  float map_size[2] = {10.0f, 10.0f};
+  float map_offset[2] = {0.0f, 0.0f};
+  /** Radians. */
+  float map_rotation = 0.0f;
+  /** Black and white maps: grey above this places items. */
+  float map_threshold = 0.5f;
+
+  /** Orientation on the surface: -1 down, 0 along the surface normal, 1 straight up. */
+  float direction = 1.0f;
+  float altitude_min = -100.0f;
+  float altitude_max = 100.0f;
+  /** Radians, 0 is flat. */
+  float slope_min = 0.0f;
+  float slope_max = 0.785398f;
+
+  /** Random transform of each item. Translation in meters, rotation in radians. */
+  float translate_min[3] = {0.0f, 0.0f, 0.0f};
+  float translate_max[3] = {0.0f, 0.0f, 0.0f};
+  float rotate_min[3] = {0.0f, 0.0f, 0.0f};
+  float rotate_max[3] = {0.0f, 0.0f, 6.283185f};
+  float scale_min[3] = {0.8f, 0.8f, 0.8f};
+  float scale_max[3] = {1.2f, 1.2f, 1.2f};
+  /** Size of every item. */
+  float global_scale = 1.0f;
+  /** Collision radius of every item, as a factor of its own radius. */
+  float collision_scale = 1.0f;
+
+  /** #ScatterDisplay, in the viewport only. */
+  int display_mode = MOD_SCATTER_DISPLAY_FULL;
+  /** Percentage of the items shown in the viewport. */
+  float display_percent = 100.0f;
+  /** At most this many items in the viewport. */
+  int display_max = 500000;
+};
+
+/** \} */
 
 /** #DataTransferModifierData.flags */
 enum DataTransferModifierFlag : uint32_t {

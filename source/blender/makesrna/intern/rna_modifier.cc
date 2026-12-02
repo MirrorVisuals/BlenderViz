@@ -99,6 +99,12 @@ const EnumPropertyItem rna_enum_object_modifier_type_items[] = {
      "Fill flat faces or closed outlines with boards or tiles in a pattern: running bond, "
      "stacked, "
      "herringbone, chevron, basket weave, hexagon or Versailles"},
+    {eModifierType_Scatter,
+     "SCATTER",
+     ICON_OUTLINER_OB_POINTCLOUD,
+     "Scatter",
+     "Scatter objects and collections over areas and surfaces, as scatter tools in other DCCs "
+     "do"},
     {eModifierType_Unwrap,
      "UNWRAP",
      ICON_UV,
@@ -866,6 +872,7 @@ static const EnumPropertyItem grease_pencil_build_time_mode_items[] = {
 #  include <algorithm>
 #  include <fmt/format.h>
 
+#  include "DNA_collection_types.h"
 #  include "DNA_curve_types.h"
 #  include "DNA_fluid_types.h"
 #  include "DNA_material_types.h"
@@ -3224,6 +3231,281 @@ static void rna_GreasePencilShrinkwrapModifier_face_cull_set(PointerRNA *ptr, in
       ptr->data);
   smd->shrink_opts = (smd->shrink_opts & ~MOD_SHRINKWRAP_CULL_TARGET_MASK) | value;
 }
+
+
+/* BlenderViz: Scatter modifier. */
+
+template<typename T>
+static void rna_scatter_array_append(T *&array, int &num, int &active, const T &value)
+{
+  T *grown = MEM_new_array<T>(size_t(num) + 1, "Scatter list");
+  for (int i = 0; i < num; i++) {
+    grown[i] = array[i];
+  }
+  grown[num] = value;
+  MEM_SAFE_DELETE(array);
+  array = grown;
+  num++;
+  active = num - 1;
+}
+
+template<typename T>
+static bool rna_scatter_array_remove(T *&array, int &num, int &active, const int index)
+{
+  if (index < 0 || index >= num) {
+    return false;
+  }
+  T *shrunk = num > 1 ? MEM_new_array<T>(size_t(num) - 1, "Scatter list") : nullptr;
+  for (int i = 0, j = 0; i < num; i++) {
+    if (i != index) {
+      shrunk[j++] = array[i];
+    }
+  }
+  MEM_SAFE_DELETE(array);
+  array = shrunk;
+  num--;
+  active = std::clamp(active >= index ? active - 1 : active, 0, std::max(num - 1, 0));
+  return true;
+}
+
+template<typename T>
+static bool rna_scatter_array_move(T *array, const int num, int &active, const int index, int dir)
+{
+  const int to = index + dir;
+  if (index < 0 || index >= num || to < 0 || to >= num) {
+    return false;
+  }
+  std::swap(array[index], array[to]);
+  active = to;
+  return true;
+}
+
+static void rna_Scatter_changed(Main *bmain, ID *id)
+{
+  DEG_relations_tag_update(bmain);
+  DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
+  WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
+}
+
+static int rna_ScatterModifier_item_add(
+    ID *id, ScatterModifierData *smd, Main *bmain, Object *object, Collection *collection)
+{
+  ScatterItem item;
+  item.object = object;
+  item.collection = object ? nullptr : collection;
+  /* The modifier holds a user of its collections (see #foreach_ID_link of the modifier). */
+  id_us_plus(reinterpret_cast<ID *>(item.collection));
+  rna_scatter_array_append(smd->items, smd->items_num, smd->active_item, item);
+  rna_Scatter_changed(bmain, id);
+  return smd->items_num - 1;
+}
+
+static void rna_ScatterModifier_item_remove(ID *id,
+                                            ScatterModifierData *smd,
+                                            Main *bmain,
+                                            ReportList *reports,
+                                            int index)
+{
+  if (index < 0 || index >= smd->items_num) {
+    BKE_report(reports, RPT_ERROR, "No item at this index");
+    return;
+  }
+  id_us_min(reinterpret_cast<ID *>(smd->items[index].collection));
+  rna_scatter_array_remove(smd->items, smd->items_num, smd->active_item, index);
+  rna_Scatter_changed(bmain, id);
+}
+
+static void rna_ScatterModifier_item_move(
+    ID *id, ScatterModifierData *smd, Main *bmain, int index, int direction)
+{
+  if (rna_scatter_array_move(smd->items, smd->items_num, smd->active_item, index, direction)) {
+    rna_Scatter_changed(bmain, id);
+  }
+}
+
+static int rna_ScatterModifier_area_add(
+    ID *id, ScatterModifierData *smd, Main *bmain, Object *object, int mode)
+{
+  ScatterArea area;
+  area.object = object;
+  area.mode = mode;
+  rna_scatter_array_append(smd->areas, smd->areas_num, smd->active_area, area);
+  rna_Scatter_changed(bmain, id);
+  return smd->areas_num - 1;
+}
+
+static void rna_ScatterModifier_area_remove(ID *id,
+                                            ScatterModifierData *smd,
+                                            Main *bmain,
+                                            ReportList *reports,
+                                            int index)
+{
+  if (!rna_scatter_array_remove(smd->areas, smd->areas_num, smd->active_area, index)) {
+    BKE_report(reports, RPT_ERROR, "No area at this index");
+    return;
+  }
+  rna_Scatter_changed(bmain, id);
+}
+
+static void rna_ScatterModifier_area_move(
+    ID *id, ScatterModifierData *smd, Main *bmain, int index, int direction)
+{
+  if (rna_scatter_array_move(smd->areas, smd->areas_num, smd->active_area, index, direction)) {
+    rna_Scatter_changed(bmain, id);
+  }
+}
+
+static int rna_ScatterModifier_surface_add(ID *id,
+                                           ScatterModifierData *smd,
+                                           Main *bmain,
+                                           Object *object)
+{
+  ScatterSurface surface;
+  surface.object = object;
+  rna_scatter_array_append(smd->surfaces, smd->surfaces_num, smd->active_surface, surface);
+  rna_Scatter_changed(bmain, id);
+  return smd->surfaces_num - 1;
+}
+
+static void rna_ScatterModifier_surface_remove(ID *id,
+                                               ScatterModifierData *smd,
+                                               Main *bmain,
+                                               ReportList *reports,
+                                               int index)
+{
+  if (!rna_scatter_array_remove(smd->surfaces, smd->surfaces_num, smd->active_surface, index)) {
+    BKE_report(reports, RPT_ERROR, "No surface at this index");
+    return;
+  }
+  rna_Scatter_changed(bmain, id);
+}
+
+static void rna_ScatterModifier_items_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
+{
+  ScatterModifierData *smd = static_cast<ScatterModifierData *>(ptr->data);
+  rna_iterator_array_begin(
+      iter, ptr, smd->items, sizeof(ScatterItem), smd->items_num, false, nullptr);
+}
+
+static void rna_ScatterModifier_areas_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
+{
+  ScatterModifierData *smd = static_cast<ScatterModifierData *>(ptr->data);
+  rna_iterator_array_begin(
+      iter, ptr, smd->areas, sizeof(ScatterArea), smd->areas_num, false, nullptr);
+}
+
+static void rna_ScatterModifier_surfaces_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
+{
+  ScatterModifierData *smd = static_cast<ScatterModifierData *>(ptr->data);
+  rna_iterator_array_begin(
+      iter, ptr, smd->surfaces, sizeof(ScatterSurface), smd->surfaces_num, false, nullptr);
+}
+
+/** The scatter modifier holding this list entry, and the entry's index. */
+static const ScatterModifierData *rna_scatter_owner(const PointerRNA *ptr,
+                                                    const char **r_list,
+                                                    int *r_index)
+{
+  const Object *ob = reinterpret_cast<const Object *>(ptr->owner_id);
+  for (const ModifierData &md : ob->modifiers) {
+    if (md.type != eModifierType_Scatter) {
+      continue;
+    }
+    const auto *smd = reinterpret_cast<const ScatterModifierData *>(&md);
+    if (Span(smd->items, smd->items_num).contains_ptr(static_cast<ScatterItem *>(ptr->data))) {
+      *r_list = "scatter_items";
+      *r_index = int(static_cast<ScatterItem *>(ptr->data) - smd->items);
+      return smd;
+    }
+    if (Span(smd->areas, smd->areas_num).contains_ptr(static_cast<ScatterArea *>(ptr->data))) {
+      *r_list = "scatter_areas";
+      *r_index = int(static_cast<ScatterArea *>(ptr->data) - smd->areas);
+      return smd;
+    }
+    if (Span(smd->surfaces, smd->surfaces_num)
+            .contains_ptr(static_cast<ScatterSurface *>(ptr->data)))
+    {
+      *r_list = "scatter_surfaces";
+      *r_index = int(static_cast<ScatterSurface *>(ptr->data) - smd->surfaces);
+      return smd;
+    }
+  }
+  return nullptr;
+}
+
+static std::optional<std::string> rna_ScatterEntry_path(const PointerRNA *ptr)
+{
+  const char *list = nullptr;
+  int index = 0;
+  const ScatterModifierData *smd = rna_scatter_owner(ptr, &list, &index);
+  if (smd == nullptr) {
+    return std::nullopt;
+  }
+  char name_esc[sizeof(smd->modifier.name) * 2];
+  BLI_str_escape(name_esc, smd->modifier.name, sizeof(name_esc));
+  return fmt::format("modifiers[\"{}\"].{}[{}]", name_esc, list, index);
+}
+
+static void rna_ScatterItem_name_get(PointerRNA *ptr, char *value)
+{
+  const ScatterItem *item = static_cast<ScatterItem *>(ptr->data);
+  const char *name = item->object ? item->object->id.name + 2 :
+                     item->collection ? item->collection->id.name + 2 :
+                                        "(none)";
+  strcpy(value, name);
+}
+
+static int rna_ScatterItem_name_length(PointerRNA *ptr)
+{
+  char buf[MAX_ID_NAME];
+  rna_ScatterItem_name_get(ptr, buf);
+  return strlen(buf);
+}
+
+static void rna_ScatterArea_name_get(PointerRNA *ptr, char *value)
+{
+  const ScatterArea *area = static_cast<ScatterArea *>(ptr->data);
+  strcpy(value, area->object ? area->object->id.name + 2 : "(none)");
+}
+
+static int rna_ScatterArea_name_length(PointerRNA *ptr)
+{
+  char buf[MAX_ID_NAME];
+  rna_ScatterArea_name_get(ptr, buf);
+  return strlen(buf);
+}
+
+static void rna_ScatterSurface_name_get(PointerRNA *ptr, char *value)
+{
+  const ScatterSurface *surface = static_cast<ScatterSurface *>(ptr->data);
+  strcpy(value, surface->object ? surface->object->id.name + 2 : "(none)");
+}
+
+static int rna_ScatterSurface_name_length(PointerRNA *ptr)
+{
+  char buf[MAX_ID_NAME];
+  rna_ScatterSurface_name_get(ptr, buf);
+  return strlen(buf);
+}
+
+static bool rna_Scatter_not_self_poll(PointerRNA *ptr, PointerRNA value)
+{
+  return value.data != ptr->owner_id;
+}
+
+static bool rna_Scatter_area_poll(PointerRNA *ptr, PointerRNA value)
+{
+  const Object *ob = static_cast<const Object *>(value.data);
+  return ob != reinterpret_cast<Object *>(ptr->owner_id) &&
+         ELEM(ob->type, OB_CURVES_LEGACY, OB_CURVES, OB_MESH);
+}
+
+static bool rna_Scatter_surface_poll(PointerRNA *ptr, PointerRNA value)
+{
+  const Object *ob = static_cast<const Object *>(value.data);
+  return ob != reinterpret_cast<Object *>(ptr->owner_id) && ob->type == OB_MESH;
+}
+
 
 }  // namespace blender
 
@@ -8570,6 +8852,466 @@ static void rna_def_modifier_floor_generator(BlenderRNA *brna)
   RNA_define_lib_overridable(false);
 }
 
+/* BlenderViz: Scatter modifier. */
+
+static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+
+  srna = RNA_def_struct(brna, "ScatterItem", nullptr);
+  RNA_def_struct_ui_text(srna, "Scatter Item", "An object or collection to scatter");
+  RNA_def_struct_sdna(srna, "ScatterItem");
+  RNA_def_struct_path_func(srna, "rna_ScatterEntry_path");
+  RNA_define_lib_overridable(true);
+
+  prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(
+      prop, "rna_ScatterItem_name_get", "rna_ScatterItem_name_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Name", "Name of the object or collection");
+  RNA_def_struct_name_property(srna, prop);
+
+  prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Scatter_not_self_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Object", "Object to scatter");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  prop = RNA_def_property(srna, "collection", PROP_POINTER, PROP_NONE);
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Collection", "Collection to scatter as one item (used when no object is set)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  prop = RNA_def_property(srna, "probability", PROP_FLOAT, PROP_PERCENTAGE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 100.0f, 10, 1);
+  RNA_def_property_ui_text(
+      prop, "Probability", "How often this item is picked; the values of all items are normalized");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "scale", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 10.0f, 10, 3);
+  RNA_def_property_ui_text(prop, "Scale", "Size of this item");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "z_offset", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_ui_text(prop, "Z Offset", "Move this item up or down along its own Z");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "collision_radius", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_text(
+      prop,
+      "Collision Radius",
+      "Radius for collisions and the Size boundary check (0: from the item's size)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "use_disabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_SCATTER_ITEM_DISABLED);
+  RNA_def_property_ui_text(
+      prop, "Disabled", "Keep this item's share in the distribution, but place nothing (gaps)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  RNA_define_lib_overridable(false);
+
+  static const EnumPropertyItem area_mode_items[] = {
+      {MOD_SCATTER_AREA_INCLUDE, "INCLUDE", 0, "Include", "Items are placed inside this area"},
+      {MOD_SCATTER_AREA_EXCLUDE, "EXCLUDE", 0, "Exclude", "No items inside this area"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  srna = RNA_def_struct(brna, "ScatterArea", nullptr);
+  RNA_def_struct_ui_text(
+      srna, "Scatter Area", "A curve or object that says where items go, or do not go");
+  RNA_def_struct_sdna(srna, "ScatterArea");
+  RNA_def_struct_path_func(srna, "rna_ScatterEntry_path");
+  RNA_define_lib_overridable(true);
+
+  prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(
+      prop, "rna_ScatterArea_name_get", "rna_ScatterArea_name_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Name", "");
+  RNA_def_struct_name_property(srna, prop);
+
+  prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Scatter_area_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "Object",
+                           "A curve (closed: its inside, open: a band along it) or a mesh (its "
+                           "footprint seen from above)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, area_mode_items);
+  RNA_def_property_ui_text(prop, "Mode", "Include or exclude items in this area");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "thickness", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_text(prop, "Thickness", "Width of the band along open curves");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "margin", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_text(
+      prop, "Margin", "Mesh areas: also this far around the object's footprint");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "use_force_open", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_SCATTER_AREA_FORCE_OPEN);
+  RNA_def_property_ui_text(
+      prop, "Force Open", "Treat closed curves as lines too: a band of the thickness along them");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", MOD_SCATTER_AREA_DISABLED);
+  RNA_def_property_ui_text(prop, "Enabled", "Use this area");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  RNA_define_lib_overridable(false);
+
+  srna = RNA_def_struct(brna, "ScatterSurface", nullptr);
+  RNA_def_struct_ui_text(srna, "Scatter Surface", "A mesh the items are dropped onto");
+  RNA_def_struct_sdna(srna, "ScatterSurface");
+  RNA_def_struct_path_func(srna, "rna_ScatterEntry_path");
+  RNA_define_lib_overridable(true);
+
+  prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(
+      prop, "rna_ScatterSurface_name_get", "rna_ScatterSurface_name_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Name", "");
+  RNA_def_struct_name_property(srna, prop);
+
+  prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Scatter_surface_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Object", "Mesh the items are dropped onto");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", MOD_SCATTER_SURFACE_DISABLED);
+  RNA_def_property_ui_text(prop, "Enabled", "Use this surface");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  RNA_define_lib_overridable(false);
+}
+
+static void rna_def_modifier_scatter(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+  FunctionRNA *func;
+  PropertyRNA *parm;
+
+  rna_def_modifier_scatter_entries(brna);
+
+  static const EnumPropertyItem boundary_items[] = {
+      {MOD_SCATTER_BOUNDARY_POINT,
+       "POINT",
+       0,
+       "Point",
+       "An item stays when its position is inside the area"},
+      {MOD_SCATTER_BOUNDARY_SIZE,
+       "SIZE",
+       0,
+       "Size",
+       "An item stays when it fits inside the area with its whole radius"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem display_items[] = {
+      {MOD_SCATTER_DISPLAY_FULL, "FULL", 0, "Full", "The items themselves"},
+      {MOD_SCATTER_DISPLAY_BOUNDS, "BOUNDS", 0, "Boxes", "A box per item"},
+      {MOD_SCATTER_DISPLAY_POINTS, "POINTS", 0, "Points", "A point per item"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem area_mode_items[] = {
+      {MOD_SCATTER_AREA_INCLUDE, "INCLUDE", 0, "Include", ""},
+      {MOD_SCATTER_AREA_EXCLUDE, "EXCLUDE", 0, "Exclude", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  srna = RNA_def_struct(brna, "ScatterModifier", "Modifier");
+  RNA_def_struct_ui_text(
+      srna, "Scatter Modifier", "Scatter objects and collections over areas and surfaces");
+  RNA_def_struct_sdna(srna, "ScatterModifierData");
+  RNA_def_struct_ui_icon(srna, ICON_OUTLINER_OB_POINTCLOUD);
+
+  RNA_define_lib_overridable(true);
+
+  prop = RNA_def_property(srna, "scatter_items", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "ScatterItem");
+  RNA_def_property_collection_sdna(prop, nullptr, "items", nullptr);
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_ScatterModifier_items_begin",
+                                    "rna_iterator_array_next",
+                                    "rna_iterator_array_end",
+                                    "rna_iterator_array_get",
+                                    nullptr,
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
+  RNA_def_property_ui_text(prop, "Items", "Objects and collections to scatter");
+
+  prop = RNA_def_property(srna, "active_item_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_item");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Active Item", "");
+
+  prop = RNA_def_property(srna, "scatter_areas", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "ScatterArea");
+  RNA_def_property_collection_sdna(prop, nullptr, "areas", nullptr);
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_ScatterModifier_areas_begin",
+                                    "rna_iterator_array_next",
+                                    "rna_iterator_array_end",
+                                    "rna_iterator_array_get",
+                                    nullptr,
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
+  RNA_def_property_ui_text(prop, "Areas", "Curves and objects that include or exclude items");
+
+  prop = RNA_def_property(srna, "active_area_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_area");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Active Area", "");
+
+  prop = RNA_def_property(srna, "scatter_surfaces", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "ScatterSurface");
+  RNA_def_property_collection_sdna(prop, nullptr, "surfaces", nullptr);
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_ScatterModifier_surfaces_begin",
+                                    "rna_iterator_array_next",
+                                    "rna_iterator_array_end",
+                                    "rna_iterator_array_get",
+                                    nullptr,
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
+  RNA_def_property_ui_text(prop, "Surfaces", "Meshes the items are dropped onto");
+
+  prop = RNA_def_property(srna, "active_surface_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_surface");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Active Surface", "");
+
+  prop = RNA_def_property(srna, "distribution_map", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "Distribution Map",
+                           "Image laid over the scatter's XY plane: white places items, black "
+                           "leaves gaps (or grey thins them out as a density map)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  auto def_flag = [&](const char *identifier, const int flag, const char *name, const char *desc) {
+    prop = RNA_def_property(srna, identifier, PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_sdna(prop, nullptr, "flag", flag);
+    RNA_def_property_ui_text(prop, name, desc);
+    RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  };
+  def_flag("use_altitude_limit",
+           MOD_SCATTER_LIMIT_ALTITUDE,
+           "Limit Altitude",
+           "Only place items between the minimum and maximum altitude");
+  def_flag("use_slope_limit",
+           MOD_SCATTER_LIMIT_SLOPE,
+           "Limit Slope",
+           "Only place items where the surface is between the minimum and maximum slope");
+  def_flag("use_lock_scale",
+           MOD_SCATTER_LOCK_SCALE,
+           "Lock Aspect Ratio",
+           "One random scale for all three axes (from the X range)");
+  def_flag("use_collisions",
+           MOD_SCATTER_COLLISIONS,
+           "Collisions",
+           "Remove items that overlap an item placed before them");
+  def_flag("use_map_density",
+           MOD_SCATTER_MAP_DENSITY,
+           "Use as Density Map",
+           "Grey thins the items out gradually, instead of a black and white mask");
+  def_flag("use_map_invert", MOD_SCATTER_MAP_INVERT, "Invert Map", "Swap black and white");
+  def_flag("use_surfaces_as_area",
+           MOD_SCATTER_SURFACES_AS_AREA,
+           "Surfaces as Area",
+           "Without include areas, scatter over the whole surfaces");
+
+  prop = RNA_def_property(srna, "seed", PROP_INT, PROP_NONE);
+  RNA_def_property_ui_text(prop, "Seed", "Another random layout");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "density", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 1e-6f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.001f, 100.0f, 10, 3);
+  RNA_def_property_ui_text(prop, "Density", "Items per square meter");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "randomness", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(
+      prop, "Randomness", "0 places the items on a regular grid, 1 at random");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "max_items", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, INT_MAX);
+  RNA_def_property_ui_text(
+      prop, "Max Items", "No more positions than this are tried (lowers the density if needed)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "boundary", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, boundary_items);
+  RNA_def_property_ui_text(prop, "Boundary Check", "How items at the edge of an area are kept");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "map_size", PROP_FLOAT, PROP_XYZ_LENGTH);
+  RNA_def_property_array(prop, 2);
+  RNA_def_property_range(prop, 1e-4f, FLT_MAX);
+  RNA_def_property_ui_text(prop, "Map Size", "Size of one tile of the distribution map");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "map_offset", PROP_FLOAT, PROP_TRANSLATION);
+  RNA_def_property_array(prop, 2);
+  RNA_def_property_ui_text(prop, "Map Offset", "Where the distribution map's center is");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "map_rotation", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_ui_text(prop, "Map Rotation", "Rotation of the distribution map");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "map_threshold", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(
+      prop, "Threshold", "Grey brighter than this places items (black and white maps)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "direction", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Direction",
+                           "How items stand: 0 along the surface normal, 1 straight up, -1 "
+                           "straight down");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "altitude_min", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_ui_text(prop, "Bottom", "Lowest altitude, in the scatter object's space");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "altitude_max", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_ui_text(prop, "Top", "Highest altitude, in the scatter object's space");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "slope_min", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_range(prop, 0.0f, M_PI);
+  RNA_def_property_ui_text(prop, "Min Slope", "Flattest slope (0 is horizontal)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "slope_max", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_range(prop, 0.0f, M_PI);
+  RNA_def_property_ui_text(prop, "Max Slope", "Steepest slope (90 degrees is vertical)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  auto def_vec = [&](const char *identifier,
+                     const PropertySubType subtype,
+                     const char *name,
+                     const char *desc) {
+    prop = RNA_def_property(srna, identifier, PROP_FLOAT, subtype);
+    RNA_def_property_array(prop, 3);
+    RNA_def_property_ui_text(prop, name, desc);
+    RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  };
+  def_vec("translate_min", PROP_TRANSLATION, "Translation Min", "Random move, lowest values");
+  def_vec("translate_max", PROP_TRANSLATION, "Translation Max", "Random move, highest values");
+  def_vec("rotate_min", PROP_EULER, "Rotation Min", "Random rotation, lowest angles");
+  def_vec("rotate_max", PROP_EULER, "Rotation Max", "Random rotation, highest angles");
+  def_vec("scale_min", PROP_XYZ, "Scale Min", "Random scale, smallest");
+  def_vec("scale_max", PROP_XYZ, "Scale Max", "Random scale, largest");
+
+  prop = RNA_def_property(srna, "global_scale", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 10.0f, 10, 3);
+  RNA_def_property_ui_text(prop, "Global Scale", "Size of every item");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "collision_scale", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 2.0f, 10, 2);
+  RNA_def_property_ui_text(
+      prop, "Collision Radius", "Collision radius of every item, as a factor of its own radius");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "display_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, display_items);
+  RNA_def_property_ui_text(prop, "Display", "How the items show in the viewport");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "display_percent", PROP_FLOAT, PROP_PERCENTAGE);
+  RNA_def_property_range(prop, 0.0f, 100.0f);
+  RNA_def_property_ui_text(
+      prop, "Viewport Density", "Percentage of the items shown in the viewport");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "display_max", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 0, INT_MAX);
+  RNA_def_property_ui_text(prop, "Viewport Max Items", "At most this many items in the viewport");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  RNA_define_lib_overridable(false);
+
+  /* Lists. */
+  func = RNA_def_function(srna, "item_add", "rna_ScatterModifier_item_add");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
+  RNA_def_function_ui_description(func, "Add an object or collection to scatter");
+  RNA_def_pointer(func, "object", "Object", "", "Object to scatter");
+  RNA_def_pointer(func, "collection", "Collection", "", "Collection to scatter");
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "", "Index of the new item", 0, INT_MAX);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "item_remove", "rna_ScatterModifier_item_remove");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "item_move", "rna_ScatterModifier_item_move");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_int(func, "direction", 1, -1, 1, "Direction", "-1 up, 1 down", -1, 1);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "area_add", "rna_ScatterModifier_area_add");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
+  RNA_def_function_ui_description(func, "Add a curve or object as an area");
+  RNA_def_pointer(func, "object", "Object", "", "Curve or mesh");
+  RNA_def_enum(func, "mode", area_mode_items, MOD_SCATTER_AREA_INCLUDE, "Mode", "");
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "", "Index of the new area", 0, INT_MAX);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "area_remove", "rna_ScatterModifier_area_remove");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "area_move", "rna_ScatterModifier_area_move");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_int(func, "direction", 1, -1, 1, "Direction", "-1 up, 1 down", -1, 1);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "surface_add", "rna_ScatterModifier_surface_add");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
+  RNA_def_function_ui_description(func, "Add a mesh to drop the items onto");
+  RNA_def_pointer(func, "object", "Object", "", "Mesh");
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "", "Index of the new surface", 0, INT_MAX);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "surface_remove", "rna_ScatterModifier_surface_remove");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+}
+
 static void rna_def_modifier_unwrap(BlenderRNA *brna)
 {
   StructRNA *srna;
@@ -13122,6 +13864,7 @@ void RNA_def_modifier(BlenderRNA *brna)
   rna_def_modifier_uvw_projection(brna);
   rna_def_modifier_unwrap(brna);
   rna_def_modifier_floor_generator(brna);
+  rna_def_modifier_scatter(brna);
   rna_def_modifier_wireframe(brna);
   rna_def_modifier_datatransfer(brna);
   rna_def_modifier_normaledit(brna);
