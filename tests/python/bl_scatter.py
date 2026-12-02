@@ -393,6 +393,58 @@ try:
     mod.density = 0.5
     mod.scale_min, mod.scale_max = (0.8, 0.8, 0.8), (1.2, 1.2, 1.2)
 
+    print("Painted areas")
+    mod.density = 4.0
+    pi = mod.area_add(mode='INCLUDE')
+    painted = mod.scatter_areas[pi]
+    check(painted.object is None and painted.name == "Painted", "a painted area has no object")
+    for k in range(9):                       # a stroke along X, radius 1
+        painted.dab_add(x=-4.0 + k, y=0.0, radius=1.0)
+    check(painted.dabs_num == 9, "dabs stored (%d)" % painted.dabs_num)
+    def dist_to_stroke(m):
+        x, y = m.translation.x, m.translation.y
+        return math.hypot(x - min(max(x, -4.0), 4.0), y)
+    inst = instances(scatter)
+    check(len(inst) > 30 and all(dist_to_stroke(m) < 1.0 + 1e-3 for _n, m in inst),
+          "items only on the painted stroke (%d)" % len(inst))
+    painted.dab_add(x=0.0, y=0.0, radius=1.5, erase=True)
+    inst = instances(scatter)
+    check(all(math.hypot(m.translation.x, m.translation.y) > 1.5 - 1e-3 for _n, m in inst),
+          "erasing takes the middle away")
+    painted.dab_add(x=0.0, y=0.0, radius=0.6)
+    inst = instances(scatter)
+    mid = [m for _n, m in inst if math.hypot(m.translation.x, m.translation.y) < 0.6]
+    check(mid, "painting again over the erased part brings items back (%d)" % len(mid))
+    pe = mod.area_add(mode='EXCLUDE')
+    mod.scatter_areas[pe].dab_add(x=3.0, y=0.0, radius=0.8)
+    inst = instances(scatter)
+    check(all(math.hypot(m.translation.x - 3.0, m.translation.y) > 0.8 - 1e-3 for _n, m in inst),
+          "a painted exclude area keeps items away")
+    mod.use_falloff_density = True
+    mod.falloff_include = 0.8
+    mod.falloff_exclude = 0.0
+    inst = instances(scatter)
+    edge = [m for _n, m in inst if dist_to_stroke(m) > 0.7]
+    core = [m for _n, m in inst if dist_to_stroke(m) < 0.3]
+    check(len(edge) < len(core), "falloff works from a painted edge too (%d at the edge, %d in the core)" % (len(edge), len(core)))
+    mod.use_falloff_density = False
+    paint_ref = sorted((round(m.translation.x, 4), round(m.translation.y, 4)) for _n, m in instances(scatter))
+    path_paint = os.path.join(TMP, "paint.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path_paint)
+    bpy.ops.wm.open_mainfile(filepath=path_paint)
+    scene = bpy.context.scene
+    scatter = bpy.data.objects["Scatter"]
+    mod = scatter.modifiers["Scatter"]
+    terrain = bpy.data.objects["Terrain"]
+    check(mod.scatter_areas[pi].dabs_num == 11 and
+          sorted((round(m.translation.x, 4), round(m.translation.y, 4)) for _n, m in instances(scatter)) == paint_ref,
+          "save and open: the paint and the items are the same")
+    mod.scatter_areas[pi].dabs_clear()
+    check(mod.scatter_areas[pi].dabs_num == 0, "Clear removes the paint")
+    mod.area_remove(index=pe)
+    mod.area_remove(index=pi)
+    mod.density = 0.5
+
     print("Viewport display")
     n_full = len(instances(scatter))
     mod.display_percent = 25.0

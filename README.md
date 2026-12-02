@@ -195,6 +195,10 @@ Scatter modifier, which places instances, so large scatters stay light.
 - **Areas:** curves (closed: their inside, open: a band of the thickness along them) and meshes
   (their footprint, with a margin), each Include or Exclude; Boundary Check by point or by the
   item's whole radius.
+- **Painted areas:** Paint Include / Paint Exclude, then drag in the viewport (Ctrl erases, [ and ]
+  or Ctrl+wheel change the brush size, Enter or right-click finishes). The paint is kept as brush
+  dabs applied in order, so painting over an erased spot brings it back; falloff works from the
+  painted edge too.
 - **Surfaces:** meshes the items drop onto, along the scatter's -Z; Direction from the surface
   normal to straight up; altitude and slope limits. Without include areas the surfaces are the
   area.
