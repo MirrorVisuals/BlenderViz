@@ -11,9 +11,16 @@ The panel works on the active object when it has a Scatter modifier, otherwise o
 scatter that was active (so objects can be selected to add them as items or areas).
 """
 
+import math
+
 import bpy
-from bpy.props import EnumProperty, PointerProperty, StringProperty
+import gpu
+from bpy.props import EnumProperty, FloatProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, UIList
+from bpy_extras import view3d_utils
+from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix, Vector
+from mathutils.geometry import intersect_line_plane
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +242,169 @@ class SCATTER_OT_select(Operator):
 
 
 # ---------------------------------------------------------------------------
+# Painted areas
+# ---------------------------------------------------------------------------
+
+def _paint_hit(context, scatter_ob, mod, region, rv3d, mouse):
+    """Where the mouse is, in the scatter object's space (on a surface, else on its XY plane)."""
+    origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, mouse)
+    direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, mouse)
+    depsgraph = context.evaluated_depsgraph_get()
+    best = None
+    for surface in mod.scatter_surfaces:
+        ob = surface.object
+        if ob is None or not surface.enabled:
+            continue
+        inv = ob.matrix_world.inverted()
+        o = inv @ origin
+        d = (inv.to_3x3() @ direction).normalized()
+        hit, loc, _normal, _index = ob.evaluated_get(depsgraph).ray_cast(o, d)
+        if hit:
+            world = ob.matrix_world @ loc
+            dist = (world - origin).length
+            if best is None or dist < best[0]:
+                best = (dist, world)
+    if best is not None:
+        world = best[1]
+    else:
+        mw = scatter_ob.matrix_world
+        world = intersect_line_plane(origin, origin + direction, mw.translation,
+                                     (mw.to_3x3() @ Vector((0, 0, 1))).normalized())
+        if world is None:
+            return None, None
+    return scatter_ob.matrix_world.inverted() @ world, world
+
+
+def _draw_brush(op, context):
+    if context.area != op.area or op.local is None:
+        return
+    mw = op.scatter.matrix_world
+    pts = []
+    for k in range(49):
+        a = k / 48 * math.tau
+        p = op.local + Vector((math.cos(a), math.sin(a), 0.0)) * op.radius
+        pts.append(mw @ p)
+    shader = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    batch = batch_for_shader(shader, 'LINE_STRIP', {"pos": pts})
+    gpu.state.blend_set('ALPHA')
+    gpu.state.depth_test_set('NONE')
+    shader.bind()
+    shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
+    shader.uniform_float("lineWidth", 2.0)
+    shader.uniform_float("color", (1.0, 0.35, 0.3, 1.0) if op.erasing else (0.1, 0.85, 0.75, 1.0))
+    batch.draw(shader)
+    gpu.state.blend_set('NONE')
+
+
+class SCATTER_OT_paint(Operator):
+    """Paint where the items go (or, on an exclude area, where they do not): drag to paint, """ \
+        """Ctrl to erase, [ and ] or the wheel with Ctrl to change the size, Enter or right-click """ \
+        """to finish"""
+    bl_idname = "scatter.paint"
+    bl_label = "Paint Area"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    new_area: EnumProperty(
+        name="New Area",
+        items=[('NONE', "Active Area", "Paint on the active painted area"),
+               ('INCLUDE', "New Include", "Add a painted include area"),
+               ('EXCLUDE', "New Exclude", "Add a painted exclude area")],
+        default='NONE', options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return current_scatter(context)[1] is not None and context.area and \
+            any(a.type == 'VIEW_3D' for a in context.screen.areas)
+
+    def invoke(self, context, event):
+        self.scatter, self.mod = current_scatter(context)
+        if self.new_area != 'NONE':
+            self.mod.area_add(mode=self.new_area)
+        areas = self.mod.scatter_areas
+        i = self.mod.active_area_index
+        if not (0 <= i < len(areas)) or areas[i].object is not None:
+            self.report({'WARNING'}, "Select a painted area, or add one")
+            return {'CANCELLED'}
+        self.area_index = i
+        self.area = context.area if context.area.type == 'VIEW_3D' else next(
+            a for a in context.screen.areas if a.type == 'VIEW_3D')
+        self.region = next(r for r in self.area.regions if r.type == 'WINDOW')
+        self.rv3d = self.area.spaces.active.region_3d
+        self.radius = context.scene.scatter_brush_radius
+        self.local = None
+        self.last = None
+        self.painting = False
+        self.erasing = False
+        self.handle = bpy.types.SpaceView3D.draw_handler_add(
+            _draw_brush, (self, context), 'WINDOW', 'POST_VIEW')
+        context.workspace.status_text_set(
+            "Paint: drag   |   Ctrl: erase   |   [ ]: size   |   Enter / right-click: done")
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def _finish(self, context):
+        bpy.types.SpaceView3D.draw_handler_remove(self.handle, 'WINDOW')
+        context.workspace.status_text_set(None)
+        context.scene.scatter_brush_radius = self.radius
+        self.area.tag_redraw()
+
+    def _dab(self, context):
+        area = self.mod.scatter_areas[self.area_index]
+        if self.last is not None and (self.local.to_2d() - self.last).length < self.radius * 0.3:
+            return
+        area.dab_add(x=self.local.x, y=self.local.y, radius=self.radius, erase=self.erasing)
+        self.last = self.local.to_2d()
+
+    def modal(self, context, event):
+        self.area.tag_redraw()
+        if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE'} and not event.ctrl:
+            return {'PASS_THROUGH'}
+        if event.type in {'WHEELUPMOUSE', 'RIGHT_BRACKET'} and event.value == 'PRESS':
+            self.radius *= 1.15
+            return {'RUNNING_MODAL'}
+        if event.type in {'WHEELDOWNMOUSE', 'LEFT_BRACKET'} and event.value == 'PRESS':
+            self.radius = max(self.radius / 1.15, 0.01)
+            return {'RUNNING_MODAL'}
+        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE', 'LEFT_CTRL', 'RIGHT_CTRL'}:
+            self.erasing = event.ctrl
+            x = event.mouse_x - self.region.x
+            y = event.mouse_y - self.region.y
+            inside = 0 <= x < self.region.width and 0 <= y < self.region.height
+            self.local = None
+            if inside:
+                self.local, _world = _paint_hit(context, self.scatter, self.mod, self.region,
+                                                self.rv3d, (x, y))
+            if event.type == 'LEFTMOUSE':
+                if event.value == 'PRESS' and self.local is not None:
+                    self.painting = True
+                    self.last = None
+                elif event.value == 'RELEASE' and self.painting:
+                    self.painting = False
+                    bpy.ops.ed.undo_push(message="Paint Scatter Area")
+            if self.painting and self.local is not None:
+                self._dab(context)
+            return {'RUNNING_MODAL'}
+        if event.type in {'RET', 'NUMPAD_ENTER', 'RIGHTMOUSE', 'ESC'} and event.value == 'PRESS':
+            self._finish(context)
+            return {'FINISHED'}
+        return {'RUNNING_MODAL'}
+
+
+class SCATTER_OT_paint_clear(_ScatterOperator, Operator):
+    """Remove all the paint of the active painted area"""
+    bl_idname = "scatter.paint_clear"
+    bl_label = "Clear Paint"
+
+    def execute(self, context):
+        _ob, mod = current_scatter(context)
+        i = mod.active_area_index
+        if 0 <= i < len(mod.scatter_areas) and mod.scatter_areas[i].object is None:
+            mod.scatter_areas[i].dabs_clear()
+            return {'FINISHED'}
+        return {'CANCELLED'}
+
+
+# ---------------------------------------------------------------------------
 # Lists
 # ---------------------------------------------------------------------------
 
@@ -255,7 +425,8 @@ class SCATTER_UL_areas(UIList):
         row = layout.row(align=True)
         row.prop(item, "enabled", text="")
         row.label(text=item.name,
-                  icon='REMOVE' if item.mode == 'EXCLUDE' else 'ADD')
+                  icon='BRUSH_DATA' if item.object is None else
+                  ('REMOVE' if item.mode == 'EXCLUDE' else 'ADD'))
         row.label(text="Exclude" if item.mode == 'EXCLUDE' else "Include")
 
 
@@ -401,19 +572,30 @@ class VIEW3D_PT_scatter_areas(_ScatterPanel, Panel):
         col.operator("scatter.area_move", icon='TRIA_UP', text="").direction = 'UP'
         col.operator("scatter.area_move", icon='TRIA_DOWN', text="").direction = 'DOWN'
         layout.label(text="Select curves or meshes: + includes, x excludes.")
+        row = layout.row(align=True)
+        row.operator("scatter.paint", text="Paint Include", icon='BRUSH_DATA').new_area = 'INCLUDE'
+        row.operator("scatter.paint", text="Paint Exclude", icon='BRUSH_DATA').new_area = 'EXCLUDE'
         areas = mod.scatter_areas
         layout.use_property_split = True
         if len(areas) and 0 <= mod.active_area_index < len(areas):
             area = areas[mod.active_area_index]
             box = layout.box()
             box.use_property_split = True
-            box.prop(area, "object")
-            box.prop(area, "mode")
-            if area.object is not None and area.object.type == 'MESH':
-                box.prop(area, "margin")
+            if area.object is None:
+                box.prop(area, "mode")
+                row = box.row(align=True)
+                row.operator("scatter.paint", text="Paint", icon='BRUSH_DATA').new_area = 'NONE'
+                row.operator("scatter.paint_clear", text="Clear", icon='X')
+                box.prop(context.scene, "scatter_brush_radius")
+                box.label(text="%d dabs. Drag to paint, Ctrl to erase." % area.dabs_num)
             else:
-                box.prop(area, "thickness")
-                box.prop(area, "use_force_open")
+                box.prop(area, "object")
+                box.prop(area, "mode")
+                if area.object.type == 'MESH':
+                    box.prop(area, "margin")
+                else:
+                    box.prop(area, "thickness")
+                    box.prop(area, "use_force_open")
         layout.prop(mod, "boundary")
 
 
@@ -526,6 +708,8 @@ classes = (
     SCATTER_OT_surface_add,
     SCATTER_OT_surface_remove,
     SCATTER_OT_select,
+    SCATTER_OT_paint,
+    SCATTER_OT_paint_clear,
     SCATTER_UL_items,
     SCATTER_UL_areas,
     SCATTER_UL_surfaces,
@@ -546,11 +730,15 @@ def register():
     bpy.types.Scene.scatter_target = PointerProperty(
         type=bpy.types.Object, name="Scatter",
         description="The scatter edited in the Scatter tab when the active object is not one")
+    bpy.types.Scene.scatter_brush_radius = FloatProperty(
+        name="Brush Size", description="Radius of the brush for painted scatter areas",
+        default=2.0, min=0.01, soft_max=50.0, subtype='DISTANCE')
     bpy.types.VIEW3D_MT_add.append(add_menu_func)
 
 
 def unregister():
     bpy.types.VIEW3D_MT_add.remove(add_menu_func)
     del bpy.types.Scene.scatter_target
+    del bpy.types.Scene.scatter_brush_radius
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

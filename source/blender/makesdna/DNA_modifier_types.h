@@ -2463,9 +2463,14 @@ enum ScatterAreaFlag {
   MOD_SCATTER_AREA_FORCE_OPEN = (1 << 1),
 };
 
-/** Where items may go: a curve (closed: its inside, open: a band along it) or an object. */
+/**
+ * Where items may go: a curve (closed: its inside, open: a band along it), an object, or a painted
+ * area (no object): brush dabs in the scatter object's XY plane, applied in order.
+ */
 struct ScatterArea {
   struct Object *object = nullptr;
+  /** Painted areas: x, y, radius and erase (0 or 1) for every dab, in the scatter's space. */
+  float *dabs = nullptr;
   /** #ScatterAreaMode. */
   int mode = MOD_SCATTER_AREA_INCLUDE;
   /** #ScatterAreaFlag. */
@@ -2474,6 +2479,8 @@ struct ScatterArea {
   float thickness = 1.0f;
   /** Exclude areas from objects: extra distance kept around the object. */
   float margin = 0.0f;
+  int dabs_num = 0;
+  char _pad[4] = {};
 };
 
 enum ScatterSurfaceFlag {

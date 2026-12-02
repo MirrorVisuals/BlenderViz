@@ -3340,10 +3340,12 @@ static void rna_ScatterModifier_area_remove(ID *id,
                                             ReportList *reports,
                                             int index)
 {
-  if (!rna_scatter_array_remove(smd->areas, smd->areas_num, smd->active_area, index)) {
+  if (index < 0 || index >= smd->areas_num) {
     BKE_report(reports, RPT_ERROR, "No area at this index");
     return;
   }
+  MEM_SAFE_DELETE(smd->areas[index].dabs);
+  rna_scatter_array_remove(smd->areas, smd->areas_num, smd->active_area, index);
   rna_Scatter_changed(bmain, id);
 }
 
@@ -3465,7 +3467,35 @@ static int rna_ScatterItem_name_length(PointerRNA *ptr)
 static void rna_ScatterArea_name_get(PointerRNA *ptr, char *value)
 {
   const ScatterArea *area = static_cast<ScatterArea *>(ptr->data);
-  strcpy(value, area->object ? area->object->id.name + 2 : "(none)");
+  strcpy(value, area->object ? area->object->id.name + 2 : "Painted");
+}
+
+static void rna_ScatterArea_dab_add(
+    ID *id, ScatterArea *area, float x, float y, float radius, bool erase)
+{
+  const int num = area->dabs_num + 1;
+  float *grown = MEM_new_array_uninitialized<float>(size_t(num) * 4, "Scatter dabs");
+  if (area->dabs_num) {
+    memcpy(grown, area->dabs, sizeof(float) * 4 * area->dabs_num);
+  }
+  float *dab = grown + (num - 1) * 4;
+  dab[0] = x;
+  dab[1] = y;
+  dab[2] = std::max(radius, 1e-4f);
+  dab[3] = erase ? 1.0f : 0.0f;
+  MEM_SAFE_DELETE(area->dabs);
+  area->dabs = grown;
+  area->dabs_num = num;
+  DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
+  WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
+}
+
+static void rna_ScatterArea_dabs_clear(ID *id, ScatterArea *area)
+{
+  MEM_SAFE_DELETE(area->dabs);
+  area->dabs_num = 0;
+  DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
+  WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
 }
 
 static int rna_ScatterArea_name_length(PointerRNA *ptr)
@@ -8971,7 +9001,30 @@ static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", MOD_SCATTER_AREA_DISABLED);
   RNA_def_property_ui_text(prop, "Enabled", "Use this area");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "dabs_num", PROP_INT, PROP_NONE);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Dabs", "Number of brush dabs of a painted area");
   RNA_define_lib_overridable(false);
+
+  {
+    FunctionRNA *func;
+    PropertyRNA *parm;
+    func = RNA_def_function(srna, "dab_add", "rna_ScatterArea_dab_add");
+    RNA_def_function_flag(func, FUNC_USE_SELF_ID);
+    RNA_def_function_ui_description(
+        func, "Paint (or erase) a round dab, in the scatter object's XY plane");
+    parm = RNA_def_float(func, "x", 0.0f, -FLT_MAX, FLT_MAX, "X", "", -1e4f, 1e4f);
+    RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+    parm = RNA_def_float(func, "y", 0.0f, -FLT_MAX, FLT_MAX, "Y", "", -1e4f, 1e4f);
+    RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+    parm = RNA_def_float(func, "radius", 1.0f, 0.0f, FLT_MAX, "Radius", "", 0.0f, 100.0f);
+    RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+    RNA_def_boolean(func, "erase", false, "Erase", "Take the dab away instead");
+    func = RNA_def_function(srna, "dabs_clear", "rna_ScatterArea_dabs_clear");
+    RNA_def_function_flag(func, FUNC_USE_SELF_ID);
+    RNA_def_function_ui_description(func, "Remove all the dabs of a painted area");
+  }
 
   srna = RNA_def_struct(brna, "ScatterSurface", nullptr);
   RNA_def_struct_ui_text(srna, "Scatter Surface", "A mesh the items are dropped onto");

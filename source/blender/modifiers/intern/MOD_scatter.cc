@@ -104,6 +104,11 @@ static void copy_data(const ModifierData *md, ModifierData *target, const int fl
   BKE_modifier_copydata_generic(md, target, flag);
   tsmd->items = dup_array(smd->items);
   tsmd->areas = dup_array(smd->areas);
+  for (const int i : IndexRange(tsmd->areas ? smd->areas_num : 0)) {
+    tsmd->areas[i].dabs = smd->areas[i].dabs ? static_cast<float *>(
+                                                   MEM_dupalloc(smd->areas[i].dabs)) :
+                                               nullptr;
+  }
   tsmd->surfaces = dup_array(smd->surfaces);
   tsmd->falloff_density_curve = smd->falloff_density_curve ?
                                     BKE_curvemapping_copy(smd->falloff_density_curve) :
@@ -117,6 +122,9 @@ static void free_data(ModifierData *md)
 {
   ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
   MEM_SAFE_DELETE(smd->items);
+  for (ScatterArea &area : MutableSpan(smd->areas, smd->areas_num)) {
+    MEM_SAFE_DELETE(area.dabs);
+  }
   MEM_SAFE_DELETE(smd->areas);
   MEM_SAFE_DELETE(smd->surfaces);
   smd->items_num = smd->areas_num = smd->surfaces_num = 0;
@@ -152,6 +160,11 @@ static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const Modi
   writer->write_struct(smd);
   writer->write_struct_array(smd->items_num, smd->items);
   writer->write_struct_array(smd->areas_num, smd->areas);
+  for (const ScatterArea &area : Span(smd->areas, smd->areas_num)) {
+    if (area.dabs) {
+      writer->write_float_array(int64_t(area.dabs_num) * 4, area.dabs);
+    }
+  }
   writer->write_struct_array(smd->surfaces_num, smd->surfaces);
   if (smd->falloff_density_curve) {
     BKE_curvemapping_blend_write(writer, smd->falloff_density_curve);
@@ -166,6 +179,9 @@ static void blend_read(BlendDataReader *reader, ModifierData *md)
   ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
   BLO_read_array_and_validate_size(reader, &smd->items, &smd->items_num);
   BLO_read_array_and_validate_size(reader, &smd->areas, &smd->areas_num);
+  for (ScatterArea &area : MutableSpan(smd->areas, smd->areas_num)) {
+    BLO_read_array_and_validate_size(reader, &area.dabs, &area.dabs_num, 4);
+  }
   BLO_read_array_and_validate_size(reader, &smd->surfaces, &smd->surfaces_num);
   for (CurveMapping **curve : {&smd->falloff_density_curve, &smd->falloff_scale_curve}) {
     BLO_read_struct(reader, CurveMapping, curve);
@@ -254,7 +270,58 @@ struct Area2D {
   float4x4 local_from_scatter;
   float margin = 0.0f;
   Bounds<float2> bounds = {float2(FLT_MAX), float2(-FLT_MAX)};
+  /** Painted areas: x, y, radius, erase. Looked up in a grid of #paint_cell. */
+  Vector<float4> dabs;
+  Map<std::pair<int, int>, Vector<int>> paint_grid;
+  float paint_cell = 1.0f;
 };
+
+static std::pair<int, int> paint_key(const Area2D &area, const float2 &p)
+{
+  return {int(std::floor(p.x / area.paint_cell)), int(std::floor(p.y / area.paint_cell))};
+}
+
+/** Paint, then erase, in the order of the strokes: a signed distance to the painted edge. */
+static float paint_depth(const Area2D &area, const float2 &p)
+{
+  const Vector<int> *list = area.paint_grid.lookup_ptr(paint_key(area, p));
+  if (list == nullptr) {
+    return -1.0e6f;
+  }
+  float v = -1.0e6f;
+  for (const int i : *list) {
+    const float4 &dab = area.dabs[i];
+    const float d = math::distance(p, float2(dab.x, dab.y));
+    if (dab.w > 0.5f) {
+      v = std::min(v, d - dab.z);
+    }
+    else {
+      v = std::max(v, dab.z - d);
+    }
+  }
+  return v;
+}
+
+/** Make the dab grid; a dab is listed in every cell within its radius plus #reach. */
+static void build_paint_grid(Area2D &area, const float reach)
+{
+  float max_r = 0.0f;
+  for (const float4 &dab : area.dabs) {
+    max_r = std::max(max_r, dab.z);
+  }
+  area.paint_cell = std::max(max_r + reach, 1e-3f);
+  for (const int i : area.dabs.index_range()) {
+    const float4 &dab = area.dabs[i];
+    const float r = dab.z + reach;
+    const std::pair<int, int> lo = paint_key(area, float2(dab.x - r, dab.y - r));
+    const std::pair<int, int> hi = paint_key(area, float2(dab.x + r, dab.y + r));
+    for (int x = lo.first; x <= hi.first; x++) {
+      for (int y = lo.second; y <= hi.second; y++) {
+        area.paint_grid.lookup_or_add_default({x, y}).append(i);
+      }
+    }
+  }
+}
 
 static float dist_to_segment(const float2 &p, const float2 &a, const float2 &b)
 {
@@ -323,6 +390,9 @@ static bool footprint_hit(const Area2D &area, const float2 &p)
  */
 static float area_depth(const Area2D &area, const float2 &p)
 {
+  if (!area.dabs.is_empty()) {
+    return paint_depth(area, p);
+  }
   if (area.tree) {
     if (footprint_hit(area, p)) {
       return 1.0e6f;
@@ -391,14 +461,37 @@ static void add_polylines(Area2D &area,
   }
 }
 
-static std::optional<Area2D> build_area(const ScatterArea &src, const float4x4 &scatter_from_world)
+static std::optional<Area2D> build_area(const ScatterArea &src,
+                                       const float4x4 &scatter_from_world,
+                                       const float reach)
 {
   Object *ob = src.object;
-  if (ob == nullptr || (src.flag & MOD_SCATTER_AREA_DISABLED)) {
+  if (src.flag & MOD_SCATTER_AREA_DISABLED) {
     return std::nullopt;
   }
   Area2D area;
   area.exclude = src.mode == MOD_SCATTER_AREA_EXCLUDE;
+  if (ob == nullptr) {
+    if (src.dabs == nullptr || src.dabs_num == 0) {
+      return std::nullopt;
+    }
+    for (const int i : IndexRange(src.dabs_num)) {
+      const float4 dab(src.dabs[i * 4],
+                       src.dabs[i * 4 + 1],
+                       std::max(src.dabs[i * 4 + 2], 1e-4f),
+                       src.dabs[i * 4 + 3]);
+      area.dabs.append(dab);
+      if (dab.w <= 0.5f) {
+        math::min_max(float2(dab.x, dab.y) - float2(dab.z), area.bounds.min, area.bounds.max);
+        math::min_max(float2(dab.x, dab.y) + float2(dab.z), area.bounds.min, area.bounds.max);
+      }
+    }
+    if (area.bounds.min.x > area.bounds.max.x) {
+      return std::nullopt;
+    }
+    build_paint_grid(area, reach);
+    return area;
+  }
   area.half_width = std::max(src.thickness, 0.0f) * 0.5f;
   area.margin = std::max(src.margin, 0.0f);
   const float4x4 scatter_from_local = scatter_from_world * ob->object_to_world();
@@ -746,13 +839,23 @@ static void modify_geometry_set(ModifierData *md,
     return;
   }
 
-  /* Areas and surfaces, in the scatter object's space. */
+  /* Areas and surfaces, in the scatter object's space. Painted areas look up their dabs this far
+   * around them (item radius and falloff). */
+  const float largest_scale = std::max({std::abs(smd->scale_min[0]),
+                                        std::abs(smd->scale_max[0]),
+                                        std::abs(smd->scale_min[1]),
+                                        std::abs(smd->scale_max[1])}) *
+                              smd->global_scale;
+  const float area_reach = max_radius * largest_scale +
+                           ((smd->flag & (MOD_SCATTER_FALLOFF_DENSITY | MOD_SCATTER_FALLOFF_SCALE)) ?
+                                std::max(smd->falloff_include, smd->falloff_exclude) :
+                                0.0f);
   Vector<Area2D> includes, excludes;
   for (const ScatterArea &src : Span(smd->areas, smd->areas_num)) {
     if (src.object == self) {
       continue;
     }
-    if (std::optional<Area2D> area = build_area(src, scatter_from_world)) {
+    if (std::optional<Area2D> area = build_area(src, scatter_from_world, area_reach)) {
       (area->exclude ? excludes : includes).append(std::move(*area));
     }
   }
