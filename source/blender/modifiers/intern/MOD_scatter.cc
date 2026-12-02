@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <optional>
 
 #include "MEM_guardedalloc.h"
@@ -115,6 +116,7 @@ static void copy_data(const ModifierData *md, ModifierData *target, const int fl
                                                nullptr;
   }
   tsmd->surfaces = dup_array(smd->surfaces);
+  tsmd->custom_items = dup_array(smd->custom_items);
   tsmd->falloff_density_curve = smd->falloff_density_curve ?
                                     BKE_curvemapping_copy(smd->falloff_density_curve) :
                                     nullptr;
@@ -132,6 +134,8 @@ static void free_data(ModifierData *md)
   }
   MEM_SAFE_DELETE(smd->areas);
   MEM_SAFE_DELETE(smd->surfaces);
+  MEM_SAFE_DELETE(smd->custom_items);
+  smd->custom_items_num = 0;
   smd->items_num = smd->areas_num = smd->surfaces_num = 0;
   if (smd->falloff_density_curve) {
     BKE_curvemapping_free(smd->falloff_density_curve);
@@ -174,6 +178,7 @@ static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const Modi
     }
   }
   writer->write_struct_array(smd->surfaces_num, smd->surfaces);
+  writer->write_struct_array(smd->custom_items_num, smd->custom_items);
   if (smd->falloff_density_curve) {
     BKE_curvemapping_blend_write(writer, smd->falloff_density_curve);
   }
@@ -191,6 +196,7 @@ static void blend_read(BlendDataReader *reader, ModifierData *md)
     BLO_read_array_and_validate_size(reader, &area.dabs, &area.dabs_num, 4);
   }
   BLO_read_array_and_validate_size(reader, &smd->surfaces, &smd->surfaces_num);
+  BLO_read_array_and_validate_size(reader, &smd->custom_items, &smd->custom_items_num);
   for (CurveMapping **curve : {&smd->falloff_density_curve, &smd->falloff_scale_curve}) {
     BLO_read_struct(reader, CurveMapping, curve);
     if (*curve) {
@@ -1316,7 +1322,12 @@ static void modify_geometry_set(ModifierData *md,
     weight_total += info.weight;
     max_radius = std::max(max_radius, info.radius * std::max(src.scale, 0.0f));
   }
-  if (weight_total <= 0.0f) {
+  if (smd->flag & MOD_SCATTER_EDITING) {
+    /* The items are being edited as objects. */
+    return;
+  }
+  const bool custom = smd->flag & MOD_SCATTER_CUSTOM;
+  if (weight_total <= 0.0f && !custom) {
     return;
   }
 
@@ -1642,7 +1653,34 @@ static void modify_geometry_set(ModifierData *md,
   };
 
   Array<std::optional<Placed>> candidates;
-  if (mode == MOD_SCATTER_MODE_PATH) {
+  if (custom) {
+    /* Placed by hand: as they are. */
+    candidates.reinitialize(smd->custom_items_num);
+    for (const int i : IndexRange(smd->custom_items_num)) {
+      const ScatterCustomItem &src = smd->custom_items[i];
+      if (src.item < 0 || src.item >= items.size() || !items[src.item].valid ||
+          items[src.item].disabled)
+      {
+        continue;
+      }
+      const CellRandom rnd{uint32_t(i), 0x51u, seed};
+      Placed placed;
+      std::memcpy(&placed.transform, src.transform, sizeof(float[4][4]));
+      placed.item = src.item;
+      placed.radius = items[src.item].radius;
+      placed.random = rnd.get(13);
+      placed.order = uint32_t(i);
+      placed.color = item_tint(*smd, rnd);
+      if (camera && (smd->flag & MOD_SCATTER_LOD)) {
+        const ScatterItem &it = smd->items[src.item];
+        placed.lod = it.lod_object && it.lod_object != self &&
+                     math::distance(placed.transform.location(), camera->position) >
+                         smd->lod_distance;
+      }
+      candidates[i] = placed;
+    }
+  }
+  else if (mode == MOD_SCATTER_MODE_PATH) {
     const Vector<Candidate> list = path_candidates(*smd, scatter_from_world, self, seed);
     candidates.reinitialize(list.size());
     threading::parallel_for(list.index_range(), 256, [&](const IndexRange range) {
@@ -1731,7 +1769,7 @@ static void modify_geometry_set(ModifierData *md,
   }
 
   /* Collisions: in a random order, an item stays when it does not overlap one kept before. */
-  if ((smd->flag & MOD_SCATTER_COLLISIONS) && kept.size() > 1) {
+  if ((smd->flag & MOD_SCATTER_COLLISIONS) && kept.size() > 1 && !custom) {
     std::sort(kept.begin(), kept.end(), [](const Placed &a, const Placed &b) {
       return a.order < b.order;
     });

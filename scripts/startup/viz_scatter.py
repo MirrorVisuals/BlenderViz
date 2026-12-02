@@ -501,6 +501,187 @@ class SCATTER_OT_make_real(_ScatterOperator, Operator):
 
 
 # ---------------------------------------------------------------------------
+# Custom Edit: the items one by one
+# ---------------------------------------------------------------------------
+
+EDIT_PROP = "scatter_edit_item"
+
+
+def edit_collection_name(scatter_ob):
+    return scatter_ob.name + " Items (editing)"
+
+
+def freeze_items(context, scatter_ob, mod):
+    """Store the generated items as hand placed ones."""
+    saved = (mod.display_percent, mod.display_max, mod.display_mode)
+    mod.display_percent, mod.display_max, mod.display_mode = 100.0, 2147483647, 'FULL'
+    dg = context.evaluated_depsgraph_get()
+    dg.update()
+    geom = scatter_ob.evaluated_get(dg).evaluated_geometry()
+    pc = geom.instances_pointcloud()
+    mats = []
+    if pc is not None and len(pc.points):
+        tr = pc.attributes.get("instance_transform")
+        it = pc.attributes.get("scatter_item")
+        if tr is not None and it is not None:
+            mats = [(Matrix(d.value), d2.value) for d, d2 in zip(tr.data, it.data)]
+    del pc, geom
+    mod.display_percent, mod.display_max, mod.display_mode = saved
+    mod.custom_clear()
+    for m, item in mats:
+        mod.custom_add(matrix=m, item=item)
+    mod.use_custom = True
+    return len(mats)
+
+
+def _item_stand_in(context, mod, index, collection):
+    item = mod.scatter_items[index]
+    if item.object is not None:
+        ob = bpy.data.objects.new(item.object.name + " (item)", item.object.data)
+        if item.object.type == 'EMPTY':
+            ob.instance_type = item.object.instance_type
+            ob.instance_collection = item.object.instance_collection
+    else:
+        ob = bpy.data.objects.new((item.collection.name if item.collection else "Item") + " (item)",
+                                  None)
+        ob.instance_type = 'COLLECTION'
+        ob.instance_collection = item.collection
+    ob[EDIT_PROP] = index
+    collection.objects.link(ob)
+    return ob
+
+
+class SCATTER_OT_edit_items(_ScatterOperator, Operator):
+    """Edit the items one by one: they become objects to move, rotate, scale, delete or """ \
+        """duplicate (Shift+D); Finish stores them"""
+    bl_idname = "scatter.edit_items"
+    bl_label = "Edit Items"
+
+    def execute(self, context):
+        ob, mod = current_scatter(context)
+        if mod.is_editing:
+            return {'CANCELLED'}
+        if not mod.use_custom:
+            freeze_items(context, ob, mod)
+        collection = bpy.data.collections.new(edit_collection_name(ob))
+        context.scene.collection.children.link(collection)
+        mw = ob.matrix_world
+        for o in context.selected_objects:
+            o.select_set(False)
+        made = 0
+        for custom in mod.custom_items:
+            if not (0 <= custom.item < len(mod.scatter_items)):
+                continue
+            stand_in = _item_stand_in(context, mod, custom.item, collection)
+            stand_in.matrix_world = mw @ Matrix(custom.matrix)
+            made += 1
+        mod.is_editing = True
+        _remember(context.scene, ob)
+        context.view_layer.objects.active = ob
+        self.report({'INFO'}, "%d items to edit; click Finish when done" % made)
+        return {'FINISHED'}
+
+
+class SCATTER_OT_finish_items(Operator):
+    """Store the edited items and remove the objects used to edit them"""
+    bl_idname = "scatter.finish_items"
+    bl_label = "Finish"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        _ob, mod = current_scatter(context)
+        return mod is not None and mod.is_editing
+
+    def execute(self, context):
+        ob, mod = current_scatter(context)
+        collection = bpy.data.collections.get(edit_collection_name(ob))
+        inv = ob.matrix_world.inverted()
+        mod.custom_clear()
+        n = 0
+        if collection is not None:
+            for o in list(collection.all_objects):
+                item = o.get(EDIT_PROP)
+                if item is not None and 0 <= int(item) < len(mod.scatter_items):
+                    mod.custom_add(matrix=inv @ o.matrix_world, item=int(item))
+                    n += 1
+                bpy.data.objects.remove(o)
+            bpy.data.collections.remove(collection)
+        mod.use_custom = True
+        mod.is_editing = False
+        for o in context.selected_objects:
+            o.select_set(False)
+        if ob.name in context.view_layer.objects:
+            ob.select_set(True)
+            context.view_layer.objects.active = ob
+        self.report({'INFO'}, "%d items stored" % n)
+        return {'FINISHED'}
+
+
+class SCATTER_OT_generated(_ScatterOperator, Operator):
+    """Go back to the generated items (the ones placed by hand are forgotten)"""
+    bl_idname = "scatter.back_to_generated"
+    bl_label = "Back to Generated"
+
+    def execute(self, context):
+        _ob, mod = current_scatter(context)
+        if mod.is_editing:
+            self.report({'WARNING'}, "Finish editing first")
+            return {'CANCELLED'}
+        mod.use_custom = False
+        mod.custom_clear()
+        return {'FINISHED'}
+
+
+class SCATTER_OT_place_items(Operator):
+    """Click on the surfaces to place the active item (while editing items); right-click or """ \
+        """Enter to stop"""
+    bl_idname = "scatter.place_items"
+    bl_label = "Place Items"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        _ob, mod = current_scatter(context)
+        return mod is not None and mod.is_editing and len(mod.scatter_items) > 0
+
+    def invoke(self, context, event):
+        self.scatter, self.mod = current_scatter(context)
+        self.collection = bpy.data.collections.get(edit_collection_name(self.scatter))
+        if self.collection is None:
+            return {'CANCELLED'}
+        self.area = context.area if context.area.type == 'VIEW_3D' else next(
+            a for a in context.screen.areas if a.type == 'VIEW_3D')
+        self.region = next(r for r in self.area.regions if r.type == 'WINDOW')
+        self.rv3d = self.area.spaces.active.region_3d
+        self.placed = 0
+        context.workspace.status_text_set("Click: place the active item   |   Enter / right-click: done")
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
+            return {'PASS_THROUGH'}
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            x = event.mouse_x - self.region.x
+            y = event.mouse_y - self.region.y
+            if 0 <= x < self.region.width and 0 <= y < self.region.height:
+                local, world = _paint_hit(context, self.scatter, self.mod, self.region, self.rv3d, (x, y))
+                if world is not None:
+                    index = min(max(self.mod.active_item_index, 0), len(self.mod.scatter_items) - 1)
+                    ob = _item_stand_in(context, self.mod, index, self.collection)
+                    rot = self.scatter.matrix_world.to_3x3().normalized()
+                    ob.matrix_world = Matrix.Translation(world) @ rot.to_4x4()
+                    self.placed += 1
+            return {'RUNNING_MODAL'}
+        if event.type in {'RET', 'NUMPAD_ENTER', 'RIGHTMOUSE', 'ESC'} and event.value == 'PRESS':
+            context.workspace.status_text_set(None)
+            self.report({'INFO'}, "%d items placed" % self.placed)
+            return {'FINISHED'}
+        return {'RUNNING_MODAL'}
+
+
+# ---------------------------------------------------------------------------
 # Lists
 # ---------------------------------------------------------------------------
 
@@ -574,6 +755,29 @@ class VIEW3D_PT_scatter(Panel):
         row.prop(mod, "show_viewport", text="")
         row.prop(mod, "show_render", text="")
         row.label(text="%s, editing %s" % (ob.name, mod.name))
+
+
+class VIEW3D_PT_scatter_items_editor(_ScatterPanel, Panel):
+    bl_label = "Items Editor"
+    bl_parent_id = "VIEW3D_PT_scatter"
+
+    def draw(self, context):
+        layout = self.layout
+        _ob, mod = current_scatter(context)
+        if mod.is_editing:
+            layout.label(text="Move, rotate, scale, delete or duplicate the items.", icon='INFO')
+            row = layout.row(align=True)
+            row.operator("scatter.place_items", icon='ADD')
+            row.operator("scatter.finish_items", icon='CHECKMARK')
+            layout.label(text="Place uses the active item (Geometry).")
+        elif mod.use_custom:
+            layout.label(text="%d items placed by hand." % len(mod.custom_items), icon='HAND')
+            row = layout.row(align=True)
+            row.operator("scatter.edit_items", icon='EDITMODE_HLT')
+            row.operator("scatter.back_to_generated", icon='LOOP_BACK')
+        else:
+            layout.label(text="Generated items.")
+            layout.operator("scatter.edit_items", icon='EDITMODE_HLT')
 
 
 class VIEW3D_PT_scatter_geometry(_ScatterPanel, Panel):
@@ -901,6 +1105,10 @@ classes = (
     SCATTER_OT_paint,
     SCATTER_OT_paint_clear,
     SCATTER_OT_tint_materials,
+    SCATTER_OT_edit_items,
+    SCATTER_OT_finish_items,
+    SCATTER_OT_generated,
+    SCATTER_OT_place_items,
     SCATTER_OT_make_real,
     SCATTER_UL_items,
     SCATTER_UL_areas,
@@ -912,6 +1120,7 @@ classes = (
     VIEW3D_PT_scatter_falloff,
     VIEW3D_PT_scatter_surfaces,
     VIEW3D_PT_scatter_transform,
+    VIEW3D_PT_scatter_items_editor,
     VIEW3D_PT_scatter_camera,
     VIEW3D_PT_scatter_material,
     VIEW3D_PT_scatter_display,

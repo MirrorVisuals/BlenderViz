@@ -663,6 +663,55 @@ try:
     for o in (wall, ball):
         bpy.data.objects.remove(o)
 
+    print("Items one by one")
+    gen = sorted((round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in instances(scatter))
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    bpy.context.view_layer.objects.active = scatter
+    r = bpy.ops.scatter.edit_items()
+    edit_coll = bpy.data.collections.get("Scatter Items (editing)")
+    stand_ins = list(edit_coll.objects) if edit_coll else []
+    check(r == {'FINISHED'} and mod.use_custom and mod.is_editing and len(stand_ins) == len(gen),
+          "Edit Items: every item becomes an object to edit (%d of %d)" % (len(stand_ins), len(gen)))
+    check(len(instances(scatter)) == 0, "while editing, the scatter shows nothing itself")
+    check(sorted((round(o.matrix_world.translation.x, 3), round(o.matrix_world.translation.y, 3)) for o in stand_ins) == gen,
+          "at the items' places")
+    moved = stand_ins[0]
+    moved.location = (moved.location.x + 0.5, moved.location.y, moved.location.z + 1.0)
+    moved.rotation_euler = (0.0, 0.0, 1.0)
+    moved.scale = (2.0, 2.0, 2.0)
+    bpy.data.objects.remove(stand_ins[1])
+    dup = stand_ins[2].copy()
+    dup.location = (9.0, 9.0, 0.0)
+    edit_coll.objects.link(dup)
+    bpy.context.view_layer.update()
+    want_moved = moved.matrix_world.copy()
+    bpy.context.view_layer.objects.active = scatter
+    r = bpy.ops.scatter.finish_items()
+    inst = instances(scatter)
+    check(r == {'FINISHED'} and not mod.is_editing and bpy.data.collections.get("Scatter Items (editing)") is None,
+          "Finish removes the objects used to edit")
+    check(len(mod.custom_items) == len(gen) and len(inst) == len(gen),
+          "one deleted and one duplicated: the same count (%d)" % len(inst))
+    check(any((m.translation - want_moved.translation).length < 1e-4 and abs(m.to_scale().x - 2.0) < 1e-4 and
+              abs(m.to_euler().z - 1.0) < 1e-4 for _n, m in inst), "the moved item is where it was put, rotated and scaled")
+    check(any(abs(m.translation.x - 9.0) < 1e-4 and abs(m.translation.y - 9.0) < 1e-4 for _n, m in inst), "and the duplicate is there")
+    mod.density = 2.0
+    check(len(instances(scatter)) == len(gen), "custom items do not change with the generator settings")
+    path_custom = os.path.join(TMP, "custom.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path_custom)
+    bpy.ops.wm.open_mainfile(filepath=path_custom)
+    scene = bpy.context.scene
+    scatter = bpy.data.objects["Scatter"]
+    mod = scatter.modifiers["Scatter"]
+    terrain = bpy.data.objects["Terrain"]
+    check(mod.use_custom and len(mod.custom_items) == len(gen) and len(instances(scatter)) == len(gen),
+          "save and open keeps the hand placed items")
+    bpy.context.view_layer.objects.active = scatter
+    bpy.ops.scatter.back_to_generated()
+    mod.density = 0.5
+    check(not mod.use_custom and len(instances(scatter)) == len(gen), "Back to Generated")
+
     print("Viewport display")
     n_full = len(instances(scatter))
     mod.display_percent = 25.0

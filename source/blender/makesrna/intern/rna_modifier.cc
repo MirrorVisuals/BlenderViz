@@ -3382,6 +3382,41 @@ static void rna_ScatterModifier_surface_remove(ID *id,
   rna_Scatter_changed(bmain, id);
 }
 
+static void rna_ScatterModifier_custom_add(ID *id,
+                                           ScatterModifierData *smd,
+                                           const float matrix[16],
+                                           int item)
+{
+  ScatterCustomItem custom;
+  memcpy(custom.transform, matrix, sizeof(float[16]));
+  custom.item = item;
+  int active = 0;
+  rna_scatter_array_append(smd->custom_items, smd->custom_items_num, active, custom);
+  DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
+  WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
+}
+
+static void rna_ScatterModifier_custom_clear(ID *id, ScatterModifierData *smd)
+{
+  MEM_SAFE_DELETE(smd->custom_items);
+  smd->custom_items_num = 0;
+  DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
+  WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
+}
+
+static void rna_ScatterModifier_custom_items_begin(CollectionPropertyIterator *iter,
+                                                   PointerRNA *ptr)
+{
+  ScatterModifierData *smd = static_cast<ScatterModifierData *>(ptr->data);
+  rna_iterator_array_begin(iter,
+                           ptr,
+                           smd->custom_items,
+                           sizeof(ScatterCustomItem),
+                           smd->custom_items_num,
+                           false,
+                           nullptr);
+}
+
 static void rna_ScatterModifier_items_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
 {
   ScatterModifierData *smd = static_cast<ScatterModifierData *>(ptr->data);
@@ -9034,6 +9069,19 @@ static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
     RNA_def_function_ui_description(func, "Remove all the dabs of a painted area");
   }
 
+  srna = RNA_def_struct(brna, "ScatterCustomItem", nullptr);
+  RNA_def_struct_ui_text(srna, "Scatter Custom Item", "An item placed by hand");
+  RNA_def_struct_sdna(srna, "ScatterCustomItem");
+  prop = RNA_def_property(srna, "matrix", PROP_FLOAT, PROP_MATRIX);
+  RNA_def_property_float_sdna(prop, nullptr, "transform");
+  RNA_def_property_multi_array(prop, 2, rna_matrix_dimsize_4x4);
+  RNA_def_property_ui_text(prop, "Matrix", "Transform in the scatter object's space");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "item", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 0, INT_MAX);
+  RNA_def_property_ui_text(prop, "Item", "Index of the item in the scatter's items");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
   srna = RNA_def_struct(brna, "ScatterSurface", nullptr);
   RNA_def_struct_ui_text(srna, "Scatter Surface", "A mesh the items are dropped onto");
   RNA_def_struct_sdna(srna, "ScatterSurface");
@@ -9388,6 +9436,29 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
            "Path and Reference: the items drop onto the surfaces (else they stay at the curve or "
            "marker)");
 
+  def_flag("use_custom",
+           MOD_SCATTER_CUSTOM,
+           "Custom Items",
+           "The items are the ones placed and edited by hand");
+  def_flag("is_editing",
+           MOD_SCATTER_EDITING,
+           "Editing",
+           "The items are being edited as objects (nothing else is shown)");
+
+  prop = RNA_def_property(srna, "custom_items", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "ScatterCustomItem");
+  RNA_def_property_collection_sdna(prop, nullptr, "custom_items", nullptr);
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_ScatterModifier_custom_items_begin",
+                                    "rna_iterator_array_next",
+                                    "rna_iterator_array_end",
+                                    "rna_iterator_array_get",
+                                    nullptr,
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
+  RNA_def_property_ui_text(prop, "Custom Items", "Items placed by hand");
+
   prop = RNA_def_property(srna, "reference_collection", PROP_POINTER, PROP_NONE);
   RNA_def_property_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "Markers", "One item on every object of this collection");
@@ -9619,6 +9690,19 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
   parm = RNA_def_int(func, "direction", 1, -1, 1, "Direction", "-1 up, 1 down", -1, 1);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "custom_add", "rna_ScatterModifier_custom_add");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID);
+  RNA_def_function_ui_description(func, "Add an item placed by hand");
+  parm = RNA_def_float_matrix(
+      func, "matrix", 4, 4, nullptr, 0.0f, 0.0f, "Matrix", "In the scatter's space", 0.0f, 0.0f);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_int(func, "item", 0, 0, INT_MAX, "Item", "Index of the item", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "custom_clear", "rna_ScatterModifier_custom_clear");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID);
+  RNA_def_function_ui_description(func, "Remove all the items placed by hand");
 
   func = RNA_def_function(srna, "surface_add", "rna_ScatterModifier_surface_add");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);

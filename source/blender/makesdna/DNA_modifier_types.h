@@ -2497,6 +2497,14 @@ struct ScatterSurface {
   char _pad[4] = {};
 };
 
+/** An item placed by hand (Custom Edit): its transform in the scatter object's space. */
+struct ScatterCustomItem {
+  float transform[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+  /** Index in #ScatterModifierData.items. */
+  int item = 0;
+  int flag = 0;
+};
+
 enum ScatterModifierFlag {
   MOD_SCATTER_LIMIT_ALTITUDE = (1 << 0),
   MOD_SCATTER_LIMIT_SLOPE = (1 << 1),
@@ -2536,6 +2544,10 @@ enum ScatterModifierFlag {
   MOD_SCATTER_REFERENCE_SCALE = (1 << 19),
   /** Reference and path modes: the items drop onto the surfaces (else they stay where they are). */
   MOD_SCATTER_ON_SURFACES = (1 << 20),
+  /** Custom Edit: the items are the hand placed #ScatterModifierData.custom_items. */
+  MOD_SCATTER_CUSTOM = (1 << 21),
+  /** Custom Edit session: nothing is shown while the items are edited as objects. */
+  MOD_SCATTER_EDITING = (1 << 22),
 };
 
 enum ScatterDistributionMode {
@@ -2580,6 +2592,7 @@ struct ScatterModifierData {
   ScatterItem *items = nullptr;
   ScatterArea *areas = nullptr;
   ScatterSurface *surfaces = nullptr;
+  ScatterCustomItem *custom_items = nullptr;
   /** Optional distribution map, laid over the scatter object's XY plane. */
   struct Image *distribution_map = nullptr;
   /** Falloff near the area edges: 0 at the edge, 1 at the falloff distance. */
@@ -2700,6 +2713,8 @@ struct ScatterModifierData {
   /** Path mode: parallel rows, and the distance between them. */
   int path_rows = 1;
   float path_row_spacing = 2.0f;
+  int custom_items_num = 0;
+  char _pad2[4] = {};
 };
 
 /** \} */
