@@ -369,6 +369,14 @@ class VIEW3D_PT_scatter_distribution(_ScatterPanel, Panel):
             col.prop(mod, "map_offset", text="Offset")
             col.prop(mod, "map_rotation", text="Rotation")
         layout.separator()
+        layout.prop(mod, "diversity")
+        if mod.diversity == 'CLUSTERS':
+            col = layout.column(align=True)
+            col.prop(mod, "cluster_size")
+            col.prop(mod, "cluster_roughness")
+            col.prop(mod, "cluster_blur")
+            col.prop(mod, "cluster_noise")
+        layout.separator()
         layout.prop(mod, "use_collisions")
         sub = layout.column()
         sub.active = mod.use_collisions
@@ -407,6 +415,30 @@ class VIEW3D_PT_scatter_areas(_ScatterPanel, Panel):
                 box.prop(area, "thickness")
                 box.prop(area, "use_force_open")
         layout.prop(mod, "boundary")
+
+
+class VIEW3D_PT_scatter_falloff(_ScatterPanel, Panel):
+    bl_label = "Falloff"
+    bl_parent_id = "VIEW3D_PT_scatter_areas"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        _ob, mod = current_scatter(context)
+        col = layout.column(align=True)
+        col.prop(mod, "falloff_include")
+        col.prop(mod, "falloff_exclude")
+        layout.prop(mod, "falloff_strength", slider=True)
+        layout.prop(mod, "use_falloff_density")
+        if mod.use_falloff_density and mod.falloff_density_curve:
+            layout.template_curve_mapping(mod, "falloff_density_curve")
+        layout.prop(mod, "use_falloff_scale")
+        if mod.use_falloff_scale:
+            layout.prop(mod, "use_falloff_height_only")
+            if mod.falloff_scale_curve:
+                layout.template_curve_mapping(mod, "falloff_scale_curve")
+        layout.label(text="Curves: the edge on the left, the distance on the right.", icon='INFO')
 
 
 class VIEW3D_PT_scatter_surfaces(_ScatterPanel, Panel):
@@ -501,6 +533,7 @@ classes = (
     VIEW3D_PT_scatter_geometry,
     VIEW3D_PT_scatter_distribution,
     VIEW3D_PT_scatter_areas,
+    VIEW3D_PT_scatter_falloff,
     VIEW3D_PT_scatter_surfaces,
     VIEW3D_PT_scatter_transform,
     VIEW3D_PT_scatter_display,

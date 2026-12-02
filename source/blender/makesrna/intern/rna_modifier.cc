@@ -9138,6 +9138,88 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
            MOD_SCATTER_SURFACES_AS_AREA,
            "Surfaces as Area",
            "Without include areas, scatter over the whole surfaces");
+  def_flag("use_falloff_density",
+           MOD_SCATTER_FALLOFF_DENSITY,
+           "Density Falloff",
+           "Fewer items near the edges of include areas and around exclude areas");
+  def_flag("use_falloff_scale",
+           MOD_SCATTER_FALLOFF_SCALE,
+           "Scale Falloff",
+           "Smaller items near the edges of include areas and around exclude areas");
+  def_flag("use_falloff_height_only",
+           MOD_SCATTER_FALLOFF_HEIGHT_ONLY,
+           "Affect Height Only",
+           "The scale falloff changes the height of the items only");
+
+  static const EnumPropertyItem diversity_items[] = {
+      {MOD_SCATTER_DIVERSITY_RANDOM,
+       "RANDOM",
+       0,
+       "Random",
+       "Each item is picked by its probability"},
+      {MOD_SCATTER_DIVERSITY_CLUSTERS,
+       "CLUSTERS",
+       0,
+       "Clusters",
+       "Natural patches of the same item (needs more than one item)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "diversity", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, diversity_items);
+  RNA_def_property_ui_text(prop, "Diversity", "How the items are mixed");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "cluster_size", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.001f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.1f, 100.0f, 10, 2);
+  RNA_def_property_ui_text(prop, "Size", "Size of a patch");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "cluster_roughness", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Roughness", "From round patches (0) to ragged ones (1)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "cluster_blur", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(
+      prop, "Blurry Edge", "How much neighbouring patches mix along their border");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "cluster_noise", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Noise", "Fraction of the items picked at random instead");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "falloff_include", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_text(
+      prop, "Include Distance", "Distance inside include curves over which the falloff acts");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "falloff_exclude", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_text(
+      prop, "Exclude Distance", "Distance around exclude curves over which the falloff acts");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "falloff_strength", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Falloff Affect", "Strength of the falloff curves (0: none)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "falloff_density_curve", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "falloff_density_curve");
+  RNA_def_property_ui_text(prop,
+                           "Density Curve",
+                           "Density from the edge (left) to the falloff distance (right)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "falloff_scale_curve", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "falloff_scale_curve");
+  RNA_def_property_ui_text(
+      prop, "Scale Curve", "Scale from the edge (left) to the falloff distance (right)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
   prop = RNA_def_property(srna, "seed", PROP_INT, PROP_NONE);
   RNA_def_property_ui_text(prop, "Seed", "Another random layout");

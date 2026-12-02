@@ -2499,6 +2499,19 @@ enum ScatterModifierFlag {
   MOD_SCATTER_MAP_INVERT = (1 << 5),
   /** Without include areas, the surfaces themselves are the area. */
   MOD_SCATTER_SURFACES_AS_AREA = (1 << 6),
+  /** Fewer items near the edges of the areas. */
+  MOD_SCATTER_FALLOFF_DENSITY = (1 << 7),
+  /** Smaller items near the edges of the areas. */
+  MOD_SCATTER_FALLOFF_SCALE = (1 << 8),
+  /** The scale falloff changes the height only. */
+  MOD_SCATTER_FALLOFF_HEIGHT_ONLY = (1 << 9),
+};
+
+enum ScatterDiversity {
+  /** Each item is picked by its probability. */
+  MOD_SCATTER_DIVERSITY_RANDOM = 0,
+  /** Patches of the same item. */
+  MOD_SCATTER_DIVERSITY_CLUSTERS = 1,
 };
 
 enum ScatterBoundary {
@@ -2522,6 +2535,9 @@ struct ScatterModifierData {
   ScatterSurface *surfaces = nullptr;
   /** Optional distribution map, laid over the scatter object's XY plane. */
   struct Image *distribution_map = nullptr;
+  /** Falloff near the area edges: 0 at the edge, 1 at the falloff distance. */
+  struct CurveMapping *falloff_density_curve = nullptr;
+  struct CurveMapping *falloff_scale_curve = nullptr;
 
   int items_num = 0;
   int active_item = 0;
@@ -2577,6 +2593,22 @@ struct ScatterModifierData {
   float display_percent = 100.0f;
   /** At most this many items in the viewport. */
   int display_max = 500000;
+
+  /** #ScatterDiversity. */
+  int diversity = MOD_SCATTER_DIVERSITY_RANDOM;
+  /** Clusters: size of a patch, in meters. */
+  float cluster_size = 5.0f;
+  /** Clusters: 0 round patches, 1 ragged ones. */
+  float cluster_roughness = 0.5f;
+  /** Clusters: how far neighbouring patches mix at their border (0 to 1). */
+  float cluster_blur = 0.3f;
+  /** Clusters: fraction of items picked at random instead. */
+  float cluster_noise = 0.05f;
+  /** Falloff distance inside include areas and around exclude areas. */
+  float falloff_include = 2.0f;
+  float falloff_exclude = 2.0f;
+  /** Strength of the falloff (0: none, 1: the full curve). */
+  float falloff_strength = 1.0f;
 };
 
 /** \} */

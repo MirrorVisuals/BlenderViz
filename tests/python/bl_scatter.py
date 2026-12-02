@@ -305,6 +305,94 @@ try:
     mod.use_map_invert = False
     mod.distribution_map = None
 
+    print("Clusters")
+    def same_neighbour_share():
+        inst = instances(scatter)
+        pts = [(n, m.translation.to_2d()) for n, m in inst]
+        same = 0
+        for i, (n, p) in enumerate(pts):
+            j = min((k for k in range(len(pts)) if k != i), key=lambda k: (pts[k][1] - p).length)
+            same += pts[j][0] == n
+        return same / max(len(pts), 1), len(pts)
+    mod.density = 1.0
+    random_share, n = same_neighbour_share()
+    mod.diversity = 'CLUSTERS'
+    mod.cluster_size = 4.0
+    mod.cluster_roughness = 0.0
+    mod.cluster_blur = 0.0
+    mod.cluster_noise = 0.0
+    cluster_share, n2 = same_neighbour_share()
+    check(random_share < 0.7 and cluster_share > 0.85,
+          "clusters: the nearest neighbour is mostly the same item (%.2f, random %.2f, %d items)" % (cluster_share, random_share, n2))
+    check(abs(n2 - n) < 1, "clusters do not change where the items are, only which ones")
+    names = [nm for nm, _m in instances(scatter)]
+    check(len(set(names)) == 2 and min(names.count(x) for x in set(names)) > 0.2 * len(names),
+          "both items still appear (%s)" % {x: names.count(x) for x in set(names)})
+    mod.cluster_roughness = 1.0
+    mod.cluster_blur = 0.6
+    rough_share, _n = same_neighbour_share()
+    check(0.6 < rough_share <= cluster_share + 1e-6,
+          "roughness and blurry edge mix the borders (%.2f)" % rough_share)
+    mod.cluster_noise = 1.0
+    noise_share, _n = same_neighbour_share()
+    check(noise_share < 0.7, "noise 1: back to random (%.2f)" % noise_share)
+    mod.diversity = 'RANDOM'
+    mod.density = 0.5
+
+    print("Falloff")
+    garden = circle_curve("Meadow", 6.0)
+    mod.area_add(object=garden, mode='INCLUDE')
+    mod.density = 4.0
+    mod.scale_min, mod.scale_max = (1.0, 1.0, 1.0), (1.0, 1.0, 1.0)
+    def ring_counts():
+        inst = instances(scatter)
+        inner = [m for _n, m in inst if math.hypot(m.translation.x, m.translation.y) < 2.9]
+        ring = [m for _n, m in inst if 5.0 < math.hypot(m.translation.x, m.translation.y) <= 6.0]
+        return inner, ring
+    inner, ring = ring_counts()
+    d_inner = len(inner) / (math.pi * 2.9 ** 2)
+    d_ring = len(ring) / (math.pi * (36 - 25))
+    check(d_ring > 0.7 * d_inner, "without falloff the edge is as dense as the middle (%.2f vs %.2f)" % (d_ring, d_inner))
+    mod.use_falloff_density = True
+    mod.falloff_include = 3.0
+    inner, ring = ring_counts()
+    d_inner2 = len(inner) / (math.pi * 2.9 ** 2)
+    d_ring2 = len(ring) / (math.pi * (36 - 25))
+    check(d_ring2 < 0.35 * d_inner2 and abs(d_inner2 - d_inner) < 0.15 * d_inner,
+          "density falloff: few items at the edge, the middle unchanged (%.2f vs %.2f)" % (d_ring2, d_inner2))
+    mod.falloff_strength = 0.0
+    inner, ring = ring_counts()
+    check(len(ring) / (math.pi * 11) > 0.7 * d_inner, "falloff affect 0: no falloff")
+    mod.falloff_strength = 1.0
+    mod.use_falloff_density = False
+    mod.use_falloff_scale = True
+    inner, ring = ring_counts()
+    s_inner = sum(m.to_scale().x for m in inner) / max(len(inner), 1)
+    s_ring = sum(m.to_scale().x for m in ring) / max(len(ring), 1)
+    check(abs(s_inner - 1.0) < 1e-3 and s_ring < 0.4, "scale falloff: smaller at the edge (%.2f, middle %.2f)" % (s_ring, s_inner))
+    mod.use_falloff_height_only = True
+    inner, ring = ring_counts()
+    check(ring and all(abs(m.to_scale().x - 1.0) < 1e-3 for m in ring) and
+          sum(m.to_scale().z for m in ring) / len(ring) < 0.4, "affect height only: only the height shrinks")
+    mod.use_falloff_height_only = False
+    mod.use_falloff_scale = False
+    pond = circle_curve("Puddle", 1.5)
+    mod.area_add(object=pond, mode='EXCLUDE')
+    mod.use_falloff_density = True
+    mod.falloff_include = 0.0
+    mod.falloff_exclude = 2.0
+    inst = instances(scatter)
+    near = [m for _n, m in inst if 1.5 < math.hypot(m.translation.x, m.translation.y) < 2.5]
+    far = [m for _n, m in inst if 3.5 < math.hypot(m.translation.x, m.translation.y) < 5.0]
+    d_near = len(near) / (math.pi * (2.5 ** 2 - 1.5 ** 2))
+    d_far = len(far) / (math.pi * (5.0 ** 2 - 3.5 ** 2))
+    check(d_near < 0.5 * d_far, "exclude falloff: fewer items close to the puddle (%.2f vs %.2f)" % (d_near, d_far))
+    mod.use_falloff_density = False
+    mod.area_remove(index=1)
+    mod.area_remove(index=0)
+    mod.density = 0.5
+    mod.scale_min, mod.scale_max = (0.8, 0.8, 0.8), (1.2, 1.2, 1.2)
+
     print("Viewport display")
     n_full = len(instances(scatter))
     mod.display_percent = 25.0
