@@ -185,6 +185,10 @@ Work in the **Scatter** tab of the 3D Viewport sidebar (N): select the items, th
 (active), and click **New Scatter** (also Add > Scatter). The scatter is an object with the
 Scatter modifier, which places instances, so large scatters stay light.
 
+- **Modes:** Area (fill the areas or surfaces), Path (along the include curves at a spacing, or one
+  item on every point of the curves; rows, side offset, random spacing, align to the path) and
+  Reference (one item on every object of a marker collection, optionally with its rotation and
+  scale). Path and Reference items stay at the curve or marker, or drop onto the surfaces.
 - **Geometry:** objects or collections, each with a probability, scale, Z offset and collision
   radius, and Disabled (keeps its share as gaps). Global Scale.
 - **Distribution:** density in items per square meter, randomness (grid to random), a seed, Max
@@ -199,6 +203,9 @@ Scatter modifier, which places instances, so large scatters stay light.
   or Ctrl+wheel change the brush size, Enter or right-click finishes). The paint is kept as brush
   dabs applied in order, so painting over an erased spot brings it back; falloff works from the
   painted edge too.
+- **UV mode** (Surfaces): spread the items over the surfaces themselves by their UVs, along their
+  normals: walls, round and overhanging shapes. The density stays per square meter; the
+  distribution map covers one UV tile.
 - **Surfaces:** meshes the items drop onto, along the scatter's -Z; Direction from the surface
   normal to straight up; altitude and slope limits. Without include areas the surfaces are the
   area.

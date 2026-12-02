@@ -52,6 +52,7 @@
 #include "BKE_colortools.hh"
 #include "BKE_curve_legacy_convert.hh"
 #include "BKE_curves.hh"
+#include "BKE_customdata.hh"
 #include "BKE_geometry_set.hh"
 #include "BKE_geometry_set_instances.hh"
 #include "BKE_image.hh"
@@ -151,6 +152,7 @@ static void foreach_ID_link(ModifierData *md, Object *ob, IDWalkFunc walk, void 
     walk(user_data, ob, reinterpret_cast<ID **>(&item.lod_object), IDWALK_CB_NOP);
   }
   walk(user_data, ob, reinterpret_cast<ID **>(&smd->camera), IDWALK_CB_NOP);
+  walk(user_data, ob, reinterpret_cast<ID **>(&smd->reference_collection), IDWALK_CB_USER);
   for (ScatterArea &area : MutableSpan(smd->areas, smd->areas_num)) {
     walk(user_data, ob, reinterpret_cast<ID **>(&area.object), IDWALK_CB_NOP);
   }
@@ -251,6 +253,15 @@ static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphCont
   }
   if (smd->distribution_map) {
     DEG_add_generic_id_relation(ctx->node, &smd->distribution_map->id, "Scatter Map");
+  }
+  if (smd->reference_collection) {
+    DEG_add_collection_geometry_relation(ctx->node, smd->reference_collection, "Scatter Markers");
+    FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (smd->reference_collection, marker) {
+      if (marker != ctx->object) {
+        DEG_add_object_relation(ctx->node, marker, DEG_OB_COMP_TRANSFORM, "Scatter Marker");
+      }
+    }
+    FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
   }
   DEG_add_depends_on_transform_relation(ctx->node, "Scatter Modifier");
 }
@@ -853,13 +864,27 @@ static float4 item_tint(const ScatterModifierData &smd, const CellRandom &rnd)
   return float4(rgb, 1.0f);
 }
 
+static float map_sample(const ImBuf *ibuf, const ScatterModifierData &smd, float u, float v);
+
 static float map_value(const ImBuf *ibuf, const ScatterModifierData &smd, const float2 &p)
 {
   const float c = std::cos(-smd.map_rotation), s = std::sin(-smd.map_rotation);
   const float2 q = p - float2(smd.map_offset);
   const float2 r(q.x * c - q.y * s, q.x * s + q.y * c);
-  float u = r.x / std::max(smd.map_size[0], 1e-6f) + 0.5f;
-  float v = r.y / std::max(smd.map_size[1], 1e-6f) + 0.5f;
+  return map_sample(ibuf,
+                    smd,
+                    r.x / std::max(smd.map_size[0], 1e-6f) + 0.5f,
+                    r.y / std::max(smd.map_size[1], 1e-6f) + 0.5f);
+}
+
+/** UV mode: the map covers one UV tile, repeated. */
+static float map_value_uv(const ImBuf *ibuf, const ScatterModifierData &smd, const float2 &uv)
+{
+  return map_sample(ibuf, smd, uv.x, uv.y);
+}
+
+static float map_sample(const ImBuf *ibuf, const ScatterModifierData &smd, float u, float v)
+{
   u -= std::floor(u);
   v -= std::floor(v);
   const int x = std::clamp(int(u * ibuf->x), 0, ibuf->x - 1);
@@ -885,10 +910,12 @@ static float curve_value(const CurveMapping *curve, const float t)
   return curve ? BKE_curvemapping_evaluateF(curve, 0, t) : t;
 }
 
-static float4x4 item_frame(const float3 &up_in, const float3 &translate)
+static float4x4 item_frame(const float3 &up_in,
+                           const float3 &translate,
+                           const std::optional<float3> x_hint)
 {
   const float3 z = math::normalize(up_in);
-  float3 x = float3(1, 0, 0) - z * z.x;
+  float3 x = x_hint ? *x_hint - z * math::dot(*x_hint, z) : float3(1, 0, 0) - z * z.x;
   if (math::length_squared(x) < 1e-8f) {
     x = float3(0, 1, 0) - z * z.y;
   }
@@ -916,6 +943,339 @@ static float3x3 euler_xyz(const float3 &r)
   rz.y_axis() = float3(-sz, cz, 0);
   return rz * ry * rx;
 }
+
+/* -------------------------------------------------------------------- */
+/** \name Candidates
+ *
+ * Every mode makes candidate positions; they all go through the same checks and transforms.
+ * \{ */
+
+struct Candidate {
+  CellRandom rnd{0, 0, 0};
+  /** Position in the scatter's XY plane, and the height when it is not dropped. */
+  float2 p = float2(0.0f);
+  float z = 0.0f;
+  /** Size factor (Reference mode: the marker's scale). */
+  float scale = 1.0f;
+  /** Drop onto the surfaces (when there are any). */
+  bool drop = true;
+  bool skip_areas = false;
+  bool skip_includes = false;
+  /** Path mode: the X axis follows this direction. */
+  bool has_tangent = false;
+  float3 tangent = float3(1.0f, 0.0f, 0.0f);
+  /** Reference mode: the marker's rotation. */
+  bool has_basis = false;
+  float3x3 basis = float3x3::identity();
+  /** UV mode: already on the surface. */
+  bool has_point = false;
+  float3 point = float3(0.0f);
+  float3 normal = float3(0.0f, 0.0f, 1.0f);
+  bool has_uv = false;
+  float2 uv = float2(0.0f);
+};
+
+static uint32_t name_hash(const char *name)
+{
+  uint32_t h = 2166136261u;
+  for (const char *c = name; *c; c++) {
+    h = (h ^ uint32_t(uchar(*c))) * 16777619u;
+  }
+  return h;
+}
+
+/** Parallel rows on both sides of a point of a path. */
+static void path_emit(Vector<Candidate> &out,
+                      const ScatterModifierData &smd,
+                      const float3 &point,
+                      float3 tangent,
+                      const uint32_t a,
+                      const uint32_t b,
+                      const uint32_t seed)
+{
+  const int rows = std::max(smd.path_rows, 1);
+  if (math::length_squared(tangent) < 1e-12f) {
+    tangent = float3(1.0f, 0.0f, 0.0f);
+  }
+  tangent = math::normalize(tangent);
+  float3 side = math::cross(float3(0.0f, 0.0f, 1.0f), tangent);
+  side = math::length_squared(side) > 1e-10f ? math::normalize(side) : float3(0, 1, 0);
+  for (int r = 0; r < rows; r++) {
+    if (out.size() >= std::max(smd.max_items, 1)) {
+      return;
+    }
+    const float lateral = smd.path_lateral + (float(r) - float(rows - 1) * 0.5f) *
+                                                 smd.path_row_spacing;
+    const float3 p = point + side * lateral;
+    Candidate c;
+    c.rnd = CellRandom{a, b, seed + uint32_t(r) * 101u};
+    c.p = p.xy();
+    c.z = p.z;
+    c.drop = smd.flag & MOD_SCATTER_ON_SURFACES;
+    c.skip_includes = true;
+    c.has_tangent = smd.flag & MOD_SCATTER_PATH_ALIGN;
+    c.tangent = tangent;
+    out.append(c);
+  }
+}
+
+static void path_from_curves(Vector<Candidate> &out,
+                             const ScatterModifierData &smd,
+                             const bke::CurvesGeometry &curves,
+                             const float4x4 &scatter_from_local,
+                             const uint32_t area_index,
+                             const uint32_t seed)
+{
+  const VArray<bool> cyclic = curves.cyclic();
+  if (smd.flag & MOD_SCATTER_PATH_VERTICES) {
+    /* One item on every point of the curve. */
+    const Span<float3> positions = curves.positions();
+    const OffsetIndices<int> points_by_curve = curves.points_by_curve();
+    for (const int curve : curves.curves_range()) {
+      const IndexRange points = points_by_curve[curve];
+      const int n = points.size();
+      for (const int k : IndexRange(n)) {
+        const float3 p = math::transform_point(scatter_from_local, positions[points[k]]);
+        const int prev = (k > 0) ? k - 1 : (cyclic[curve] ? n - 1 : k);
+        const int next = (k < n - 1) ? k + 1 : (cyclic[curve] ? 0 : k);
+        const float3 tangent = math::transform_point(scatter_from_local,
+                                                     positions[points[next]]) -
+                               math::transform_point(scatter_from_local, positions[points[prev]]);
+        path_emit(out,
+                  smd,
+                  p,
+                  tangent,
+                  area_index * 7919u + uint32_t(curve),
+                  uint32_t(k),
+                  seed);
+      }
+    }
+    return;
+  }
+  /* Items at the spacing along the evaluated curve. */
+  const Span<float3> positions = curves.evaluated_positions();
+  const OffsetIndices<int> points_by_curve = curves.evaluated_points_by_curve();
+  const float spacing = std::max(smd.path_spacing, 1e-3f);
+  for (const int curve : curves.curves_range()) {
+    const IndexRange points = points_by_curve[curve];
+    if (points.size() < 2) {
+      continue;
+    }
+    Vector<float3> line;
+    for (const int i : points) {
+      line.append(math::transform_point(scatter_from_local, positions[i]));
+    }
+    if (cyclic[curve]) {
+      line.append(line.first());
+    }
+    Vector<float> length(line.size(), 0.0f);
+    for (const int i : line.index_range().drop_front(1)) {
+      length[i] = length[i - 1] + math::distance(line[i - 1], line[i]);
+    }
+    const float total = length.last();
+    int seg = 1;
+    for (int k = 0;; k++) {
+      const CellRandom rnd{area_index * 7919u + uint32_t(curve), uint32_t(k), seed ^ 0x2545F491u};
+      float s = smd.path_offset + float(k) * spacing +
+                (rnd.get(0) - 0.5f) * spacing * std::clamp(smd.path_spacing_random, 0.0f, 1.0f);
+      if (s > total + 1e-5f || out.size() >= std::max(smd.max_items, 1)) {
+        break;
+      }
+      if (s < 0.0f) {
+        continue;
+      }
+      s = std::min(s, total);
+      while (seg < line.size() - 1 && length[seg] < s) {
+        seg++;
+      }
+      const float seg_len = length[seg] - length[seg - 1];
+      const float t = seg_len > 1e-9f ? (s - length[seg - 1]) / seg_len : 0.0f;
+      const float3 p = line[seg - 1] + (line[seg] - line[seg - 1]) * t;
+      path_emit(out,
+                smd,
+                p,
+                line[seg] - line[seg - 1],
+                area_index * 7919u + uint32_t(curve),
+                uint32_t(k),
+                seed);
+    }
+  }
+}
+
+/** Path mode: items along the include curves. */
+static Vector<Candidate> path_candidates(const ScatterModifierData &smd,
+                                         const float4x4 &scatter_from_world,
+                                         const Object *self,
+                                         const uint32_t seed)
+{
+  Vector<Candidate> out;
+  for (const int i : IndexRange(smd.areas_num)) {
+    const ScatterArea &src = smd.areas[i];
+    Object *ob = src.object;
+    if (ob == nullptr || ob == self || (src.flag & MOD_SCATTER_AREA_DISABLED) ||
+        src.mode != MOD_SCATTER_AREA_INCLUDE)
+    {
+      continue;
+    }
+    const float4x4 scatter_from_local = scatter_from_world * ob->object_to_world();
+    if (ob->type == OB_CURVES_LEGACY && ob->data) {
+      Curves *curves_id = bke::curve_legacy_to_curves(*reinterpret_cast<const Curve *>(ob->data));
+      if (curves_id) {
+        path_from_curves(out, smd, curves_id->geometry.wrap(), scatter_from_local, i, seed);
+        BKE_id_free(nullptr, &curves_id->id);
+      }
+    }
+    else if (ob->type == OB_CURVES) {
+      const bke::GeometrySet geometry = bke::object_get_evaluated_geometry_set(*ob);
+      if (const Curves *curves_id = geometry.get_curves()) {
+        path_from_curves(out, smd, curves_id->geometry.wrap(), scatter_from_local, i, seed);
+      }
+    }
+  }
+  return out;
+}
+
+/** Reference mode: one item on every object of the reference collection. */
+static Vector<Candidate> reference_candidates(const ScatterModifierData &smd,
+                                              const float4x4 &scatter_from_world,
+                                              const Object *self,
+                                              const uint32_t seed)
+{
+  Vector<Candidate> out;
+  if (smd.reference_collection == nullptr) {
+    return out;
+  }
+  FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (smd.reference_collection, ob) {
+    if (ob != self) {
+      const float4x4 m = scatter_from_world * ob->object_to_world();
+      Candidate c;
+      c.rnd = CellRandom{name_hash(ob->id.name + 2), 0x9E37u, seed};
+      c.p = m.location().xy();
+      c.z = m.location().z;
+      c.drop = smd.flag & MOD_SCATTER_ON_SURFACES;
+      c.skip_includes = true;
+      const float3 lengths(math::length(m.x_axis()), math::length(m.y_axis()), math::length(m.z_axis()));
+      if ((smd.flag & MOD_SCATTER_REFERENCE_ROTATION) && lengths.x > 1e-9f && lengths.y > 1e-9f &&
+          lengths.z > 1e-9f)
+      {
+        c.has_basis = true;
+        c.basis.x_axis() = m.x_axis() / lengths.x;
+        c.basis.y_axis() = m.y_axis() / lengths.y;
+        c.basis.z_axis() = m.z_axis() / lengths.z;
+      }
+      if (smd.flag & MOD_SCATTER_REFERENCE_SCALE) {
+        c.scale = (lengths.x + lengths.y + lengths.z) / 3.0f;
+      }
+      out.append(c);
+    }
+  }
+  FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
+  return out;
+}
+
+/**
+ * UV mode: positions on a grid in the surfaces' UV space, each on the face whose UVs hold it.
+ * The grid cell follows the ratio of UV to real area, so the density stays per square meter.
+ */
+static Vector<Candidate> uv_candidates(const ScatterModifierData &smd,
+                                       const float4x4 &scatter_from_world,
+                                       const Object *self,
+                                       const uint32_t seed,
+                                       ModifierData *md)
+{
+  Vector<Candidate> out;
+  const float jitter = std::clamp(smd.randomness, 0.0f, 1.0f);
+  for (const int si : IndexRange(smd.surfaces_num)) {
+    const ScatterSurface &src = smd.surfaces[si];
+    Object *ob = src.object;
+    if (ob == nullptr || ob == self || ob->type != OB_MESH ||
+        (src.flag & MOD_SCATTER_SURFACE_DISABLED))
+    {
+      continue;
+    }
+    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+    if (mesh == nullptr || mesh->faces_num == 0) {
+      continue;
+    }
+    const StringRefNull uv_name = mesh->active_or_default_uv_map_name();
+    if (uv_name.is_empty()) {
+      BKE_modifier_set_warning(self, md, "UV mode: a surface has no UV map");
+      continue;
+    }
+    const VArraySpan<float2> uvs = *mesh->attributes().lookup<float2>(uv_name,
+                                                                      bke::AttrDomain::Corner);
+    if (uvs.is_empty()) {
+      continue;
+    }
+    const float4x4 m = scatter_from_world * ob->object_to_world();
+    const Span<float3> positions = mesh->vert_positions();
+    const Span<int> corner_verts = mesh->corner_verts();
+    const Span<int3> tris = mesh->corner_tris();
+    double area3 = 0.0, area_uv = 0.0;
+    for (const int3 &tri : tris) {
+      const float3 a = math::transform_point(m, positions[corner_verts[tri[0]]]);
+      const float3 b = math::transform_point(m, positions[corner_verts[tri[1]]]);
+      const float3 c = math::transform_point(m, positions[corner_verts[tri[2]]]);
+      area3 += 0.5 * math::length(math::cross(b - a, c - a));
+      const float2 ua = uvs[tri[0]], ub = uvs[tri[1]], uc = uvs[tri[2]];
+      area_uv += 0.5 * std::abs((ub.x - ua.x) * (uc.y - ua.y) - (uc.x - ua.x) * (ub.y - ua.y));
+    }
+    if (area3 <= 1e-12 || area_uv <= 1e-12) {
+      continue;
+    }
+    double wanted = area3 * std::max(smd.density, 1e-6f);
+    const double limit = double(std::max(smd.max_items, 1));
+    float cell_uv = float(std::sqrt(area_uv / std::min(wanted, limit)));
+    if (wanted > limit) {
+      BKE_modifier_set_warning(self, md, "Density limited by Max Items");
+    }
+    for (const int ti : tris.index_range()) {
+      const int3 &tri = tris[ti];
+      const float2 ua = uvs[tri[0]], ub = uvs[tri[1]], uc = uvs[tri[2]];
+      const float det = (ub.x - ua.x) * (uc.y - ua.y) - (uc.x - ua.x) * (ub.y - ua.y);
+      if (std::abs(det) < 1e-14f) {
+        continue;
+      }
+      const float2 lo = math::min(ua, math::min(ub, uc)), hi = math::max(ua, math::max(ub, uc));
+      const int ix0 = int(std::floor(lo.x / cell_uv)), ix1 = int(std::floor(hi.x / cell_uv));
+      const int iy0 = int(std::floor(lo.y / cell_uv)), iy1 = int(std::floor(hi.y / cell_uv));
+      const float3 pa = math::transform_point(m, positions[corner_verts[tri[0]]]);
+      const float3 pb = math::transform_point(m, positions[corner_verts[tri[1]]]);
+      const float3 pc = math::transform_point(m, positions[corner_verts[tri[2]]]);
+      const float3 face_normal = math::normalize(math::cross(pb - pa, pc - pa));
+      for (int ix = ix0; ix <= ix1; ix++) {
+        for (int iy = iy0; iy <= iy1; iy++) {
+          const CellRandom rnd{uint32_t(ix), uint32_t(iy), seed ^ (uint32_t(si) * 2654435761u)};
+          const float2 q((float(ix) + 0.5f + (rnd.get(0) - 0.5f) * jitter) * cell_uv,
+                         (float(iy) + 0.5f + (rnd.get(1) - 0.5f) * jitter) * cell_uv);
+          const float w1 = ((q.x - ua.x) * (uc.y - ua.y) - (uc.x - ua.x) * (q.y - ua.y)) / det;
+          const float w2 = ((ub.x - ua.x) * (q.y - ua.y) - (q.x - ua.x) * (ub.y - ua.y)) / det;
+          const float w0 = 1.0f - w1 - w2;
+          if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) {
+            continue;
+          }
+          Candidate c;
+          c.rnd = rnd;
+          c.has_point = true;
+          c.point = pa * w0 + pb * w1 + pc * w2;
+          c.normal = face_normal;
+          c.p = c.point.xy();
+          c.z = c.point.z;
+          c.skip_areas = true;
+          c.has_uv = true;
+          c.uv = q;
+          out.append(c);
+          if (out.size() >= limit) {
+            return out;
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** \} */
 
 static void modify_geometry_set(ModifierData *md,
                                 const ModifierEvalContext *ctx,
@@ -1019,37 +1379,6 @@ static void modify_geometry_set(ModifierData *md,
     surfaces.append(std::move(surface));
   }
 
-  /* Where to try positions. */
-  Bounds<float2> domain = {float2(FLT_MAX), float2(-FLT_MAX)};
-  for (const Area2D &area : includes) {
-    math::min_max(area.bounds.min, domain.min, domain.max);
-    math::min_max(area.bounds.max, domain.min, domain.max);
-  }
-  const bool surfaces_are_area = includes.is_empty() && (smd->flag & MOD_SCATTER_SURFACES_AS_AREA);
-  if (surfaces_are_area) {
-    for (const Surface &surface : surfaces) {
-      math::min_max(surface.bounds.min.xy(), domain.min, domain.max);
-      math::min_max(surface.bounds.max.xy(), domain.min, domain.max);
-    }
-  }
-  if (domain.min.x > domain.max.x) {
-    if (includes.is_empty() && surfaces.is_empty()) {
-      BKE_modifier_set_warning(self, md, "Add a surface or an area to scatter on");
-    }
-    return;
-  }
-
-  float cell = 1.0f / std::sqrt(std::max(smd->density, 1e-6f));
-  const float2 extent = domain.max - domain.min;
-  const double cells_wanted = double(extent.x / cell + 1.0) * double(extent.y / cell + 1.0);
-  if (cells_wanted > double(std::max(smd->max_items, 1))) {
-    cell *= float(std::sqrt(cells_wanted / double(std::max(smd->max_items, 1))));
-    BKE_modifier_set_warning(self, md, "Density limited by Max Items");
-  }
-  const int x0 = int(std::floor(domain.min.x / cell)), x1 = int(std::floor(domain.max.x / cell));
-  const int y0 = int(std::floor(domain.min.y / cell)), y1 = int(std::floor(domain.max.y / cell));
-  const int nx = x1 - x0 + 1, ny = y1 - y0 + 1;
-
   /* The distribution map. */
   ImBuf *ibuf = nullptr;
   void *lock = nullptr;
@@ -1087,56 +1416,56 @@ static void modify_geometry_set(ModifierData *md,
     camera = camera_view(*smd, *ctx, self->object_to_world());
   }
 
-  /* Every cell is tried independently, then the kept ones are gathered in grid order. */
-  Array<std::optional<Placed>> candidates(int64_t(nx) * ny);
-  threading::parallel_for(IndexRange(int64_t(nx) * ny), 4096, [&](const IndexRange range) {
-    for (const int64_t index : range) {
-      const int gx = x0 + int(index % nx);
-      const int gy = y0 + int(index / nx);
-      const CellRandom rnd{uint32_t(gx), uint32_t(gy), seed};
-      const float jitter = std::clamp(smd->randomness, 0.0f, 1.0f);
-      float2 p((float(gx) + 0.5f + (rnd.get(0) - 0.5f) * jitter) * cell,
-               (float(gy) + 0.5f + (rnd.get(1) - 0.5f) * jitter) * cell);
+  const int mode = smd->distribution_mode;
+  const bool uv_mode = mode == MOD_SCATTER_MODE_AREA && smd->surface_mode == MOD_SCATTER_SURFACE_UV;
 
-      /* Distribution map. */
-      if (ibuf) {
-        const float value = map_value(ibuf, *smd, p);
-        if (smd->flag & MOD_SCATTER_MAP_DENSITY) {
-          if (rnd.get(2) >= value) {
-            continue;
-          }
-        }
-        else if (value <= smd->map_threshold) {
-          continue;
+  /* One candidate position: kept when it passes the map, the areas, the surfaces and the limits,
+   * then given its item and transform. */
+  auto process = [&](const Candidate &c) -> std::optional<Placed> {
+    const CellRandom &rnd = c.rnd;
+    float2 p = c.p;
+
+    /* Distribution map. */
+    if (ibuf) {
+      const float value = c.has_uv ? map_value_uv(ibuf, *smd, c.uv) : map_value(ibuf, *smd, p);
+      if (smd->flag & MOD_SCATTER_MAP_DENSITY) {
+        if (rnd.get(2) >= value) {
+          return std::nullopt;
         }
       }
-
-      /* Which item. */
-      const int item = smd->diversity == MOD_SCATTER_DIVERSITY_CLUSTERS ?
-                           pick_clustered(*smd, items, weight_total, p, rnd, seed) :
-                           pick_item(items, weight_total, rnd.get(3));
-      if (item < 0 || items[item].disabled) {
-        continue;
+      else if (value <= smd->map_threshold) {
+        return std::nullopt;
       }
-      const ScatterItem &src = smd->items[item];
+    }
 
-      /* Random scale (needed for the size check). */
-      float3 scale;
-      if (smd->flag & MOD_SCATTER_LOCK_SCALE) {
-        scale = float3(lerp(smd->scale_min[0], smd->scale_max[0], rnd.get(4)));
-      }
-      else {
-        scale = float3(lerp(smd->scale_min[0], smd->scale_max[0], rnd.get(4)),
-                       lerp(smd->scale_min[1], smd->scale_max[1], rnd.get(5)),
-                       lerp(smd->scale_min[2], smd->scale_max[2], rnd.get(6)));
-      }
-      scale *= src.scale * smd->global_scale;
-      const float radius = items[item].radius * std::max(std::abs(scale.x), std::abs(scale.y));
-      const float need = size_check ? radius : 0.0f;
+    /* Which item. */
+    const int item = smd->diversity == MOD_SCATTER_DIVERSITY_CLUSTERS ?
+                         pick_clustered(*smd, items, weight_total, p, rnd, seed) :
+                         pick_item(items, weight_total, rnd.get(3));
+    if (item < 0 || items[item].disabled) {
+      return std::nullopt;
+    }
+    const ScatterItem &src = smd->items[item];
 
-      /* Areas: how deep inside the includes, how far from the excludes. */
-      float inside_depth = FLT_MAX;
-      if (!includes.is_empty()) {
+    /* Random scale (needed for the size check). */
+    float3 scale;
+    if (smd->flag & MOD_SCATTER_LOCK_SCALE) {
+      scale = float3(lerp(smd->scale_min[0], smd->scale_max[0], rnd.get(4)));
+    }
+    else {
+      scale = float3(lerp(smd->scale_min[0], smd->scale_max[0], rnd.get(4)),
+                     lerp(smd->scale_min[1], smd->scale_max[1], rnd.get(5)),
+                     lerp(smd->scale_min[2], smd->scale_max[2], rnd.get(6)));
+    }
+    scale *= src.scale * smd->global_scale * c.scale;
+    const float radius = items[item].radius * std::max(std::abs(scale.x), std::abs(scale.y));
+    const float need = size_check ? radius : 0.0f;
+
+    /* Areas: how deep inside the includes, how far from the excludes. */
+    float inside_depth = FLT_MAX;
+    float outside_distance = FLT_MAX;
+    if (!c.skip_areas) {
+      if (!includes.is_empty() && !c.skip_includes) {
         inside_depth = -FLT_MAX;
         for (const Area2D &area : includes) {
           if (p.x < area.bounds.min.x || p.x > area.bounds.max.x || p.y < area.bounds.min.y ||
@@ -1150,10 +1479,9 @@ static void modify_geometry_set(ModifierData *md,
           }
         }
         if (inside_depth <= need) {
-          continue;
+          return std::nullopt;
         }
       }
-      float outside_distance = FLT_MAX;
       const float reach = std::max(need, falloff_exclude);
       for (const Area2D &area : excludes) {
         if (p.x < area.bounds.min.x - reach || p.x > area.bounds.max.x + reach ||
@@ -1167,128 +1495,230 @@ static void modify_geometry_set(ModifierData *md,
         }
       }
       if (outside_distance < need) {
-        continue;
+        return std::nullopt;
       }
+    }
 
-      /* Falloff: 0 at the edge, 1 at the falloff distance and beyond. */
-      if (use_falloff) {
-        float t = 1.0f;
-        if (falloff_include > 0.0f && inside_depth < FLT_MAX) {
-          t = std::min(t, std::clamp((inside_depth - need) / falloff_include, 0.0f, 1.0f));
-        }
-        if (falloff_exclude > 0.0f && outside_distance < FLT_MAX) {
-          t = std::min(t, std::clamp((outside_distance - need) / falloff_exclude, 0.0f, 1.0f));
-        }
-        if (t < 1.0f) {
-          if (smd->flag & MOD_SCATTER_FALLOFF_DENSITY) {
-            const float f = lerp(1.0f, curve_value(density_curve, t), falloff_strength);
-            if (rnd.get(16) >= f) {
-              continue;
-            }
-          }
-          if (smd->flag & MOD_SCATTER_FALLOFF_SCALE) {
-            const float f = std::max(lerp(1.0f, curve_value(scale_curve, t), falloff_strength),
-                                     0.0f);
-            if (smd->flag & MOD_SCATTER_FALLOFF_HEIGHT_ONLY) {
-              scale.z *= f;
-            }
-            else {
-              scale *= f;
-            }
+    /* Falloff: 0 at the edge, 1 at the falloff distance and beyond. */
+    if (use_falloff) {
+      float t = 1.0f;
+      if (falloff_include > 0.0f && inside_depth < FLT_MAX) {
+        t = std::min(t, std::clamp((inside_depth - need) / falloff_include, 0.0f, 1.0f));
+      }
+      if (falloff_exclude > 0.0f && outside_distance < FLT_MAX) {
+        t = std::min(t, std::clamp((outside_distance - need) / falloff_exclude, 0.0f, 1.0f));
+      }
+      if (t < 1.0f) {
+        if (smd->flag & MOD_SCATTER_FALLOFF_DENSITY) {
+          const float f = lerp(1.0f, curve_value(density_curve, t), falloff_strength);
+          if (rnd.get(16) >= f) {
+            return std::nullopt;
           }
         }
+        if (smd->flag & MOD_SCATTER_FALLOFF_SCALE) {
+          const float f = std::max(lerp(1.0f, curve_value(scale_curve, t), falloff_strength),
+                                   0.0f);
+          if (smd->flag & MOD_SCATTER_FALLOFF_HEIGHT_ONLY) {
+            scale.z *= f;
+          }
+          else {
+            scale *= f;
+          }
+        }
       }
+    }
 
-      /* Random translation, in the scatter plane before dropping. */
-      const float3 translate(
-          lerp(smd->translate_min[0], smd->translate_max[0], rnd.get(7)),
-          lerp(smd->translate_min[1], smd->translate_max[1], rnd.get(8)),
-          lerp(smd->translate_min[2], smd->translate_max[2], rnd.get(9)));
+    /* Random translation. */
+    const float3 translate(lerp(smd->translate_min[0], smd->translate_max[0], rnd.get(7)),
+                           lerp(smd->translate_min[1], smd->translate_max[1], rnd.get(8)),
+                           lerp(smd->translate_min[2], smd->translate_max[2], rnd.get(9)));
+
+    /* Where it stands. */
+    float3 position;
+    float3 normal(0.0f, 0.0f, 1.0f);
+    if (c.has_point) {
+      /* On the surface already (UV mode): move along the surface. */
+      const float4x4 tangent_frame = item_frame(c.normal, c.point, std::nullopt);
+      position = c.point + tangent_frame.x_axis() * translate.x +
+                 tangent_frame.y_axis() * translate.y;
+      normal = c.normal;
+    }
+    else {
       p += translate.xy();
-
-      /* Surfaces. */
-      float3 position(p, 0.0f);
-      float3 normal(0.0f, 0.0f, 1.0f);
-      if (!surfaces.is_empty()) {
+      position = float3(p, c.z);
+      if (!surfaces.is_empty() && c.drop) {
         const std::optional<SurfaceHit> hit = drop_on_surfaces(surfaces, p, top);
         if (!hit) {
-          continue;
+          return std::nullopt;
         }
         position = hit->position;
         normal = hit->normal;
       }
-      if ((smd->flag & MOD_SCATTER_LIMIT_ALTITUDE) &&
-          (position.z < smd->altitude_min || position.z > smd->altitude_max))
-      {
-        continue;
+    }
+    if ((smd->flag & MOD_SCATTER_LIMIT_ALTITUDE) &&
+        (position.z < smd->altitude_min || position.z > smd->altitude_max))
+    {
+      return std::nullopt;
+    }
+    if (smd->flag & MOD_SCATTER_LIMIT_SLOPE) {
+      const float slope = std::acos(std::clamp(normal.z, -1.0f, 1.0f));
+      if (slope < slope_min || slope > slope_max) {
+        return std::nullopt;
       }
-      if (smd->flag & MOD_SCATTER_LIMIT_SLOPE) {
-        const float slope = std::acos(std::clamp(normal.z, -1.0f, 1.0f));
-        if (slope < slope_min || slope > slope_max) {
-          continue;
-        }
-      }
+    }
 
-      /* Orientation: between the surface normal and straight up (or down). */
+    /* Orientation: a marker's own, or between the surface normal and straight up (or down). */
+    float4x4 frame;
+    float3 up;
+    if (c.has_basis) {
+      frame = float4x4(c.basis);
+      frame.location() = position;
+      up = c.basis.z_axis();
+    }
+    else if (c.has_point) {
+      /* UV mode: along the surface normal (walls, round shapes). */
+      up = normal;
+      frame = item_frame(up, position, std::nullopt);
+    }
+    else {
       const float d = std::clamp(smd->direction, -1.0f, 1.0f);
       const float3 target = d >= 0.0f ? float3(0, 0, 1) : float3(0, 0, -1);
-      float3 up = normal * (1.0f - std::abs(d)) + target * std::abs(d);
+      up = normal * (1.0f - std::abs(d)) + target * std::abs(d);
       if (math::length_squared(up) < 1e-10f) {
         up = normal;
       }
-      float4x4 frame = item_frame(up, position);
-      frame.location() += math::normalize(up) * (translate.z + src.z_offset * scale.z);
-      const float3 rotation(lerp(smd->rotate_min[0], smd->rotate_max[0], rnd.get(10)),
-                            lerp(smd->rotate_min[1], smd->rotate_max[1], rnd.get(11)),
-                            lerp(smd->rotate_min[2], smd->rotate_max[2], rnd.get(12)));
-      float3x3 basis = float3x3(frame) * euler_xyz(rotation);
-      basis.x_axis() *= scale.x;
-      basis.y_axis() *= scale.y;
-      basis.z_axis() *= scale.z;
-      float4x4 transform(basis);
-      transform.location() = frame.location();
-
-      bool use_lod = false;
-      if (camera) {
-        const float distance = math::distance(frame.location(), camera->position);
-        if ((smd->flag & MOD_SCATTER_CAMERA_FAR) && distance > smd->camera_far + radius) {
-          continue;
-        }
-        if ((smd->flag & MOD_SCATTER_CAMERA_CLIP) &&
-            !camera_sees(*camera, *smd, frame.location(), radius))
-        {
-          continue;
-        }
-        const float span = smd->distance_max - smd->distance_min;
-        const float t = span > 1e-6f ?
-                            std::clamp((distance - smd->distance_min) / span, 0.0f, 1.0f) :
-                            float(distance >= smd->distance_max);
-        if ((smd->flag & MOD_SCATTER_DISTANCE_DENSITY) &&
-            rnd.get(17) >= lerp(1.0f, std::clamp(smd->distance_density, 0.0f, 1.0f), t))
-        {
-          continue;
-        }
-        if (smd->flag & MOD_SCATTER_DISTANCE_SCALE) {
-          const float f = std::max(lerp(1.0f, smd->distance_scale, t), 0.0f);
-          transform.x_axis() *= f;
-          transform.y_axis() *= f;
-          transform.z_axis() *= f;
-        }
-        use_lod = (smd->flag & MOD_SCATTER_LOD) && src.lod_object && src.lod_object != self &&
-                  distance > smd->lod_distance;
-      }
-
-      Placed placed;
-      placed.transform = transform;
-      placed.lod = use_lod;
-      placed.item = item;
-      placed.radius = radius * smd->collision_scale;
-      placed.random = rnd.get(13);
-      placed.order = noise::hash(uint32_t(gx), uint32_t(gy), seed ^ 0xA511E9B3u);
-      placed.color = item_tint(*smd, rnd);
-      candidates[index] = placed;
+      frame = item_frame(up, position, c.has_tangent ? std::optional<float3>(c.tangent) :
+                                                       std::nullopt);
     }
-  });
+    frame.location() += math::normalize(up) * (translate.z + src.z_offset * scale.z);
+    const float3 rotation(lerp(smd->rotate_min[0], smd->rotate_max[0], rnd.get(10)),
+                          lerp(smd->rotate_min[1], smd->rotate_max[1], rnd.get(11)),
+                          lerp(smd->rotate_min[2], smd->rotate_max[2], rnd.get(12)));
+    float3x3 basis = float3x3(frame) * euler_xyz(rotation);
+    basis.x_axis() *= scale.x;
+    basis.y_axis() *= scale.y;
+    basis.z_axis() *= scale.z;
+    float4x4 transform(basis);
+    transform.location() = frame.location();
+
+    bool use_lod = false;
+    if (camera) {
+      const float distance = math::distance(frame.location(), camera->position);
+      if ((smd->flag & MOD_SCATTER_CAMERA_FAR) && distance > smd->camera_far + radius) {
+        return std::nullopt;
+      }
+      if ((smd->flag & MOD_SCATTER_CAMERA_CLIP) &&
+          !camera_sees(*camera, *smd, frame.location(), radius))
+      {
+        return std::nullopt;
+      }
+      const float span = smd->distance_max - smd->distance_min;
+      const float t = span > 1e-6f ? std::clamp((distance - smd->distance_min) / span, 0.0f, 1.0f) :
+                                     float(distance >= smd->distance_max);
+      if ((smd->flag & MOD_SCATTER_DISTANCE_DENSITY) &&
+          rnd.get(17) >= lerp(1.0f, std::clamp(smd->distance_density, 0.0f, 1.0f), t))
+      {
+        return std::nullopt;
+      }
+      if (smd->flag & MOD_SCATTER_DISTANCE_SCALE) {
+        const float f = std::max(lerp(1.0f, smd->distance_scale, t), 0.0f);
+        transform.x_axis() *= f;
+        transform.y_axis() *= f;
+        transform.z_axis() *= f;
+      }
+      use_lod = (smd->flag & MOD_SCATTER_LOD) && src.lod_object && src.lod_object != self &&
+                distance > smd->lod_distance;
+    }
+
+    Placed placed;
+    placed.transform = transform;
+    placed.lod = use_lod;
+    placed.item = item;
+    placed.radius = radius * smd->collision_scale;
+    placed.random = rnd.get(13);
+    placed.order = noise::hash(rnd.a, rnd.b, rnd.c ^ 0xA511E9B3u);
+    placed.color = item_tint(*smd, rnd);
+    return placed;
+  };
+
+  Array<std::optional<Placed>> candidates;
+  if (mode == MOD_SCATTER_MODE_PATH) {
+    const Vector<Candidate> list = path_candidates(*smd, scatter_from_world, self, seed);
+    candidates.reinitialize(list.size());
+    threading::parallel_for(list.index_range(), 256, [&](const IndexRange range) {
+      for (const int64_t i : range) {
+        candidates[i] = process(list[i]);
+      }
+    });
+  }
+  else if (mode == MOD_SCATTER_MODE_REFERENCE) {
+    const Vector<Candidate> list = reference_candidates(*smd, scatter_from_world, self, seed);
+    candidates.reinitialize(list.size());
+    threading::parallel_for(list.index_range(), 256, [&](const IndexRange range) {
+      for (const int64_t i : range) {
+        candidates[i] = process(list[i]);
+      }
+    });
+  }
+  else if (uv_mode) {
+    const Vector<Candidate> list = uv_candidates(*smd, scatter_from_world, self, seed, md);
+    candidates.reinitialize(list.size());
+    threading::parallel_for(list.index_range(), 1024, [&](const IndexRange range) {
+      for (const int64_t i : range) {
+        candidates[i] = process(list[i]);
+      }
+    });
+  }
+  else {
+    /* Where to try positions. */
+    Bounds<float2> domain = {float2(FLT_MAX), float2(-FLT_MAX)};
+    for (const Area2D &area : includes) {
+      math::min_max(area.bounds.min, domain.min, domain.max);
+      math::min_max(area.bounds.max, domain.min, domain.max);
+    }
+    const bool surfaces_are_area = includes.is_empty() &&
+                                   (smd->flag & MOD_SCATTER_SURFACES_AS_AREA);
+    if (surfaces_are_area) {
+      for (const Surface &surface : surfaces) {
+        math::min_max(surface.bounds.min.xy(), domain.min, domain.max);
+        math::min_max(surface.bounds.max.xy(), domain.min, domain.max);
+      }
+    }
+    if (domain.min.x > domain.max.x) {
+      if (includes.is_empty() && surfaces.is_empty()) {
+        BKE_modifier_set_warning(self, md, "Add a surface or an area to scatter on");
+      }
+      if (ibuf) {
+        BKE_image_release_ibuf(smd->distribution_map, ibuf, lock);
+      }
+      return;
+    }
+    float cell = 1.0f / std::sqrt(std::max(smd->density, 1e-6f));
+    const float2 extent = domain.max - domain.min;
+    const double cells_wanted = double(extent.x / cell + 1.0) * double(extent.y / cell + 1.0);
+    if (cells_wanted > double(std::max(smd->max_items, 1))) {
+      cell *= float(std::sqrt(cells_wanted / double(std::max(smd->max_items, 1))));
+      BKE_modifier_set_warning(self, md, "Density limited by Max Items");
+    }
+    const int x0 = int(std::floor(domain.min.x / cell)), x1 = int(std::floor(domain.max.x / cell));
+    const int y0 = int(std::floor(domain.min.y / cell)), y1 = int(std::floor(domain.max.y / cell));
+    const int nx = x1 - x0 + 1, ny = y1 - y0 + 1;
+    const float jitter = std::clamp(smd->randomness, 0.0f, 1.0f);
+
+    /* Every cell is tried independently, then the kept ones are gathered in grid order. */
+    candidates.reinitialize(int64_t(nx) * ny);
+    threading::parallel_for(IndexRange(int64_t(nx) * ny), 4096, [&](const IndexRange range) {
+      for (const int64_t index : range) {
+        const int gx = x0 + int(index % nx);
+        const int gy = y0 + int(index / nx);
+        Candidate c;
+        c.rnd = CellRandom{uint32_t(gx), uint32_t(gy), seed};
+        c.p = float2((float(gx) + 0.5f + (c.rnd.get(0) - 0.5f) * jitter) * cell,
+                     (float(gy) + 0.5f + (c.rnd.get(1) - 0.5f) * jitter) * cell);
+        candidates[index] = process(c);
+      }
+    });
+  }
   if (ibuf) {
     BKE_image_release_ibuf(smd->distribution_map, ibuf, lock);
   }
