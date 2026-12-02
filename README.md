@@ -224,6 +224,10 @@ Scatter modifier, which places instances, so large scatters stay light.
   with random hue, saturation and brightness, and a strength. Tint Materials multiplies the items'
   Base Color by it (the source objects keep their color), or use an Attribute node (Instancer,
   scatter_color) yourself.
+- **Items Editor:** Edit Items turns the items into objects (linked to the items' data) to move,
+  rotate, scale, delete or duplicate one by one; Place Items clicks the active item onto the
+  surfaces; Finish stores them as hand placed items, which no longer follow the generator settings
+  until Back to Generated.
 - **Make Real:** turns the items into real objects in a collection and switches the scatter off.
 - **Display:** the viewport shows a percentage of the items, at most a maximum, as the items, boxes
   or points; renders always use all of them in full. Each instance has `scatter_item` and
