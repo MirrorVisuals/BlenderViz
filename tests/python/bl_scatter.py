@@ -445,6 +445,70 @@ try:
     mod.area_remove(index=pi)
     mod.density = 0.5
 
+    print("Camera")
+    from bpy_extras.object_utils import world_to_camera_view
+    cam = bpy.data.objects.new("ScatterCam", bpy.data.cameras.new("ScatterCam"))
+    scene.collection.objects.link(cam)
+    cam.location = (0.0, -12.0, 3.0)
+    cam.rotation_euler = (math.radians(80), 0.0, 0.0)
+    mod.camera = cam
+    mod.density = 1.0
+    def pos_set(inst):
+        return {(round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in inst}
+    all_inst = instances(scatter)
+    mod.use_camera_clip = True
+    check(len(instances(scatter)) == len(all_inst), "camera clipping acts in renders only, by default")
+    mod.use_camera_viewport = True
+    inst = instances(scatter)
+    seen = [m for _n, m in all_inst
+            if (lambda v: 0.0 <= v.x <= 1.0 and 0.0 <= v.y <= 1.0 and v.z > 0.5)(world_to_camera_view(scene, cam, m.translation))]
+    ok_kept = all((lambda v: -0.4 < v.x < 1.4 and -0.4 < v.y < 1.4 and v.z > 0)(world_to_camera_view(scene, cam, m.translation))
+                  or (m.translation - cam.location).length <= mod.camera_back_offset + 1.5 for _n, m in inst)
+    check(len(inst) < 0.8 * len(all_inst) and ok_kept,
+          "limit to visibility: only what the camera sees, plus a margin (%d of %d)" % (len(inst), len(all_inst)))
+    check(pos_set([("", m) for m in seen]) <= pos_set(inst), "everything in view is still there (%d seen)" % len(seen))
+    behind = [m for _n, m in inst if world_to_camera_view(scene, cam, m.translation).z <= 0]
+    check(all((m.translation - cam.location).length <= mod.camera_back_offset + 1.5 for m in behind),
+          "behind the camera only within the back offset (%d)" % len(behind))
+    mod.use_camera_clip = False
+    mod.use_camera_far = True
+    mod.camera_far = 8.0
+    inst = instances(scatter)
+    check(inst and all((m.translation - cam.location).length <= 8.0 + 1.5 for _n, m in inst),
+          "far clipping (%d items)" % len(inst))
+    mod.use_camera_far = False
+    mod.use_distance_density = True
+    mod.distance_min, mod.distance_max, mod.distance_density = 4.0, 14.0, 0.0
+    inst = instances(scatter)
+    check(inst and all((m.translation - cam.location).length <= 14.0 + 1e-3 for _n, m in inst),
+          "distance density 0 at the end: nothing beyond it")
+    near_all = sum(1 for _n, m in all_inst if (m.translation - cam.location).length < 4.0)
+    near_now = sum(1 for _n, m in inst if (m.translation - cam.location).length < 4.0)
+    check(near_all == near_now, "and everything before the start distance (%d)" % near_now)
+    mod.use_distance_density = False
+    mod.use_distance_scale = True
+    mod.distance_scale = 0.5
+    inst = instances(scatter)
+    far = [m.to_scale().x for _n, m in inst if (m.translation - cam.location).length > 14.0]
+    check(far and max(far) < 0.61, "distance scale: half size far away (max %.2f)" % max(far))
+    mod.use_distance_scale = False
+    bpy.ops.mesh.primitive_cube_add(size=0.5, location=(0, 0, -60))
+    lod = bpy.context.object
+    lod.name = "TreeLOD"
+    first = mod.scatter_items[0]
+    first.lod_object = lod
+    mod.use_lod = True
+    mod.lod_distance = 9.0
+    inst = instances(scatter)
+    far_names = {n for n, m in inst if (m.translation - cam.location).length > 9.5 and n in (first.object.name, "TreeLOD")}
+    near_names = {n for n, m in inst if (m.translation - cam.location).length < 8.5 and n in (first.object.name, "TreeLOD")}
+    check(far_names == {"TreeLOD"} and near_names == {first.object.name},
+          "LOD: far %s, near %s" % (sorted(far_names), sorted(near_names)))
+    mod.use_lod = False
+    first.lod_object = None
+    mod.use_camera_viewport = False
+    mod.density = 0.5
+
     print("Viewport display")
     n_full = len(instances(scatter))
     mod.display_percent = 25.0

@@ -509,6 +509,7 @@ class VIEW3D_PT_scatter_geometry(_ScatterPanel, Panel):
             box.prop(item, "scale")
             box.prop(item, "z_offset")
             box.prop(item, "collision_radius")
+            box.prop(item, "lod_object")
             box.prop(item, "use_disabled")
         layout.use_property_split = True
         layout.prop(mod, "global_scale")
@@ -679,6 +680,48 @@ class VIEW3D_PT_scatter_transform(_ScatterPanel, Panel):
             row.column(align=True).prop(mod, "scale_max", text="Max")
 
 
+class VIEW3D_PT_scatter_camera(_ScatterPanel, Panel):
+    bl_label = "Camera"
+    bl_parent_id = "VIEW3D_PT_scatter"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        _ob, mod = current_scatter(context)
+        layout.prop(mod, "camera")
+        if mod.camera is None:
+            cam = context.scene.camera
+            layout.label(text="Scene camera: %s" % (cam.name if cam else "none"), icon='CAMERA_DATA')
+        layout.prop(mod, "use_camera_viewport")
+        layout.prop(mod, "use_camera_clip")
+        sub = layout.column(align=True)
+        sub.active = mod.use_camera_clip
+        sub.prop(mod, "camera_expand")
+        sub.prop(mod, "camera_back_offset")
+        layout.prop(mod, "use_camera_far")
+        sub = layout.column()
+        sub.active = mod.use_camera_far
+        sub.prop(mod, "camera_far")
+        col = layout.column(heading="Distance")
+        col.prop(mod, "use_distance_density", text="Density")
+        col.prop(mod, "use_distance_scale", text="Scale")
+        sub = layout.column(align=True)
+        sub.active = mod.use_distance_density or mod.use_distance_scale
+        sub.prop(mod, "distance_min")
+        sub.prop(mod, "distance_max")
+        if mod.use_distance_density:
+            sub.prop(mod, "distance_density")
+        if mod.use_distance_scale:
+            sub.prop(mod, "distance_scale")
+        layout.prop(mod, "use_lod")
+        sub = layout.column()
+        sub.active = mod.use_lod
+        sub.prop(mod, "lod_distance")
+        if mod.use_lod and not any(i.lod_object for i in mod.scatter_items):
+            sub.label(text="Set LOD objects on the items (Geometry).", icon='INFO')
+
+
 class VIEW3D_PT_scatter_display(_ScatterPanel, Panel):
     bl_label = "Display"
     bl_parent_id = "VIEW3D_PT_scatter"
@@ -720,6 +763,7 @@ classes = (
     VIEW3D_PT_scatter_falloff,
     VIEW3D_PT_scatter_surfaces,
     VIEW3D_PT_scatter_transform,
+    VIEW3D_PT_scatter_camera,
     VIEW3D_PT_scatter_display,
 )
 

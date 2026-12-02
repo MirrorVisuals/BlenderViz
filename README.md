@@ -208,6 +208,11 @@ Scatter modifier, which places instances, so large scatters stay light.
 - **Falloff:** fewer (density) and/or smaller (scale, or height only) items near the edges of include
   curves and around exclude curves, over a distance, each with an editable curve and a strength.
 - **Transform:** random translation, rotation and scale per axis, Lock Aspect Ratio.
+- **Camera:** the scene camera or a chosen one. Limit to Visibility keeps only what the camera sees
+  (with an expand margin, and items within the back offset behind it, for shadows), Far Clipping
+  drops items beyond a distance, Distance Density and Scale thin out or resize items between a
+  start and an end distance, and LOD swaps each item for its LOD object beyond the LOD distance.
+  In renders only, unless Also in Viewport is on.
 - **Display:** the viewport shows a percentage of the items, at most a maximum, as the items, boxes
   or points; renders always use all of them in full. Each instance has `scatter_item` and
   `scatter_random` attributes for materials.

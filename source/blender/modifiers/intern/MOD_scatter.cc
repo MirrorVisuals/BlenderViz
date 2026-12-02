@@ -41,10 +41,12 @@
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
 #include "DNA_pointcloud_types.h"
+#include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
 
 #include "BKE_attribute.hh"
 #include "BKE_bvhutils.hh"
+#include "BKE_camera.h"
 #include "BKE_collection.hh"
 #include "BKE_colortools.hh"
 #include "BKE_curve_legacy_convert.hh"
@@ -59,6 +61,7 @@
 #include "BKE_modifier.hh"
 #include "BKE_object.hh"
 #include "BKE_pointcloud.hh"
+#include "BKE_scene.hh"
 
 #include "BLO_read_write.hh"
 
@@ -144,7 +147,9 @@ static void foreach_ID_link(ModifierData *md, Object *ob, IDWalkFunc walk, void 
   for (ScatterItem &item : MutableSpan(smd->items, smd->items_num)) {
     walk(user_data, ob, reinterpret_cast<ID **>(&item.object), IDWALK_CB_NOP);
     walk(user_data, ob, reinterpret_cast<ID **>(&item.collection), IDWALK_CB_USER);
+    walk(user_data, ob, reinterpret_cast<ID **>(&item.lod_object), IDWALK_CB_NOP);
   }
+  walk(user_data, ob, reinterpret_cast<ID **>(&smd->camera), IDWALK_CB_NOP);
   for (ScatterArea &area : MutableSpan(smd->areas, smd->areas_num)) {
     walk(user_data, ob, reinterpret_cast<ID **>(&area.object), IDWALK_CB_NOP);
   }
@@ -211,6 +216,24 @@ static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphCont
     if (item.collection) {
       DEG_add_collection_geometry_relation(ctx->node, item.collection, "Scatter Item");
     }
+    if (item.lod_object && item.lod_object != ctx->object) {
+      DEG_add_object_relation(ctx->node, item.lod_object, DEG_OB_COMP_GEOMETRY, "Scatter LOD");
+    }
+  }
+  if (smd->flag & (MOD_SCATTER_CAMERA_CLIP | MOD_SCATTER_CAMERA_FAR | MOD_SCATTER_DISTANCE_DENSITY |
+                   MOD_SCATTER_DISTANCE_SCALE | MOD_SCATTER_LOD))
+  {
+    if (smd->camera) {
+      DEG_add_object_relation(ctx->node, smd->camera, DEG_OB_COMP_TRANSFORM, "Scatter Camera");
+      DEG_add_object_relation(ctx->node, smd->camera, DEG_OB_COMP_PARAMETERS, "Scatter Camera");
+    }
+    else {
+      DEG_add_scene_camera_relation(
+          ctx->node, ctx->scene, DEG_OB_COMP_TRANSFORM, "Scatter Camera");
+      DEG_add_scene_camera_relation(
+          ctx->node, ctx->scene, DEG_OB_COMP_PARAMETERS, "Scatter Camera");
+    }
+    DEG_add_scene_relation(ctx->node, ctx->scene, DEG_SCENE_COMP_PARAMETERS, "Scatter Camera");
   }
   for (const ScatterArea &area : Span(smd->areas, smd->areas_num)) {
     if (area.object && area.object != ctx->object) {
@@ -619,6 +642,7 @@ struct ItemInfo {
   float radius = 0.5f;
   float weight = 0.0f;
   int reference = -1;
+  int lod_reference = -1;
 };
 
 static std::optional<Bounds<float3>> collection_bounds(Collection *collection)
@@ -724,9 +748,85 @@ static int pick_clustered(const ScatterModifierData &smd,
   return pick_item(items, weight_total, noise::hash_to_float(cell, 7u, 11u));
 }
 
+/** The camera, in the scatter object's space. */
+struct CameraView {
+  float4x4 camera_from_scatter;
+  float3 position;
+  bool ortho = false;
+  rctf plane;
+  float clip_start = 0.1f;
+};
+
+static std::optional<CameraView> camera_view(const ScatterModifierData &smd,
+                                             const ModifierEvalContext &ctx,
+                                             const float4x4 &world_from_scatter)
+{
+  const Scene *scene = DEG_get_evaluated_scene(ctx.depsgraph);
+  const Object *camera = smd.camera ? smd.camera : (scene ? scene->camera : nullptr);
+  if (camera == nullptr) {
+    return std::nullopt;
+  }
+  CameraView view;
+  view.camera_from_scatter = math::invert(camera->object_to_world()) * world_from_scatter;
+  view.position = math::transform_point(math::invert(world_from_scatter),
+                                        camera->object_to_world().location());
+  if (camera->type == OB_CAMERA) {
+    CameraParams params;
+    BKE_camera_params_init(&params);
+    BKE_camera_params_from_object(&params, camera);
+    int width = 1920, height = 1080;
+    float aspx = 1.0f, aspy = 1.0f;
+    if (scene) {
+      BKE_render_resolution(&scene->r, false, &width, &height);
+      aspx = scene->r.xasp;
+      aspy = scene->r.yasp;
+    }
+    BKE_camera_params_compute_viewplane(&params, width, height, aspx, aspy);
+    view.ortho = params.is_ortho;
+    view.plane = params.viewplane;
+    view.clip_start = params.clip_start;
+  }
+  else {
+    /* Not a camera: a 90 degree view. */
+    view.plane = {-0.1f, 0.1f, -0.1f, 0.1f};
+    view.clip_start = 0.1f;
+  }
+  const float ex = (view.plane.xmax - view.plane.xmin) * 0.5f * std::max(smd.camera_expand, 0.0f);
+  const float ey = (view.plane.ymax - view.plane.ymin) * 0.5f * std::max(smd.camera_expand, 0.0f);
+  view.plane.xmin -= ex;
+  view.plane.xmax += ex;
+  view.plane.ymin -= ey;
+  view.plane.ymax += ey;
+  return view;
+}
+
+/** Whether the camera sees a sphere at #p (with #radius), or it is just behind the camera. */
+static bool camera_sees(const CameraView &view,
+                        const ScatterModifierData &smd,
+                        const float3 &p,
+                        const float radius)
+{
+  const float3 c = math::transform_point(view.camera_from_scatter, p);
+  const float depth = -c.z;
+  if (depth <= radius) {
+    /* Behind (or at) the camera: kept close by, for shadows and reflections. */
+    return math::length(c) <= std::max(smd.camera_back_offset, 0.0f) + radius;
+  }
+  float x = c.x, y = c.y, r = radius;
+  if (!view.ortho) {
+    const float k = view.clip_start / depth;
+    x *= k;
+    y *= k;
+    r *= k;
+  }
+  return x + r >= view.plane.xmin && x - r <= view.plane.xmax && y + r >= view.plane.ymin &&
+         y - r <= view.plane.ymax;
+}
+
 struct Placed {
   float4x4 transform;
   int item;
+  bool lod = false;
   float radius;
   float random;
   uint32_t order;
@@ -955,6 +1055,17 @@ static void modify_geometry_set(ModifierData *md,
   const bool size_check = smd->boundary == MOD_SCATTER_BOUNDARY_SIZE;
   const float slope_min = smd->slope_min, slope_max = smd->slope_max;
 
+  /* The camera. */
+  const bool camera_active = for_render || (smd->flag & MOD_SCATTER_CAMERA_VIEWPORT);
+  const int camera_flags = smd->flag &
+                           (MOD_SCATTER_CAMERA_CLIP | MOD_SCATTER_CAMERA_FAR |
+                            MOD_SCATTER_DISTANCE_DENSITY | MOD_SCATTER_DISTANCE_SCALE |
+                            MOD_SCATTER_LOD);
+  std::optional<CameraView> camera;
+  if (camera_active && camera_flags) {
+    camera = camera_view(*smd, *ctx, self->object_to_world());
+  }
+
   /* Every cell is tried independently, then the kept ones are gathered in grid order. */
   Array<std::optional<Placed>> candidates(int64_t(nx) * ny);
   threading::parallel_for(IndexRange(int64_t(nx) * ny), 4096, [&](const IndexRange range) {
@@ -1116,8 +1227,39 @@ static void modify_geometry_set(ModifierData *md,
       float4x4 transform(basis);
       transform.location() = frame.location();
 
+      bool use_lod = false;
+      if (camera) {
+        const float distance = math::distance(frame.location(), camera->position);
+        if ((smd->flag & MOD_SCATTER_CAMERA_FAR) && distance > smd->camera_far + radius) {
+          continue;
+        }
+        if ((smd->flag & MOD_SCATTER_CAMERA_CLIP) &&
+            !camera_sees(*camera, *smd, frame.location(), radius))
+        {
+          continue;
+        }
+        const float span = smd->distance_max - smd->distance_min;
+        const float t = span > 1e-6f ?
+                            std::clamp((distance - smd->distance_min) / span, 0.0f, 1.0f) :
+                            float(distance >= smd->distance_max);
+        if ((smd->flag & MOD_SCATTER_DISTANCE_DENSITY) &&
+            rnd.get(17) >= lerp(1.0f, std::clamp(smd->distance_density, 0.0f, 1.0f), t))
+        {
+          continue;
+        }
+        if (smd->flag & MOD_SCATTER_DISTANCE_SCALE) {
+          const float f = std::max(lerp(1.0f, smd->distance_scale, t), 0.0f);
+          transform.x_axis() *= f;
+          transform.y_axis() *= f;
+          transform.z_axis() *= f;
+        }
+        use_lod = (smd->flag & MOD_SCATTER_LOD) && src.lod_object && src.lod_object != self &&
+                  distance > smd->lod_distance;
+      }
+
       Placed placed;
       placed.transform = transform;
+      placed.lod = use_lod;
       placed.item = item;
       placed.radius = radius * smd->collision_scale;
       placed.random = rnd.get(13);
@@ -1226,6 +1368,9 @@ static void modify_geometry_set(ModifierData *md,
     else if (src.object && src.object != self) {
       items[i].reference = instances->add_reference(bke::InstanceReference(*src.object));
     }
+    if (display != MOD_SCATTER_DISPLAY_BOUNDS && src.lod_object && src.lod_object != self) {
+      items[i].lod_reference = instances->add_reference(bke::InstanceReference(*src.lod_object));
+    }
     else if (src.collection) {
       items[i].reference = instances->add_reference(bke::InstanceReference(*src.collection));
     }
@@ -1239,7 +1384,8 @@ static void modify_geometry_set(ModifierData *md,
   bke::SpanAttributeWriter<float> randoms = attributes.lookup_or_add_for_write_only_span<float>(
       "scatter_random", bke::AttrDomain::Instance);
   for (const int i : kept.index_range()) {
-    handles[i] = items[kept[i].item].reference;
+    const ItemInfo &info = items[kept[i].item];
+    handles[i] = (kept[i].lod && info.lod_reference >= 0) ? info.lod_reference : info.reference;
     transforms[i] = kept[i].transform;
     item_ids.span[i] = kept[i].item;
     randoms.span[i] = kept[i].random;
