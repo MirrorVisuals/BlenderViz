@@ -203,7 +203,9 @@ Scatter modifier, which places instances, so large scatters stay light.
   standard bitmaps in other DCCs: Dense, Scattered, Very Scattered, Small Groups, Large Patches,
   Clearings, Random Bands, Rows and Natural Density (a density map). Each comes with a sensible
   Size (how often it repeats) and is packed into the file; switching keeps the scale you set.
-  Full takes the pattern away; any image can still be used instead.
+  Full takes the pattern away; any image can still be used instead. Invert swaps black and
+  white; Fill the Opposite Part makes a second scatter with the selected objects on the inverted
+  pattern (same areas, surfaces and size), so two kinds of items share the ground without overlap.
 - **Painted areas:** one paint layer with two brushes. Paint Include paints where items go, Paint
   Exclude where they do not; the latest stroke wins, so either one paints back over the other, and
   Ctrl erases back to no paint. While painting, the other button switches the brush and the same
