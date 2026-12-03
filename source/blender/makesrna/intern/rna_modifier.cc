@@ -3506,7 +3506,7 @@ static void rna_ScatterArea_name_get(PointerRNA *ptr, char *value)
 }
 
 static void rna_ScatterArea_dab_add(
-    ID *id, ScatterArea *area, float x, float y, float radius, bool erase)
+    ID *id, ScatterArea *area, float x, float y, float radius, bool erase, int mode)
 {
   const int num = area->dabs_num + 1;
   float *grown = MEM_new_array_uninitialized<float>(size_t(num) * 4, "Scatter dabs");
@@ -3517,7 +3517,8 @@ static void rna_ScatterArea_dab_add(
   dab[0] = x;
   dab[1] = y;
   dab[2] = std::max(radius, 1e-4f);
-  dab[3] = erase ? 1.0f : 0.0f;
+  /* 0 paints the area's own mode, 1 erases, 2 paints the other mode. */
+  dab[3] = erase ? 1.0f : ((mode < 0 || mode == area->mode) ? 0.0f : 2.0f);
   MEM_SAFE_DELETE(area->dabs);
   area->dabs = grown;
   area->dabs_num = num;
@@ -9064,6 +9065,18 @@ static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
     parm = RNA_def_float(func, "radius", 1.0f, 0.0f, FLT_MAX, "Radius", "", 0.0f, 100.0f);
     RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
     RNA_def_boolean(func, "erase", false, "Erase", "Take the dab away instead");
+    static const EnumPropertyItem dab_mode_items[] = {
+        {-1, "AREA", 0, "Area", "Paint the area's own mode"},
+        {MOD_SCATTER_AREA_INCLUDE, "INCLUDE", 0, "Include", "Paint where items go"},
+        {MOD_SCATTER_AREA_EXCLUDE, "EXCLUDE", 0, "Exclude", "Paint where no items go"},
+        {0, nullptr, 0, nullptr, nullptr},
+    };
+    RNA_def_enum(func,
+                 "mode",
+                 dab_mode_items,
+                 -1,
+                 "Mode",
+                 "What the dab paints; the latest stroke wins over the ones below it");
     func = RNA_def_function(srna, "dabs_clear", "rna_ScatterArea_dabs_clear");
     RNA_def_function_flag(func, FUNC_USE_SELF_ID);
     RNA_def_function_ui_description(func, "Remove all the dabs of a painted area");

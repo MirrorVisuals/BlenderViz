@@ -502,9 +502,16 @@ static void add_polylines(Area2D &area,
   }
 }
 
+/**
+ * A painted area is a paint layer: each dab paints include or exclude, or erases (the 4th value:
+ * 0 paints the area's own mode, 1 erases, 2 paints the other mode). The latest stroke wins, so it
+ * makes two areas: where include paint is on top, and where exclude paint is on top.
+ * \param exclude_layer: which of the two to build.
+ */
 static std::optional<Area2D> build_area(const ScatterArea &src,
                                        const float4x4 &scatter_from_world,
-                                       const float reach)
+                                       const float reach,
+                                       const bool exclude_layer = false)
 {
   Object *ob = src.object;
   if (src.flag & MOD_SCATTER_AREA_DISABLED) {
@@ -516,18 +523,31 @@ static std::optional<Area2D> build_area(const ScatterArea &src,
     if (src.dabs == nullptr || src.dabs_num == 0) {
       return std::nullopt;
     }
+    area.exclude = exclude_layer;
+    const bool own_exclude = src.mode == MOD_SCATTER_AREA_EXCLUDE;
+    bool painted = false;
     for (const int i : IndexRange(src.dabs_num)) {
+      const float kind = src.dabs[i * 4 + 3];
+      bool paints = false;
+      if (kind < 0.5f) {
+        paints = own_exclude == exclude_layer;
+      }
+      else if (kind > 1.5f) {
+        paints = own_exclude != exclude_layer;
+      }
+      painted |= paints;
+      /* In this layer, paint of the other kind takes the spot away, like erasing. */
       const float4 dab(src.dabs[i * 4],
                        src.dabs[i * 4 + 1],
                        std::max(src.dabs[i * 4 + 2], 1e-4f),
-                       src.dabs[i * 4 + 3]);
+                       paints ? 0.0f : 1.0f);
       area.dabs.append(dab);
       if (dab.w <= 0.5f) {
         math::min_max(float2(dab.x, dab.y) - float2(dab.z), area.bounds.min, area.bounds.max);
         math::min_max(float2(dab.x, dab.y) + float2(dab.z), area.bounds.min, area.bounds.max);
       }
     }
-    if (area.bounds.min.x > area.bounds.max.x) {
+    if (!painted || area.bounds.min.x > area.bounds.max.x) {
       return std::nullopt;
     }
     build_paint_grid(area, reach);
@@ -1349,6 +1369,12 @@ static void modify_geometry_set(ModifierData *md,
     }
     if (std::optional<Area2D> area = build_area(src, scatter_from_world, area_reach)) {
       (area->exclude ? excludes : includes).append(std::move(*area));
+    }
+    if (src.object == nullptr) {
+      /* The paint layer's other half. */
+      if (std::optional<Area2D> area = build_area(src, scatter_from_world, area_reach, true)) {
+        excludes.append(std::move(*area));
+      }
     }
   }
   Vector<Surface> surfaces;

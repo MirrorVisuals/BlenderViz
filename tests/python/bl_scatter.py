@@ -442,6 +442,27 @@ try:
     mod.scatter_areas[pi].dabs_clear()
     check(mod.scatter_areas[pi].dabs_num == 0, "Clear removes the paint")
     mod.area_remove(index=pe)
+
+    print("Paint layer: include and exclude on one area, the latest stroke wins")
+    layer = mod.scatter_areas[pi]
+    def mid_count():
+        return len([m for _n, m in instances(scatter)
+                    if math.hypot(m.translation.x, m.translation.y) < 0.5])
+    layer.dab_add(x=0.0, y=0.0, radius=3.0, mode='INCLUDE')
+    n_inc = mid_count()
+    check(n_inc > 0, "include paint places items (%d in the middle)" % n_inc)
+    layer.dab_add(x=0.0, y=0.0, radius=1.0, mode='EXCLUDE')
+    check(mid_count() == 0, "exclude paint on top takes them away")
+    check(len(instances(scatter)) > 0, "the rest of the include paint keeps its items")
+    layer.dab_add(x=0.0, y=0.0, radius=0.7, mode='INCLUDE')
+    check(mid_count() > 0, "include paint over the exclude paint brings them back (%d)" % mid_count())
+    layer.dab_add(x=0.0, y=0.0, radius=0.7, erase=True)
+    check(mid_count() == 0, "erasing leaves no paint there")
+    layer.dabs_clear()
+    layer.dab_add(x=0.0, y=0.0, radius=1.0, mode='EXCLUDE')
+    n_all = len(instances(scatter))
+    check(n_all > 100 and mid_count() == 0,
+          "exclude paint alone keeps items everywhere else (%d), not in the spot" % n_all)
     mod.area_remove(index=pi)
     mod.density = 0.5
 
