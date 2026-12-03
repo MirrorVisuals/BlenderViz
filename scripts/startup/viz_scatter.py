@@ -909,6 +909,194 @@ class SCATTER_OT_place_items(Operator):
 
 
 # ---------------------------------------------------------------------------
+# Distribution patterns: built-in tileable maps, like the standard bitmaps of scatter tools in
+# other DCCs. They are made here (filtered noise is periodic through the FFT, so every pattern
+# tiles), packed into the file when used, and shown with thumbnails in a menu.
+# ---------------------------------------------------------------------------
+
+PATTERN_RES = 256
+PATTERN_PREFIX = "Scatter Pattern: "
+
+
+def _noise(seed, sx, sy=None, res=PATTERN_RES):
+    """Tileable smooth noise, mean 0 and deviation 1; sx, sy are the grain sizes in pixels."""
+    import numpy as np
+    sy = sx if sy is None else sy
+    rng = np.random.default_rng(seed)
+    white = rng.standard_normal((res, res))
+    fy = np.fft.fftfreq(res)[:, None]
+    fx = np.fft.fftfreq(res)[None, :]
+    g = np.exp(-2.0 * np.pi ** 2 * ((sx * fx) ** 2 + (sy * fy) ** 2))
+    n = np.real(np.fft.ifft2(np.fft.fft2(white) * g))
+    return (n - n.mean()) / (n.std() + 1e-9)
+
+
+def _cover(n, fraction):
+    """White on the given share of the pixels (the highest values of the noise)."""
+    import numpy as np
+    return (n >= np.quantile(n, 1.0 - fraction)).astype(np.float32)
+
+
+def _rows(seed):
+    import numpy as np
+    y = np.arange(PATTERN_RES, dtype=np.float32)[:, None]
+    wobble = 2.5 * _noise(seed, 40.0, 3.0)
+    return (((y + wobble) % 32.0) < 16.0).astype(np.float32)
+
+
+def _natural(seed):
+    import numpy as np
+    return np.clip(0.5 + 0.22 * _noise(seed, 18.0) + 0.12 * _noise(seed + 1, 4.0), 0.0, 1.0)
+
+
+# key: (label, description, make(), size in meters, use as density map)
+PATTERNS = {
+    'DENSE': ("Dense", "Almost full, with small random gaps",
+              lambda: _cover(_noise(11, 1.5), 0.8), 6.0, False),
+    'SCATTERED': ("Scattered", "About half of the places, in small irregular grains",
+                  lambda: _cover(_noise(12, 1.5), 0.45), 6.0, False),
+    'VERY_SCATTERED': ("Very Scattered", "A few items here and there",
+                       lambda: _cover(_noise(13, 1.0), 0.12), 8.0, False),
+    'GROUPS': ("Small Groups", "Small groups with open ground between them",
+               lambda: _cover(_noise(14, 6.0), 0.35), 16.0, False),
+    'PATCHES': ("Large Patches", "Large irregular patches, half the ground covered",
+                lambda: _cover(_noise(15, 16.0), 0.5), 40.0, False),
+    'CLEARINGS': ("Clearings", "Full cover with a few open clearings",
+                  lambda: 1.0 - _cover(_noise(16, 10.0), 0.18), 40.0, False),
+    'BANDS': ("Random Bands", "Irregular bands along X",
+              lambda: _cover(_noise(17, 40.0, 4.0), 0.5), 30.0, False),
+    'ROWS': ("Rows", "Straight rows along X, like a field or a hedge line",
+             lambda: _rows(18), 8.0, False),
+    'NATURAL': ("Natural Density", "Density that rises and falls smoothly (a density map)",
+                lambda: _natural(19), 20.0, True),
+}
+
+_pattern_cache = {}
+_pattern_previews = None
+
+
+def pattern_pixels(key):
+    """The pattern as a float array (rows, columns), values 0..1."""
+    if key not in _pattern_cache:
+        _pattern_cache[key] = PATTERNS[key][2]()
+    return _pattern_cache[key]
+
+
+def pattern_icon(key):
+    """A thumbnail icon for the menu (0 when previews are not available)."""
+    global _pattern_previews
+    try:
+        import numpy as np
+        from bpy.utils import previews
+        if _pattern_previews is None:
+            _pattern_previews = previews.new()
+        if key not in _pattern_previews:
+            img = pattern_pixels(key)[::4, ::4]
+            rgba = np.repeat(img[:, :, None], 4, axis=2)
+            rgba[:, :, 3] = 1.0
+            prev = _pattern_previews.new(key)
+            prev.icon_size = prev.image_size = img.shape[::-1]
+            prev.image_pixels_float.foreach_set(rgba.astype(np.float32).ravel())
+            prev.icon_pixels_float.foreach_set(rgba.astype(np.float32).ravel())
+        return _pattern_previews[key].icon_id
+    except Exception:
+        return 0
+
+
+def pattern_image(key):
+    """The image of a pattern, made and packed into the file the first time."""
+    import os
+    import tempfile
+    import numpy as np
+    name = PATTERN_PREFIX + PATTERNS[key][0]
+    img = bpy.data.images.get(name)
+    if img is not None and img.get("scatter_pattern") == key and img.packed_file is not None:
+        return img
+    # Written as a PNG and loaded back, so the image is a packed file like any bitmap (a generated
+    # image would be made blank again when the scatter reads it).
+    pix = pattern_pixels(key)
+    tmp = bpy.data.images.new("Scatter pattern tmp", PATTERN_RES, PATTERN_RES, alpha=False)
+    rgba = np.repeat(pix[:, :, None], 4, axis=2)
+    rgba[:, :, 3] = 1.0
+    tmp.pixels.foreach_set(rgba.astype(np.float32).ravel())
+    path = os.path.join(tempfile.gettempdir(), "scatter_pattern_%s.png" % key.lower())
+    tmp.filepath_raw = path
+    tmp.file_format = 'PNG'
+    tmp.save()
+    bpy.data.images.remove(tmp)
+    loaded = bpy.data.images.load(path, check_existing=False)
+    loaded.pack()
+    loaded.filepath = "//" + os.path.basename(path)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    loaded.colorspace_settings.name = 'Non-Color'
+    loaded["scatter_pattern"] = key
+    if img is not None:
+        img.user_remap(loaded)
+        bpy.data.images.remove(img)
+    loaded.name = name
+    return loaded
+
+
+def current_pattern(mod):
+    img = mod.distribution_map
+    if img is None:
+        return 'NONE'
+    key = img.get("scatter_pattern")
+    return key if key in PATTERNS else 'IMAGE'
+
+
+class SCATTER_OT_map_pattern(_ScatterOperator, Operator):
+    """Use a built-in distribution pattern: white places items, black leaves gaps"""
+    bl_idname = "scatter.map_pattern"
+    bl_label = "Distribution Pattern"
+    pattern: EnumProperty(
+        name="Pattern",
+        items=[('NONE', "Full", "No pattern: items everywhere in the areas")] +
+              [(k, v[0], v[1]) for k, v in PATTERNS.items()])
+
+    @classmethod
+    def description(cls, _context, properties):
+        if properties.pattern == 'NONE':
+            return "No pattern: items everywhere in the areas"
+        label, desc, _make, size, dens = PATTERNS[properties.pattern]
+        return "%s. Repeats every %g m (Size)%s" % (desc, size, ", as a density map" if dens else "")
+
+    def execute(self, context):
+        _ob, mod = current_scatter(context)
+        if self.pattern == 'NONE':
+            mod.distribution_map = None
+            return {'FINISHED'}
+        _label, _desc, _make, size, dens = PATTERNS[self.pattern]
+        old = current_pattern(mod)
+        mod.distribution_map = pattern_image(self.pattern)
+        mod.use_map_density = dens
+        mod.use_map_invert = False
+        mod.map_threshold = 0.5
+        if old not in PATTERNS:
+            # Switching between patterns keeps a size the user set; a first pattern gets its own.
+            mod.map_size = (size, size)
+        else:
+            k = mod.map_size[0] / PATTERNS[old][3]
+            mod.map_size = (size * k, size * k)
+        return {'FINISHED'}
+
+
+class SCATTER_MT_map_patterns(bpy.types.Menu):
+    bl_label = "Distribution Pattern"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator("scatter.map_pattern", text="Full", icon='SNAP_FACE').pattern = 'NONE'
+        layout.separator()
+        for key, (label, _desc, _make, _size, _dens) in PATTERNS.items():
+            layout.operator("scatter.map_pattern", text=label,
+                            icon_value=pattern_icon(key)).pattern = key
+
+
+# ---------------------------------------------------------------------------
 # Lists
 # ---------------------------------------------------------------------------
 
@@ -1085,6 +1273,22 @@ class VIEW3D_PT_scatter_distribution(_ScatterPanel, Panel):
         col.prop(mod, "seed")
         col.prop(mod, "max_items")
         layout.separator()
+        # Pattern: a built-in map from the menu (with its thumbnail), or any image.
+        key = current_pattern(mod)
+        label = "Full" if key == 'NONE' else (
+            PATTERNS[key][0] if key in PATTERNS else "Image")
+        row = layout.row()
+        row.use_property_split = False
+        split = row.split(factor=0.4)
+        split.alignment = 'RIGHT'
+        split.label(text="Pattern")
+        split.menu("SCATTER_MT_map_patterns", text=label,
+                   icon_value=pattern_icon(key) if key in PATTERNS else 0,
+                   icon='NONE' if key in PATTERNS else ('SNAP_FACE' if key == 'NONE' else 'IMAGE_DATA'))
+        if key in PATTERNS:
+            row = layout.row()
+            row.alignment = 'CENTER'
+            row.template_icon(icon_value=pattern_icon(key), scale=6.0)
         layout.template_ID(mod, "distribution_map", new="image.new", open="image.open")
         if mod.distribution_map is not None:
             col = layout.column(align=True)
@@ -1343,6 +1547,8 @@ classes = (
     SCATTER_OT_select,
     SCATTER_OT_paint,
     SCATTER_OT_paint_clear,
+    SCATTER_OT_map_pattern,
+    SCATTER_MT_map_patterns,
     SCATTER_OT_tint_materials,
     SCATTER_OT_edit_items,
     SCATTER_OT_finish_items,
@@ -1386,5 +1592,10 @@ def unregister():
     del bpy.types.Scene.scatter_target
     del bpy.types.Scene.scatter_brush_radius
     del bpy.types.Scene.scatter_paint_mode
+    global _pattern_previews
+    if _pattern_previews is not None:
+        from bpy.utils import previews
+        previews.remove(_pattern_previews)
+        _pattern_previews = None
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

@@ -199,6 +199,11 @@ Scatter modifier, which places instances, so large scatters stay light.
 - **Areas:** curves (closed: their inside, open: a band of the thickness along them) and meshes
   (their footprint, with a margin), each Include or Exclude; Boundary Check by point or by the
   item's whole radius.
+- **Patterns:** Distribution > Pattern offers built-in tileable maps with thumbnails, as the
+  standard bitmaps in other DCCs: Dense, Scattered, Very Scattered, Small Groups, Large Patches,
+  Clearings, Random Bands, Rows and Natural Density (a density map). Each comes with a sensible
+  Size (how often it repeats) and is packed into the file; switching keeps the scale you set.
+  Full takes the pattern away; any image can still be used instead.
 - **Painted areas:** one paint layer with two brushes. Paint Include paints where items go, Paint
   Exclude where they do not; the latest stroke wins, so either one paints back over the other, and
   Ctrl erases back to no paint. While painting, the other button switches the brush and the same
