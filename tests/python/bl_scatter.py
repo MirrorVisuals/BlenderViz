@@ -464,6 +464,25 @@ try:
     check(n_all > 100 and mid_count() == 0,
           "exclude paint alone keeps items everywhere else (%d), not in the spot" % n_all)
     mod.area_remove(index=pi)
+
+    print("Distribution patterns")
+    import sys
+    vs = sys.modules["viz_scatter"]
+    with bpy.context.temp_override(object=scatter, active_object=scatter):
+        full = len(instances(scatter))
+        for key, (label, _d, _m, size, dens) in vs.PATTERNS.items():
+            bpy.ops.scatter.map_pattern(pattern=key)
+            img = mod.distribution_map
+            white = float(vs.pattern_pixels(key).mean())
+            n = len(instances(scatter))
+            check(img is not None and img.packed_file is not None and abs(mod.map_size[0] - size) < 1e-4
+                  and mod.use_map_density == dens and
+                  # Patterns larger than the test terrain only show part of their tile.
+                  (abs(n / full - white) < 0.08 if size <= 16 else 0 < n < full),
+                  "%s: packed, %g m, %d%% of the items for %d%% white" % (label, size, 100 * n / full, 100 * white))
+            mod.map_size = (size, size)
+        bpy.ops.scatter.map_pattern(pattern='NONE')
+        check(mod.distribution_map is None and len(instances(scatter)) == full, "Full takes the pattern away")
     mod.density = 0.5
 
     print("Camera")
