@@ -799,6 +799,12 @@ try:
     n_pts = len(pc.points) if pc is not None else None
     check(n_pts == n_full, "points: one per item (%s)" % n_pts)
     del pc, geom
+    mod.display_mode = 'PROXY'
+    dg.update()
+    proxies = [len(i.object.data.polygons) for i in dg.object_instances
+               if i.is_instance and i.parent and i.parent.original == scatter and i.object.type == 'MESH']
+    check(len(proxies) == n_full and max(proxies) <= 120,
+          "proxy: one light stand-in per item (%d, at most %d faces)" % (len(proxies), max(proxies or [0])))
     mod.display_mode = 'FULL'
 
     print("Render uses everything")

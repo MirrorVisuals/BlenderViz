@@ -710,6 +710,124 @@ static std::optional<Bounds<float3>> collection_bounds(Collection *collection)
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name Viewport proxies
+ * \{ */
+
+/** Points of an item's geometry in its own space (every n-th vertex of big meshes). */
+static void gather_item_points(const ScatterItem &src, Vector<float3> &r_points)
+{
+  constexpr int max_points = 200000;
+  auto add_mesh = [&](const Object *ob, const float4x4 &transform) {
+    if (ob->type != OB_MESH) {
+      return;
+    }
+    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+    if (mesh == nullptr) {
+      return;
+    }
+    const Span<float3> positions = mesh->vert_positions();
+    const int step = std::max<int>(1, int(positions.size() / max_points));
+    for (int i = 0; i < positions.size(); i += step) {
+      r_points.append(math::transform_point(transform, positions[i]));
+    }
+  };
+  if (src.object) {
+    add_mesh(src.object, float4x4::identity());
+  }
+  else if (src.collection) {
+    FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (src.collection, ob) {
+      float4x4 transform = ob->object_to_world();
+      transform.location() -= float3(src.collection->instance_offset);
+      add_mesh(ob, transform);
+    }
+    FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
+  }
+}
+
+/**
+ * A light stand-in with the item's silhouette: 12 sides around its vertical axis, whose width
+ * follows the item's own outline in 8 height bands (about 100 faces, whatever the item has).
+ */
+static Mesh *proxy_mesh(const Span<float3> points, const Bounds<float3> &bounds)
+{
+  constexpr int S = 12, B = 8;
+  const float2 center = ((bounds.min + bounds.max) * 0.5f).xy();
+  const float z0 = bounds.min.z;
+  const float height = std::max(bounds.max.z - bounds.min.z, 1e-4f);
+  float radius[B][S] = {};
+  for (const float3 &p : points) {
+    const int b = std::clamp(int((p.z - z0) / height * B), 0, B - 1);
+    const float2 d = p.xy() - center;
+    const float angle = std::atan2(d.y, d.x);
+    const int s = std::clamp(int((angle + float(M_PI)) / float(2.0 * M_PI) * S), 0, S - 1);
+    radius[b][s] = std::max(radius[b][s], math::length(d));
+  }
+  const float fallback = std::max(
+      math::reduce_max(float2(bounds.max - bounds.min).xy()) * 0.5f, 1e-3f);
+  for (int b = 0; b < B; b++) {
+    float widest = 0.0f;
+    for (int s = 0; s < S; s++) {
+      widest = std::max(widest, radius[b][s]);
+    }
+    if (points.is_empty()) {
+      widest = fallback;
+    }
+    /* Sides without vertices (a sparse branch) are filled in, so the stand-in stays round. */
+    for (int s = 0; s < S; s++) {
+      radius[b][s] = std::max({radius[b][s], widest * 0.55f, 1e-3f});
+    }
+  }
+
+  const int rings = B + 1;
+  const int verts_num = rings * S + 2;
+  const int faces_num = B * S + 2 * S;
+  const int corners_num = B * S * 4 + 2 * S * 3;
+  Mesh *mesh = BKE_mesh_new_nomain(verts_num, 0, faces_num, corners_num);
+  MutableSpan<float3> positions = mesh->vert_positions_for_write();
+  for (int k = 0; k < rings; k++) {
+    const float z = z0 + height * float(k) / B;
+    for (int s = 0; s < S; s++) {
+      float r = std::max(radius[std::max(k - 1, 0)][s], radius[std::min(k, B - 1)][s]);
+      if (k == 0 || k == B) {
+        r *= 0.6f; /* Rounded top and bottom instead of a flat cut. */
+      }
+      const float angle = -float(M_PI) + (float(s) + 0.5f) * float(2.0 * M_PI) / S;
+      positions[k * S + s] = float3(
+          center.x + r * std::cos(angle), center.y + r * std::sin(angle), z);
+    }
+  }
+  const int bottom = rings * S, top = rings * S + 1;
+  positions[bottom] = float3(center, z0);
+  positions[top] = float3(center, z0 + height);
+
+  MutableSpan<int> offsets = mesh->face_offsets_for_write();
+  MutableSpan<int> corner_verts = mesh->corner_verts_for_write();
+  int face = 0, corner = 0;
+  auto add_face = [&](const std::initializer_list<int> verts) {
+    offsets[face++] = corner;
+    for (const int v : verts) {
+      corner_verts[corner++] = v;
+    }
+  };
+  for (int k = 0; k < B; k++) {
+    for (int s = 0; s < S; s++) {
+      const int s1 = (s + 1) % S;
+      add_face({k * S + s, k * S + s1, (k + 1) * S + s1, (k + 1) * S + s});
+    }
+  }
+  for (int s = 0; s < S; s++) {
+    const int s1 = (s + 1) % S;
+    add_face({bottom, s1, s});
+    add_face({top, B * S + s, B * S + s1});
+  }
+  offsets[face] = corner;
+  bke::mesh_calc_edges(*mesh, false, false);
+  return mesh;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name Placement
  * \{ */
 
@@ -1881,14 +1999,26 @@ static void modify_geometry_set(ModifierData *md,
       items[i].reference = instances->add_reference(
           bke::InstanceReference(bke::GeometrySet::from_mesh(box)));
     }
+    else if (display == MOD_SCATTER_DISPLAY_PROXY) {
+      if (src.lod_object && src.lod_object != self) {
+        /* The item's own low version is the best stand-in. */
+        items[i].reference = instances->add_reference(bke::InstanceReference(*src.lod_object));
+      }
+      else {
+        Vector<float3> points;
+        gather_item_points(src, points);
+        items[i].reference = instances->add_reference(bke::InstanceReference(
+            bke::GeometrySet::from_mesh(proxy_mesh(points, items[i].bounds))));
+      }
+    }
     else if (src.object && src.object != self) {
       items[i].reference = instances->add_reference(bke::InstanceReference(*src.object));
     }
-    if (display != MOD_SCATTER_DISPLAY_BOUNDS && src.lod_object && src.lod_object != self) {
-      items[i].lod_reference = instances->add_reference(bke::InstanceReference(*src.lod_object));
-    }
     else if (src.collection) {
       items[i].reference = instances->add_reference(bke::InstanceReference(*src.collection));
+    }
+    if (display == MOD_SCATTER_DISPLAY_FULL && src.lod_object && src.lod_object != self) {
+      items[i].lod_reference = instances->add_reference(bke::InstanceReference(*src.lod_object));
     }
   }
   instances->resize(kept.size());

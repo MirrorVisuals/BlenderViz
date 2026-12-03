@@ -9145,6 +9145,12 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   };
   static const EnumPropertyItem display_items[] = {
       {MOD_SCATTER_DISPLAY_FULL, "FULL", 0, "Full", "The items themselves"},
+      {MOD_SCATTER_DISPLAY_PROXY,
+       "PROXY",
+       0,
+       "Proxy",
+       "A light stand-in with each item's outline (about 100 faces), or its LOD object; renders "
+       "use the full items"},
       {MOD_SCATTER_DISPLAY_BOUNDS, "BOUNDS", 0, "Boxes", "A box per item"},
       {MOD_SCATTER_DISPLAY_POINTS, "POINTS", 0, "Points", "A point per item"},
       {0, nullptr, 0, nullptr, nullptr},

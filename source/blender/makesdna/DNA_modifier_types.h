@@ -2584,6 +2584,7 @@ enum ScatterDisplay {
   MOD_SCATTER_DISPLAY_FULL = 0,
   MOD_SCATTER_DISPLAY_BOUNDS = 1,
   MOD_SCATTER_DISPLAY_POINTS = 2,
+  MOD_SCATTER_DISPLAY_PROXY = 3,
 };
 
 struct ScatterModifierData {
