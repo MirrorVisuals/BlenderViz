@@ -1073,7 +1073,6 @@ class SCATTER_OT_map_pattern(_ScatterOperator, Operator):
         old = current_pattern(mod)
         mod.distribution_map = pattern_image(self.pattern)
         mod.use_map_density = dens
-        mod.use_map_invert = False
         mod.map_threshold = 0.5
         if old not in PATTERNS:
             # Switching between patterns keeps a size the user set; a first pattern gets its own.
@@ -1081,6 +1080,53 @@ class SCATTER_OT_map_pattern(_ScatterOperator, Operator):
         else:
             k = mod.map_size[0] / PATTERNS[old][3]
             mod.map_size = (size * k, size * k)
+        return {'FINISHED'}
+
+
+class SCATTER_OT_fill_opposite(_ScatterOperator, Operator):
+    """Make a second scatter that fills the opposite part of the pattern (its black areas) with """ \
+        """the selected objects: a copy of this scatter with the same areas, surfaces and """ \
+        """pattern, inverted"""
+    bl_idname = "scatter.fill_opposite"
+    bl_label = "Fill the Opposite Part"
+
+    @classmethod
+    def poll(cls, context):
+        ob, mod = current_scatter(context)
+        if mod is None or mod.distribution_map is None:
+            return False
+        if mod.is_editing:
+            cls.poll_message_set("Finish editing the items first")
+            return False
+        return True
+
+    def execute(self, context):
+        ob, mod = current_scatter(context)
+        items = _selected_others(context, ob)
+        new = ob.copy()
+        new.data = ob.data.copy()
+        new.name = ob.name + " Opposite"
+        for coll in ob.users_collection:
+            coll.objects.link(new)
+        nmod = new.modifiers[mod.name]
+        nmod.use_map_invert = not mod.use_map_invert
+        if nmod.use_custom:
+            # Hand placed items belong to the first scatter: the copy starts from the generator.
+            nmod.use_custom = False
+            nmod.custom_clear()
+        if items:
+            while len(nmod.scatter_items):
+                nmod.item_remove(index=len(nmod.scatter_items) - 1)
+            for o in items:
+                nmod.item_add(object=o)
+        for o in context.selected_objects:
+            o.select_set(False)
+        new.select_set(True)
+        context.view_layer.objects.active = new
+        _remember(context.scene, new)
+        if not items:
+            self.report({'INFO'}, "Made with the same items: select objects first to use others, "
+                        "or change them in Geometry")
         return {'FINISHED'}
 
 
@@ -1296,6 +1342,7 @@ class VIEW3D_PT_scatter_distribution(_ScatterPanel, Panel):
             if not mod.use_map_density:
                 col.prop(mod, "map_threshold")
             col.prop(mod, "use_map_invert")
+            layout.operator("scatter.fill_opposite", icon='IMAGE_ALPHA')
             col = layout.column(align=True)
             col.prop(mod, "map_size", text="Size")
             col.prop(mod, "map_offset", text="Offset")
@@ -1548,6 +1595,7 @@ classes = (
     SCATTER_OT_paint,
     SCATTER_OT_paint_clear,
     SCATTER_OT_map_pattern,
+    SCATTER_OT_fill_opposite,
     SCATTER_MT_map_patterns,
     SCATTER_OT_tint_materials,
     SCATTER_OT_edit_items,

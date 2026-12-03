@@ -481,6 +481,35 @@ try:
                   (abs(n / full - white) < 0.08 if size <= 16 else 0 < n < full),
                   "%s: packed, %g m, %d%% of the items for %d%% white" % (label, size, 100 * n / full, 100 * white))
             mod.map_size = (size, size)
+        bpy.ops.scatter.map_pattern(pattern='SCATTERED')
+        mine = {(round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in instances(scatter)}
+    bpy.ops.mesh.primitive_cube_add(size=0.1, location=(0, 0, -40))
+    rock_name = bpy.context.object.name
+    scatter = bpy.data.objects["Scatter"]
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    bpy.data.objects[rock_name].select_set(True)
+    scatter.select_set(True)
+    bpy.context.view_layer.objects.active = scatter
+    r = bpy.ops.scatter.fill_opposite()
+    opp = bpy.data.objects.get("Scatter Opposite")
+    scatter = bpy.data.objects["Scatter"]
+    mod = scatter.modifiers["Scatter"]
+    check(r == {'FINISHED'} and opp is not None, "Fill the Opposite Part makes a second scatter")
+    omod = opp.modifiers["Scatter"]
+    theirs = {(round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in instances(opp)}
+    check(omod.use_map_invert and not mod.use_map_invert and
+          [i.object.name for i in omod.scatter_items] == [rock_name] and
+          omod.distribution_map == mod.distribution_map and bpy.context.view_layer.objects.active == opp,
+          "the copy uses the selected object and the inverted pattern, and is made active")
+    check(not (mine & theirs) and len(mine) + len(theirs) == full,
+          "the two fill the whole layout with no overlap (%d + %d = %d)" % (len(mine), len(theirs), full))
+    bpy.data.objects.remove(opp)
+    bpy.data.objects.remove(bpy.data.objects[rock_name])
+    scatter = bpy.data.objects["Scatter"]
+    mod = scatter.modifiers["Scatter"]
+    bpy.context.view_layer.objects.active = scatter
+    with bpy.context.temp_override(object=scatter, active_object=scatter):
         bpy.ops.scatter.map_pattern(pattern='NONE')
         check(mod.distribution_map is None and len(instances(scatter)) == full, "Full takes the pattern away")
     mod.density = 0.5
