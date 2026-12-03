@@ -60,6 +60,22 @@ def _redraw(context):
             area.tag_redraw()
 
 
+HEAVY_FACES = 50000
+
+
+def _item_faces(item):
+    obs = [item.object] if item.object else (list(item.collection.all_objects) if item.collection else [])
+    return sum(len(o.data.polygons) for o in obs if o.type == 'MESH')
+
+
+def _faces_label(mod):
+    counts = [_item_faces(i) for i in mod.scatter_items if i.enabled]
+    if not counts:
+        return "0"
+    avg = sum(counts) / len(counts)
+    return "%.1fM" % (avg / 1e6) if avg >= 1e6 else ("%.0fk" % (avg / 1e3) if avg >= 1e3 else "%d" % avg)
+
+
 def _selected_others(context, scatter_ob):
     return [o for o in context.selected_objects if o is not scatter_ob]
 
@@ -90,6 +106,9 @@ class SCATTER_OT_new(Operator):
             mod.surface_add(object=surface)
         for item in items:
             mod.item_add(object=item)
+        # Heavy items start with light stand-ins in the viewport (renders use the full items).
+        if any(o.type == 'MESH' and len(o.data.polygons) > HEAVY_FACES for o in items):
+            mod.display_mode = 'PROXY'
         for o in selected:
             o.select_set(False)
         ob.select_set(True)
@@ -1569,10 +1588,18 @@ class VIEW3D_PT_scatter_display(_ScatterPanel, Panel):
         layout = self.layout
         layout.use_property_split = True
         _ob, mod = current_scatter(context)
+        ob = _ob
         layout.prop(mod, "display_mode")
+        if mod.display_mode == 'PROXY':
+            layout.label(text="Light stand-ins: an item's LOD object, or its outline.",
+                         icon='MESH_ICOSPHERE')
         layout.prop(mod, "display_percent")
         layout.prop(mod, "display_max")
         layout.label(text="Renders always use all items, in full.", icon='INFO')
+        layout.separator()
+        col = layout.column(heading="Shadows")
+        col.prop(ob, "visible_shadow", text="Cast Shadows")
+        layout.label(text="%s faces per item on average in renders" % _faces_label(mod), icon='STATS')
         layout.separator()
         layout.operator("scatter.make_real", icon='DUPLICATE')
 

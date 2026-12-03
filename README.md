@@ -238,6 +238,11 @@ Scatter modifier, which places instances, so large scatters stay light.
   rotate, scale, delete or duplicate one by one; Place Items clicks the active item onto the
   surfaces; Finish stores them as hand placed items, which no longer follow the generator settings
   until Back to Generated.
+- **Proxy display:** items are instances (each mesh is stored once, every item is only a
+  transform), and Display > Viewport: Proxy draws each one as a light stand-in of about 100 faces
+  that follows its outline, or as its LOD object when it has one; renders use the full items.
+  A new scatter with an item over 50,000 faces starts in Proxy. Cast Shadows switches the
+  scatter's shadows off for renders.
 - **Make Real:** turns the items into real objects in a collection and switches the scatter off.
 - **Display:** the viewport shows a percentage of the items, at most a maximum, as the items, boxes
   or points; renders always use all of them in full. Each instance has `scatter_item` and
