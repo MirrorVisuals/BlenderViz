@@ -275,31 +275,80 @@ def _paint_hit(context, scatter_ob, mod, region, rv3d, mouse):
     return scatter_ob.matrix_world.inverted() @ world, world
 
 
+# Running tools: clicking their button again stops them, and they let the sidebar and the
+# other editors work while they run.
+_RUNNING = {}
+
+
+def _viewport_mouse(area, region, event):
+    """The mouse in the viewport's main region, or None when it is over the sidebar, toolbar,
+    header or another editor (then the event is passed on, so those keep working)."""
+    mx, my = event.mouse_x, event.mouse_y
+    if not (area.x <= mx < area.x + area.width and area.y <= my < area.y + area.height):
+        return None
+    for r in area.regions:
+        if r.type in {'UI', 'TOOLS', 'HEADER', 'TOOL_HEADER', 'ASSET_SHELF', 'ASSET_SHELF_HEADER'} \
+                and r.width > 1 and r.height > 1 \
+                and r.x <= mx < r.x + r.width and r.y <= my < r.y + r.height:
+            return None
+    x, y = mx - region.x, my - region.y
+    if 0 <= x < region.width and 0 <= y < region.height:
+        return (x, y)
+    return None
+
+
+def _redraw_sidebars(context):
+    for a in context.screen.areas:
+        if a.type == 'VIEW_3D':
+            for r in a.regions:
+                if r.type in {'UI', 'WINDOW'}:
+                    r.tag_redraw()
+
+
 def _draw_brush(op, context):
-    if context.area != op.area or op.local is None:
+    try:
+        _draw_brush_impl(op, context)
+    except ReferenceError:
+        pass  # Undo replaced the scatter; the next event looks it up again.
+
+
+def _draw_brush_impl(op, context):
+    if context.area != op.area or op.local is None or not op.refresh():
         return
     mw = op.scatter.matrix_world
+    radius = op.radius_now(context)
     pts = []
     for k in range(49):
         a = k / 48 * math.tau
-        p = op.local + Vector((math.cos(a), math.sin(a), 0.0)) * op.radius
+        p = op.local + Vector((math.cos(a), math.sin(a), 0.0)) * radius
         pts.append(mw @ p)
+    if not op.can_paint():
+        color = (0.6, 0.6, 0.6, 0.8)
+    elif op.erasing:
+        color = (1.0, 0.35, 0.3, 1.0)
+    else:
+        color = (0.1, 0.85, 0.75, 1.0)
     shader = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
     batch = batch_for_shader(shader, 'LINE_STRIP', {"pos": pts})
     gpu.state.blend_set('ALPHA')
     gpu.state.depth_test_set('NONE')
     shader.bind()
     shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
-    shader.uniform_float("lineWidth", 2.0)
-    shader.uniform_float("color", (1.0, 0.35, 0.3, 1.0) if op.erasing else (0.1, 0.85, 0.75, 1.0))
+    shader.uniform_float("lineWidth", 3.0 if op.resizing else 2.0)
+    shader.uniform_float("color", color)
     batch.draw(shader)
+    if op.resizing and op.resize_center is not None:
+        c = mw @ op.resize_center
+        batch = batch_for_shader(shader, 'LINES', {"pos": [c, mw @ op.local]})
+        batch.draw(shader)
     gpu.state.blend_set('NONE')
 
 
 class SCATTER_OT_paint(Operator):
-    """Paint where the items go (or, on an exclude area, where they do not): drag to paint, """ \
-        """Ctrl to erase, [ and ] or the wheel with Ctrl to change the size, Enter or right-click """ \
-        """to finish"""
+    """Paint where the items go (or, on an exclude area, where they do not). Drag to paint, """ \
+        """Ctrl to erase. Change the size any time: F and move the mouse, [ and ], Ctrl+wheel, """ \
+        """or Brush Size in the sidebar. The sidebar keeps working while painting; click the """ \
+        """button again, Enter or right-click to stop"""
     bl_idname = "scatter.paint"
     bl_label = "Paint Area"
     bl_options = {'REGISTER', 'UNDO'}
@@ -316,64 +365,146 @@ class SCATTER_OT_paint(Operator):
         return current_scatter(context)[1] is not None and context.area and \
             any(a.type == 'VIEW_3D' for a in context.screen.areas)
 
-    def invoke(self, context, event):
-        self.scatter, self.mod = current_scatter(context)
-        if self.new_area != 'NONE':
-            self.mod.area_add(mode=self.new_area)
+    # The scene's Brush Size is the brush, so the sidebar and the shortcuts change the same value.
+    def radius_now(self, context):
+        return context.scene.scatter_brush_radius
+
+    def refresh(self):
+        """Look the scatter up again (undo replaces it). False when it is gone."""
+        ob = bpy.data.objects.get(self.scatter_name)
+        mod = ob.modifiers.get(self.mod_name) if ob is not None else None
+        if mod is None or mod.type != 'SCATTER':
+            return False
+        self.scatter, self.mod = ob, mod
+        return True
+
+    def can_paint(self):
         areas = self.mod.scatter_areas
         i = self.mod.active_area_index
-        if not (0 <= i < len(areas)) or areas[i].object is not None:
+        return 0 <= i < len(areas) and areas[i].object is None
+
+    def invoke(self, context, event):
+        running = _RUNNING.get('paint')
+        if running is not None:
+            # The tool is already on: the same button stops it, Paint Include/Exclude adds an
+            # area and keeps painting on it.
+            if self.new_area == 'NONE' or not running.refresh():
+                running.stop = True
+            else:
+                running.mod.area_add(mode=self.new_area)
+            _redraw_sidebars(context)
+            return {'CANCELLED'}
+        self.scatter, self.mod = current_scatter(context)
+        self.scatter_name, self.mod_name = self.scatter.name, self.mod.name
+        if self.new_area != 'NONE':
+            self.mod.area_add(mode=self.new_area)
+        if not self.can_paint():
             self.report({'WARNING'}, "Select a painted area, or add one")
             return {'CANCELLED'}
-        self.area_index = i
         self.area = context.area if context.area.type == 'VIEW_3D' else next(
             a for a in context.screen.areas if a.type == 'VIEW_3D')
         self.region = next(r for r in self.area.regions if r.type == 'WINDOW')
         self.rv3d = self.area.spaces.active.region_3d
-        self.radius = context.scene.scatter_brush_radius
         self.local = None
         self.last = None
         self.painting = False
         self.erasing = False
+        self.resizing = False
+        self.resize_center = None
+        self.resize_start = None
+        self.stop = False
         self.handle = bpy.types.SpaceView3D.draw_handler_add(
             _draw_brush, (self, context), 'WINDOW', 'POST_VIEW')
-        context.workspace.status_text_set(
-            "Paint: drag   |   Ctrl: erase   |   [ ]: size   |   Enter / right-click: done")
+        self._status(context)
+        _RUNNING['paint'] = self
         context.window_manager.modal_handler_add(self)
+        _redraw_sidebars(context)
         return {'RUNNING_MODAL'}
+
+    def _status(self, context):
+        context.workspace.status_text_set(
+            "Paint: drag   |   Ctrl: erase   |   F: size (%.2f)   |   [ ] or Ctrl+wheel: size   |   "
+            "sidebar stays live   |   Enter / right-click: done" % self.radius_now(context))
 
     def _finish(self, context):
         bpy.types.SpaceView3D.draw_handler_remove(self.handle, 'WINDOW')
         context.workspace.status_text_set(None)
-        context.scene.scatter_brush_radius = self.radius
+        if _RUNNING.get('paint') is self:
+            del _RUNNING['paint']
         self.area.tag_redraw()
+        _redraw_sidebars(context)
+
+    def _set_radius(self, context, value):
+        context.scene.scatter_brush_radius = max(value, 0.01)
+        self._status(context)
+        _redraw_sidebars(context)
 
     def _dab(self, context):
-        area = self.mod.scatter_areas[self.area_index]
-        if self.last is not None and (self.local.to_2d() - self.last).length < self.radius * 0.3:
+        if not self.can_paint():
             return
-        area.dab_add(x=self.local.x, y=self.local.y, radius=self.radius, erase=self.erasing)
+        radius = self.radius_now(context)
+        area = self.mod.scatter_areas[self.mod.active_area_index]
+        if self.last is not None and (self.local.to_2d() - self.last).length < radius * 0.3:
+            return
+        area.dab_add(x=self.local.x, y=self.local.y, radius=radius, erase=self.erasing)
         self.last = self.local.to_2d()
 
     def modal(self, context, event):
+        if self.stop or not self.refresh():
+            self._finish(context)
+            return {'FINISHED'}
         self.area.tag_redraw()
-        if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE'} and not event.ctrl:
-            return {'PASS_THROUGH'}
-        if event.type in {'WHEELUPMOUSE', 'RIGHT_BRACKET'} and event.value == 'PRESS':
-            self.radius *= 1.15
+        mouse = _viewport_mouse(self.area, self.region, event)
+
+        if self.resizing:
+            if mouse is not None:
+                local, _w = _paint_hit(context, self.scatter, self.mod, self.region, self.rv3d, mouse)
+                if local is not None:
+                    self.local = local
+                    self._set_radius(context, (local.to_2d() - self.resize_center.to_2d()).length)
+            if event.value == 'PRESS' and event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER', 'F', 'SPACE'}:
+                self.resizing = False
+                self.local = self.resize_center
+            elif event.value == 'PRESS' and event.type in {'RIGHTMOUSE', 'ESC'}:
+                self.resizing = False
+                self.local = self.resize_center
+                self._set_radius(context, self.resize_start)
             return {'RUNNING_MODAL'}
-        if event.type in {'WHEELDOWNMOUSE', 'LEFT_BRACKET'} and event.value == 'PRESS':
-            self.radius = max(self.radius / 1.15, 0.01)
+
+        if mouse is None:
+            # Over the sidebar, a header or another editor: hide the brush and let it work.
+            if self.local is not None:
+                self.local = None
+            if self.painting and event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+                self.painting = False
+                bpy.ops.ed.undo_push(message="Paint Scatter Area")
+            if event.type in {'RET', 'NUMPAD_ENTER', 'ESC'} and event.value == 'PRESS':
+                self._finish(context)
+                return {'FINISHED'}
+            self._status(context)
+            return {'PASS_THROUGH'}
+
+        if event.type in {'WHEELUPMOUSE', 'RIGHT_BRACKET'} and event.value == 'PRESS' and \
+                (event.ctrl or event.type == 'RIGHT_BRACKET'):
+            self._set_radius(context, self.radius_now(context) * 1.15)
+            return {'RUNNING_MODAL'}
+        if event.type in {'WHEELDOWNMOUSE', 'LEFT_BRACKET'} and event.value == 'PRESS' and \
+                (event.ctrl or event.type == 'LEFT_BRACKET'):
+            self._set_radius(context, self.radius_now(context) / 1.15)
+            return {'RUNNING_MODAL'}
+        if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'TRACKPADPAN',
+                          'TRACKPADZOOM', 'MOUSEROTATE'}:
+            return {'PASS_THROUGH'}
+        if event.type == 'F' and event.value == 'PRESS' and self.local is not None and not self.painting:
+            # Like the brushes in sculpt mode: move the mouse away from the brush center to size it.
+            self.resizing = True
+            self.resize_start = self.radius_now(context)
+            self.resize_center = self.local.copy()
             return {'RUNNING_MODAL'}
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE', 'LEFT_CTRL', 'RIGHT_CTRL'}:
             self.erasing = event.ctrl
-            x = event.mouse_x - self.region.x
-            y = event.mouse_y - self.region.y
-            inside = 0 <= x < self.region.width and 0 <= y < self.region.height
-            self.local = None
-            if inside:
-                self.local, _world = _paint_hit(context, self.scatter, self.mod, self.region,
-                                                self.rv3d, (x, y))
+            self.local, _world = _paint_hit(context, self.scatter, self.mod, self.region,
+                                            self.rv3d, mouse)
             if event.type == 'LEFTMOUSE':
                 if event.value == 'PRESS' and self.local is not None:
                     self.painting = True
@@ -387,7 +518,8 @@ class SCATTER_OT_paint(Operator):
         if event.type in {'RET', 'NUMPAD_ENTER', 'RIGHTMOUSE', 'ESC'} and event.value == 'PRESS':
             self._finish(context)
             return {'FINISHED'}
-        return {'RUNNING_MODAL'}
+        # Other keys (Ctrl+Z, view shortcuts, number keys) keep working.
+        return {'PASS_THROUGH'}
 
 
 class SCATTER_OT_paint_clear(_ScatterOperator, Operator):
@@ -634,8 +766,9 @@ class SCATTER_OT_generated(_ScatterOperator, Operator):
 
 
 class SCATTER_OT_place_items(Operator):
-    """Click on the surfaces to place the active item (while editing items); right-click or """ \
-        """Enter to stop"""
+    """Click on the surfaces to place the active item (while editing items). Drag after the """ \
+        """click to turn it, Ctrl+wheel to make the next ones bigger or smaller. Pick another """ \
+        """item in the sidebar while placing; click the button again, Enter or right-click to stop"""
     bl_idname = "scatter.place_items"
     bl_label = "Place Items"
     bl_options = {'REGISTER', 'UNDO'}
@@ -645,40 +778,104 @@ class SCATTER_OT_place_items(Operator):
         _ob, mod = current_scatter(context)
         return mod is not None and mod.is_editing and len(mod.scatter_items) > 0
 
+    def refresh(self):
+        ob = bpy.data.objects.get(self.scatter_name)
+        mod = ob.modifiers.get(self.mod_name) if ob is not None else None
+        coll = bpy.data.collections.get(self.collection_name)
+        if mod is None or coll is None or not mod.is_editing:
+            return False
+        self.scatter, self.mod, self.collection = ob, mod, coll
+        return True
+
     def invoke(self, context, event):
+        running = _RUNNING.get('place')
+        if running is not None:
+            running.stop = True
+            _redraw_sidebars(context)
+            return {'CANCELLED'}
         self.scatter, self.mod = current_scatter(context)
         self.collection = bpy.data.collections.get(edit_collection_name(self.scatter))
         if self.collection is None:
             return {'CANCELLED'}
+        self.scatter_name, self.mod_name = self.scatter.name, self.mod.name
+        self.collection_name = self.collection.name
         self.area = context.area if context.area.type == 'VIEW_3D' else next(
             a for a in context.screen.areas if a.type == 'VIEW_3D')
         self.region = next(r for r in self.area.regions if r.type == 'WINDOW')
         self.rv3d = self.area.spaces.active.region_3d
         self.placed = 0
-        context.workspace.status_text_set("Click: place the active item   |   Enter / right-click: done")
+        self.scale = 1.0
+        self.turning = None   # (object name, screen point, base matrix) while dragging after a click
+        self.stop = False
+        _RUNNING['place'] = self
+        self._status(context)
         context.window_manager.modal_handler_add(self)
+        _redraw_sidebars(context)
         return {'RUNNING_MODAL'}
 
+    def _status(self, context):
+        context.workspace.status_text_set(
+            "Click: place the active item   |   drag: turn it   |   Ctrl+wheel: size (%.2f)   |   "
+            "sidebar stays live   |   Enter / right-click: done" % self.scale)
+
+    def _finish(self, context):
+        context.workspace.status_text_set(None)
+        if _RUNNING.get('place') is self:
+            del _RUNNING['place']
+        _redraw_sidebars(context)
+        if self.placed:
+            self.report({'INFO'}, "%d items placed" % self.placed)
+
     def modal(self, context, event):
-        if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
+        if self.stop or not self.refresh():
+            self._finish(context)
+            return {'FINISHED'}
+        mouse = _viewport_mouse(self.area, self.region, event)
+
+        if self.turning is not None:
+            name, start, base = self.turning
+            ob = bpy.data.objects.get(name)
+            if event.type == 'LEFTMOUSE' and event.value == 'RELEASE' or ob is None:
+                self.turning = None
+                bpy.ops.ed.undo_push(message="Place Scatter Item")
+                return {'RUNNING_MODAL'}
+            if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+                dx, dy = event.mouse_x - start[0], event.mouse_y - start[1]
+                if dx * dx + dy * dy > 64:
+                    angle = math.atan2(dy, dx)
+                    if event.ctrl:
+                        angle = round(angle / math.radians(15)) * math.radians(15)
+                    loc = base.translation.copy()
+                    rest = base.copy()
+                    rest.translation = (0, 0, 0)
+                    up = (rest.to_3x3() @ Vector((0, 0, 1))).normalized()
+                    ob.matrix_world = Matrix.Translation(loc) @ Matrix.Rotation(angle, 4, up) @ rest
+            return {'RUNNING_MODAL'}
+
+        if mouse is None:
+            if event.type in {'RET', 'NUMPAD_ENTER', 'ESC'} and event.value == 'PRESS':
+                self._finish(context)
+                return {'FINISHED'}
             return {'PASS_THROUGH'}
+        if event.ctrl and event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE'} and event.value == 'PRESS':
+            self.scale = self.scale * 1.1 if event.type == 'WHEELUPMOUSE' else self.scale / 1.1
+            self._status(context)
+            return {'RUNNING_MODAL'}
         if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
-            x = event.mouse_x - self.region.x
-            y = event.mouse_y - self.region.y
-            if 0 <= x < self.region.width and 0 <= y < self.region.height:
-                local, world = _paint_hit(context, self.scatter, self.mod, self.region, self.rv3d, (x, y))
-                if world is not None:
-                    index = min(max(self.mod.active_item_index, 0), len(self.mod.scatter_items) - 1)
-                    ob = _item_stand_in(context, self.mod, index, self.collection)
-                    rot = self.scatter.matrix_world.to_3x3().normalized()
-                    ob.matrix_world = Matrix.Translation(world) @ rot.to_4x4()
-                    self.placed += 1
+            local, world = _paint_hit(context, self.scatter, self.mod, self.region, self.rv3d, mouse)
+            if world is not None:
+                index = min(max(self.mod.active_item_index, 0), len(self.mod.scatter_items) - 1)
+                ob = _item_stand_in(context, self.mod, index, self.collection)
+                rot = self.scatter.matrix_world.to_3x3().normalized()
+                ob.matrix_world = Matrix.Translation(world) @ rot.to_4x4() @ \
+                    Matrix.Diagonal((self.scale, self.scale, self.scale, 1.0))
+                self.placed += 1
+                self.turning = (ob.name, (event.mouse_x, event.mouse_y), ob.matrix_world.copy())
             return {'RUNNING_MODAL'}
         if event.type in {'RET', 'NUMPAD_ENTER', 'RIGHTMOUSE', 'ESC'} and event.value == 'PRESS':
-            context.workspace.status_text_set(None)
-            self.report({'INFO'}, "%d items placed" % self.placed)
+            self._finish(context)
             return {'FINISHED'}
-        return {'RUNNING_MODAL'}
+        return {'PASS_THROUGH'}
 
 
 # ---------------------------------------------------------------------------
@@ -767,7 +964,9 @@ class VIEW3D_PT_scatter_items_editor(_ScatterPanel, Panel):
         if mod.is_editing:
             layout.label(text="Move, rotate, scale, delete or duplicate the items.", icon='INFO')
             row = layout.row(align=True)
-            row.operator("scatter.place_items", icon='ADD')
+            on = 'place' in _RUNNING
+            row.operator("scatter.place_items", icon='PAUSE' if on else 'ADD',
+                         text="Stop Placing" if on else "Place Items", depress=on)
             row.operator("scatter.finish_items", icon='CHECKMARK')
             layout.label(text="Place uses the active item (Geometry).")
         elif mod.use_custom:
@@ -900,6 +1099,12 @@ class VIEW3D_PT_scatter_areas(_ScatterPanel, Panel):
         row = layout.row(align=True)
         row.operator("scatter.paint", text="Paint Include", icon='BRUSH_DATA').new_area = 'INCLUDE'
         row.operator("scatter.paint", text="Paint Exclude", icon='BRUSH_DATA').new_area = 'EXCLUDE'
+        act = mod.active_area_index
+        if 'paint' in _RUNNING and not (0 <= act < len(mod.scatter_areas) and
+                                        mod.scatter_areas[act].object is None):
+            row = layout.row(align=True)
+            row.prop(context.scene, "scatter_brush_radius")
+            row.operator("scatter.paint", text="Stop", icon='PAUSE', depress=True).new_area = 'NONE'
         areas = mod.scatter_areas
         layout.use_property_split = True
         if len(areas) and 0 <= mod.active_area_index < len(areas):
@@ -909,10 +1114,12 @@ class VIEW3D_PT_scatter_areas(_ScatterPanel, Panel):
             if area.object is None:
                 box.prop(area, "mode")
                 row = box.row(align=True)
-                row.operator("scatter.paint", text="Paint", icon='BRUSH_DATA').new_area = 'NONE'
+                on = 'paint' in _RUNNING
+                row.operator("scatter.paint", text="Stop Painting" if on else "Paint",
+                             icon='PAUSE' if on else 'BRUSH_DATA', depress=on).new_area = 'NONE'
                 row.operator("scatter.paint_clear", text="Clear", icon='X')
                 box.prop(context.scene, "scatter_brush_radius")
-                box.label(text="%d dabs. Drag to paint, Ctrl to erase." % area.dabs_num)
+                box.label(text="%d dabs. Drag to paint, Ctrl to erase, F to size." % area.dabs_num)
             else:
                 box.prop(area, "object")
                 box.prop(area, "mode")
