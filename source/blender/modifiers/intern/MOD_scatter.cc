@@ -19,12 +19,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <optional>
 
 #include "MEM_guardedalloc.h"
 
 #include "BLI_bounds.hh"
 #include "BLI_kdopbvh.hh"
+#include "BLI_kdtree.hh"
 #include "BLI_map.hh"
 #include "BLI_math_color.h"
 #include "BLI_math_matrix.hh"
@@ -117,6 +119,7 @@ static void copy_data(const ModifierData *md, ModifierData *target, const int fl
   }
   tsmd->surfaces = dup_array(smd->surfaces);
   tsmd->custom_items = dup_array(smd->custom_items);
+  tsmd->rules = dup_array(smd->rules);
   tsmd->falloff_density_curve = smd->falloff_density_curve ?
                                     BKE_curvemapping_copy(smd->falloff_density_curve) :
                                     nullptr;
@@ -136,6 +139,8 @@ static void free_data(ModifierData *md)
   MEM_SAFE_DELETE(smd->surfaces);
   MEM_SAFE_DELETE(smd->custom_items);
   smd->custom_items_num = 0;
+  MEM_SAFE_DELETE(smd->rules);
+  smd->rules_num = 0;
   smd->items_num = smd->areas_num = smd->surfaces_num = 0;
   if (smd->falloff_density_curve) {
     BKE_curvemapping_free(smd->falloff_density_curve);
@@ -164,6 +169,9 @@ static void foreach_ID_link(ModifierData *md, Object *ob, IDWalkFunc walk, void 
     walk(user_data, ob, reinterpret_cast<ID **>(&surface.object), IDWALK_CB_NOP);
   }
   walk(user_data, ob, reinterpret_cast<ID **>(&smd->distribution_map), IDWALK_CB_USER);
+  for (ScatterRule &rule : MutableSpan(smd->rules, smd->rules_num)) {
+    walk(user_data, ob, reinterpret_cast<ID **>(&rule.object), IDWALK_CB_NOP);
+  }
 }
 
 static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const ModifierData *md)
@@ -179,6 +187,7 @@ static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const Modi
   }
   writer->write_struct_array(smd->surfaces_num, smd->surfaces);
   writer->write_struct_array(smd->custom_items_num, smd->custom_items);
+  writer->write_struct_array(smd->rules_num, smd->rules);
   if (smd->falloff_density_curve) {
     BKE_curvemapping_blend_write(writer, smd->falloff_density_curve);
   }
@@ -197,6 +206,7 @@ static void blend_read(BlendDataReader *reader, ModifierData *md)
   }
   BLO_read_array_and_validate_size(reader, &smd->surfaces, &smd->surfaces_num);
   BLO_read_array_and_validate_size(reader, &smd->custom_items, &smd->custom_items_num);
+  BLO_read_array_and_validate_size(reader, &smd->rules, &smd->rules_num);
   for (CurveMapping **curve : {&smd->falloff_density_curve, &smd->falloff_scale_curve}) {
     BLO_read_struct(reader, CurveMapping, curve);
     if (*curve) {
@@ -229,8 +239,20 @@ static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphCont
       DEG_add_object_relation(ctx->node, item.lod_object, DEG_OB_COMP_GEOMETRY, "Scatter LOD");
     }
   }
-  if (smd->flag & (MOD_SCATTER_CAMERA_CLIP | MOD_SCATTER_CAMERA_FAR | MOD_SCATTER_DISTANCE_DENSITY |
-                   MOD_SCATTER_DISTANCE_SCALE | MOD_SCATTER_LOD))
+  bool camera_rule = false;
+  for (const ScatterRule &rule : Span(smd->rules, smd->rules_num)) {
+    if (rule.flag & MOD_SCATTER_RULE_DISABLED) {
+      continue;
+    }
+    camera_rule |= rule.input == MOD_SCATTER_RULE_CAMERA;
+    if (rule.input == MOD_SCATTER_RULE_OBJECT && rule.object && rule.object != ctx->object) {
+      DEG_add_object_relation(ctx->node, rule.object, DEG_OB_COMP_GEOMETRY, "Scatter Effect");
+      DEG_add_object_relation(ctx->node, rule.object, DEG_OB_COMP_TRANSFORM, "Scatter Effect");
+    }
+  }
+  if (camera_rule ||
+      (smd->flag & (MOD_SCATTER_CAMERA_CLIP | MOD_SCATTER_CAMERA_FAR | MOD_SCATTER_DISTANCE_DENSITY |
+                    MOD_SCATTER_DISTANCE_SCALE | MOD_SCATTER_LOD | MOD_SCATTER_SHADOW_DISTANCE)))
   {
     if (smd->camera) {
       DEG_add_object_relation(ctx->node, smd->camera, DEG_OB_COMP_TRANSFORM, "Scatter Camera");
@@ -705,6 +727,159 @@ static std::optional<Bounds<float3>> collection_bounds(Collection *collection)
   }
   FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
   return result;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Effects (rules)
+ * \{ */
+
+/** A rule, ready to be read at every item (in the scatter object's space). */
+struct RuleEval {
+  int input = MOD_SCATTER_RULE_ALTITUDE;
+  int target = MOD_SCATTER_RULE_DENSITY;
+  float input_from = 0.0f, input_to = 1.0f;
+  float value_from = 1.0f, value_to = 1.0f;
+  float noise_size = 10.0f;
+  float noise_seed = 0.0f;
+  /** Object distance: a mesh's surface, a curve's points, or the origin. */
+  bke::BVHTreeFromMesh tree_data;
+  const BVHTree *tree = nullptr;
+  float4x4 local_from_scatter;
+  float4x4 scatter_from_local;
+  struct KDTreeFree {
+    void operator()(KDTree<float3> *tree) const
+    {
+      kdtree_free(tree);
+    }
+  };
+  std::unique_ptr<KDTree<float3>, KDTreeFree> kdtree;
+  float3 origin;
+
+  float object_distance(const float3 &p) const
+  {
+    if (tree) {
+      BVHTreeNearest nearest;
+      nearest.index = -1;
+      nearest.dist_sq = FLT_MAX;
+      const float3 co = math::transform_point(local_from_scatter, p);
+      BLI_bvhtree_find_nearest(tree,
+                               co,
+                               &nearest,
+                               tree_data.nearest_callback,
+                               const_cast<bke::BVHTreeFromMesh *>(&tree_data));
+      if (nearest.index != -1) {
+        return math::distance(p, math::transform_point(scatter_from_local, float3(nearest.co)));
+      }
+    }
+    if (kdtree) {
+      KDTreeNearest<float3> nearest;
+      if (kdtree_find_nearest(kdtree.get(), p, &nearest) != -1) {
+        return nearest.dist;
+      }
+    }
+    return math::distance(p, origin);
+  }
+};
+
+/** Points along a curve object, in the scatter's space, at most #step apart. */
+static void curve_points(const Object &ob, const float4x4 &scatter_from_local, Vector<float3> &r)
+{
+  auto add = [&](const bke::CurvesGeometry &curves) {
+    const Span<float3> positions = curves.evaluated_positions();
+    const OffsetIndices<int> points_by_curve = curves.evaluated_points_by_curve();
+    const VArray<bool> cyclic = curves.cyclic();
+    for (const int c : curves.curves_range()) {
+      const IndexRange points = points_by_curve[c];
+      const int segments = int(points.size()) - (cyclic[c] ? 0 : 1);
+      for (int k = 0; k < std::max(segments, 1); k++) {
+        const float3 a = math::transform_point(scatter_from_local, positions[points[k]]);
+        const float3 b = math::transform_point(
+            scatter_from_local, positions[points[(k + 1) % points.size()]]);
+        const int steps = std::clamp(int(math::distance(a, b) / 0.1f), 1, 1000);
+        for (int s = 0; s < steps; s++) {
+          r.append(math::interpolate(a, b, float(s) / steps));
+        }
+      }
+      if (!points.is_empty()) {
+        r.append(math::transform_point(scatter_from_local, positions[points.last()]));
+      }
+    }
+  };
+  if (ob.type == OB_CURVES_LEGACY && ob.data) {
+    Curves *curves_id = bke::curve_legacy_to_curves(*reinterpret_cast<const Curve *>(ob.data));
+    if (curves_id) {
+      add(curves_id->geometry.wrap());
+      BKE_id_free(nullptr, &curves_id->id);
+    }
+  }
+  else if (ob.type == OB_CURVES) {
+    const bke::GeometrySet geometry = bke::object_get_evaluated_geometry_set(ob);
+    if (const Curves *curves_id = geometry.get_curves()) {
+      add(curves_id->geometry.wrap());
+    }
+  }
+}
+
+static Vector<RuleEval> build_rules(const ScatterModifierData &smd,
+                                    const Object *self,
+                                    const float4x4 &scatter_from_world,
+                                    const bool have_camera)
+{
+  Vector<RuleEval> rules;
+  for (const int r : IndexRange(smd.rules_num)) {
+    const ScatterRule &src = smd.rules[r];
+    if (src.flag & MOD_SCATTER_RULE_DISABLED) {
+      continue;
+    }
+    if (src.input == MOD_SCATTER_RULE_CAMERA && !have_camera) {
+      continue;
+    }
+    RuleEval rule;
+    rule.input = src.input;
+    rule.target = src.target;
+    rule.input_from = src.input_from;
+    rule.input_to = src.input_to;
+    rule.value_from = src.value_from;
+    rule.value_to = src.value_to;
+    rule.noise_size = std::max(src.noise_size, 1e-3f);
+    rule.noise_seed = float(r) * 7.31f + float(smd.seed % 1000) * 0.137f;
+    if (src.input == MOD_SCATTER_RULE_OBJECT) {
+      const Object *ob = src.object;
+      if (ob == nullptr || ob == self) {
+        continue;
+      }
+      rule.scatter_from_local = scatter_from_world * ob->object_to_world();
+      rule.local_from_scatter = math::invert(rule.scatter_from_local);
+      rule.origin = rule.scatter_from_local.location();
+      if (ob->type == OB_MESH) {
+        if (const Mesh *mesh = BKE_object_get_evaluated_mesh(ob)) {
+          if (mesh->faces_num > 0) {
+            rule.tree_data = mesh->bvh_corner_tris();
+            rule.tree = rule.tree_data.tree;
+          }
+          else if (mesh->verts_num > 0) {
+            rule.tree_data = mesh->bvh_verts();
+            rule.tree = rule.tree_data.tree;
+          }
+        }
+      }
+      else if (ELEM(ob->type, OB_CURVES_LEGACY, OB_CURVES)) {
+        Vector<float3> points;
+        curve_points(*ob, rule.scatter_from_local, points);
+        if (!points.is_empty()) {
+          rule.kdtree.reset(kdtree_new<float3>(uint(points.size())));
+          for (const int i : points.index_range()) {
+            kdtree_insert(rule.kdtree.get(), i, points[i]);
+          }
+          kdtree_balance(rule.kdtree.get());
+        }
+      }
+    }
+    rules.append(std::move(rule));
+  }
+  return rules;
 }
 
 /** \} */
@@ -1570,6 +1745,18 @@ static void modify_geometry_set(ModifierData *md,
   if (camera_active && camera_flags) {
     camera = camera_view(*smd, *ctx, self->object_to_world());
   }
+  /* Shadows and effects by distance use the camera in the viewport too (rendered view). */
+  bool camera_rule = false;
+  for (const ScatterRule &rule : Span(smd->rules, smd->rules_num)) {
+    camera_rule |= !(rule.flag & MOD_SCATTER_RULE_DISABLED) &&
+                   rule.input == MOD_SCATTER_RULE_CAMERA;
+  }
+  std::optional<CameraView> any_camera = camera;
+  if (!any_camera && (camera_rule || (smd->flag & MOD_SCATTER_SHADOW_DISTANCE))) {
+    any_camera = camera_view(*smd, *ctx, self->object_to_world());
+  }
+  const Vector<RuleEval> rules = build_rules(
+      *smd, self, scatter_from_world, any_camera.has_value());
 
   const int mode = smd->distribution_mode;
   const bool uv_mode = mode == MOD_SCATTER_MODE_AREA && smd->surface_mode == MOD_SCATTER_SURFACE_UV;
@@ -1785,11 +1972,69 @@ static void modify_geometry_set(ModifierData *md,
                 distance > smd->lod_distance;
     }
 
+    /* Effects: each rule maps what it reads at the item to a density or a size. */
+    float rule_scale = 1.0f;
+    if (!rules.is_empty()) {
+      float rule_density = 1.0f;
+      const float3 at = transform.location();
+      for (const RuleEval &rule : rules) {
+        float v;
+        switch (rule.input) {
+          case MOD_SCATTER_RULE_ALTITUDE:
+            v = position.z;
+            break;
+          case MOD_SCATTER_RULE_SLOPE:
+            v = std::acos(std::clamp(normal.z, -1.0f, 1.0f)) * float(180.0 / M_PI);
+            break;
+          case MOD_SCATTER_RULE_OBJECT:
+            v = rule.object_distance(at);
+            break;
+          case MOD_SCATTER_RULE_CAMERA:
+            v = math::distance(at, any_camera->position);
+            break;
+          case MOD_SCATTER_RULE_EDGE: {
+            v = std::min(inside_depth, outside_distance);
+            if (v >= FLT_MAX) {
+              continue;
+            }
+            break;
+          }
+          case MOD_SCATTER_RULE_NOISE:
+            v = noise::perlin(float3(position.xy() / rule.noise_size, rule.noise_seed));
+            break;
+          default:
+            continue;
+        }
+        const float span = rule.input_to - rule.input_from;
+        const float t = std::abs(span) > 1e-9f ?
+                            std::clamp((v - rule.input_from) / span, 0.0f, 1.0f) :
+                            float(v >= rule.input_to);
+        const float value = std::max(lerp(rule.value_from, rule.value_to, t), 0.0f);
+        if (rule.target == MOD_SCATTER_RULE_SCALE) {
+          rule_scale *= value;
+        }
+        else {
+          rule_density *= value;
+        }
+      }
+      if (rule_density < 1.0f && rnd.get(40) >= rule_density) {
+        return std::nullopt;
+      }
+      if (rule_scale <= 1e-6f) {
+        return std::nullopt;
+      }
+      if (rule_scale != 1.0f) {
+        transform.x_axis() *= rule_scale;
+        transform.y_axis() *= rule_scale;
+        transform.z_axis() *= rule_scale;
+      }
+    }
+
     Placed placed;
     placed.transform = transform;
     placed.lod = use_lod;
     placed.item = item;
-    placed.radius = radius * smd->collision_scale;
+    placed.radius = radius * smd->collision_scale * rule_scale;
     placed.random = rnd.get(13);
     placed.order = noise::hash(rnd.a, rnd.b, rnd.c ^ 0xA511E9B3u);
     placed.color = item_tint(*smd, rnd);
@@ -2043,6 +2288,28 @@ static void modify_geometry_set(ModifierData *md,
   colors.finish();
   item_ids.finish();
   randoms.finish();
+
+  /* Shadows (Cycles): items set to cast none, and items beyond the shadow distance. */
+  const bool shadow_by_distance = (smd->flag & MOD_SCATTER_SHADOW_DISTANCE) && any_camera;
+  bool any_no_shadow_item = false;
+  for (const ScatterItem &item : Span(smd->items, smd->items_num)) {
+    any_no_shadow_item |= (item.flag & MOD_SCATTER_ITEM_NO_SHADOW) != 0;
+  }
+  if (shadow_by_distance || any_no_shadow_item) {
+    bke::SpanAttributeWriter<float> shadows = attributes.lookup_or_add_for_write_only_span<float>(
+        "scatter_shadow", bke::AttrDomain::Instance);
+    const float limit = std::max(smd->shadow_distance, 0.0f);
+    threading::parallel_for(kept.index_range(), 4096, [&](const IndexRange range) {
+      for (const int64_t i : range) {
+        bool casts = !(smd->items[kept[i].item].flag & MOD_SCATTER_ITEM_NO_SHADOW);
+        if (casts && shadow_by_distance) {
+          casts = math::distance(kept[i].transform.location(), any_camera->position) <= limit;
+        }
+        shadows.span[i] = casts ? 1.0f : 0.0f;
+      }
+    });
+    shadows.finish();
+  }
   geometry_set->replace_instances(instances.release());
 }
 

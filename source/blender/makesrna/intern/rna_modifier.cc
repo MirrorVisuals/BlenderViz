@@ -3382,6 +3382,61 @@ static void rna_ScatterModifier_surface_remove(ID *id,
   rna_Scatter_changed(bmain, id);
 }
 
+static int rna_ScatterModifier_rule_add(
+    ID *id, ScatterModifierData *smd, Main *bmain, int input, int target)
+{
+  ScatterRule rule;
+  rule.input = input;
+  rule.target = target;
+  switch (input) {
+    case MOD_SCATTER_RULE_SLOPE:
+      rule.input_from = 10.0f;
+      rule.input_to = 40.0f;
+      break;
+    case MOD_SCATTER_RULE_CAMERA:
+      rule.input_from = 20.0f;
+      rule.input_to = 200.0f;
+      break;
+    case MOD_SCATTER_RULE_NOISE:
+      rule.input_from = 0.3f;
+      rule.input_to = 0.7f;
+      break;
+    case MOD_SCATTER_RULE_EDGE:
+      rule.input_from = 0.0f;
+      rule.input_to = 3.0f;
+      rule.value_from = 0.0f;
+      rule.value_to = 1.0f;
+      break;
+    default:
+      break;
+  }
+  if (target == MOD_SCATTER_RULE_SCALE) {
+    rule.value_from = input == MOD_SCATTER_RULE_EDGE ? 0.5f : 1.0f;
+    rule.value_to = input == MOD_SCATTER_RULE_EDGE ? 1.0f : 0.5f;
+  }
+  rna_scatter_array_append(smd->rules, smd->rules_num, smd->active_rule, rule);
+  rna_Scatter_changed(bmain, id);
+  return smd->rules_num - 1;
+}
+
+static void rna_ScatterModifier_rule_remove(
+    ID *id, ScatterModifierData *smd, Main *bmain, ReportList *reports, int index)
+{
+  if (!rna_scatter_array_remove(smd->rules, smd->rules_num, smd->active_rule, index)) {
+    BKE_report(reports, RPT_ERROR, "No effect at this index");
+    return;
+  }
+  rna_Scatter_changed(bmain, id);
+}
+
+static void rna_ScatterModifier_rule_move(
+    ID *id, ScatterModifierData *smd, Main *bmain, int index, int direction)
+{
+  if (rna_scatter_array_move(smd->rules, smd->rules_num, smd->active_rule, index, direction)) {
+    rna_Scatter_changed(bmain, id);
+  }
+}
+
 static void rna_ScatterModifier_custom_add(ID *id,
                                            ScatterModifierData *smd,
                                            const float matrix[16],
@@ -3431,6 +3486,35 @@ static void rna_ScatterModifier_areas_begin(CollectionPropertyIterator *iter, Po
       iter, ptr, smd->areas, sizeof(ScatterArea), smd->areas_num, false, nullptr);
 }
 
+static void rna_ScatterModifier_rules_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
+{
+  ScatterModifierData *smd = static_cast<ScatterModifierData *>(ptr->data);
+  rna_iterator_array_begin(
+      iter, ptr, smd->rules, sizeof(ScatterRule), smd->rules_num, false, nullptr);
+}
+
+static void rna_ScatterRule_name_get(PointerRNA *ptr, char *value)
+{
+  const ScatterRule *rule = static_cast<ScatterRule *>(ptr->data);
+  static const char *inputs[] = {
+      "Altitude", "Slope", "Distance to Object", "Distance to Camera", "Distance to Edge", "Noise"};
+  const char *input = (rule->input >= 0 && rule->input < 6) ? inputs[rule->input] : "?";
+  const char *target = rule->target == MOD_SCATTER_RULE_SCALE ? "Scale" : "Density";
+  if (rule->input == MOD_SCATTER_RULE_OBJECT && rule->object) {
+    BLI_snprintf(value, 64, "%s by %s", target, rule->object->id.name + 2);
+  }
+  else {
+    BLI_snprintf(value, 64, "%s by %s", target, input);
+  }
+}
+
+static int rna_ScatterRule_name_length(PointerRNA *ptr)
+{
+  char buf[64];
+  rna_ScatterRule_name_get(ptr, buf);
+  return strlen(buf);
+}
+
 static void rna_ScatterModifier_surfaces_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
 {
   ScatterModifierData *smd = static_cast<ScatterModifierData *>(ptr->data);
@@ -3464,6 +3548,11 @@ static const ScatterModifierData *rna_scatter_owner(const PointerRNA *ptr,
     {
       *r_list = "scatter_surfaces";
       *r_index = int(static_cast<ScatterSurface *>(ptr->data) - smd->surfaces);
+      return smd;
+    }
+    if (Span(smd->rules, smd->rules_num).contains_ptr(static_cast<ScatterRule *>(ptr->data))) {
+      *r_list = "scatter_rules";
+      *r_index = int(static_cast<ScatterRule *>(ptr->data) - smd->rules);
       return smd;
     }
   }
@@ -8920,6 +9009,25 @@ static void rna_def_modifier_floor_generator(BlenderRNA *brna)
 
 /* BlenderViz: Scatter modifier. */
 
+static const EnumPropertyItem rna_scatter_rule_input_items[] = {
+    {MOD_SCATTER_RULE_OBJECT,
+     "OBJECT",
+     0,
+     "Distance to Object",
+     "Distance to an object: a mesh's surface, a curve, or another object's origin (m)"},
+    {MOD_SCATTER_RULE_EDGE, "EDGE", 0, "Distance to Edge", "Distance to the nearest area edge (m)"},
+    {MOD_SCATTER_RULE_CAMERA, "CAMERA", 0, "Distance to Camera", "Distance to the camera (m)"},
+    {MOD_SCATTER_RULE_ALTITUDE, "ALTITUDE", 0, "Altitude", "Height of the item (m)"},
+    {MOD_SCATTER_RULE_SLOPE, "SLOPE", 0, "Slope", "Slope of the ground under the item (degrees)"},
+    {MOD_SCATTER_RULE_NOISE, "NOISE", 0, "Noise", "Smooth noise, 0 to 1"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+static const EnumPropertyItem rna_scatter_rule_target_items[] = {
+    {MOD_SCATTER_RULE_DENSITY, "DENSITY", 0, "Density", "How many items are kept (1: all)"},
+    {MOD_SCATTER_RULE_SCALE, "SCALE", 0, "Scale", "Size of the items (1: unchanged)"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
 static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
 {
   StructRNA *srna;
@@ -8987,6 +9095,12 @@ static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_SCATTER_ITEM_DISABLED);
   RNA_def_property_ui_text(
       prop, "Disabled", "Keep this item's share in the distribution, but place nothing (gaps)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "cast_shadows", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", MOD_SCATTER_ITEM_NO_SHADOW);
+  RNA_def_property_ui_text(
+      prop, "Cast Shadows", "This item casts shadows (Cycles); off for grass and ground cover");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
   RNA_define_lib_overridable(false);
 
@@ -9119,6 +9233,61 @@ static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Enabled", "Use this surface");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
   RNA_define_lib_overridable(false);
+
+  srna = RNA_def_struct(brna, "ScatterRule", nullptr);
+  RNA_def_struct_ui_text(srna,
+                         "Scatter Effect",
+                         "A rule: what it reads at each item, mapped from one range to another, "
+                         "changes the items' density or scale");
+  RNA_def_struct_sdna(srna, "ScatterRule");
+  RNA_def_struct_path_func(srna, "rna_ScatterEntry_path");
+  RNA_define_lib_overridable(true);
+
+  prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(
+      prop, "rna_ScatterRule_name_get", "rna_ScatterRule_name_length", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Name", "");
+  RNA_def_struct_name_property(srna, prop);
+
+  prop = RNA_def_property(srna, "input", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_scatter_rule_input_items);
+  RNA_def_property_ui_text(prop, "Input", "What the rule reads at each item");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  prop = RNA_def_property(srna, "target", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_scatter_rule_target_items);
+  RNA_def_property_ui_text(prop, "Changes", "What the rule changes");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Scatter_not_self_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Object", "Object to measure the distance to");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  auto def_rule_float = [&](const char *id, const char *name, const char *desc) {
+    prop = RNA_def_property(srna, id, PROP_FLOAT, PROP_NONE);
+    RNA_def_property_ui_range(prop, -1000.0f, 1000.0f, 10, 3);
+    RNA_def_property_ui_text(prop, name, desc);
+    RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  };
+  def_rule_float("input_from", "From", "Start of the input range");
+  def_rule_float("input_to", "To", "End of the input range");
+  def_rule_float("value_from", "Value at From", "Density or scale at the start of the range");
+  def_rule_float("value_to", "Value at To", "Density or scale at the end of the range");
+
+  prop = RNA_def_property(srna, "noise_size", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.001f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.1f, 200.0f, 10, 2);
+  RNA_def_property_ui_text(prop, "Noise Size", "Size of the noise patches");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", MOD_SCATTER_RULE_DISABLED);
+  RNA_def_property_ui_text(prop, "Enabled", "Use this effect");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+  RNA_define_lib_overridable(false);
 }
 
 static void rna_def_modifier_scatter(BlenderRNA *brna)
@@ -9225,6 +9394,25 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   RNA_def_property_int_sdna(prop, nullptr, "active_surface");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
   RNA_def_property_ui_text(prop, "Active Surface", "");
+
+  prop = RNA_def_property(srna, "scatter_rules", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "ScatterRule");
+  RNA_def_property_collection_sdna(prop, nullptr, "rules", nullptr);
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_ScatterModifier_rules_begin",
+                                    "rna_iterator_array_next",
+                                    "rna_iterator_array_end",
+                                    "rna_iterator_array_get",
+                                    nullptr,
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
+  RNA_def_property_ui_text(prop, "Effects", "Rules that change the density or scale of the items");
+
+  prop = RNA_def_property(srna, "active_rule_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_rule");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Active Effect", "");
 
   prop = RNA_def_property(srna, "distribution_map", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "Image");
@@ -9353,6 +9541,10 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
            "Distance Scale",
            "Scale the items far from the camera");
   def_flag("use_lod", MOD_SCATTER_LOD, "LOD", "Items far from the camera use their LOD object");
+  def_flag("use_shadow_distance",
+           MOD_SCATTER_SHADOW_DISTANCE,
+           "Shadow Distance",
+           "Only items near the camera cast shadows (Cycles), which renders faster");
   def_flag("use_camera_far",
            MOD_SCATTER_CAMERA_FAR,
            "Far Clipping",
@@ -9377,6 +9569,9 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   def_dist("distance_min", "Start", "Distance where the distance falloff begins");
   def_dist("distance_max", "End", "Distance where the far density and scale are reached");
   def_dist("lod_distance", "LOD Distance", "Items further than this use their LOD object");
+  def_dist("shadow_distance",
+           "Shadow Distance",
+           "Items further than this from the camera cast no shadows");
 
   prop = RNA_def_property(srna, "camera_expand", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_range(prop, 0.0f, 10.0f);
@@ -9733,6 +9928,26 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   func = RNA_def_function(srna, "surface_remove", "rna_ScatterModifier_surface_remove");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
   parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "rule_add", "rna_ScatterModifier_rule_add");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
+  RNA_def_function_ui_description(func, "Add an effect, with ranges that suit its input");
+  RNA_def_enum(func, "input", rna_scatter_rule_input_items, MOD_SCATTER_RULE_OBJECT, "Input", "");
+  RNA_def_enum(func, "target", rna_scatter_rule_target_items, MOD_SCATTER_RULE_DENSITY, "Changes", "");
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "", "Index of the new effect", 0, INT_MAX);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "rule_remove", "rna_ScatterModifier_rule_remove");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "rule_move", "rna_ScatterModifier_rule_move");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_int(func, "direction", 0, -1, 1, "Direction", "-1 up, 1 down", -1, 1);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
 }
 

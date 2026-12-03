@@ -18,10 +18,16 @@ import numpy as np
 from mathutils import Vector
 
 failures = []
+import faulthandler
+faulthandler.enable()
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 
 def check(cond, msg):
-    print(("  ok    " if cond else "  FAIL  ") + msg)
+    print(("  ok    " if cond else "  FAIL  ") + msg, flush=True)
     if not cond:
         failures.append(msg)
 
@@ -876,6 +882,203 @@ try:
     bpy.data.objects.remove(tint_scatter_ob)
     bpy.data.objects.remove(white)
     scatter.modifiers["Scatter"].show_render = True
+
+    print("Effects")
+    import numpy as np
+    bpy.ops.mesh.primitive_plane_add(size=30, location=(0, 0, 0))
+    fx_ground = bpy.context.object
+    fx_ground.name = "FX Ground"
+    fx_tree = make_tree("FX Tree", height=1.0, radius=0.2)
+    bpy.ops.object.select_all(action='DESELECT')
+    fx_tree.select_set(True)
+    fx_ground.select_set(True)
+    bpy.context.view_layer.objects.active = fx_ground
+    bpy.ops.object.scatter_new()
+    fx = bpy.context.object
+    fx.name = "FX Scatter"
+    fmod = fx.modifiers["Scatter"]
+    fmod.density = 4.0
+    fmod.scale_min = fmod.scale_max = (1.0, 1.0, 1.0)
+    base = instances(fx)
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0))
+    house = bpy.context.object
+    house.name = "FX House"
+    house.hide_render = True
+    ri = fmod.rule_add(input='OBJECT', target='DENSITY')
+    rule = fmod.scatter_rules[ri]
+    rule.object = house
+    rule.input_from, rule.input_to, rule.value_from, rule.value_to = 0.0, 6.0, 0.0, 1.0
+    near_house = lambda m, r: max(abs(m.translation.x), abs(m.translation.y)) < r
+    inst = instances(fx)
+    n_near = sum(1 for _n, m in inst if near_house(m, 1.5))
+    n_near0 = sum(1 for _n, m in base if near_house(m, 1.5))
+    far = lambda lst: sum(1 for _n, m in lst if max(abs(m.translation.x), abs(m.translation.y)) > 8)
+    check(rule.name == "Density by FX House", "an effect is named after what it does (%s)" % rule.name)
+    check(n_near < 0.3 * n_near0 and far(inst) == far(base),
+          "density by distance to an object: few items by the house (%d of %d), all far away" % (n_near, n_near0))
+    rule.enabled = False
+    check(len(instances(fx)) == len(base), "a disabled effect changes nothing")
+    rule.enabled = True
+    si = fmod.rule_add(input='NOISE', target='SCALE')
+    srule = fmod.scatter_rules[si]
+    srule.input_from, srule.input_to, srule.value_from, srule.value_to = 0.3, 0.7, 0.5, 2.0
+    srule.noise_size = 5.0
+    sizes = [m.to_scale().z for _n, m in instances(fx)]
+    check(min(sizes) < 0.7 and max(sizes) > 1.5, "scale by noise: small and big patches (%.2f to %.2f)" % (min(sizes), max(sizes)))
+    fmod.rule_move(index=si, direction=-1)
+    check(fmod.scatter_rules[0].input == 'NOISE' and fmod.active_rule_index == 0, "effects can be reordered")
+    fmod.rule_remove(index=0)
+    check(len(fmod.scatter_rules) == 1, "an effect can be removed")
+    rule = fmod.scatter_rules[0]   # entries move when the list changes: look them up again
+    # an open curve as the object: fewer items along a path
+    bpy.ops.curve.primitive_bezier_curve_add(location=(0, 8, 0))
+    path = bpy.context.object
+    path.data.splines[0].bezier_points[0].co = (-12, 0, 0)
+    path.data.splines[0].bezier_points[1].co = (12, 0, 0)
+    for bp in path.data.splines[0].bezier_points:
+        bp.handle_left_type = bp.handle_right_type = 'VECTOR'
+    path_name = path.name
+    rule.object = path
+    rule.input_to = 1.0
+    strip = lambda lst: sum(1 for _n, m in lst if abs(m.translation.y - 8) < 0.25 and abs(m.translation.x) < 10)
+    beside = lambda lst: sum(1 for _n, m in lst if 2.0 < abs(m.translation.y - 8) < 3.0 and abs(m.translation.x) < 10)
+    on_path, on_path0 = strip(instances(fx)), strip(base)
+    check(on_path < 0.3 * on_path0 and beside(instances(fx)) == beside(base),
+          "density by distance to a curve: few items on the path (%d of %d), all beside it" % (on_path, on_path0))
+    # save and open keep the effects
+    fx_path = os.path.join(TMP, "effects.blend")
+    ref = sorted((round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in instances(fx))
+    bpy.ops.wm.save_as_mainfile(filepath=fx_path)
+    bpy.ops.wm.open_mainfile(filepath=fx_path)
+    fx = bpy.data.objects["FX Scatter"]
+    fmod = fx.modifiers["Scatter"]
+    check(len(fmod.scatter_rules) == 1 and fmod.scatter_rules[0].object == bpy.data.objects[path_name] and
+          sorted((round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in instances(fx)) == ref,
+          "save and open: the effects and the items are the same")
+    fmod.rule_remove(index=0)
+
+    print("Shadows")
+    fmod = bpy.data.objects["FX Scatter"].modifiers["Scatter"]
+    fx = bpy.data.objects["FX Scatter"]
+    check(instance_attr(fx, "scatter_shadow") is None, "no shadow attribute while every item casts shadows")
+    fmod.scatter_items[0].cast_shadows = False
+    vals = instance_attr(fx, "scatter_shadow")
+    check(vals is not None and len(vals) > 0 and max(vals) == 0.0, "an item set not to cast shadows is marked (%d)" % len(vals or []))
+    fmod.scatter_items[0].cast_shadows = True
+    bpy.ops.object.camera_add(location=(-14, 0, 2), rotation=(math.radians(85), 0, math.radians(-90)))
+    fx_cam = bpy.context.object
+    fmod.camera = fx_cam
+    fmod.use_shadow_distance = True
+    fmod.shadow_distance = 12.0
+    vals = instance_attr(fx, "scatter_shadow")
+    locs = [m.translation for _n, m in instances(fx)]
+    ok = vals is not None and len(vals) == len(locs) and all(
+        (v == 1.0) == ((loc - fx_cam.location).length <= 12.0) for v, loc in zip(vals, locs))
+    check(ok and 0 < sum(vals) < len(vals),
+          "shadow distance: items near the camera cast shadows, far ones not (%d of %d)" % (sum(vals or []), len(vals or [])))
+    # Cycles: the ground is brighter where items cast no shadows
+    scene = bpy.context.scene
+    old_engine, old_cam = scene.render.engine, scene.camera
+    scene.render.engine = 'CYCLES'
+    scene.cycles.samples = 4
+    scene.cycles.device = 'CPU'
+    scene.render.resolution_x = scene.render.resolution_y = 48
+    bpy.ops.object.camera_add(location=(0, 0, 40))
+    top = bpy.context.object
+    top.data.type = 'ORTHO'
+    top.data.ortho_scale = 30
+    scene.camera = top
+    # Only this test's objects in the render (the scene holds the earlier tests' ones too).
+    hidden = [o for o in scene.objects if not o.hide_render and not o.name.startswith("FX ")]
+    for o in hidden:
+        o.hide_render = True
+    bpy.ops.object.light_add(type='SUN', rotation=(math.radians(50), 0, 0))
+    sun = bpy.context.object
+    sun.data.energy = 1.0
+    scene.view_settings.view_transform = 'Standard'
+    fmod.use_shadow_distance = False
+    fx_tree_ob = bpy.data.objects["FX Tree"]
+    fx_tree_ob.scale = (1, 1, 1)
+    def ground_brightness():
+        path_png = os.path.join(TMP, "shadow.png")
+        scene.render.filepath = path_png
+        bpy.ops.render.render(write_still=True)
+        img = bpy.data.images.load(path_png, check_existing=False)
+        px = np.array(img.pixels[:]).reshape(48, 48, 4)
+        bpy.data.images.remove(img)
+
+        return px[..., :3].mean(axis=2)
+    with_sh = ground_brightness()
+    fmod.scatter_items[0].cast_shadows = False
+    no_sh = ground_brightness()
+    check(no_sh.mean() > with_sh.mean() * 1.03,
+          "Cycles: no shadows from items set not to cast them (%.3f vs %.3f)" % (no_sh.mean(), with_sh.mean()))
+    fmod.scatter_items[0].cast_shadows = True
+    fmod.camera = fx_cam
+    fmod.use_shadow_distance = True
+    fmod.shadow_distance = 14.0      # the camera is at x = -14: the left half keeps its shadows
+    part = ground_brightness()
+    # 48 pixels over 30 m: near = x -13.75..-3.75, y -5..5 (all within 14 m of the camera, and
+    # their shadows too); far = x beyond 3.75 m (all further than 14 m).
+    left = part[16:32, 2:18].mean() - with_sh[16:32, 2:18].mean()
+    right = part[:, 30:].mean() - with_sh[:, 30:].mean()
+    check(abs(left) < 0.01 and right > 0.01,
+          "Cycles: shadows only near the camera (near %+.3f, far %+.3f)" % (left, right))
+    scene.render.engine, scene.camera = old_engine, old_cam
+    for o in hidden:
+        o.hide_render = False
+    bpy.context.view_layer.objects.active = fx
+    for o in (top, sun, fx_cam):
+        bpy.data.objects.remove(o)
+    bpy.context.view_layer.update()
+
+    print("Animation variants")
+    bpy.ops.mesh.primitive_cube_add(size=0.5, location=(0, 0, -30))
+    bob = bpy.context.object
+    bob.name = "FX Bob"
+    bob.shape_key_add(name="Basis")
+    tall = bob.shape_key_add(name="Tall")
+    for v in tall.data:
+        if v.co.z > 0:
+            v.co.z += 2.0
+    tall.value = 0.0
+    tall.keyframe_insert("value", frame=1)
+    tall.value = 1.0
+    tall.keyframe_insert("value", frame=41)
+    fmod.use_shadow_distance = False
+    fmod.item_add(object=bob)
+    fmod.scatter_items[0].probability = 0.0
+    fmod.active_item_index = 1
+    fmod.scatter_items[1].probability = 60.0
+    with bpy.context.temp_override(object=fx, active_object=fx):
+        r = bpy.ops.scatter.anim_variants(count=4, spread=30, loop=False)
+    names = [i.object.name for i in fmod.scatter_items if i.object]
+    variants = [o for o in bpy.data.objects if o.get("scatter_anim_source") == "FX Bob"]
+    probs = [i.probability for i in fmod.scatter_items[1:]]
+    check(r == {'FINISHED'} and len(variants) == 3 and len(fmod.scatter_items) == 5 and
+          abs(sum(probs) - 60.0) < 1e-3 and max(probs) - min(probs) < 1e-3,
+          "4 variants share the item's probability (%s)" % [round(p, 1) for p in probs])
+    scene.frame_set(35)
+    dg = bpy.context.evaluated_depsgraph_get()
+    heights = sorted(round(max(v.co.z for v in o.evaluated_get(dg).data.vertices), 2)
+                     for o in [bob] + variants)
+    check(len(set(heights)) == 4, "at frame 35 the variants are at different points of the animation (%s)" % heights)
+    kinds = {}
+    for n, m in instances(fx):
+        kinds[n] = kinds.get(n, 0) + 1
+    check(all(kinds.get(o.name, 0) > 10 for o in [bob] + variants),
+          "all variants are scattered (%s)" % sorted(kinds.values()))
+    with bpy.context.temp_override(object=fx, active_object=fx):
+        bpy.ops.scatter.anim_variants_remove()
+    check(len(fmod.scatter_items) == 2 and abs(fmod.scatter_items[1].probability - 60.0) < 1e-3 and
+          not [o for o in bpy.data.objects if o.get("scatter_anim_source")],
+          "removing the variants gives the share back and deletes them")
+    for name in ("FX Scatter", "FX Ground", "FX Tree", "FX House", "FX Bob", path_name):
+        if name in bpy.data.objects:
+            bpy.data.objects.remove(bpy.data.objects[name])
+    scatter = bpy.data.objects["Scatter"]
+    mod = scatter.modifiers["Scatter"]
+    scene = bpy.context.scene
 
     print("Save, open, copy and paste")
     ref = sorted((n, tuple(round(c, 4) for c in m.translation)) for n, m in instances(scatter))

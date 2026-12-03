@@ -2433,6 +2433,8 @@ struct FloorGeneratorModifierData {
 enum ScatterItemFlag {
   /** Kept in the distribution (so it still takes its share), but nothing is placed. */
   MOD_SCATTER_ITEM_DISABLED = (1 << 0),
+  /** The item casts no shadows (Cycles, through the `scatter_shadow` instance attribute). */
+  MOD_SCATTER_ITEM_NO_SHADOW = (1 << 1),
 };
 
 /** One kind of item to scatter: an object or a collection. */
@@ -2548,6 +2550,55 @@ enum ScatterModifierFlag {
   MOD_SCATTER_CUSTOM = (1 << 21),
   /** Custom Edit session: nothing is shown while the items are edited as objects. */
   MOD_SCATTER_EDITING = (1 << 22),
+  /** Only items within #ScatterModifierData.shadow_distance of the camera cast shadows. */
+  MOD_SCATTER_SHADOW_DISTANCE = (1 << 23),
+};
+
+/** What a rule reads at each item. */
+enum ScatterRuleInput {
+  /** Height in the scatter object's space, meters. */
+  MOD_SCATTER_RULE_ALTITUDE = 0,
+  /** Slope of the surface under the item, degrees. */
+  MOD_SCATTER_RULE_SLOPE = 1,
+  /** Distance to the rule's object (its surface, curve or origin), meters. */
+  MOD_SCATTER_RULE_OBJECT = 2,
+  /** Distance to the camera, meters. */
+  MOD_SCATTER_RULE_CAMERA = 3,
+  /** Distance to the nearest area edge, meters. */
+  MOD_SCATTER_RULE_EDGE = 4,
+  /** Smooth noise, 0 to 1, with features of #ScatterRule.noise_size. */
+  MOD_SCATTER_RULE_NOISE = 5,
+};
+
+/** What a rule changes. */
+enum ScatterRuleTarget {
+  /** The chance an item is kept (multiplied). */
+  MOD_SCATTER_RULE_DENSITY = 0,
+  /** The item's size (multiplied). */
+  MOD_SCATTER_RULE_SCALE = 1,
+};
+
+enum ScatterRuleFlag {
+  MOD_SCATTER_RULE_DISABLED = (1 << 0),
+};
+
+/**
+ * An effect: the input, mapped from #input_from..#input_to to #value_from..#value_to (clamped),
+ * changes the target of every item.
+ */
+struct ScatterRule {
+  struct Object *object = nullptr;
+  /** #ScatterRuleInput. */
+  int input = MOD_SCATTER_RULE_OBJECT;
+  /** #ScatterRuleTarget. */
+  int target = MOD_SCATTER_RULE_DENSITY;
+  float input_from = 0.0f;
+  float input_to = 10.0f;
+  float value_from = 1.0f;
+  float value_to = 0.0f;
+  float noise_size = 10.0f;
+  /** #ScatterRuleFlag. */
+  int flag = 0;
 };
 
 enum ScatterDistributionMode {
@@ -2603,6 +2654,8 @@ struct ScatterModifierData {
   struct Object *camera = nullptr;
   /** Reference mode: one item on every object of this collection. */
   struct Collection *reference_collection = nullptr;
+  /** Effects, applied in order. */
+  ScatterRule *rules = nullptr;
 
   int items_num = 0;
   int active_item = 0;
@@ -2715,7 +2768,10 @@ struct ScatterModifierData {
   int path_rows = 1;
   float path_row_spacing = 2.0f;
   int custom_items_num = 0;
-  char _pad2[4] = {};
+  /** Only items this close to the camera cast shadows (#MOD_SCATTER_SHADOW_DISTANCE). */
+  float shadow_distance = 50.0f;
+  int rules_num = 0;
+  int active_rule = 0;
 };
 
 /** \} */

@@ -243,6 +243,16 @@ Scatter modifier, which places instances, so large scatters stay light.
   that follows its outline, or as its LOD object when it has one; renders use the full items.
   A new scatter with an item over 50,000 faces starts in Proxy. Cast Shadows switches the
   scatter's shadows off for renders.
+- **Shadows:** Cast Shadows per item (off for grass and ground cover) and Shadow Distance (only
+  items near the camera cast shadows), for Cycles: the scatter marks those items with a
+  `scatter_shadow` instance attribute that Cycles reads when it syncs the instances.
+- **Effects:** rules that change the density or scale of the items by what they read at each item:
+  distance to an object (a mesh's surface, a curve, or an origin), distance to the area edge,
+  distance to the camera, altitude, slope or noise, mapped from a From..To range to two values.
+  For example: no items on a path, smaller plants on steep ground, patches of big and small.
+- **Animation:** Make Animation Variants copies an animated item a few times with its timing
+  shifted (object, armature and shape key actions through NLA, Alembic caches through their frame
+  offset, Wave modifiers), and scatters them together so the items do not move in step.
 - **Make Real:** turns the items into real objects in a collection and switches the scatter off.
 - **Display:** the viewport shows a percentage of the items, at most a maximum, as the items, boxes
   or points; renders always use all of them in full. Each instance has `scatter_item` and
