@@ -199,8 +199,10 @@ Scatter modifier, which places instances, so large scatters stay light.
 - **Areas:** curves (closed: their inside, open: a band of the thickness along them) and meshes
   (their footprint, with a margin), each Include or Exclude; Boundary Check by point or by the
   item's whole radius.
-- **Painted areas:** Paint Include / Paint Exclude, then drag in the viewport (Ctrl erases, [ and ]
-  or Ctrl+wheel change the brush size, Enter or right-click finishes). The paint is kept as brush
+- **Painted areas:** Paint Include / Paint Exclude, then drag in the viewport (Ctrl erases; F and a
+  mouse move, [ and ], Ctrl+wheel or Brush Size in the sidebar change the size while painting).
+  The sidebar keeps working while the brush is on; click the button again, Enter or right-click
+  to stop. Place Items works the same way, and dragging after a click turns the new item. The paint is kept as brush
   dabs applied in order, so painting over an erased spot brings it back; falloff works from the
   painted edge too.
 - **UV mode** (Surfaces): spread the items over the surfaces themselves by their UVs, along their
