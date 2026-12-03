@@ -69,7 +69,7 @@ def _item_faces(item):
 
 
 def _faces_label(mod):
-    counts = [_item_faces(i) for i in mod.scatter_items if i.enabled]
+    counts = [_item_faces(i) for i in mod.scatter_items if not i.use_disabled]
     if not counts:
         return "0"
     avg = sum(counts) / len(counts)
@@ -1295,6 +1295,7 @@ class VIEW3D_PT_scatter_geometry(_ScatterPanel, Panel):
             box.prop(item, "z_offset")
             box.prop(item, "collision_radius")
             box.prop(item, "lod_object")
+            box.prop(item, "cast_shadows")
             box.prop(item, "use_disabled")
         layout.use_property_split = True
         layout.prop(mod, "global_scale")
@@ -1559,6 +1560,321 @@ class VIEW3D_PT_scatter_camera(_ScatterPanel, Panel):
             sub.label(text="Set LOD objects on the items (Geometry).", icon='INFO')
 
 
+# ---------------------------------------------------------------------------
+# Effects
+# ---------------------------------------------------------------------------
+
+_RULE_UNITS = {'OBJECT': "m", 'EDGE': "m", 'CAMERA': "m", 'ALTITUDE': "m", 'SLOPE': "°", 'NOISE': ""}
+
+
+class SCATTER_OT_rule_add(_ScatterOperator, Operator):
+    """Add an effect: what it reads at each item changes the items' density or scale"""
+    bl_idname = "scatter.rule_add"
+    bl_label = "Add Effect"
+    input: EnumProperty(
+        name="Input",
+        items=[('OBJECT', "Distance to Object", "Near or far from an object, curve or mesh"),
+               ('EDGE', "Distance to Edge", "Near or far from the area edges"),
+               ('CAMERA', "Distance to Camera", "Near or far from the camera"),
+               ('ALTITUDE', "Altitude", "Low or high"),
+               ('SLOPE', "Slope", "Flat or steep ground"),
+               ('NOISE', "Noise", "Smooth random patches")])
+    target: EnumProperty(name="Changes", items=[('DENSITY', "Density", ""), ('SCALE', "Scale", "")])
+
+    def execute(self, context):
+        ob, mod = current_scatter(context)
+        i = mod.rule_add(input=self.input, target=self.target)
+        if self.input == 'OBJECT':
+            others = [o for o in _selected_others(context, ob)]
+            if others:
+                mod.scatter_rules[i].object = others[0]
+        return {'FINISHED'}
+
+
+class SCATTER_OT_rule_remove(_ScatterOperator, Operator):
+    """Remove the active effect"""
+    bl_idname = "scatter.rule_remove"
+    bl_label = "Remove Effect"
+
+    def execute(self, context):
+        _ob, mod = current_scatter(context)
+        if 0 <= mod.active_rule_index < len(mod.scatter_rules):
+            mod.rule_remove(index=mod.active_rule_index)
+        return {'FINISHED'}
+
+
+class SCATTER_OT_rule_move(_ScatterOperator, Operator):
+    """Move the active effect up or down (they are applied in order)"""
+    bl_idname = "scatter.rule_move"
+    bl_label = "Move Effect"
+    direction: EnumProperty(items=[('UP', "Up", ""), ('DOWN', "Down", "")])
+
+    def execute(self, context):
+        _ob, mod = current_scatter(context)
+        mod.rule_move(index=mod.active_rule_index, direction=-1 if self.direction == 'UP' else 1)
+        return {'FINISHED'}
+
+
+class SCATTER_MT_rule_add(bpy.types.Menu):
+    bl_label = "Add Effect"
+
+    def draw(self, _context):
+        layout = self.layout
+        for target, text in (('DENSITY', "Density"), ('SCALE', "Scale")):
+            layout.label(text=text)
+            for key, label, icon in (('OBJECT', "by Distance to Object", 'OBJECT_DATA'),
+                                     ('EDGE', "by Distance to Edge", 'MOD_EDGESPLIT'),
+                                     ('CAMERA', "by Distance to Camera", 'CAMERA_DATA'),
+                                     ('ALTITUDE', "by Altitude", 'SORT_DESC'),
+                                     ('SLOPE', "by Slope", 'IPO_EASE_IN_OUT'),
+                                     ('NOISE', "by Noise", 'FORCE_TURBULENCE')):
+                op = layout.operator("scatter.rule_add", text=text + " " + label, icon=icon)
+                op.input = key
+                op.target = target
+            if target == 'DENSITY':
+                layout.separator()
+
+
+class SCATTER_UL_rules(UIList):
+    def draw_item(self, _context, layout, _data, item, _icon, _active_data, _active_prop, _index):
+        row = layout.row(align=True)
+        row.prop(item, "enabled", text="")
+        row.label(text=item.name, icon='MOD_SMOOTH' if item.target == 'SCALE' else 'STICKY_UVS_DISABLE')
+
+
+# ---------------------------------------------------------------------------
+# Animation: time-shifted variants of an animated item
+# ---------------------------------------------------------------------------
+
+def _anim_variants_collection(scatter):
+    name = scatter.name + " Animation Variants"
+    coll = bpy.data.collections.get(name)
+    if coll is None:
+        coll = bpy.data.collections.new(name)
+        bpy.context.scene.collection.children.link(coll)
+        coll.hide_viewport = True
+        coll.hide_render = True
+    return coll
+
+
+def _offset_animation(idblock, offset, loop):
+    """Play an ID's action `offset` frames later, through an NLA strip. True when it has one."""
+    ad = idblock.animation_data
+    if ad is None or ad.action is None:
+        return False
+    action = ad.action
+    start, end = action.frame_range
+    length = max(end - start, 1.0)
+    ad.action = None
+    track = ad.nla_tracks.new()
+    track.name = "Scatter offset"
+    if loop:
+        # Starts one loop early and repeats, so it is already playing at any frame.
+        strip = track.strips.new(action.name, int(start + offset - length * 2), action)
+        strip.repeat = 200.0
+    else:
+        strip = track.strips.new(action.name, int(start + offset), action)
+        strip.extrapolation = 'HOLD'
+    if action.slots:
+        try:
+            strip.action_slot = action.slots[0]
+        except Exception:
+            pass
+    return True
+
+
+def _make_variant(src, offset, loop, coll):
+    """A copy of an animated object playing `offset` frames later. (object, found animation)."""
+    var = src.copy()
+    var.name = "%s +%df" % (src.name, offset)
+    var["scatter_anim_source"] = src.name
+    coll.objects.link(var)
+    found = _offset_animation(var, offset, loop) if var.animation_data else False
+    if var.data is not None and getattr(var.data, "shape_keys", None) is not None and \
+            var.data.shape_keys.animation_data and var.data.shape_keys.animation_data.action:
+        var.data = var.data.copy()
+        found |= _offset_animation(var.data.shape_keys, offset, loop)
+    for md in var.modifiers:
+        if md.type == 'ARMATURE' and md.object is not None and md.object.animation_data:
+            arm = md.object.copy()
+            arm.name = "%s +%df" % (md.object.name, offset)
+            arm["scatter_anim_source"] = src.name
+            coll.objects.link(arm)
+            found |= _offset_animation(arm, offset, loop)
+            md.object = arm
+        elif md.type == 'MESH_SEQUENCE_CACHE' and md.cache_file is not None:
+            cf = md.cache_file.copy()
+            cf.frame_offset = cf.frame_offset - offset
+            md.cache_file = cf
+            found = True
+        elif md.type == 'WAVE':
+            md.time_offset += offset
+            found = True
+    return var, found
+
+
+class SCATTER_OT_anim_variants(_ScatterOperator, Operator):
+    """Make time-shifted copies of the active item's animation and scatter them together, so """ \
+        """the items do not all move in step (swaying plants, walking people, Alembic caches)"""
+    bl_idname = "scatter.anim_variants"
+    bl_label = "Make Animation Variants"
+
+    count: bpy.props.IntProperty(name="Variants", default=6, min=2, max=32,
+                                 description="Different starting times (the original is one)")
+    spread: bpy.props.IntProperty(name="Offset Range", default=48, min=1, soft_max=500,
+                                  subtype='TIME', description="Frames between the earliest and latest start")
+    loop: bpy.props.BoolProperty(name="Loop", default=True,
+                                 description="Repeat the animation (else it holds its first and last frames)")
+
+    @classmethod
+    def poll(cls, context):
+        _ob, mod = current_scatter(context)
+        if mod is None or not (0 <= mod.active_item_index < len(mod.scatter_items)):
+            return False
+        item = mod.scatter_items[mod.active_item_index]
+        if item.object is None or "scatter_anim_source" in item.object:
+            cls.poll_message_set("Select an item that is an object (not a variant)")
+            return False
+        return True
+
+    def invoke(self, context, _event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        ob, mod = current_scatter(context)
+        src = mod.scatter_items[mod.active_item_index].object
+        _remove_variants(mod, src)
+        # Entries move when the list grows: keep the index and a copy of the settings, never the
+        # entry itself.
+        index = next(i for i, it in enumerate(mod.scatter_items) if it.object == src)
+        item = mod.scatter_items[index]
+        settings = {attr: getattr(item, attr) for attr in (
+            "scale", "z_offset", "collision_radius", "lod_object", "cast_shadows", "use_disabled")}
+        share = item.probability / self.count
+        item.probability = share
+        coll = _anim_variants_collection(ob)
+        found_any = False
+        for k in range(1, self.count):
+            offset = round(k * self.spread / (self.count - 1)) if self.count > 1 else 0
+            var, found = _make_variant(src, offset, self.loop, coll)
+            found_any |= found
+            i = mod.item_add(object=var)
+            new = mod.scatter_items[i]
+            for attr, value in settings.items():
+                setattr(new, attr, value)
+            new.probability = share
+        mod.active_item_index = index
+        if not found_any:
+            self.report({'WARNING'}, "No animation found on %s: the variants are still copies, "
+                        "but play in step" % src.name)
+        else:
+            self.report({'INFO'}, "%d variants, %d frames apart" % (
+                self.count, round(self.spread / max(self.count - 1, 1))))
+        return {'FINISHED'}
+
+
+def _remove_variants(mod, src):
+    """Take out the variant items of `src`, give their share back and delete their objects."""
+    total = 0.0
+    for i in reversed(range(len(mod.scatter_items))):
+        o = mod.scatter_items[i].object
+        if o is not None and o.get("scatter_anim_source") == src.name:
+            total += mod.scatter_items[i].probability
+            mod.item_remove(index=i)
+    for i, it in enumerate(mod.scatter_items):
+        if it.object == src:
+            it.probability += total
+            mod.active_item_index = i
+            break
+    for o in [o for o in bpy.data.objects if o.get("scatter_anim_source") == src.name]:
+        bpy.data.objects.remove(o)
+    return total > 0.0
+
+
+class SCATTER_OT_anim_variants_remove(_ScatterOperator, Operator):
+    """Remove the animation variants of the active item"""
+    bl_idname = "scatter.anim_variants_remove"
+    bl_label = "Remove Animation Variants"
+
+    def execute(self, context):
+        _ob, mod = current_scatter(context)
+        item = mod.scatter_items[mod.active_item_index]
+        src = item.object
+        if src is not None and "scatter_anim_source" in src:
+            src = bpy.data.objects.get(src["scatter_anim_source"])
+        if src is None or not _remove_variants(mod, src):
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class VIEW3D_PT_scatter_effects(_ScatterPanel, Panel):
+    bl_label = "Effects"
+    bl_parent_id = "VIEW3D_PT_scatter"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        _ob, mod = current_scatter(context)
+        row = layout.row()
+        row.template_list("SCATTER_UL_rules", "", mod, "scatter_rules", mod, "active_rule_index",
+                          rows=3)
+        col = row.column(align=True)
+        col.menu("SCATTER_MT_rule_add", icon='ADD', text="")
+        col.operator("scatter.rule_remove", icon='REMOVE', text="")
+        col.separator()
+        col.operator("scatter.rule_move", icon='TRIA_UP', text="").direction = 'UP'
+        col.operator("scatter.rule_move", icon='TRIA_DOWN', text="").direction = 'DOWN'
+        rules = mod.scatter_rules
+        if not (0 <= mod.active_rule_index < len(rules)):
+            layout.label(text="Rules like: fewer items near a path, smaller on steep ground.")
+            return
+        rule = rules[mod.active_rule_index]
+        layout.use_property_split = True
+        layout.prop(rule, "target")
+        layout.prop(rule, "input")
+        if rule.input == 'OBJECT':
+            layout.prop(rule, "object")
+        elif rule.input == 'NOISE':
+            layout.prop(rule, "noise_size")
+        unit = _RULE_UNITS.get(rule.input, "")
+        col = layout.column(align=True)
+        col.prop(rule, "input_from", text="From" + (" (%s)" % unit if unit else ""))
+        col.prop(rule, "value_from", text="  %s" % rule.target.title())
+        col = layout.column(align=True)
+        col.prop(rule, "input_to", text="To" + (" (%s)" % unit if unit else ""))
+        col.prop(rule, "value_to", text="  %s" % rule.target.title())
+        layout.label(text="Blends from From to To.", icon='INFO')
+
+
+class VIEW3D_PT_scatter_animation(_ScatterPanel, Panel):
+    bl_label = "Animation"
+    bl_parent_id = "VIEW3D_PT_scatter"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        _ob, mod = current_scatter(context)
+        items = mod.scatter_items
+        if not (0 <= mod.active_item_index < len(items)):
+            layout.label(text="Pick an item in Geometry.")
+            return
+        item = items[mod.active_item_index]
+        src = item.object
+        if src is not None and "scatter_anim_source" in src:
+            src = bpy.data.objects.get(src["scatter_anim_source"])
+        n = sum(1 for i in items if i.object is not None and src is not None and
+                i.object.get("scatter_anim_source") == src.name)
+        layout.label(text="Item: %s" % (src.name if src else item.name), icon='OBJECT_DATA')
+        if n:
+            layout.label(text="%d variants with shifted timing" % (n + 1), icon='TIME')
+            row = layout.row(align=True)
+            row.operator("scatter.anim_variants", text="Remake", icon='FILE_REFRESH')
+            row.operator("scatter.anim_variants_remove", text="Remove", icon='X')
+        else:
+            layout.operator("scatter.anim_variants", icon='TIME')
+            layout.label(text="So animated items do not all move in step.")
+
+
 class VIEW3D_PT_scatter_material(_ScatterPanel, Panel):
     bl_label = "Material"
     bl_parent_id = "VIEW3D_PT_scatter"
@@ -1599,7 +1915,14 @@ class VIEW3D_PT_scatter_display(_ScatterPanel, Panel):
         layout.separator()
         col = layout.column(heading="Shadows")
         col.prop(ob, "visible_shadow", text="Cast Shadows")
-        layout.label(text="%s faces per item on average in renders" % _faces_label(mod), icon='STATS')
+        sub = layout.column(heading="Near Camera")
+        sub.active = ob.visible_shadow
+        row = sub.row(align=True)
+        row.prop(mod, "use_shadow_distance", text="")
+        sub2 = row.row(align=True)
+        sub2.active = mod.use_shadow_distance
+        sub2.prop(mod, "shadow_distance", text="")
+        layout.label(text="Items: %s faces each on average" % _faces_label(mod), icon='MEMORY')
         layout.separator()
         layout.operator("scatter.make_real", icon='DUPLICATE')
 
@@ -1630,6 +1953,13 @@ classes = (
     SCATTER_OT_generated,
     SCATTER_OT_place_items,
     SCATTER_OT_make_real,
+    SCATTER_OT_rule_add,
+    SCATTER_OT_rule_remove,
+    SCATTER_OT_rule_move,
+    SCATTER_MT_rule_add,
+    SCATTER_UL_rules,
+    SCATTER_OT_anim_variants,
+    SCATTER_OT_anim_variants_remove,
     SCATTER_UL_items,
     SCATTER_UL_areas,
     SCATTER_UL_surfaces,
@@ -1642,6 +1972,8 @@ classes = (
     VIEW3D_PT_scatter_transform,
     VIEW3D_PT_scatter_items_editor,
     VIEW3D_PT_scatter_camera,
+    VIEW3D_PT_scatter_effects,
+    VIEW3D_PT_scatter_animation,
     VIEW3D_PT_scatter_material,
     VIEW3D_PT_scatter_display,
 )

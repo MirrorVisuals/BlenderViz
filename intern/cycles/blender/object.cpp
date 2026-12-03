@@ -223,6 +223,26 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
     visibility &= object_ray_visibility(*b_parent);
   }
 
+  /* BlenderViz: the Scatter modifier marks items that cast no shadows with its `scatter_shadow`
+   * instance attribute (0: no shadow), per item or beyond a distance from the camera. */
+  if (is_instance && (visibility & PATH_RAY_VISIBILITY_SHADOW)) {
+    bool from_scatter = false;
+    for (const blender::ModifierData &b_mod : b_parent->modifiers) {
+      if (b_mod.type == blender::eModifierType_Scatter) {
+        from_scatter = true;
+        break;
+      }
+    }
+    float4 shadow;
+    if (from_scatter &&
+        BKE_object_dupli_find_rgba_attribute(
+            nullptr, b_deg_iter_data.dupli_object_current, nullptr, "scatter_shadow", &shadow.x) &&
+        shadow.x < 0.5f)
+    {
+      visibility &= ~PATH_RAY_VISIBILITY_SHADOW;
+    }
+  }
+
   /* TODO: make holdout objects on excluded layer invisible for non-camera rays. */
 #if 0
   if (use_holdout && (layer_flag & view_layer.exclude_layer)) {
