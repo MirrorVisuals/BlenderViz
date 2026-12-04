@@ -64,6 +64,35 @@ class PeopleBlenderTest(unittest.TestCase):
         self.assertEqual(inst, 50)
 
 
+class RetargetTest(unittest.TestCase):
+    def test_bone_names(self):
+        import viz_people_retarget as RT
+        cases = {"LeftForeArm": ("forearm", "L"), "mixamorig:RightUpLeg": ("thigh", "R"), "lowerarm_l": ("forearm", "L"),
+                 "calf_r": ("shin", "R"), "DEF-upper_arm.L": ("upperarm", "L"), "upperleg01.R": ("thigh", "R"),
+                 "Hips": ("hips", ""), "hip": ("hips", ""), "spine_02": ("spine", ""), "LeftHandIndex2": ("index2", "L"),
+                 "ball_l": ("toe", "L"), "lowerarm_twist_l": None, "HeadNub": None, "eyelid_r": None}
+        for name, want in cases.items():
+            self.assertEqual(RT.canon(name), want, name)
+
+    @unittest.skipUnless(HAVE, "Anima files not installed")
+    def test_identity_and_cross(self):
+        import viz_people_retarget as RT
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc = bpy.context.scene
+        k = anima_y.YFile(os.path.join(CLIPS, "Walk_Default.y")).skeleton()
+        src = viz_people._build_armature("src", k, sc.collection)
+        viz_people.apply_clip(src, k, "walk", k)
+        twin = src.copy(); twin.data = src.data.copy(); twin.animation_data_clear(); sc.collection.objects.link(twin)
+        RT.retarget(src, twin)
+        sc.frame_set(40)
+        err = max(((twin.matrix_world @ pb.head) - (src.matrix_world @ src.pose.bones[pb.name].head)).length
+                  for pb in twin.pose.bones)
+        self.assertLess(err, 1e-4)
+        ob, arm, sk = viz_people.import_y(MODEL, "512")
+        RT.retarget(src, arm)
+        self.assertLess(RT.direction_error(src, arm, 40), 0.5)
+
+
 class LibraryTest(unittest.TestCase):
     """Scanning, pairing, texture finding, unit fixing and building, on a generated test person."""
 
