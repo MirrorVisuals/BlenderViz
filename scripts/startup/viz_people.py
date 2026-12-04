@@ -410,6 +410,44 @@ def instance_by_type(nd, ln, points, types, kind, frame_index, rotation):
     return join.outputs[0]
 
 
+def bake_actor(mesh_ob, arm, action, name, frames=120, step=2, frames_parent=None, facing=None):
+    """Bake a person doing something in place (standing, talking, sitting): up to `frames` meshes,
+    one every `step` scene frames from the start of the action, facing +Y, centred on the hips.
+    Played back and forth (ping-pong) by areas, so clips that do not loop show no jump."""
+    sc = bpy.context.scene
+    fps = sc.render.fps / sc.render.fps_base
+    arm.animation_data.action = action
+    s, e = int(round(action.frame_range[0])), int(round(action.frame_range[1]))
+    n = max(2, min(frames, (e - s) // step + 1))
+    hips = _bone(arm, "hip") or arm.pose.bones[0]
+    sc.frame_set(s)
+    c = arm.matrix_world @ hips.head
+    fwd = facing if facing is not None else Vector((0, -1, 0))
+    align = Matrix.Rotation(math.atan2(fwd.x, fwd.y), 4, 'Z') @ Matrix.Translation(Vector((-c.x, -c.y, 0)))
+    dg = bpy.context.evaluated_depsgraph_get()
+    col = bpy.data.collections.new(name)
+    (frames_parent or sc.collection).children.link(col)
+    pts, meshes, hip_z = [], [], []
+    for i in range(n):
+        sc.frame_set(s + i * step)
+        hip_z.append((arm.matrix_world @ hips.head).z)
+        me, _ = _world_points(mesh_ob, dg)
+        me.transform(align)
+        me.name = "%s_%03d" % (name, i)
+        p = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get("co", p)
+        pts.append(p.reshape(-1, 3)); meshes.append(me)
+    for i, me in enumerate(meshes):
+        j = i + 1 if i + 1 < n else i - 1           # ping-pong: the neighbour in playing order
+        vel = (pts[j] - pts[i]) * (fps / step) * (1 if i + 1 < n else -1)
+        a = me.attributes.new("velocity", 'FLOAT_VECTOR', 'POINT'); a.data.foreach_set("vector", vel.ravel())
+        col.objects.link(bpy.data.objects.new(me.name, me))
+    col["people_frames"] = n
+    col["people_step"] = step
+    col["people_speed"] = 0.0
+    col["people_hip_z"] = float(sum(hip_z) / len(hip_z))
+    return col
+
+
 def _crowd_nodes(types, length):
     ng = bpy.data.node_groups.new("People Crowd", 'GeometryNodeTree')
     ng.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')

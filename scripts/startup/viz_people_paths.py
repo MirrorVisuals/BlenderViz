@@ -42,7 +42,7 @@ def walkers_root():
 
 def walker_types():
     root = bpy.data.collections.get(WALKERS)
-    return [c for c in root.children if c.get("people_frames")] if root else []
+    return [c for c in root.children if c.get("people_frames") and c.get("people_walker")] if root else []
 
 
 def make_walker(context, entry, motion):
@@ -145,11 +145,40 @@ class PeoplePath(bpy.types.PropertyGroup):
     side_jitter: FloatProperty(name="Sideways", default=0.12, min=0.0, soft_max=0.5, unit='LENGTH', update=_upd,
                                description="How far people wander from the middle of their lane")
     seed: IntProperty(name="Seed", default=1, update=_upd)
+    avoid_people: BoolProperty(name="Avoid People in Areas", default=True, update=_upd,
+                               description="Walkers step aside around people standing and sitting in areas")
+    obstacles: PointerProperty(name="Obstacles", type=bpy.types.Collection, update=_upd,
+                               description="Walkers step aside around these objects (walls, furniture, planters)")
+    avoid_distance: FloatProperty(name="Keep Away", default=0.8, min=0.2, soft_max=3.0, unit='LENGTH', update=_upd,
+                                  description="How far walkers keep from people and obstacles")
     walkers: CollectionProperty(type=PeopleWalkerRef)
     walker_index: IntProperty()
 
 
 # ---------------------------------------------------------------- building
+
+OBSTACLES = "People Obstacle Points"
+
+
+def refresh_obstacles():
+    """One flat point cloud of everyone standing or sitting in areas, for walkers to avoid."""
+    pts = []
+    for o in bpy.data.objects:
+        if o.type == 'MESH' and getattr(o, "people_area", None) is not None and o.people_area.area:
+            mw = o.matrix_world
+            pts += [(mw @ v.co) for v in o.data.vertices]
+    ob = bpy.data.objects.get(OBSTACLES)
+    if ob is None:
+        ob = bpy.data.objects.new(OBSTACLES, bpy.data.meshes.new(OBSTACLES))
+        walkers_root().objects.link(ob)
+    me = ob.data
+    me.clear_geometry()
+    me.vertices.add(len(pts))
+    if pts:
+        me.vertices.foreach_set("co", [c for p in pts for c in (p.x, p.y, 0.0)])
+    me.update()
+    return ob
+
 
 def curve_length(curve):
     dg = bpy.context.evaluated_depsgraph_get()
@@ -273,6 +302,7 @@ def _nodes(ob, types):
     oi = nd.new('GeometryNodeObjectInfo'); oi.transform_space = 'RELATIVE'; oi.inputs['Object'].default_value = p.curve
     clen = nd.new('GeometryNodeCurveLength'); ln.new(oi.outputs['Geometry'], clen.inputs[0])
     s0, lat, d, vel = attr("s0"), attr("lat"), attr("dir"), attr("vel")
+    d_attr = d
     s = op('FLOORED_MODULO', op('ADD', s0, op('MULTIPLY', op('MULTIPLY', d, vel), frame)), clen.outputs[0])
     smp = nd.new('GeometryNodeSampleCurve'); smp.mode = 'LENGTH'
     try:
@@ -287,6 +317,35 @@ def _nodes(ob, types):
     fwd = vop('NORMALIZE', fcomb.outputs[0])
     side = vop('NORMALIZE', vop('CROSS_PRODUCT', fwd, (0.0, 0.0, 1.0)))
     pos = vop('ADD', smp.outputs['Position'], vop('SCALE', side, scale=lat))
+    # step aside around people in areas and around obstacles: the closer, the further aside,
+    # away from the obstacle (or, head-on, towards the walker's own side of the path)
+    targets = []
+    if p.avoid_people:
+        oo = nd.new('GeometryNodeObjectInfo'); oo.transform_space = 'RELATIVE'
+        oo.inputs['Object'].default_value = refresh_obstacles()
+        targets.append((oo.outputs['Geometry'], 'POINTS', True))
+    if p.obstacles is not None:
+        cc = nd.new('GeometryNodeCollectionInfo'); cc.transform_space = 'RELATIVE'
+        cc.inputs['Collection'].default_value = p.obstacles
+        rl = nd.new('GeometryNodeRealizeInstances'); ln.new(cc.outputs[0], rl.inputs[0])
+        targets.append((rl.outputs[0], 'FACES', False))
+    R = p.avoid_distance
+    for geo, mode, flat in targets:
+        px = nd.new('GeometryNodeProximity'); px.target_element = mode
+        ln.new(geo, px.inputs['Target'] if 'Target' in px.inputs else px.inputs[0])
+        if flat:
+            fs = nd.new('ShaderNodeSeparateXYZ'); ln.new(pos, fs.inputs[0])
+            fc = nd.new('ShaderNodeCombineXYZ'); ln.new(fs.outputs['X'], fc.inputs['X']); ln.new(fs.outputs['Y'], fc.inputs['Y'])
+            src = fc.outputs[0]
+        else:
+            src = pos
+        ln.new(src, px.inputs['Source Position'])
+        away = vop('SUBTRACT', src, px.outputs['Position'])
+        d = vop('LENGTH', away)
+        amount = op('MINIMUM', op('MULTIPLY', op('MAXIMUM', op('SUBTRACT', R, d), 0.0), 1.6), R * 1.2)
+        s_ = op('ADD', vop('DOT_PRODUCT', away, side), op('MULTIPLY', d_attr, 0.05))
+        sgn = op('SIGN', s_)
+        pos = vop('ADD', pos, vop('SCALE', side, scale=op('MULTIPLY', sgn, amount)))
     if p.ground is not None:
         og = nd.new('GeometryNodeObjectInfo'); og.transform_space = 'RELATIVE'; og.inputs['Object'].default_value = p.ground
         rc = nd.new('GeometryNodeRaycast')
@@ -477,6 +536,8 @@ class VIEW3D_PT_people_paths(bpy.types.Panel):
         col.prop(p, "speed"); col.prop(p, "speed_var")
         col = layout.column(align=True)
         col.prop(p, "jitter"); col.prop(p, "side_jitter"); col.prop(p, "seed")
+        col = layout.column(align=True)
+        col.prop(p, "avoid_people"); col.prop(p, "obstacles"); col.prop(p, "avoid_distance")
         box = layout.box()
         box.label(text="Walkers", icon='COMMUNITY')
         for i, w in enumerate(p.walkers):
