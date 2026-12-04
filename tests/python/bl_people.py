@@ -212,6 +212,41 @@ class PathTest(unittest.TestCase):
         self.assertEqual(d.count(1.0), 2 * 10)                       # one way full
         self.assertEqual(d.count(-1.0), 2 * 4)                       # the other 40 %
 
+        # oncoming walkers make room: one narrow lane each way, so without it they pass 30 cm apart
+        p.share_along = 0.5; p.obstacles = None; p.avoid_people = False
+        p.lanes = 1; p.lane_width = 0.3; p.side_jitter = 0.0; p.personal_space = 0.9
+
+        def pass_gap():
+            gaps = []
+            for f in range(1, 120, 2):
+                sc.frame_set(f)
+                dg = bpy.context.evaluated_depsgraph_get()
+                pts = [(i.matrix_world.translation.copy(), i.matrix_world.to_3x3().col[1].x) for i in dg.object_instances
+                       if i.is_instance and i.parent and i.parent.name == ob.name]
+                del dg
+                a = [q for q, fx in pts if fx > 0]
+                b = [q for q, fx in pts if fx < 0]
+                gaps += [abs(qa.y - qb.y) for qa in a for qb in b if abs(qa.x - qb.x) < 0.25]
+            return min(gaps)
+        p.avoid_walkers = False
+        self.assertLess(pass_gap(), 0.4)
+        p.avoid_walkers = True
+        self.assertGreater(pass_gap(), 0.6)
+
+        # an open path: people walk past the end, then come back in past the other end
+        p.past_ends = 2.0
+        xs = []
+        for f in range(1, 240, 4):
+            sc.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            xs += [i.matrix_world.translation.x for i in dg.object_instances
+                   if i.is_instance and i.parent and i.parent.name == ob.name]
+            del dg
+        self.assertGreater(max(xs), 15.5)
+        self.assertLess(max(xs), 17.1)
+        self.assertLess(min(xs), -15.5)
+        self.assertGreater(min(xs), -17.1)
+
 
 class AreaTest(unittest.TestCase):
     @unittest.skipUnless(HAVE, "Anima files not installed")
@@ -317,6 +352,32 @@ class LibraryTest(unittest.TestCase):
         bpy.ops.wm.read_factory_settings(use_empty=True)
         with bpy.data.libraries.load(os.path.join(lib, "vendor_rp_test_posed_001.blend"), assets_only=True) as (src, dst):
             self.assertEqual(list(src.collections), ["rp_test_posed_001"])
+
+    def test_texture_size(self):
+        """Big textures get a smaller copy once (kept in a cache); Full points back at the original."""
+        import viz_people_library as L
+        src = os.path.join(self.tmp, "big_dif.jpg")
+        img = bpy.data.images.new("big", 512, 256)
+        img.filepath_raw = src; img.file_format = 'JPEG'; img.save()
+        bpy.data.images.remove(img)
+        small = L.sized_texture(src, 128)
+        try:
+            self.assertNotEqual(small, src)
+            self.assertTrue(small.endswith(".jpg"))
+            chk = bpy.data.images.load(small, check_existing=False)
+            self.assertEqual(tuple(chk.size), (128, 64))
+            bpy.data.images.remove(chk)
+            self.assertEqual(L.sized_texture(src, 128), small)          # made once, then reused
+            self.assertEqual(L.sized_texture(src, 1024), src)           # already small enough
+            im = bpy.data.images.load(src)
+            self.assertEqual(L.fit_images([im], "128"), 1)
+            self.assertEqual(os.path.normcase(bpy.path.abspath(im.filepath)), os.path.normcase(small))
+            self.assertEqual(L.fit_images([im], "128"), 0)
+            self.assertEqual(L.fit_images([im], "FULL"), 1)
+            self.assertEqual(os.path.normcase(bpy.path.abspath(im.filepath)), os.path.normcase(os.path.normpath(src)))
+        finally:
+            if os.path.exists(small) and small != src:
+                os.remove(small)
 
     def test_max_listing(self):
         """.max people are listed once (versions and renderer copies folded), with their picture."""

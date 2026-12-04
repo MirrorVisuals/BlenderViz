@@ -156,6 +156,18 @@ class PeoplePath(bpy.types.PropertyGroup):
                                description="Walkers step aside around these objects (walls, furniture, planters)")
     avoid_distance: FloatProperty(name="Keep Away", default=0.8, min=0.2, soft_max=3.0, unit='LENGTH', update=_upd,
                                   description="How far walkers keep from people and obstacles")
+    avoid_walkers: BoolProperty(name="Make Room for Oncoming", default=True, update=_upd,
+                                description="People walking towards each other see each other coming and both "
+                                            "move a little to their own side")
+    look_ahead: FloatProperty(name="Look Ahead", default=3.0, min=0.0, soft_max=10.0, unit='LENGTH', update=_upd,
+                              description="How far ahead walkers see others and obstacles: the further, the earlier "
+                                          "and gentler they step aside")
+    personal_space: FloatProperty(name="Passing Gap", default=0.9, min=0.3, soft_max=2.0, unit='LENGTH', update=_upd,
+                                  description="Distance two people keep between them when they pass each other")
+    past_ends: FloatProperty(name="Walk Past Ends", default=0.0, min=0.0, soft_max=10.0, unit='LENGTH', update=_upd,
+                             description="Open paths: people come in at one end and leave at the other, walking this "
+                                         "far past the end first (put the ends behind a door or out of view). "
+                                         "Closed curves loop")
     walkers: CollectionProperty(type=PeopleWalkerRef)
     walker_index: IntProperty()
 
@@ -185,6 +197,11 @@ def refresh_obstacles():
     return ob
 
 
+def is_closed(curve):
+    sp = curve.data.splines if curve.type == 'CURVE' else ()
+    return bool(sp) and all(s.use_cyclic_u for s in sp)
+
+
 def curve_length(curve):
     dg = bpy.context.evaluated_depsgraph_get()
     ev = curve.evaluated_get(dg)
@@ -208,11 +225,14 @@ def rebuild(ob):
         if c and w.weight > 0 and c.get("people_frames") and c.name not in seen:
             seen.add(c.name); types.append((c, w.weight))
     L = curve_length(p.curve)
+    cyclic = is_closed(p.curve)
+    ext = 0.0 if cyclic else p.past_ends
+    Lt = L + 2 * ext          # length a walker covers before coming back in
     rnd = random.Random(p.seed)
     co, at = [], {k: [] for k in ("s0", "lat", "dir", "vel", "frames", "kind", "rate", "offset")}
     if types and L > 0.1:
         total_w = sum(w for _, w in types)
-        full = max(1, int(L / p.spacing))
+        full = max(1, int(Lt / p.spacing))
         if p.direction == 'BOTH':
             plan = [(1, min(1.0, 2 * p.share_along)), (-1, min(1.0, 2 * (1 - p.share_along)))]
         else:
@@ -232,7 +252,7 @@ def rebuild(ob):
                         r -= types[ti][1]; ti += 1
                     t = types[ti][0]
                     nat = t["people_speed"]
-                    s0 = (k + 0.5 + rnd.uniform(-0.5, 0.5) * p.jitter) * L / max(per_lane, 1)
+                    s0 = (k + 0.5 + rnd.uniform(-0.5, 0.5) * p.jitter) * Lt / max(per_lane, 1)
                     co.append((0, 0, 0))
                     at["s0"].append(s0)
                     at["lat"].append(lat + rnd.uniform(-p.side_jitter, p.side_jitter))
@@ -261,10 +281,11 @@ def rebuild(ob):
     me.update()
     ob["people_count"] = len(co)
     ob["people_length"] = round(L, 2)
-    _nodes(ob, [t for t, _ in types])
+    ob["people_open"] = not cyclic
+    _nodes(ob, [t for t, _ in types], cyclic, ext)
 
 
-def _nodes(ob, types):
+def _nodes(ob, types, cyclic=True, ext=0.0):
     p = ob.people_path
     mod = next((m for m in ob.modifiers if m.type == 'NODES' and m.name == "People Path"), None)
     if mod is None:
@@ -315,7 +336,15 @@ def _nodes(ob, types):
     clen = nd.new('GeometryNodeCurveLength'); ln.new(oi.outputs['Geometry'], clen.inputs[0])
     s0, lat, d, vel = attr("s0"), attr("lat"), attr("dir"), attr("vel")
     d_attr = d
-    s = op('FLOORED_MODULO', op('ADD', s0, op('MULTIPLY', op('MULTIPLY', d, vel), frame)), clen.outputs[0])
+    run = op('ADD', s0, op('MULTIPLY', op('MULTIPLY', d, vel), frame))
+    if cyclic:
+        s = op('FLOORED_MODULO', run, clen.outputs[0])
+        past = None
+    else:
+        # open path: walk the curve plus a stretch past each end, then come back in at the other end
+        u = op('SUBTRACT', op('FLOORED_MODULO', run, op('ADD', clen.outputs[0], 2 * ext)), ext)
+        s = op('MINIMUM', op('MAXIMUM', u, 0.0), clen.outputs[0])
+        past = op('SUBTRACT', u, s)          # < 0 before the start, > 0 after the end
     smp = nd.new('GeometryNodeSampleCurve'); smp.mode = 'LENGTH'
     try:
         smp.use_all_curves = True
@@ -328,9 +357,22 @@ def _nodes(ob, types):
     fcomb = nd.new('ShaderNodeCombineXYZ'); ln.new(flat.outputs['X'], fcomb.inputs['X']); ln.new(flat.outputs['Y'], fcomb.inputs['Y'])
     fwd = vop('NORMALIZE', fcomb.outputs[0])
     side = vop('NORMALIZE', vop('CROSS_PRODUCT', fwd, (0.0, 0.0, 1.0)))
+    face = vop('SCALE', fwd, scale=d)       # the way this person walks
     pos = vop('ADD', smp.outputs['Position'], vop('SCALE', side, scale=lat))
-    # step aside around people in areas and around obstacles: the closer, the further aside,
-    # away from the obstacle (or, head-on, towards the walker's own side of the path)
+    if past is not None:
+        pos = vop('ADD', pos, vop('SCALE', fwd, scale=past))
+    look = p.look_ahead
+
+    def pick(a, b):
+        """Of two signed sidesteps, the larger one."""
+        cmp = nd.new('FunctionNodeCompare'); cmp.data_type = 'FLOAT'; cmp.operation = 'GREATER_EQUAL'
+        ln.new(op('ABSOLUTE', a), cmp.inputs[0]); ln.new(op('ABSOLUTE', b), cmp.inputs[1])
+        sw = nd.new('GeometryNodeSwitch'); sw.input_type = 'FLOAT'
+        ln.new(cmp.outputs[0], sw.inputs['Switch']); ln.new(b, sw.inputs['False']); ln.new(a, sw.inputs['True'])
+        return sw.outputs[0]
+
+    # 1. people in areas and obstacles: look at a few points ahead so the sidestep starts early,
+    #    then check again from the new spot and step further if still too close
     targets = []
     if p.avoid_people:
         oo = nd.new('GeometryNodeObjectInfo'); oo.transform_space = 'RELATIVE'
@@ -342,22 +384,63 @@ def _nodes(ob, types):
         rl = nd.new('GeometryNodeRealizeInstances'); ln.new(cc.outputs[0], rl.inputs[0])
         targets.append((rl.outputs[0], 'FACES', False))
     R = p.avoid_distance
-    for geo, mode, flat in targets:
+
+    def near(geo, mode, flatten, at_):
         px = nd.new('GeometryNodeProximity'); px.target_element = mode
         ln.new(geo, px.inputs['Target'] if 'Target' in px.inputs else px.inputs[0])
-        if flat:
-            fs = nd.new('ShaderNodeSeparateXYZ'); ln.new(pos, fs.inputs[0])
+        if flatten:
+            fs = nd.new('ShaderNodeSeparateXYZ'); ln.new(at_, fs.inputs[0])
             fc = nd.new('ShaderNodeCombineXYZ'); ln.new(fs.outputs['X'], fc.inputs['X']); ln.new(fs.outputs['Y'], fc.inputs['Y'])
             src = fc.outputs[0]
         else:
-            src = pos
+            src = at_
         ln.new(src, px.inputs['Source Position'])
         away = vop('SUBTRACT', src, px.outputs['Position'])
-        dist = vop('LENGTH', away)
-        amount = op('MINIMUM', op('MULTIPLY', op('MAXIMUM', op('SUBTRACT', R, dist), 0.0), 1.6), R * 1.2)
-        s_ = op('ADD', vop('DOT_PRODUCT', away, side), op('MULTIPLY', d_attr, 0.05))
-        sgn = op('SIGN', s_)
-        pos = vop('ADD', pos, vop('SCALE', side, scale=op('MULTIPLY', sgn, amount)))
+        sgn = op('SIGN', op('ADD', vop('DOT_PRODUCT', away, side), op('MULTIPLY', d_attr, 0.05)))
+        return vop('LENGTH', away), sgn
+
+    probes = [(0.0, 1.0)] + ([(look * 0.5, 0.85), (look, 0.6)] if look > 0.05 else [])
+    for geo, mode, flatten in targets:
+        shift = None
+        for k, w in probes:
+            at_ = pos if k == 0 else vop('ADD', pos, vop('SCALE', face, scale=k))
+            dist, sgn = near(geo, mode, flatten, at_)
+            amount = op('MULTIPLY', op('MINIMUM', op('MULTIPLY', op('MAXIMUM', op('SUBTRACT', R, dist), 0.0), 1.6), R * 1.5), w)
+            one = op('MULTIPLY', sgn, amount)
+            shift = one if shift is None else pick(shift, one)
+        pos = vop('ADD', pos, vop('SCALE', side, scale=shift))
+        dist, _ = near(geo, mode, flatten, pos)
+        more = op('MAXIMUM', op('SUBTRACT', R, dist), 0.0)
+        keep = op('SIGN', op('ADD', shift, op('MULTIPLY', d_attr, 0.001)))      # further the same way
+        pos = vop('ADD', pos, vop('SCALE', side, scale=op('MULTIPLY', keep, more)))
+    # 2. oncoming walkers (after their own sidesteps): find the nearest person walking the other
+    #    way, just ahead, and both move towards their own side until there is a passing gap
+    if p.avoid_walkers and p.direction == 'BOTH':
+        base = nd.new('GeometryNodeSetPosition'); ln.new(gi.outputs[0], base.inputs['Geometry']); ln.new(pos, base.inputs['Position'])
+        sep = nd.new('GeometryNodeSeparateGeometry'); sep.domain = 'POINT'
+        ln.new(base.outputs[0], sep.inputs['Geometry']); ln.new(op('GREATER_THAN', d, 0.0), sep.inputs['Selection'])
+        probe = pos      # the oncoming person nearest to us now: the one we are about to meet (or just met)
+        found = []
+        for other in (sep.outputs['Inverted'], sep.outputs['Selection']):
+            sn = nd.new('GeometryNodeSampleNearest'); sn.domain = 'POINT'
+            ln.new(other, sn.inputs['Geometry']); ln.new(probe, sn.inputs['Sample Position'])
+            si = nd.new('GeometryNodeSampleIndex'); si.data_type = 'FLOAT_VECTOR'; si.domain = 'POINT'
+            ln.new(other, si.inputs['Geometry']); ln.new(nd.new('GeometryNodeInputPosition').outputs[0], si.inputs['Value'])
+            ln.new(sn.outputs['Index'], si.inputs['Index'])
+            found.append(si.outputs[0])
+        sw = nd.new('GeometryNodeSwitch'); sw.input_type = 'VECTOR'
+        ln.new(op('GREATER_THAN', d, 0.0), sw.inputs['Switch']); ln.new(found[1], sw.inputs['False']); ln.new(found[0], sw.inputs['True'])
+        rel = vop('SUBTRACT', sw.outputs[0], pos)
+        ahead = vop('DOT_PRODUCT', rel, face)
+        across = vop('DOT_PRODUCT', rel, side)
+        # strongest when level with each other, fading over the look-ahead distance in front
+        # and over a metre once passed
+        reach = op('MAXIMUM', op('DIVIDE', ahead, max(look, 0.1)), op('MULTIPLY', ahead, -1.0))
+        closeness = op('MAXIMUM', op('SUBTRACT', 1.0, reach), 0.0)
+        need = op('MAXIMUM', op('SUBTRACT', p.personal_space, op('ABSOLUTE', across)), 0.0)
+        away = op('SIGN', op('ADD', op('MULTIPLY', across, -1.0), op('MULTIPLY', d_attr, 0.02)))
+        shift = op('MULTIPLY', op('MULTIPLY', away, op('MULTIPLY', need, 0.5)), closeness)
+        pos = vop('ADD', pos, vop('SCALE', side, scale=shift))
     if p.ground is not None:
         og = nd.new('GeometryNodeObjectInfo'); og.transform_space = 'RELATIVE'; og.inputs['Object'].default_value = p.ground
         rc = nd.new('GeometryNodeRaycast')
@@ -370,7 +453,6 @@ def _nodes(ob, types):
         ln.new(pos, sw.inputs['False']); ln.new(rc.outputs['Hit Position'], sw.inputs['True'])
         pos = sw.outputs[0]
     setp = nd.new('GeometryNodeSetPosition'); ln.new(gi.outputs[0], setp.inputs['Geometry']); ln.new(pos, setp.inputs['Position'])
-    face = vop('SCALE', fwd, scale=d)
     al = nd.new('FunctionNodeAlignRotationToVector'); al.axis = 'Y'
     ln.new(face, al.inputs['Vector'])
     rate, off, nfr, kind = attr("rate"), attr("offset"), attr("frames"), attr("kind")
@@ -575,6 +657,12 @@ class VIEW3D_PT_people_paths(bpy.types.Panel):
         col.prop(p, "jitter"); col.prop(p, "side_jitter"); col.prop(p, "seed")
         col = layout.column(align=True)
         col.prop(p, "avoid_people"); col.prop(p, "obstacles"); col.prop(p, "avoid_distance")
+        col = layout.column(align=True)
+        sub = col.column(align=True); sub.active = p.direction == 'BOTH'
+        sub.prop(p, "avoid_walkers"); sub.prop(p, "personal_space")
+        col.prop(p, "look_ahead")
+        if ob.get("people_open"):
+            layout.prop(p, "past_ends")
         box = layout.box()
         box.label(text="Walkers", icon='COMMUNITY')
         for i, w in enumerate(p.walkers):
