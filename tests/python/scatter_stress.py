@@ -464,6 +464,119 @@ def a_avoid():
             log("    toggle avoid", i)
 
 
+_LIBRARY_DIR = []
+
+
+def _library():
+    """The setups library, with the user's setups in a folder of this run."""
+    import tempfile
+    import viz_scatter_library as L
+    if not _LIBRARY_DIR:
+        _LIBRARY_DIR.append(tempfile.mkdtemp(prefix="scatter_stress_setups_"))
+        L.user_setups_dir = lambda: _LIBRARY_DIR[0]
+        L._reload_previews()
+    return L
+
+
+def a_library():
+    """Setups: make one on the terrain (downloading in the background when its models are not
+    there yet), save scatters as a setup, apply a setup's settings, add a library model."""
+    L = _library()
+    win, area, region = win_area()
+    wm = bpy.context.window_manager
+    setups = L.setups()
+    r = rng.random()
+    if r < 0.4 and setups:
+        s = rng.choice(setups)
+        terrain = ob("Terrain") or make_terrain()
+        for o in bpy.context.selected_objects:
+            o.select_set(False)
+        terrain.select_set(True)
+        curves = [o for o in bpy.data.objects if o.type == 'CURVE']
+        if curves and rng.random() < 0.5:
+            rng.choice(curves).select_set(True)
+        bpy.context.view_layer.objects.active = terrain
+        with override():
+            res = bpy.ops.scatter.setup_apply('EXEC_DEFAULT', setup=s["key"])
+        log("    setup %s: %s (missing %s)" % (s["name"], res, L.missing_models(s)))
+    elif r < 0.6:
+        sc, mod = current()
+        for o in bpy.context.selected_objects:
+            o.select_set(False)
+        sc.select_set(True)
+        bpy.context.view_layer.objects.active = sc
+        with override():
+            res = bpy.ops.scatter.setup_save('EXEC_DEFAULT', name="Stress %d" % rng.randrange(5),
+                                             use_thumbnail=rng.random() < 0.5)
+        log("    save setup from %s: %s" % (sc.name, res))
+    elif r < 0.8 and setups:
+        sc, mod = current()
+        bpy.context.view_layer.objects.active = sc
+        s = rng.choice(L.setups())
+        wm.scatter_setup = s["key"]
+        layer = str(rng.randrange(len(s["layers"])))
+        with override():
+            res = bpy.ops.scatter.setup_apply_settings('EXEC_DEFAULT', layer=layer)
+        log("    settings of %s layer %s onto %s: %s" % (s["name"], layer, sc.name, res))
+    else:
+        sc, mod = current()
+        bpy.context.view_layer.objects.active = sc
+        small = [m for m in L.MODELS if m not in {"fir_tree_01", "pine_tree_01", "jacaranda_tree",
+                                                 "pine_sapling_medium", "island_tree_01",
+                                                 "island_tree_02", "island_tree_03"}]
+        m = rng.choice(small)
+        with override():
+            res = bpy.ops.scatter.library_add_model('EXEC_DEFAULT', model=m)
+        log("    add model %s to %s: %s" % (m, sc.name, res))
+
+
+def a_ivy():
+    """Ivy: strokes over whatever is under them, settings, moving, removing strokes."""
+    import viz_ivy as V
+    ivies = [o for o in bpy.data.objects if o.ivy.is_ivy]
+    r = rng.random()
+    if r < 0.4 or not ivies:
+        ob_ivy = rng.choice(ivies) if ivies and rng.random() < 0.5 else V.new_ivy(bpy.context)
+        dg = bpy.context.evaluated_depsgraph_get()
+        x0, y0 = rng.uniform(-20, 20), rng.uniform(-20, 20)
+        ang = rng.uniform(0, math.tau)
+        pts = []
+        for k in range(rng.randrange(2, 40)):
+            x = x0 + math.cos(ang) * k * 0.15
+            y = y0 + math.sin(ang) * k * 0.15
+            hit, loc, normal, _i, _o, _m = bpy.context.scene.ray_cast(dg, (x, y, 60), (0, 0, -1))
+            if hit:
+                pts.append((loc, normal))
+        if len(pts) >= 2:
+            V.add_stroke(ob_ivy, pts)
+        n = V.grow(ob_ivy, dg)
+        log("    ivy %s: %d strokes, %d stems, %d faces" % (ob_ivy.name, len(ob_ivy.get("ivy_strokes", [])),
+                                                         n, len(ob_ivy.data.polygons)))
+    elif r < 0.75:
+        ob_ivy = rng.choice(ivies)
+        key, value = rng.choice([
+            ("length", rng.choice([0.0, 0.3, 1.2, 4.0])), ("branches", rng.choice([0.0, 4.0, 15.0])),
+            ("sub_branches", rng.random()), ("climb", rng.random()), ("cling", rng.random()),
+            ("wander", rng.random()), ("hang", rng.random()), ("leaves", rng.random() < 0.8),
+            ("leaf_size", rng.choice([0.01, 0.06, 0.2])), ("leaf_density", rng.choice([0.0, 30.0, 100.0])),
+            ("seed", rng.randrange(100)), ("step", rng.choice([0.01, 0.025, 0.08])),
+            ("stem_radius", rng.choice([0.001, 0.008, 0.04]))])
+        setattr(ob_ivy.ivy, key, value)
+        log("    ivy %s.%s = %s: %d faces" % (ob_ivy.name, key, value, len(ob_ivy.data.polygons)))
+    elif r < 0.9:
+        ob_ivy = rng.choice(ivies)
+        ob_ivy.location = (rng.uniform(-3, 3), rng.uniform(-3, 3), rng.uniform(-1, 1))
+        bpy.context.view_layer.update()
+        V.grow(ob_ivy)
+        log("    moved ivy %s" % ob_ivy.name)
+    else:
+        ob_ivy = rng.choice(ivies)
+        bpy.context.view_layer.objects.active = ob_ivy
+        with override():
+            res = bpy.ops.object.ivy_remove_stroke()
+        log("    remove stroke of %s: %s" % (ob_ivy.name, res))
+
+
 def a_pattern():
     sc, mod = current()
     import viz_scatter as vs
@@ -580,8 +693,11 @@ def a_save_reload():
 
 def a_copy_paste():
     with override():
+        # A few scatters and some other objects: pasting brings the scatters' items along, so
+        # copying every scatter each time doubles the scene.
+        chosen = {s.name for s in rng.sample(scatters(), min(4, len(scatters())))}
         for o in bpy.context.view_layer.objects:
-            o.select_set(o.name in {s.name for s in scatters()} or rng.random() < 0.5)
+            o.select_set(o.name in chosen or (rng.random() < 0.2 and len(bpy.data.objects) < 3000))
         bpy.ops.view3d.copybuffer()
         bpy.ops.view3d.pastebuffer()
     log("    copy & paste, now %d objects" % len(bpy.data.objects))
@@ -782,7 +898,7 @@ ACTIONS = [
     (a_undo, 8), (a_frame, 5), (a_shading, 3), (a_render, 1), (a_save_reload, 2),
     (a_copy_paste, 1), (a_duplicate, 2), (a_edit_items, 3), (a_anim_variants, 3),
     (a_make_real, 1), (a_tint, 1), (a_remove_modifier, 1), (a_paint, 4), (a_place, 3),
-    (a_new_scatter, 2), (a_avoid, 4),
+    (a_new_scatter, 2), (a_avoid, 4), (a_library, 4), (a_ivy, 4),
 ]
 
 

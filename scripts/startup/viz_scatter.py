@@ -1282,6 +1282,11 @@ class _ScatterPanel:
         return current_scatter(context)[1] is not None
 
 
+# Set by viz_scatter_library and viz_ivy: their sections under New Scatter.
+library_draw = None
+ivy_draw = None
+
+
 class VIEW3D_PT_scatter(Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -1291,6 +1296,10 @@ class VIEW3D_PT_scatter(Panel):
     def draw(self, context):
         layout = self.layout
         layout.operator("object.scatter_new", icon='ADD')
+        if library_draw is not None:
+            library_draw(layout, context)
+        if ivy_draw is not None:
+            ivy_draw(layout, context)
         ob, mod = current_scatter(context)
         scatters = [o for o in context.scene.objects if scatter_modifier(o) is not None]
         if scatters:
@@ -1353,6 +1362,8 @@ class VIEW3D_PT_scatter_geometry(_ScatterPanel, Panel):
         col.operator("scatter.item_move", icon='TRIA_UP', text="").direction = 'UP'
         col.operator("scatter.item_move", icon='TRIA_DOWN', text="").direction = 'DOWN'
         layout.label(text="Select objects and click + to add them.")
+        if hasattr(bpy.types, "SCATTER_MT_library_models"):
+            layout.menu("SCATTER_MT_library_models", icon='ASSET_MANAGER')
         items = mod.scatter_items
         if len(items) and 0 <= mod.active_item_index < len(items):
             item = items[mod.active_item_index]

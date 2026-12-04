@@ -1,0 +1,148 @@
+{
+ "name": "Shrub Border",
+ "description": "Two rows of shrubs and young firs and pines along a curve, with small plants in front. Select the curve and the ground, then click Scatter Setup.",
+ "layers": [
+  {
+   "name": "Shrubs",
+   "items": [
+    {
+     "model": "shrub_02",
+     "variants": "*",
+     "probability": 200.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "fir_sapling",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "pine_sapling_small",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    }
+   ],
+   "settings": {
+    "rotate_min": [
+     0,
+     0,
+     0
+    ],
+    "rotate_max": [
+     0,
+     0,
+     6.283185307179586
+    ],
+    "use_lock_scale": true,
+    "scale_min": [
+     0.9,
+     0.9,
+     0.9
+    ],
+    "scale_max": [
+     1.4,
+     1.4,
+     1.4
+    ],
+    "randomness": 1.0,
+    "distribution_mode": "PATH",
+    "path_spacing": 1.1,
+    "path_rows": 2,
+    "path_row_spacing": 0.9,
+    "path_spacing_random": 0.4,
+    "translate_min": [
+     -0.2,
+     -0.2,
+     0
+    ],
+    "translate_max": [
+     0.2,
+     0.2,
+     0
+    ],
+    "direction": 1.0,
+    "use_on_surfaces": true
+   }
+  },
+  {
+   "name": "Small Plants",
+   "items": [
+    {
+     "model": "shrub_01",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "shrub_03",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "shrub_04",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "nettle_plant",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "fern_02",
+     "variants": "*",
+     "probability": 50.0,
+     "cast_shadows": true
+    }
+   ],
+   "settings": {
+    "rotate_min": [
+     0,
+     0,
+     0
+    ],
+    "rotate_max": [
+     0,
+     0,
+     6.283185307179586
+    ],
+    "use_lock_scale": true,
+    "scale_min": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "scale_max": [
+     1.6,
+     1.6,
+     1.6
+    ],
+    "randomness": 1.0,
+    "distribution_mode": "PATH",
+    "path_spacing": 0.25,
+    "path_rows": 3,
+    "path_row_spacing": 0.25,
+    "path_lateral": -1.2,
+    "path_spacing_random": 0.6,
+    "translate_min": [
+     -0.1,
+     -0.1,
+     0
+    ],
+    "translate_max": [
+     0.1,
+     0.1,
+     0
+    ],
+    "direction": 0.8,
+    "use_on_surfaces": true
+   }
+  }
+ ],
+ "version": 1
+}
