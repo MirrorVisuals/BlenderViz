@@ -192,7 +192,10 @@ Scatter modifier, which places instances, so large scatters stay light.
   scale). Path and Reference items stay at the curve or marker, or drop onto the surfaces.
 - **Geometry:** objects or collections, each with a probability, scale, Z offset and collision
   radius, and Disabled (keeps its share as gaps). Global Scale.
-- **Distribution:** density in items per square meter, randomness (grid to random), a seed, Max
+- **Distribution:** Layout Random: density in items per square meter, randomness (grid to random);
+  or Layout Grid: rows and columns at a spacing in X and Y, with a row shift (0.5 staggers the rows,
+  for bricks or triangular planting), an angle, jitter and an offset, anchored at the scatter
+  object: orchards, vineyards, plantations, lamp posts, tiles. A seed, Max
   Items; a distribution map (an image laid over the plane, with size, offset, rotation, threshold,
   or used as a density map); collisions with a radius factor. The positions come from a grid
   anchored at the scatter object, each with its own random values, so adding an area or a surface

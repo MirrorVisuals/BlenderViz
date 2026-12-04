@@ -280,6 +280,12 @@ def a_settings():
         ("translate_max", lambda: tuple(rng.uniform(-3, 3) for _ in range(3))),
         ("path_side", lambda: rng.choice([-1.0, -0.5, 0.0, 1.0])),
         ("look_at", lambda: rng.choice(['NONE', 'CAMERA', 'OBJECT'])),
+        ("area_layout", lambda: rng.choice(['RANDOM', 'GRID'])),
+        ("grid_spacing", lambda: (rng.choice([0.05, 0.5, 2.0, 7.0]), rng.choice([0.05, 1.0, 3.0]))),
+        ("grid_angle", lambda: rng.uniform(-7.0, 7.0)),
+        ("grid_row_offset", lambda: rng.choice([0.0, 0.33, 0.5, 1.0])),
+        ("grid_jitter", lambda: rng.random()),
+        ("grid_offset", lambda: (rng.uniform(-50, 50), rng.uniform(-50, 50))),
         ("look_at_object", lambda: rng.choice([None, ob("House"), ob("Cam"), some_object()])),
     ]
     flags = ["use_collisions", "use_limit_altitude", "use_limit_slope", "use_lock_scale",

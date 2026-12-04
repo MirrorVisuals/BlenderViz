@@ -2510,6 +2510,11 @@ enum ScatterAvoidFlag {
 };
 
 /** #ScatterModifierData.look_at */
+enum ScatterAreaLayout {
+  MOD_SCATTER_LAYOUT_RANDOM = 0,
+  MOD_SCATTER_LAYOUT_GRID = 1,
+};
+
 enum ScatterLookAt {
   MOD_SCATTER_LOOK_AT_NONE = 0,
   /** The items turn around their up axis to face the camera. */
@@ -2813,6 +2818,18 @@ struct ScatterModifierData {
   float path_side = 0.0f;
   int avoids_num = 0;
   int active_avoid = 0;
+  /** Area mode: #ScatterAreaLayout, at random by density or on a grid of rows and columns. */
+  int area_layout = MOD_SCATTER_LAYOUT_RANDOM;
+  /** Grid layout: distance between the columns (X) and the rows (Y). */
+  float grid_spacing[2] = {2.0f, 2.0f};
+  /** Grid layout: turn of the grid around the scatter's Z axis (radians). */
+  float grid_angle = 0.0f;
+  /** Grid layout: every row shifts by this part of the column spacing (0.5: staggered rows). */
+  float grid_row_offset = 0.0f;
+  /** Grid layout: random move of each item, as a part of the spacing. */
+  float grid_jitter = 0.0f;
+  /** Grid layout: move of the whole grid. */
+  float grid_offset[2] = {0.0f, 0.0f};
 };
 
 /** \} */

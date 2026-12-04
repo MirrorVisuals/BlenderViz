@@ -9906,6 +9906,55 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
       prop, "Randomness", "0 places the items on a regular grid, 1 at random");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
+  static const EnumPropertyItem scatter_area_layout_items[] = {
+      {MOD_SCATTER_LAYOUT_RANDOM,
+       "RANDOM",
+       0,
+       "Random",
+       "Items per square meter, from a regular grid to fully random (Randomness)"},
+      {MOD_SCATTER_LAYOUT_GRID,
+       "GRID",
+       0,
+       "Grid",
+       "Rows and columns at a set spacing: orchards, vineyards, plantations, tiles"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "area_layout", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, scatter_area_layout_items);
+  RNA_def_property_ui_text(prop, "Layout", "How the items are spread over the areas");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "grid_spacing", PROP_FLOAT, PROP_XYZ_LENGTH);
+  RNA_def_property_array(prop, 2);
+  RNA_def_property_range(prop, 0.001f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.01f, 100.0f, 10, 3);
+  RNA_def_property_ui_text(
+      prop, "Spacing", "Distance between the columns (X) and between the rows (Y)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "grid_angle", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_ui_text(prop, "Angle", "Turn the grid around the scatter's Z axis");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "grid_row_offset", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Row Shift",
+                           "Shift every row by this part of the column spacing: 0.5 staggers the "
+                           "rows (bricks, triangular planting)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "grid_jitter", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(
+      prop, "Jitter", "Move each item at random, by up to this part of the spacing");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "grid_offset", PROP_FLOAT, PROP_TRANSLATION);
+  RNA_def_property_array(prop, 2);
+  RNA_def_property_ui_text(prop, "Offset", "Move the whole grid");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
   prop = RNA_def_property(srna, "max_items", PROP_INT, PROP_NONE);
   RNA_def_property_range(prop, 1, INT_MAX);
   RNA_def_property_ui_text(

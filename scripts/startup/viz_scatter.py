@@ -1404,10 +1404,21 @@ class VIEW3D_PT_scatter_distribution(_ScatterPanel, Panel):
             box.prop(mod, "use_reference_rotation")
             box.prop(mod, "use_reference_scale")
             box.prop(mod, "use_on_surfaces")
+        uv = mod.surface_mode == 'UV'
+        if mod.distribution_mode == 'AREA' and not uv:
+            layout.row().prop(mod, "area_layout", expand=True)
         col = layout.column(align=True)
         if mod.distribution_mode == 'AREA':
-            col.prop(mod, "density")
-            col.prop(mod, "randomness")
+            if uv or mod.area_layout == 'RANDOM':
+                col.prop(mod, "density")
+                col.prop(mod, "randomness")
+            else:
+                col.prop(mod, "grid_spacing", text="Spacing")
+                col.prop(mod, "grid_row_offset", slider=True)
+                col.prop(mod, "grid_angle")
+                col.prop(mod, "grid_jitter", slider=True)
+                col.prop(mod, "grid_offset", text="Offset")
+                col.separator()
         col.prop(mod, "seed")
         col.prop(mod, "max_items")
         layout.separator()

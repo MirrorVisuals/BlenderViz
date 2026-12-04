@@ -2376,31 +2376,82 @@ static void modify_geometry_set(ModifierData *md,
       }
       return;
     }
-    float cell = 1.0f / std::sqrt(std::max(smd->density, 1e-6f));
-    const float2 extent = domain.max - domain.min;
-    const double cells_wanted = double(extent.x / cell + 1.0) * double(extent.y / cell + 1.0);
-    if (cells_wanted > double(std::max(smd->max_items, 1))) {
-      cell *= float(std::sqrt(cells_wanted / double(std::max(smd->max_items, 1))));
-      BKE_modifier_set_warning(self, md, "Density limited by Max Items");
-    }
-    const int x0 = int(std::floor(domain.min.x / cell)), x1 = int(std::floor(domain.max.x / cell));
-    const int y0 = int(std::floor(domain.min.y / cell)), y1 = int(std::floor(domain.max.y / cell));
-    const int nx = x1 - x0 + 1, ny = y1 - y0 + 1;
-    const float jitter = std::clamp(smd->randomness, 0.0f, 1.0f);
-
-    /* Every cell is tried independently, then the kept ones are gathered in grid order. */
-    candidates.reinitialize(int64_t(nx) * ny);
-    threading::parallel_for(IndexRange(int64_t(nx) * ny), 4096, [&](const IndexRange range) {
-      for (const int64_t index : range) {
-        const int gx = x0 + int(index % nx);
-        const int gy = y0 + int(index / nx);
-        Candidate c;
-        c.rnd = CellRandom{uint32_t(gx), uint32_t(gy), seed};
-        c.p = float2((float(gx) + 0.5f + (c.rnd.get(0) - 0.5f) * jitter) * cell,
-                     (float(gy) + 0.5f + (c.rnd.get(1) - 0.5f) * jitter) * cell);
-        candidates[index] = process(c);
+    if (smd->area_layout == MOD_SCATTER_LAYOUT_GRID) {
+      /* Rows and columns at a set spacing, turned by the grid angle. The domain is taken into
+       * the grid's frame to find the rows and columns that can reach it. */
+      float2 spacing = math::max(float2(smd->grid_spacing), float2(1e-3f));
+      const float2 offset(smd->grid_offset);
+      const float cos_a = std::cos(smd->grid_angle), sin_a = std::sin(smd->grid_angle);
+      const float shift = std::clamp(smd->grid_row_offset, 0.0f, 1.0f);
+      Bounds<float2> local = {float2(FLT_MAX), float2(-FLT_MAX)};
+      for (const float2 corner : {domain.min,
+                                  float2(domain.max.x, domain.min.y),
+                                  domain.max,
+                                  float2(domain.min.x, domain.max.y)})
+      {
+        const float2 d = corner - offset;
+        math::min_max(float2(cos_a * d.x + sin_a * d.y, -sin_a * d.x + cos_a * d.y),
+                      local.min,
+                      local.max);
       }
-    });
+      /* One extra column on the left for the shifted rows. */
+      local.min.x -= spacing.x;
+      const float2 extent = local.max - local.min;
+      const double cells_wanted = double(extent.x / spacing.x + 1.0) *
+                                  double(extent.y / spacing.y + 1.0);
+      if (cells_wanted > double(std::max(smd->max_items, 1))) {
+        spacing *= float(std::sqrt(cells_wanted / double(std::max(smd->max_items, 1))));
+        BKE_modifier_set_warning(self, md, "Spacing widened to stay under Max Items");
+      }
+      const int x0 = int(std::floor(local.min.x / spacing.x));
+      const int x1 = int(std::ceil(local.max.x / spacing.x));
+      const int y0 = int(std::floor(local.min.y / spacing.y));
+      const int y1 = int(std::ceil(local.max.y / spacing.y));
+      const int nx = x1 - x0 + 1, ny = y1 - y0 + 1;
+      const float jitter = std::clamp(smd->grid_jitter, 0.0f, 1.0f);
+
+      candidates.reinitialize(int64_t(nx) * ny);
+      threading::parallel_for(IndexRange(int64_t(nx) * ny), 4096, [&](const IndexRange range) {
+        for (const int64_t index : range) {
+          const int gx = x0 + int(index % nx);
+          const int gy = y0 + int(index / nx);
+          Candidate c;
+          c.rnd = CellRandom{uint32_t(gx), uint32_t(gy), seed};
+          const float row_shift = shift * float(gy) - std::floor(shift * float(gy));
+          const float2 g((float(gx) + row_shift + (c.rnd.get(0) - 0.5f) * jitter) * spacing.x,
+                         (float(gy) + (c.rnd.get(1) - 0.5f) * jitter) * spacing.y);
+          c.p = offset + float2(cos_a * g.x - sin_a * g.y, sin_a * g.x + cos_a * g.y);
+          candidates[index] = process(c);
+        }
+      });
+    }
+    else {
+      float cell = 1.0f / std::sqrt(std::max(smd->density, 1e-6f));
+      const float2 extent = domain.max - domain.min;
+      const double cells_wanted = double(extent.x / cell + 1.0) * double(extent.y / cell + 1.0);
+      if (cells_wanted > double(std::max(smd->max_items, 1))) {
+        cell *= float(std::sqrt(cells_wanted / double(std::max(smd->max_items, 1))));
+        BKE_modifier_set_warning(self, md, "Density limited by Max Items");
+      }
+      const int x0 = int(std::floor(domain.min.x / cell)), x1 = int(std::floor(domain.max.x / cell));
+      const int y0 = int(std::floor(domain.min.y / cell)), y1 = int(std::floor(domain.max.y / cell));
+      const int nx = x1 - x0 + 1, ny = y1 - y0 + 1;
+      const float jitter = std::clamp(smd->randomness, 0.0f, 1.0f);
+
+      /* Every cell is tried independently, then the kept ones are gathered in grid order. */
+      candidates.reinitialize(int64_t(nx) * ny);
+      threading::parallel_for(IndexRange(int64_t(nx) * ny), 4096, [&](const IndexRange range) {
+        for (const int64_t index : range) {
+          const int gx = x0 + int(index % nx);
+          const int gy = y0 + int(index / nx);
+          Candidate c;
+          c.rnd = CellRandom{uint32_t(gx), uint32_t(gy), seed};
+          c.p = float2((float(gx) + 0.5f + (c.rnd.get(0) - 0.5f) * jitter) * cell,
+                       (float(gy) + 0.5f + (c.rnd.get(1) - 0.5f) * jitter) * cell);
+          candidates[index] = process(c);
+        }
+      });
+    }
   }
   if (ibuf) {
     BKE_image_release_ibuf(smd->distribution_map, ibuf, lock);
