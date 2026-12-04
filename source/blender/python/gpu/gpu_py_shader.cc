@@ -865,6 +865,12 @@ static PyGetSetDef pygpu_shader__tp_getseters[] = {
 static void pygpu_shader__tp_dealloc(BPyGPUShader *self)
 {
   if (self->is_builtin == false) {
+    /* A script may drop its last reference to a shader that is still bound, e.g. a draw
+     * handler that builds a shader and batch on every redraw. Unbind it first so freeing it
+     * is safe (otherwise this trips the "must be unbound" assert and aborts). */
+    if (GPU_shader_get_bound() == self->shader) {
+      GPU_shader_unbind();
+    }
     GPU_shader_free(self->shader);
   }
   Py_TYPE(self)->tp_free(reinterpret_cast<PyObject *>(self));
