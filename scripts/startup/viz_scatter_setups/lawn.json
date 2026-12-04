@@ -1,0 +1,60 @@
+{
+ "name": "Lawn",
+ "description": "Short, even Bermuda grass for gardens and parks. Many small pieces: a large lawn gets millions of items.",
+ "layers": [
+  {
+   "name": "Grass",
+   "items": [
+    {
+     "model": "grass_bermuda_01",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": false
+    }
+   ],
+   "settings": {
+    "rotate_min": [
+     0,
+     0,
+     0
+    ],
+    "rotate_max": [
+     0,
+     0,
+     6.283185307179586
+    ],
+    "use_lock_scale": true,
+    "scale_min": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "scale_max": [
+     1.4,
+     1.4,
+     1.4
+    ],
+    "randomness": 1.0,
+    "density": 900.0,
+    "direction": 0.4,
+    "use_shadow_distance": true,
+    "shadow_distance": 20.0,
+    "max_items": 6000000,
+    "display_percent": 10.0
+   },
+   "rules": [
+    {
+     "input": "NOISE",
+     "target": "SCALE",
+     "noise_size": 6.0,
+     "input_from": 0.3,
+     "input_to": 0.7,
+     "value_from": 0.85,
+     "value_to": 1.2,
+     "enabled": true
+    }
+   ]
+  }
+ ],
+ "version": 1
+}

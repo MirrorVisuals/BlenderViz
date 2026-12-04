@@ -1,0 +1,247 @@
+{
+ "name": "Forest Floor",
+ "description": "Ferns and small plants with fallen branches, bark, stumps and mossy rocks. Scatter it under trees.",
+ "layers": [
+  {
+   "name": "Stumps and Rocks",
+   "items": [
+    {
+     "model": "tree_stump_01",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "tree_stump_02",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "dead_tree_trunk",
+     "variants": "*",
+     "probability": 50.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "rock_moss_set_01",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true,
+     "scale": 0.6
+    },
+    {
+     "model": "rock_moss_set_02",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true,
+     "scale": 0.6
+    }
+   ],
+   "settings": {
+    "rotate_min": [
+     0,
+     0,
+     0
+    ],
+    "rotate_max": [
+     0,
+     0,
+     6.283185307179586
+    ],
+    "use_lock_scale": true,
+    "scale_min": [
+     0.7,
+     0.7,
+     0.7
+    ],
+    "scale_max": [
+     1.2,
+     1.2,
+     1.2
+    ],
+    "randomness": 1.0,
+    "density": 0.02,
+    "direction": 0.0,
+    "use_collisions": true
+   }
+  },
+  {
+   "name": "Debris",
+   "items": [
+    {
+     "model": "dry_branches_medium_01",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "bark_debris_01",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    }
+   ],
+   "settings": {
+    "rotate_min": [
+     0,
+     0,
+     0
+    ],
+    "rotate_max": [
+     0,
+     0,
+     6.283185307179586
+    ],
+    "use_lock_scale": true,
+    "scale_min": [
+     0.8,
+     0.8,
+     0.8
+    ],
+    "scale_max": [
+     1.25,
+     1.25,
+     1.25
+    ],
+    "randomness": 1.0,
+    "density": 0.6,
+    "direction": 0.0,
+    "diversity": "CLUSTERS",
+    "cluster_size": 3.0
+   },
+   "avoid": [
+    {
+     "layer": "Stumps and Rocks",
+     "margin": 0.1
+    }
+   ]
+  },
+  {
+   "name": "Ferns",
+   "items": [
+    {
+     "model": "fern_02",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    }
+   ],
+   "settings": {
+    "rotate_min": [
+     0,
+     0,
+     0
+    ],
+    "rotate_max": [
+     0,
+     0,
+     6.283185307179586
+    ],
+    "use_lock_scale": true,
+    "scale_min": [
+     0.8,
+     0.8,
+     0.8
+    ],
+    "scale_max": [
+     1.5,
+     1.5,
+     1.5
+    ],
+    "randomness": 1.0,
+    "density": 0.9,
+    "direction": 0.3,
+    "use_collisions": true,
+    "collision_scale": 0.6
+   },
+   "pattern": "PATCHES",
+   "avoid": [
+    {
+     "layer": "Stumps and Rocks",
+     "margin": 0.1
+    }
+   ]
+  },
+  {
+   "name": "Small Plants",
+   "items": [
+    {
+     "model": "shrub_03",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "shrub_04",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "weed_plant_02",
+     "variants": "*",
+     "probability": 100.0,
+     "cast_shadows": true
+    },
+    {
+     "model": "nettle_plant",
+     "variants": "*",
+     "probability": 50.0,
+     "cast_shadows": true
+    }
+   ],
+   "settings": {
+    "rotate_min": [
+     0,
+     0,
+     0
+    ],
+    "rotate_max": [
+     0,
+     0,
+     6.283185307179586
+    ],
+    "use_lock_scale": true,
+    "scale_min": [
+     0.9,
+     0.9,
+     0.9
+    ],
+    "scale_max": [
+     1.4,
+     1.4,
+     1.4
+    ],
+    "randomness": 1.0,
+    "density": 8.0,
+    "direction": 0.4,
+    "diversity": "CLUSTERS",
+    "cluster_size": 2.0
+   },
+   "rules": [
+    {
+     "input": "NOISE",
+     "target": "DENSITY",
+     "noise_size": 6.0,
+     "input_from": 0.35,
+     "input_to": 0.65,
+     "value_from": 0.2,
+     "value_to": 1.0,
+     "enabled": true
+    }
+   ],
+   "avoid": [
+    {
+     "layer": "Stumps and Rocks",
+     "margin": 0.1
+    },
+    {
+     "layer": "Ferns",
+     "margin": 0.0
+    }
+   ]
+  }
+ ],
+ "version": 1
+}

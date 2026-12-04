@@ -263,10 +263,38 @@ Scatter modifier, which places instances, so large scatters stay light.
 - **Animation:** Make Animation Variants copies an animated item a few times with its timing
   shifted (object, armature and shape key actions through NLA, Alembic caches through their frame
   offset, Wave modifiers), and scatters them together so the items do not move in step.
+- **Library:** ready-made setups at the top of the Scatter tab, with thumbnails: Meadow, Lawn,
+  Wildflower Field, Forest Floor, Young Forest, Shrub Border, Rocky Ground and Orchard. A setup is
+  one or more scatters (layers) with their settings, effects, patterns and avoid links: select
+  the ground (and curves for areas or paths) and click Scatter Setup. Apply Settings copies one
+  layer's settings onto the scatter you have. Save Setup keeps your own scatters as a setup with a
+  thumbnail from the viewport, and their items in a .blend next to it, so they work in any file.
+  The setups are .json files in `scripts/startup/viz_scatter_setups` (written by
+  `make_setups.py`) and in the user's `datafiles/scatter_setups` folder.
+- **Models:** real plants, trees and rocks from Poly Haven (CC0): grass, flowers, ferns, shrubs,
+  young firs and pines, trees, rocks, stumps and debris. They are downloaded through the Poly
+  Haven API the first time a setup needs them (in the background, with progress, and only the
+  models missing), then kept in `datafiles/blenderviz_nature` for every later file, so BlenderViz
+  itself stays small. Each variant becomes an item and its lighter LOD its stand-in; the parts
+  Poly Haven's generators use (trunks, leaf cards, twigs) are left out. Add from Library (under the
+  items) adds a single model. Models: Powered by Poly Haven.
 - **Make Real:** turns the items into real objects in a collection and switches the scatter off.
 - **Display:** the viewport shows a percentage of the items, at most a maximum, as the items, boxes
   or points; renders always use all of them in full. Each instance has `scatter_item` and
   `scatter_random` attributes for materials.
+
+### Ivy: draw a stroke and ivy grows from it
+
+`viz_ivy.py`, in the Scatter tab (Draw Ivy) and Add > Ivy. Drag over walls, fences, rocks or trees:
+the stroke is the main vine, following the surfaces under it, and side branches grow from it by
+simple rules: they keep their direction, climb, cling to the nearest surface, slide along what
+they run into and hang down where nothing holds them. Three- and five-lobed ivy leaves sit along
+the stems, facing away from the surface, each with a random value (`ivy_random`) for its color.
+The ivy is one mesh object with a stem and a leaf material; its strokes are kept on the object
+(in its own space, so moving it moves them), and every setting grows it again live: Branch Length,
+Branches, Sub-Branches, Climb, Cling, Wander, Hang, Stem Thickness, Leaf Size, Density and Size
+Random, Seed and Detail. Draw Ivy with an ivy selected adds strokes to it; Remove Last Stroke
+takes one back.
 
 ### Slice Plane, as in other DCCs
 
