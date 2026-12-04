@@ -217,6 +217,7 @@ def retarget(src, dst, frames=None, name=None):
     fwd_t = _facing(dst)
     up = Vector((0, 0, 1))
     align = {}
+    end_bones = []
     for t, s in pairs:
         dt = _dir_rest(dst, dst.data.bones[t])
         ds = yaw @ _dir_rest(src, src.data.bones[s])
@@ -226,8 +227,18 @@ def retarget(src, dst, frames=None, name=None):
             # its own convention (a hip bone may point up or down), and their children hang off-axis
             align[t] = Quaternion()
             continue
+        if _joint_child(dst, dst.data.bones[t]) is None or _joint_child(src, src.data.bones[s]) is None:
+            # an end bone (toe, fingertip): no next joint to aim at, and a bone's own direction is
+            # arbitrary in FBX files, so it is lined up like its parent and bends with it as in the source
+            end_bones.append(t)
+            continue
         ref = up if c[0] in ("foot", "toe") else fwd_t
         align[t] = _frame(ds, ref) @ _frame(dt, ref).inverted()
+    for t in sorted(end_bones, key=lambda n: _depth(dst.data.bones[n])):
+        p = dst.data.bones[t].parent
+        while p is not None and p.name not in align:
+            p = p.parent
+        align[t] = align[p.name] if p is not None else Quaternion()
     # hips travel scaled by leg length (hip to knee to ankle), so the feet keep their footing
     scale = 1.0
     rest_hips_s = rest_hips_t = Vector()
@@ -319,6 +330,8 @@ def direction_error(src, dst, frame):
     for t, s in _pairs(src, dst):
         c = canon(t[len(_prefix(dst)):])
         if c is None or c[0] in ("hips", "spine", "neck", "head"):
+            continue
+        if _joint_child(dst, dst.data.bones[t]) is None or _joint_child(src, src.data.bones[s]) is None:
             continue
         dt = _dir_pose(dst, t)
         ds = yaw @ _dir_pose(src, s)
