@@ -168,6 +168,50 @@ class PathTest(unittest.TestCase):
             self.assertEqual(len(set(who.values())), 2)
             self.assertEqual(len(who), ob["people_count"])     # every person tracked once
 
+        # everybody faces the way they walk, in both directions, with obstacles in the way
+        bpy.ops.mesh.primitive_cylinder_add(radius=0.5, location=(2, 0, 0.5))
+        obst = bpy.data.collections.new("obst"); sc.collection.children.link(obst)
+        cyl = bpy.context.object
+        for c in list(cyl.users_collection):
+            c.objects.unlink(cyl)
+        obst.objects.link(cyl)
+        ob.people_path.obstacles = obst
+
+        def moves(f):
+            out = {}
+            for f2 in (f, f + 1):
+                sc.frame_set(f2)
+                dg = bpy.context.evaluated_depsgraph_get()
+                for i in dg.object_instances:
+                    if i.is_instance and i.parent and i.parent.name == ob.name:
+                        out.setdefault(tuple(i.persistent_id), []).append(
+                            (i.matrix_world.translation.copy(), i.matrix_world.to_3x3().col[1].normalized()))
+                del dg
+            # leave out anyone wrapping round from one end of the street to the other
+            return [(v[1][0] - v[0][0], v[0][1]) for v in out.values()
+                    if len(v) == 2 and (v[1][0] - v[0][0]).length < 1.0]
+
+        def check_facing():
+            n = 0
+            for mv, face in moves(20):
+                if mv.length > 1e-4 and abs(mv.y) < abs(mv.x):     # walking along the street
+                    self.assertGreater(face.dot(mv.normalized()), 0.5, "someone walks backwards")
+                    n += 1
+            return n
+        self.assertGreater(check_facing(), 20)
+        p = ob.people_path
+        p.direction = 'ALONG'
+        along = sum(1 for mv, _ in moves(20) if mv.x > 1e-4)
+        self.assertGreaterEqual(along, ob["people_count"] - 2)       # all walk +X (the curve's way)
+        self.assertGreater(check_facing(), 10)
+        p.direction = 'AGAINST'
+        self.assertGreaterEqual(sum(1 for mv, _ in moves(20) if mv.x < -1e-4), ob["people_count"] - 2)
+        p.direction = 'BOTH'
+        p.share_along = 0.8
+        d = [v.value for v in ob.data.attributes["dir"].data]
+        self.assertEqual(d.count(1.0), 2 * 10)                       # one way full
+        self.assertEqual(d.count(-1.0), 2 * 4)                       # the other 40 %
+
 
 class AreaTest(unittest.TestCase):
     @unittest.skipUnless(HAVE, "Anima files not installed")

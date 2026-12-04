@@ -9,7 +9,7 @@ import math
 import random
 
 import bpy
-from bpy.props import (BoolProperty, CollectionProperty, FloatProperty, IntProperty, PointerProperty,
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty,
                        StringProperty)
 from mathutils import Matrix, Vector
 
@@ -135,7 +135,12 @@ class PeoplePath(bpy.types.PropertyGroup):
                            description="Distance between people walking in the same lane")
     lanes: IntProperty(name="Lanes", default=2, min=1, max=8, update=_upd, description="Lanes in each direction")
     lane_width: FloatProperty(name="Lane Width", default=0.75, min=0.3, soft_max=2.0, unit='LENGTH', update=_upd)
-    both_ways: BoolProperty(name="Both Ways", default=True, update=_upd, description="People walk in both directions")
+    direction: EnumProperty(name="Direction", update=_upd, default='BOTH',
+                            items=(('BOTH', "Both Ways", "People walk in both directions, each on their own side"),
+                                   ('ALONG', "Along", "Everybody walks the way the curve goes"),
+                                   ('AGAINST', "Against", "Everybody walks against the way the curve goes")))
+    share_along: FloatProperty(name="Share Along", default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                               description="With both ways: how many of the people walk the way the curve goes")
     speed: FloatProperty(name="Speed", default=1.25, min=0.3, soft_max=2.5, unit='VELOCITY', update=_upd,
                          description="Walking speed (metres per second)")
     speed_var: FloatProperty(name="Speed Variation", default=0.12, min=0.0, max=0.5, subtype='FACTOR', update=_upd,
@@ -207,12 +212,19 @@ def rebuild(ob):
     co, at = [], {k: [] for k in ("s0", "lat", "dir", "vel", "frames", "kind", "rate", "offset")}
     if types and L > 0.1:
         total_w = sum(w for _, w in types)
-        per_lane = max(1, int(L / p.spacing))
-        dirs = [1] + ([-1] if p.both_ways else [])
-        for d in dirs:
+        full = max(1, int(L / p.spacing))
+        if p.direction == 'BOTH':
+            plan = [(1, min(1.0, 2 * p.share_along)), (-1, min(1.0, 2 * (1 - p.share_along)))]
+        else:
+            plan = [(1 if p.direction == 'ALONG' else -1, 1.0)]
+        for d, fill in plan:
+            per_lane = int(round(full * fill))
             for j in range(p.lanes):
                 v = p.speed * (1.0 + rnd.uniform(-p.speed_var, p.speed_var))
-                lat = d * p.lane_width * (j + 0.5)
+                if p.direction == 'BOTH':
+                    lat = d * p.lane_width * (j + 0.5)          # keep to the right
+                else:
+                    lat = p.lane_width * (j - (p.lanes - 1) / 2.0)   # one way: lanes centred on the curve
                 for k in range(per_lane):
                     r = rnd.uniform(0, total_w)
                     ti = 0
@@ -220,7 +232,7 @@ def rebuild(ob):
                         r -= types[ti][1]; ti += 1
                     t = types[ti][0]
                     nat = t["people_speed"]
-                    s0 = (k + 0.5 + rnd.uniform(-0.5, 0.5) * p.jitter) * L / per_lane
+                    s0 = (k + 0.5 + rnd.uniform(-0.5, 0.5) * p.jitter) * L / max(per_lane, 1)
                     co.append((0, 0, 0))
                     at["s0"].append(s0)
                     at["lat"].append(lat + rnd.uniform(-p.side_jitter, p.side_jitter))
@@ -341,8 +353,8 @@ def _nodes(ob, types):
             src = pos
         ln.new(src, px.inputs['Source Position'])
         away = vop('SUBTRACT', src, px.outputs['Position'])
-        d = vop('LENGTH', away)
-        amount = op('MINIMUM', op('MULTIPLY', op('MAXIMUM', op('SUBTRACT', R, d), 0.0), 1.6), R * 1.2)
+        dist = vop('LENGTH', away)
+        amount = op('MINIMUM', op('MULTIPLY', op('MAXIMUM', op('SUBTRACT', R, dist), 0.0), 1.6), R * 1.2)
         s_ = op('ADD', vop('DOT_PRODUCT', away, side), op('MULTIPLY', d_attr, 0.05))
         sgn = op('SIGN', s_)
         pos = vop('ADD', pos, vop('SCALE', side, scale=op('MULTIPLY', sgn, amount)))
@@ -498,6 +510,25 @@ class PEOPLE_OT_path_remove_walker(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class PEOPLE_OT_path_flip(bpy.types.Operator):
+    """Turn the walking direction around (with both ways: swap how many walk each way)"""
+    bl_idname = "people.path_flip"
+    bl_label = "Flip Direction"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return path_of(context) is not None
+
+    def execute(self, context):
+        p = path_of(context).people_path
+        if p.direction == 'BOTH':
+            p.share_along = 1.0 - p.share_along
+        else:
+            p.direction = 'AGAINST' if p.direction == 'ALONG' else 'ALONG'
+        return {'FINISHED'}
+
+
 class PEOPLE_OT_path_rebuild(bpy.types.Operator):
     """Place the people again (after editing the curve)"""
     bl_idname = "people.path_rebuild"
@@ -531,7 +562,13 @@ class VIEW3D_PT_people_paths(bpy.types.Panel):
         col = layout.column(align=True)
         col.prop(p, "curve"); col.prop(p, "ground")
         col = layout.column(align=True)
-        col.prop(p, "spacing"); col.prop(p, "lanes"); col.prop(p, "lane_width"); col.prop(p, "both_ways")
+        col.prop(p, "spacing"); col.prop(p, "lanes"); col.prop(p, "lane_width")
+        col = layout.column(align=True)
+        row = col.row(align=True)
+        row.prop(p, "direction", expand=True)
+        if p.direction == 'BOTH':
+            col.prop(p, "share_along")
+        col.operator(PEOPLE_OT_path_flip.bl_idname, icon='ARROW_LEFTRIGHT')
         col = layout.column(align=True)
         col.prop(p, "speed"); col.prop(p, "speed_var")
         col = layout.column(align=True)
@@ -551,7 +588,7 @@ class VIEW3D_PT_people_paths(bpy.types.Panel):
 
 
 classes = (PeopleWalkerRef, PeoplePath, PEOPLE_OT_path_new, PEOPLE_OT_path_add_walker, PEOPLE_OT_path_remove_walker,
-           PEOPLE_OT_path_rebuild, VIEW3D_PT_people_paths)
+           PEOPLE_OT_path_flip, PEOPLE_OT_path_rebuild, VIEW3D_PT_people_paths)
 
 
 def register():
