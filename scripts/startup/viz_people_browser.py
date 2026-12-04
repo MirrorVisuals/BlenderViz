@@ -389,6 +389,11 @@ class VIEW3D_PT_people(bpy.types.Panel):
             sub = row.row(align=True)
             sub.enabled = has_scatter
             sub.operator(PEOPLE_OT_add_person.bl_idname, text="Add to Scatter", icon='OUTLINER_OB_POINTCLOUD').action = 'SCATTER'
+        try:
+            import viz_people_retarget
+            viz_people_retarget.draw_motion(layout, context)
+        except Exception:
+            pass
         if _jobs:
             layout.label(text="Converting %d .max %s" % (len(_jobs), "person" if len(_jobs) == 1 else "people"), icon='TIME')
         layout.label(text="%d people" % len(_state["people"]), icon='COMMUNITY')
