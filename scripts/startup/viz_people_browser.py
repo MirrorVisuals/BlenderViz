@@ -165,6 +165,7 @@ def get_person(context, entry):
         col = _append_collection(path)
         if col is not None:
             col["people_id"] = entry["id"]
+            L.fit_images(L.people_images(list(col.all_objects)))
             return col
     return convert(context, entry)
 
@@ -429,11 +430,25 @@ class VIEW3D_PT_people_folders(bpy.types.Panel):
         else:
             layout.operator(L.PEOPLE_OT_build_library.bl_idname, text="Convert All Now", icon='FILE_REFRESH')
         layout.operator(L.PEOPLE_OT_open_library.bl_idname, icon='FILEBROWSER')
+        layout.separator()
+        row = layout.row(align=True)
+        row.label(text="Textures", icon='TEXTURE')
+        row.prop(context.window_manager, "people_texture_size", expand=True)
+        layout.operator(L.PEOPLE_OT_fit_textures.bl_idname, icon='FILE_REFRESH')
         layout.operator(L.PEOPLE_OT_save_export_script.bl_idname, icon='SCRIPT')
 
 
 def _changed(self, context):
     _state["items_key"] = None
+
+
+def _tex_get(self):
+    keys = [k for k, _, _ in L.TEXTURE_SIZES]
+    return keys.index(L.texture_size())
+
+
+def _tex_set(self, value):
+    L.set_texture_size(L.TEXTURE_SIZES[value][0])
 
 
 classes = (PEOPLE_OT_browser_refresh, PEOPLE_OT_add_person, VIEW3D_PT_people, VIEW3D_PT_people_folders)
@@ -446,6 +461,10 @@ def register():
     WM.people_source = EnumProperty(name="Folder", items=_source_items, update=_changed)
     WM.people_kind = EnumProperty(name="Kind", items=KINDS, update=_changed)
     WM.people_pick = EnumProperty(name="Person", items=_pick_items)
+    WM.people_texture_size = EnumProperty(
+        name="Texture Size", items=L.TEXTURE_SIZES, get=_tex_get, set=_tex_set,
+        description="Largest texture size for people added from now on. Smaller textures keep files light; "
+                    "the originals are never changed")
     for c in classes:
         bpy.utils.register_class(c)
 
@@ -455,7 +474,7 @@ def unregister():
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
     WM = bpy.types.WindowManager
-    for p in ("people_filter", "people_source", "people_kind", "people_pick"):
+    for p in ("people_filter", "people_source", "people_kind", "people_pick", "people_texture_size"):
         delattr(WM, p)
     if _previews is not None:
         bpy.utils.previews.remove(_previews); _previews = None

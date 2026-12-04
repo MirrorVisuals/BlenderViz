@@ -46,6 +46,110 @@ def library_dir():
     return bpy.utils.user_resource('DATAFILES', path=os.path.join("blenderviz_people", LIBRARY_NAME), create=True)
 
 
+# ---------------------------------------------------------------- texture size
+
+TEXTURE_SIZES = (("1024", "1K", "Textures at most 1024 pixels: light, for crowds seen from afar"),
+                 ("2048", "2K", "Textures at most 2048 pixels: sharp enough for most shots"),
+                 ("4096", "4K", "Textures at most 4096 pixels: for people close to the camera"),
+                 ("FULL", "Full", "The textures as the library has them (often 8K: heavy)"))
+_IMG_SAVE = {".png": 'PNG', ".tga": 'PNG', ".tif": 'PNG', ".tiff": 'PNG', ".bmp": 'PNG'}
+_small = set()   # originals already within a size, so they are not loaded again
+
+
+def texture_size():
+    v = load_settings().get("texture_size", "2048")
+    return v if v in {k for k, _, _ in TEXTURE_SIZES} else "2048"
+
+
+def set_texture_size(v):
+    s = load_settings(); s["texture_size"] = v; save_settings(s)
+
+
+def sized_texture(path, px):
+    """A copy of the image no larger than px pixels on its long side, made once and kept in
+    the library's texture cache. Returns the original path when it is already that small."""
+    path = os.path.normpath(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return path
+    stem, ext = os.path.splitext(os.path.basename(path))
+    ext = ext.lower()
+    if ext in (".exr", ".hdr"):
+        return path
+    import hashlib
+    tag = hashlib.md5(("%s|%d|%d" % (os.path.normcase(path), int(st.st_mtime), st.st_size)).encode()).hexdigest()[:8]
+    key = (os.path.normcase(path), px)
+    if key in _small:
+        return path
+    d = bpy.utils.user_resource('DATAFILES', path=os.path.join("blenderviz_people", "textures", str(px)), create=True)
+    fmt = _IMG_SAVE.get(ext, 'JPEG')
+    out = os.path.join(d, "%s_%s%s" % (stem, tag, ".png" if fmt == 'PNG' else ".jpg"))
+    if os.path.exists(out):
+        return out
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        w, h = img.size
+        if max(w, h) <= px or w == 0:
+            _small.add(key)
+            return path
+        f = px / max(w, h)
+        img.scale(max(1, round(w * f)), max(1, round(h * f)))
+        img.filepath_raw = out
+        img.file_format = fmt
+        img.save(quality=92)
+        return out
+    except Exception as ex:
+        print("people: could not resize", path, ex)
+        return path
+    finally:
+        bpy.data.images.remove(img)
+
+
+def _tree_images(nt, out, seen):
+    if nt is None or nt in seen:
+        return
+    seen.add(nt)
+    for n in nt.nodes:
+        if n.type == 'TEX_IMAGE' and n.image:
+            out.add(n.image)
+        elif n.type == 'GROUP':
+            _tree_images(n.node_tree, out, seen)
+
+
+def people_images(objs=None):
+    """Images used by people: by the given objects, or by every person in the file."""
+    if objs is None:
+        objs = [o for o in bpy.data.objects if o.get("people_source") or
+                any(c.get("people_id") or c.get("people_walker") for c in o.users_collection)]
+    out, seen = set(), set()
+    for o in objs:
+        for s in getattr(o, "material_slots", ()):
+            if s.material and s.material.use_nodes:
+                _tree_images(s.material.node_tree, out, seen)
+    out |= {i for i in bpy.data.images if i.get("people_original")}
+    return out
+
+
+def fit_images(images, size=None):
+    """Point the images at copies of the chosen size, or back at the originals for Full.
+    The original path stays on the image, so the size can be changed again later."""
+    size = size or texture_size()
+    changed = 0
+    for img in images:
+        if img is None or img.source != 'FILE' or img.packed_file or img.library:
+            continue
+        orig = img.get("people_original") or bpy.path.abspath(img.filepath)
+        if not orig or not os.path.exists(orig):
+            continue
+        want = orig if size == "FULL" else sized_texture(orig, int(size))
+        if os.path.normcase(os.path.normpath(bpy.path.abspath(img.filepath))) != os.path.normcase(os.path.normpath(want)):
+            img["people_original"] = orig
+            img.filepath = want
+            changed += 1
+    return changed
+
+
 # ---------------------------------------------------------------- scanning
 
 def _slug(s):
@@ -366,8 +470,13 @@ def import_person(entry, which="render"):
     import viz_people
     path = entry["files"][which]
     if entry["format"] == "y":
-        ob, arm, _ = viz_people.import_y(path, "2048")
+        size = texture_size()
+        ob, arm, _ = viz_people.import_y(path, "render" if size in ("4096", "FULL") else size)
         objs = [o for o in (ob, arm) if o]
+        for o in objs:
+            o["people_source"] = path
+        if size != "FULL":
+            fit_images(people_images(objs), size)
         return objs, arm
     before = set(bpy.data.objects)
     if path.lower().endswith(".obj"):
@@ -399,6 +508,7 @@ def import_person(entry, which="render"):
     arm = next((o for o in objs if o.type == 'ARMATURE'), None)
     for o in objs:
         o["people_source"] = path
+    fit_images(people_images(objs))
     return [root] + objs, arm
 
 
@@ -777,7 +887,27 @@ class PEOPLE_OT_open_library(bpy.types.Operator):
         return {'FINISHED'}
 
 
-classes = (PEOPLE_OT_add_folder, PEOPLE_OT_remove_folder, PEOPLE_OT_build_library, PEOPLE_OT_cancel_build,
+class PEOPLE_OT_fit_textures(bpy.types.Operator):
+    """Give every person in this file textures of the chosen size (the originals are kept, so you can change it again)"""
+    bl_idname = "people.fit_textures"
+    bl_label = "Apply to This File"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        size = texture_size()
+        wm = context.window_manager
+        imgs = people_images()
+        wm.progress_begin(0, 1)
+        try:
+            n = fit_images(imgs, size)
+        finally:
+            wm.progress_end()
+        label = dict((k, l) for k, l, _ in TEXTURE_SIZES)[size]
+        self.report({'INFO'}, "%d of %d people textures set to %s" % (n, len(imgs), label))
+        return {'FINISHED'}
+
+
+classes = (PEOPLE_OT_fit_textures, PEOPLE_OT_add_folder, PEOPLE_OT_remove_folder, PEOPLE_OT_build_library, PEOPLE_OT_cancel_build,
            PEOPLE_OT_save_export_script, PEOPLE_OT_open_library)
 
 
