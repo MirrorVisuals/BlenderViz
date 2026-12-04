@@ -93,6 +93,52 @@ class RetargetTest(unittest.TestCase):
         self.assertLess(RT.direction_error(src, arm, 40), 0.5)
 
 
+class PathTest(unittest.TestCase):
+    @unittest.skipUnless(HAVE, "Anima files not installed")
+    def test_path(self):
+        import math
+        import viz_people_paths as PP
+        import viz_people_retarget as RT
+        from mathutils import Vector
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc = bpy.context.scene
+        sc.render.fps = 30
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=40, y_subdivisions=40, size=40)
+        ground = bpy.context.object
+        for v in ground.data.vertices:
+            v.co.z = 1.5 * math.sin(v.co.x * 0.15)
+        cd = bpy.data.curves.new("p", 'CURVE'); cd.dimensions = '3D'
+        sp = cd.splines.new('POLY'); sp.points.add(1)
+        sp.points[0].co = (-15, 0, 0, 1); sp.points[1].co = (15, 0, 0, 1)
+        curve = bpy.data.objects.new("p", cd); sc.collection.objects.link(curve)
+        entry = {"id": "test_anima_man", "key": "cman_test", "kind": "rigged", "format": "y", "source": "Test",
+                 "root": os.path.dirname(MODEL), "folder": os.path.dirname(MODEL), "files": {"render": MODEL}}
+        walk = {"id": "clip:test_walk", "name": "Walk_Default", "kind": "anima", "path": os.path.join(CLIPS, "Walk_Default.y"),
+                "group": "Anima"}
+        import viz_people_browser as B
+        import viz_people_library as L
+        col_person = B.convert(bpy.context, entry)
+        os.remove(os.path.join(L.library_dir(), entry["id"] + ".blend"))
+        walker = PP.make_walker(bpy.context, entry, walk)
+        self.assertGreater(walker["people_speed"], 0.6)
+        ob = PP.new_path(bpy.context, curve, ground, auto_walkers=False)
+        w = ob.people_path.walkers.add(); w.collection = walker
+        ob.people_path.spacing = 3.0     # rebuilds
+        self.assertEqual(ob["people_count"], 2 * 2 * 10)
+        sc.frame_set(17)
+        dg = bpy.context.evaluated_depsgraph_get()
+        gi = ground.matrix_world.inverted()
+        n = 0
+        for inst in dg.object_instances:
+            if inst.is_instance and inst.parent and inst.parent.name == ob.name:
+                p = inst.matrix_world.translation
+                ok, loc, *_ = ground.ray_cast(gi @ (p + Vector((0, 0, 20))), Vector((0, 0, -1)))
+                self.assertTrue(ok)
+                self.assertLess(abs((ground.matrix_world @ loc).z - p.z), 0.02)
+                n += 1
+        self.assertEqual(n, 40)
+
+
 class LibraryTest(unittest.TestCase):
     """Scanning, pairing, texture finding, unit fixing and building, on a generated test person."""
 
