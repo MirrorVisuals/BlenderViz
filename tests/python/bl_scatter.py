@@ -1080,6 +1080,166 @@ try:
     mod = scatter.modifiers["Scatter"]
     scene = bpy.context.scene
 
+    print("Path side, band side, area overrides, Look At, avoid")
+    from mathutils import Vector as V
+    bpy.ops.mesh.primitive_plane_add(size=40, location=(0, 0, 0))
+    g2 = bpy.context.object
+    g2.name = "SD Ground"
+    sd_tree = make_tree("SD Tree", height=1.0, radius=0.2)
+    sd_rock = make_tree("SD Rock", height=0.3, radius=0.3)
+
+    def sd_scatter(name, items, density=2.0):
+        o = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+        bpy.context.scene.collection.objects.link(o)
+        m = o.modifiers.new("Scatter", 'SCATTER')
+        m.surface_add(object=g2)
+        for it in items:
+            m.item_add(object=it)
+        m.density = density
+        m.scale_min = m.scale_max = (1.0, 1.0, 1.0)
+        return o, m
+
+    def straight_curve(name, y=0.0, cyclic=False, radius=None):
+        cu = bpy.data.curves.new(name, 'CURVE')
+        cu.dimensions = '3D'
+        sp = cu.splines.new('POLY')
+        if radius is None:
+            sp.points.add(1)
+            sp.points[0].co = (-15, y, 0, 1)
+            sp.points[1].co = (15, y, 0, 1)
+        else:
+            sp.points.add(31)
+            for k, pt in enumerate(sp.points):
+                a = k * math.tau / 32
+                pt.co = (radius * math.cos(a), radius * math.sin(a), 0, 1)
+        sp.use_cyclic_u = cyclic or radius is not None
+        o = bpy.data.objects.new(name, cu)
+        bpy.context.scene.collection.objects.link(o)
+        return o
+
+    line = straight_curve("SD Path")
+    po, pm = sd_scatter("SD PathScatter", [sd_tree])
+    pm.distribution_mode = 'PATH'
+    pm.area_add(object=line, mode='INCLUDE')
+    pm.path_spacing = 2.0
+    pm.path_rows = 3
+    pm.path_row_spacing = 1.0
+    pm.use_on_surfaces = False
+    pm.rotate_max = (0, 0, 0)
+    rows = lambda: sorted({round(m.translation.y, 2) for _n, m in instances(po)})
+    pm.path_side = 0.0
+    r0 = rows()
+    pm.path_side = 1.0
+    r1 = rows()
+    pm.path_side = -1.0
+    r_1 = rows()
+    check(r0 == [-1.0, 0.0, 1.0] and r1 == [-2.0, -1.0, 0.0] and r_1 == [0.0, 1.0, 2.0],
+          "path Side: centred %s, right %s, left %s" % (r0, r1, r_1))
+
+    bo, bm = sd_scatter("SD BandScatter", [sd_tree], density=4.0)
+    bi = bm.area_add(object=line, mode='INCLUDE')
+    band = bm.scatter_areas[bi]
+    band.thickness = 4.0
+    ys = lambda: [m.translation.y for _n, m in instances(bo)]
+    band.side = 0.0
+    y0 = ys()
+    bm.scatter_areas[bi].side = 1.0
+    y1 = ys()
+    bm.scatter_areas[bi].side = -1.0
+    y_1 = ys()
+    check(y0 and min(y0) > -2.01 and max(y0) < 2.01 and min(y1) > -4.01 and max(y1) < 0.01 and
+          min(y_1) > -0.01 and max(y_1) < 4.01 and len(y1) > 0.8 * len(y0),
+          "band Side: centred %.1f..%.1f, right %.1f..%.1f, left %.1f..%.1f" % (
+              min(y0), max(y0), min(y1), max(y1), min(y_1), max(y_1)))
+
+    # Per-area override: a small circle inside a big one, with its own density, scale and item.
+    big = straight_curve("SD Big", radius=14.0)
+    small = straight_curve("SD Small", radius=5.0)
+    oo, om = sd_scatter("SD Override", [sd_tree, sd_rock], density=3.0)
+    om.area_add(object=big, mode='INCLUDE')
+    si = om.area_add(object=small, mode='INCLUDE')
+    base = instances(oo)
+    inner0 = [m for _n, m in base if m.translation.to_2d().length < 4.5]
+    om.scatter_areas[si].use_override = True
+    om.scatter_areas[si].density = 0.3
+    om.scatter_areas[si].scale = 2.0
+    om.scatter_areas[si].use_items[1] = True          # only the rock in the small circle
+    inst = instances(oo)
+    inner = [(n, m) for n, m in inst if m.translation.to_2d().length < 4.5]
+    outer = [(n, m) for n, m in inst if 6.0 < m.translation.to_2d().length < 13.0]
+    ratio = len(inner) / max(len(inner0), 1)
+    check(inner and all(n == "SD Rock" for n, _m in inner) and 0.2 < ratio < 0.4 and
+          all(abs(m.to_scale().z - 2.0) < 1e-3 for _n, m in inner) and
+          {n for n, _m in outer} == {"SD Tree", "SD Rock"} and
+          all(abs(m.to_scale().z - 1.0) < 1e-3 for _n, m in outer),
+          "area override: only rocks, twice as big, %d%% of the items inside; both items outside" %
+          (100 * ratio))
+
+    # Look At: the items' -Y side faces the camera, or an object.
+    bpy.ops.object.camera_add(location=(0, -30, 1))
+    sd_cam = bpy.context.object
+    lo, lm = sd_scatter("SD Look", [sd_tree], density=0.3)
+    lm.camera = sd_cam
+    lm.look_at = 'CAMERA'
+    def facing(target):
+        worst = 1.0
+        for _n, m in instances(lo):
+            front = -(m.to_3x3() @ V((0, 1, 0)))
+            to = (target - m.translation)
+            front.z = to.z = 0.0
+            if front.length > 1e-6 and to.length > 1e-6:
+                worst = min(worst, front.normalized().dot(to.normalized()))
+        return worst
+    w_cam = facing(sd_cam.location)
+    bpy.ops.object.empty_add(location=(12, 12, 0))
+    target = bpy.context.object
+    lm.look_at = 'OBJECT'
+    lm.look_at_object = target
+    w_obj = facing(target.location)
+    target.location = (-12, 5, 0)
+    w_moved = facing(target.location)
+    check(w_cam > 0.999 and w_obj > 0.999 and w_moved > 0.999,
+          "Look At: the items face the camera (%.4f), an object (%.4f), and follow it (%.4f)" %
+          (w_cam, w_obj, w_moved))
+
+    # Avoid: grass keeps clear of the trees of another scatter.
+    to_, tm = sd_scatter("SD Trees", [sd_tree], density=0.05)
+    tm.scatter_items[0].collision_radius = 2.0
+    go, gm = sd_scatter("SD Grass", [sd_rock], density=3.0)
+    n_before = len(instances(go))
+    gm.avoid_add(object=to_)
+    trees = [m.translation.to_2d() for _n, m in instances(to_)]
+    t_rad = instance_attr(to_, "scatter_radius")
+    g_rad = instance_attr(go, "scatter_radius")
+    grass = [m.translation.to_2d() for _n, m in instances(go)]
+    worst = min(((g - t).length - tr - gr for g, gr in zip(grass, g_rad) for t, tr in zip(trees, t_rad)),
+                default=1.0)
+    check(trees and t_rad and abs(t_rad[0] - 2.0) < 1e-4 and len(grass) < n_before and worst >= -1e-3,
+          "avoid: the grass keeps clear of %d trees (%d of %d left, closest gap %.3f m)" %
+          (len(trees), len(grass), n_before, worst))
+    gm.scatter_avoids[0].enabled = False
+    check(len(instances(go)) == n_before, "a disabled avoid changes nothing")
+    gm.scatter_avoids[0].enabled = True
+    gm.scatter_avoids[0].margin = 1.0
+    check(len(instances(go)) < len(grass), "the margin keeps more room")
+    sd_path = os.path.join(TMP, "side.blend")
+    ref = sorted((round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in instances(go))
+    bpy.ops.wm.save_as_mainfile(filepath=sd_path)
+    bpy.ops.wm.open_mainfile(filepath=sd_path)
+    go = bpy.data.objects["SD Grass"]
+    oo = bpy.data.objects["SD Override"]
+    om = oo.modifiers["Scatter"]
+    check(sorted((round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in instances(go)) == ref and
+          go.modifiers["Scatter"].scatter_avoids[0].object.name == "SD Trees" and
+          om.scatter_areas[1].use_override and om.scatter_areas[1].use_items[1] and
+          not om.scatter_areas[1].use_items[0] and bpy.data.objects["SD Look"].modifiers["Scatter"].look_at == 'OBJECT',
+          "save and open keep sides, overrides, Look At and avoid")
+    for o in [o for o in bpy.data.objects if o.name.startswith("SD ")]:
+        bpy.data.objects.remove(o)
+    scatter = bpy.data.objects["Scatter"]
+    mod = scatter.modifiers["Scatter"]
+    scene = bpy.context.scene
+
     print("Save, open, copy and paste")
     ref = sorted((n, tuple(round(c, 4) for c in m.translation)) for n, m in instances(scatter))
     path_blend = os.path.join(TMP, "scatter.blend")
