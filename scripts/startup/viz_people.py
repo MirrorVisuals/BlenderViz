@@ -1,0 +1,541 @@
+"""BlenderViz people: import people from libraries (Anima .y files for now) and their motion clips."""
+import math
+import os
+
+import bpy
+import bmesh
+from bpy.props import EnumProperty, StringProperty, BoolProperty
+from mathutils import Matrix, Quaternion, Vector
+
+import anima_y
+import numpy as np
+
+# Anima files are Y-up; Blender is Z-up.
+Y_UP = Matrix.Rotation(math.radians(90.0), 4, 'X')
+FPS_CLIP = 30.0
+
+
+def _cache_dir(name):
+    path = bpy.utils.user_resource('DATAFILES', path=os.path.join("blenderviz_people", name), create=True)
+    return path
+
+
+# ---------------------------------------------------------------- materials
+
+def _texture_sets(y, size):
+    """{part: {"D": name, "N": name, "S": name}} plus colour variants [names] from one .y file.
+
+    Each map is taken at the requested size when the file has it there, else at the nearest size
+    it does have (hair maps, for one, often exist only at full size)."""
+    order = [size] + [s for s in ("render", "2048", "1024", "512") if s != size]
+    sets, variants = {}, {}
+    for n in y.names:
+        folder, _, file = n.rpartition("/")
+        if folder not in order or not file:
+            continue
+        rank = order.index(folder)
+        base = os.path.splitext(file)[0]
+        if base[:1] == "v" and base[1:6].isdigit():
+            key = base[:6]
+            if key not in variants or rank < variants[key][0]:
+                variants[key] = (rank, n)
+            continue
+        if base[:1] == "m" and base[1:6].isdigit() or base.endswith("-source"):
+            continue
+        head, _, role = base.rpartition("-")
+        if role not in ("D", "N", "S"):
+            continue
+        part = head.rpartition("-")[2].lower()
+        slot = sets.setdefault(part, {})
+        if role not in slot or rank < slot[role][0]:
+            slot[role] = (rank, n)
+    sets = {p: {r: v[1] for r, v in roles.items()} for p, roles in sets.items()}
+    return sets, [variants[k][1] for k in sorted(variants)]
+
+
+def _part_for(material, sets):
+    low = material.lower()
+    for part in sets:
+        if part in low:
+            return part
+    if any(k in low for k in ("eye", "mouth", "teeth")) and "head" in sets:
+        return "head"
+    if "body" in sets:
+        return "body"
+    return next(iter(sets), None)
+
+
+def _image(y, name, folder):
+    path = os.path.join(folder, name.replace("/", "_"))
+    if not os.path.exists(path):
+        with open(path, "wb") as f:
+            f.write(y.read(name))
+    img = bpy.data.images.load(path, check_existing=True)
+    return img
+
+
+def _material(y, mat_name, sets, variants, folder, variant=0, owner=""):
+    part_name = mat_name
+    if owner and not mat_name.lower().startswith(owner.lower()[:7]):
+        mat_name = "%s_%s" % (owner, mat_name)   # some files use bare names such as "Hair"
+    if variants and "cloth" in mat_name.lower():
+        mat_name = "%s_v%d" % (mat_name, variant % len(variants) + 1)
+    mat = bpy.data.materials.get(mat_name)
+    if mat:
+        return mat
+    mat = bpy.data.materials.new(mat_name)
+    nt = mat.node_tree
+    bsdf = nt.nodes["Principled BSDF"]
+    bsdf.inputs["Roughness"].default_value = 0.6
+    part = _part_for(part_name, sets)
+    tex = dict(sets.get(part, {}))
+    if variants and "cloth" in mat_name.lower():
+        tex["D"] = variants[variant % len(variants)]
+    x = -700
+    if "D" in tex:
+        n = nt.nodes.new("ShaderNodeTexImage"); n.image = _image(y, tex["D"], folder); n.location = (x, 300)
+        nt.links.new(n.outputs["Color"], bsdf.inputs["Base Color"])
+        if "hair" in mat_name.lower() and tex["D"].lower().endswith(".png"):
+            nt.links.new(n.outputs["Alpha"], bsdf.inputs["Alpha"])
+    if "N" in tex:
+        n = nt.nodes.new("ShaderNodeTexImage"); n.image = _image(y, tex["N"], folder); n.location = (x, -300)
+        n.image.colorspace_settings.name = "Non-Color"
+        nm = nt.nodes.new("ShaderNodeNormalMap"); nm.location = (x + 300, -300)
+        nt.links.new(n.outputs["Color"], nm.inputs["Color"]); nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    if "S" in tex:
+        n = nt.nodes.new("ShaderNodeTexImage"); n.image = _image(y, tex["S"], folder); n.location = (x, 0)
+        n.image.colorspace_settings.name = "Non-Color"
+        r = nt.nodes.new("ShaderNodeMapRange"); r.location = (x + 300, 0)
+        r.inputs["To Min"].default_value = 0.85; r.inputs["To Max"].default_value = 0.35
+        nt.links.new(n.outputs["Color"], r.inputs["Value"]); nt.links.new(r.outputs["Result"], bsdf.inputs["Roughness"])
+    return mat
+
+
+# ---------------------------------------------------------------- mesh
+
+def _build_mesh(name, m):
+    geo = m.shared
+    subs = m.submeshes
+    if geo is None:  # each submesh has its own vertices: merge them into one list
+        pos, nor, uv, offsets = [], [], [], []
+        for s in subs:
+            offsets.append(len(pos))
+            g = s.geometry
+            pos += g.attribute(anima_y.SEM_POSITION)
+            nor += g.attribute(anima_y.SEM_NORMAL) or [(0, 1, 0)] * g.count
+            uv += [t[:2] for t in g.attribute(anima_y.SEM_TEXCOORD)] if g.attribute(anima_y.SEM_TEXCOORD) else [(0, 0)] * g.count
+    else:
+        pos = geo.attribute(anima_y.SEM_POSITION)
+        nor = geo.attribute(anima_y.SEM_NORMAL) or [(0, 1, 0)] * geo.count
+        t = geo.attribute(anima_y.SEM_TEXCOORD)
+        uv = [c[:2] for c in t] if t else [(0, 0)] * geo.count
+        offsets = [0] * len(subs)
+    faces, mat_index = [], []
+    for si, s in enumerate(subs):
+        o = offsets[si]; ix = s.indices
+        for k in range(0, len(ix) - 2, 3):
+            faces.append((ix[k] + o, ix[k + 1] + o, ix[k + 2] + o)); mat_index.append(si)
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([(p[0], -p[2], p[1]) for p in pos], [], faces)
+    me.polygons.foreach_set("material_index", mat_index)
+    uvl = me.uv_layers.new(name="UVMap")
+    corner_v = [0] * len(me.loops); me.loops.foreach_get("vertex_index", corner_v)
+    flat = []
+    for v in corner_v:
+        u = uv[v]; flat += (u[0], 1.0 - u[1])
+    uvl.data.foreach_set("uv", flat)
+    ov = me.attributes.new("ogre_v", 'INT', 'CORNER'); ov.data.foreach_set("value", corner_v)
+    me.shade_smooth()
+    # weld seam duplicates so the surface is connected (UVs live on corners, so they survive)
+    bm = bmesh.new(); bm.from_mesh(me)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    bm.to_mesh(me); bm.free()
+    corner_v = [0] * len(me.loops); me.attributes["ogre_v"].data.foreach_get("value", corner_v)
+    me.normals_split_custom_set([(nor[v][0], -nor[v][2], nor[v][1]) for v in corner_v])
+    me.attributes.remove(me.attributes["ogre_v"])
+    return me, pos
+
+
+def _weld_map(me, pos):
+    """Original OGRE vertex index -> Blender vertex index after welding (matched by position)."""
+    lookup = {}
+    for v in me.vertices:
+        lookup[(round(v.co.x, 5), round(v.co.y, 5), round(v.co.z, 5))] = v.index
+    return [lookup.get((round(p[0], 5), round(-p[2], 5), round(p[1], 5))) for p in pos]
+
+
+# ---------------------------------------------------------------- skeleton
+
+def _bind_world(skel):
+    world = {}
+
+    def get(h):
+        if h in world:
+            return world[h]
+        b = skel.bones[h]
+        local = Matrix.Translation(Vector(b.pos)) @ Quaternion(b.rot).to_matrix().to_4x4()
+        world[h] = (get(b.parent) @ local) if b.parent is not None and b.parent in skel.bones else local
+        return world[h]
+
+    for h in skel.bones:
+        get(h)
+    return world
+
+
+def _build_armature(name, skel, collection):
+    arm = bpy.data.armatures.new(name)
+    ob = bpy.data.objects.new(name, arm); collection.objects.link(ob)
+    world = _bind_world(skel)
+    children = {}
+    for b in skel.bones.values():
+        if b.parent is not None:
+            children.setdefault(b.parent, []).append(b.handle)
+    view = bpy.context.view_layer
+    prev = view.objects.active
+    view.objects.active = ob
+    bpy.ops.object.mode_set(mode='EDIT')
+    ebs = {}
+    for h, b in skel.bones.items():
+        eb = arm.edit_bones.new(b.name); ebs[h] = eb
+        m = Y_UP @ world[h]
+        kids = children.get(h, [])
+        length = 0.05
+        if kids:
+            d = [(world[k].translation - world[h].translation).length for k in kids]
+            length = max(0.01, max(d))
+        eb.head = (0, 0, 0); eb.tail = (0, length, 0)
+        eb.matrix = m
+    for h, b in skel.bones.items():
+        if b.parent is not None and b.parent in ebs:
+            ebs[h].parent = ebs[b.parent]
+    bpy.ops.object.mode_set(mode='OBJECT')
+    view.objects.active = prev
+    for pb in ob.pose.bones:
+        pb.rotation_mode = 'QUATERNION'
+    ob.show_in_front = False
+    arm.display_type = 'STICK'
+    return ob
+
+
+def apply_clip(arm_ob, skel_clip, name=None, bind=None):
+    """Turn the clip's animation into an action on arm_ob (bones matched by name)."""
+    anim = skel_clip.animations[0]
+    by_name = {b.name: b for b in (bind or skel_clip).bones.values()}
+    clip_names = {h: b.name for h, b in skel_clip.bones.items()}
+    act = bpy.data.actions.new(name or anim.name)
+    if arm_ob.animation_data is None:
+        arm_ob.animation_data_create()
+    arm_ob.animation_data.action = act
+    for h, keys in anim.tracks.items():
+        bname = clip_names.get(h)
+        if bname not in arm_ob.pose.bones or not keys:
+            continue
+        b = by_name.get(bname) or skel_clip.bones[h]
+        inv = Quaternion(b.rot).inverted()
+        frames = [1.0 + k[0] * FPS_CLIP for k in keys]
+        rots = [Quaternion(k[1]) for k in keys]
+        for i in range(1, len(rots)):  # keep quaternions on one hemisphere
+            if rots[i].dot(rots[i - 1]) < 0:
+                rots[i].negate()
+        locs = [inv @ Vector(k[2]) for k in keys]
+        base = 'pose.bones["%s"].' % bname
+        for path, comps, vals in (("rotation_quaternion", 4, rots), ("location", 3, locs)):
+            for c in range(comps):
+                fc = act.fcurve_ensure_for_datablock(arm_ob, base + path, index=c, group_name=bname)
+                fc.keyframe_points.add(len(frames))
+                co = []
+                for f, v in zip(frames, vals):
+                    co += (f, v[c])
+                fc.keyframe_points.foreach_set("co", co)
+                fc.keyframe_points.foreach_set("interpolation", [1] * len(frames))  # LINEAR
+                fc.update()
+    act["clip_length"] = anim.length
+    act.use_frame_range = True
+    act.frame_range = (1.0, 1.0 + anim.length * FPS_CLIP)
+    return act
+
+
+# ---------------------------------------------------------------- import
+
+def import_y(path, texture_size="2048", collection=None, variant=0):
+    y = anima_y.YFile(path)
+    m = y.mesh()
+    if m is None:
+        raise ValueError("%s has no person in it (it may be a motion clip)" % os.path.basename(path))
+    name = os.path.splitext(os.path.basename(path))[0]
+    folder = _cache_dir(name)
+    collection = collection or bpy.context.collection
+    me, pos = _build_mesh(name, m)
+    sets, variants = _texture_sets(y, texture_size)
+    for s in m.submeshes:
+        me.materials.append(_material(y, s.material, sets, variants, folder, variant, owner=name))
+    ob = bpy.data.objects.new(name, me); collection.objects.link(ob)
+    ob["people_source"] = path
+    ob["people_kind"] = "anima"
+    ob["people_description"] = y.description
+    skel = y.skeleton()
+    arm = None
+    if skel and (m.shared_weights or any(s.weights for s in m.submeshes)):
+        arm = _build_armature(name + "_rig", skel, collection)
+        remap = _weld_map(me, pos)
+        groups = {}
+        for v, h, w in m.shared_weights:
+            b = skel.bones.get(h)
+            if b is None or remap[v] is None:
+                continue
+            g = groups.get(h) or ob.vertex_groups.new(name=b.name); groups[h] = g
+            g.add([remap[v]], w, 'REPLACE')
+        ob.parent = arm
+        mod = ob.modifiers.new("Armature", 'ARMATURE'); mod.object = arm
+        arm["people_source"] = path
+    if variants:
+        ob["people_variants"] = len(variants)
+    return ob, arm, skel
+
+
+def import_clip(path, arm_ob, bind_skel=None):
+    y = anima_y.YFile(path)
+    k = y.skeleton()
+    if not k or not k.animations:
+        raise ValueError("%s has no motion in it" % os.path.basename(path))
+    return apply_clip(arm_ob, k, os.path.splitext(os.path.basename(path))[0], bind_skel)
+
+
+# ---------------------------------------------------------------- baked cycles and crowds
+#
+# A crowd person is a motion baked into one mesh per frame (shared by every instance), so a
+# thousand walkers cost no more than a thousand scatter items. Each mesh carries a "velocity"
+# attribute so render engines can blur the limbs.
+
+def _world_points(mesh_ob, dg):
+    me = bpy.data.meshes.new_from_object(mesh_ob.evaluated_get(dg), depsgraph=dg)
+    me.transform(mesh_ob.matrix_world)
+    p = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get("co", p)
+    return me, p.reshape(-1, 3)
+
+
+def _bone(arm, *keys, avoid=("end", "toe", "twist")):
+    for pb in arm.pose.bones:
+        n = pb.name.lower()
+        if all(k in n for k in keys) and not any(a in n for a in avoid):
+            return pb
+    return None
+
+
+def measure_cycle(arm, action, fps):
+    """(frames in the loop, walking speed m/s, forward direction, per-frame drift vector)."""
+    sc = bpy.context.scene
+    s, e = action.frame_range
+    s, e = int(round(s)), int(round(e))
+    hips = _bone(arm, "hip") or arm.pose.bones[0]
+
+    def at(pb, f):
+        sc.frame_set(f); return arm.matrix_world @ pb.head
+    h0, he = at(hips, s), at(hips, e)
+    drift = Vector((he.x - h0.x, he.y - h0.y, 0))
+    n = e - s
+    if drift.length > 0.3:
+        return n, drift.length / (n / fps), drift.normalized(), drift / n
+    # in place: the planted foot slides backwards at walking speed
+    feet = [pb for pb in arm.pose.bones if "foot" in pb.name.lower() and not any(a in pb.name.lower() for a in ("end", "toe"))]
+    track = {pb.name: [at(pb, f) for f in range(s, e + 1)] for pb in feet}
+    vels = []
+    for pts in track.values():
+        zmin = min(p.z for p in pts)
+        for a, b in zip(pts, pts[1:]):
+            if a.z < zmin + 0.02 and b.z < zmin + 0.02:
+                vels.append(Vector((b.x - a.x, b.y - a.y, 0)) * fps)
+    if not vels:
+        return n, 0.0, Vector((0, -1, 0)), Vector()
+    mean = sum(vels, Vector()) / len(vels)
+    speed = float(np.median([v.length for v in vels]))
+    fwd = -mean.normalized() if speed > 0.05 else Vector((0, -1, 0))
+    return n, (speed if speed > 0.05 else 0.0), fwd, Vector()
+
+
+def bake_cycle(mesh_ob, arm, action, name, frames_parent=None):
+    """Bake one motion loop of a rigged person into a hidden collection of frame meshes.
+
+    The person walks along +Y at the origin. Returns (collection, frames, speed in m/s)."""
+    sc = bpy.context.scene
+    fps = sc.render.fps / sc.render.fps_base
+    arm.animation_data.action = action
+    n, speed, fwd, step = measure_cycle(arm, action, fps)
+    s = int(round(action.frame_range[0]))
+    dg = bpy.context.evaluated_depsgraph_get()
+    sc.frame_set(s)
+    hips = _bone(arm, "hip") or arm.pose.bones[0]
+    c = arm.matrix_world @ hips.head
+    align = Matrix.Rotation(math.atan2(fwd.x, fwd.y), 4, 'Z') @ Matrix.Translation(Vector((-c.x, -c.y, 0)))
+    col = bpy.data.collections.new(name)
+    (frames_parent or sc.collection).children.link(col)
+    pts, meshes = [], []
+    for i in range(n):
+        sc.frame_set(s + i)
+        me, _ = _world_points(mesh_ob, dg)
+        me.transform(align @ Matrix.Translation(-step * i))
+        me.name = "%s_%03d" % (name, i)
+        p = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get("co", p)
+        pts.append(p.reshape(-1, 3)); meshes.append(me)
+    for i, me in enumerate(meshes):
+        vel = (pts[(i + 1) % n] - pts[i]) * fps
+        a = me.attributes.new("velocity", 'FLOAT_VECTOR', 'POINT'); a.data.foreach_set("vector", vel.ravel())
+        col.objects.link(bpy.data.objects.new(me.name, me))
+    col["people_frames"] = n
+    col["people_speed"] = speed
+    return col, n, speed
+
+
+def _crowd_nodes(frames, length):
+    ng = bpy.data.node_groups.new("People Crowd", 'GeometryNodeTree')
+    ng.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    ng.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    nd, ln = ng.nodes, ng.links
+    gi, go = nd.new('NodeGroupInput'), nd.new('NodeGroupOutput')
+
+    def attr(name):
+        a = nd.new('GeometryNodeInputNamedAttribute'); a.data_type = 'FLOAT'; a.inputs['Name'].default_value = name
+        return a.outputs['Attribute']
+
+    def op(kind, a, b=None):
+        m = nd.new('ShaderNodeMath'); m.operation = kind
+        for i, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, (int, float)):
+                m.inputs[i].default_value = v
+            else:
+                ln.new(v, m.inputs[i])
+        return m.outputs[0]
+    frame = nd.new('GeometryNodeInputSceneTime').outputs['Frame']
+    rate, off, dr, nfr, base, spd = (attr(k) for k in ("rate", "offset", "dir", "frames", "base", "speed_f"))
+    vl = nd.new('ShaderNodeValue'); vl.outputs[0].default_value = length; vl.label = "Length"
+    length = vl.outputs[0]
+    idx = op('ADD', base, op('FLOORED_MODULO', op('FLOOR', op('ADD', op('MULTIPLY', frame, rate), off)), nfr))
+    dist = op('MULTIPLY', op('MULTIPLY', dr, op('MULTIPLY', rate, spd)), frame)
+    sep = nd.new('ShaderNodeSeparateXYZ'); ln.new(nd.new('GeometryNodeInputPosition').outputs[0], sep.inputs[0])
+    half = op('MULTIPLY', length, 0.5)
+    ny = op('SUBTRACT', op('FLOORED_MODULO', op('ADD', op('ADD', sep.outputs['Y'], dist), half), length), half)
+    comb = nd.new('ShaderNodeCombineXYZ'); ln.new(sep.outputs['X'], comb.inputs['X']); ln.new(ny, comb.inputs['Y'])
+    setp = nd.new('GeometryNodeSetPosition'); ln.new(gi.outputs[0], setp.inputs['Geometry']); ln.new(comb.outputs[0], setp.inputs['Position'])
+    rc = nd.new('ShaderNodeCombineXYZ'); ln.new(op('MULTIPLY', op('SUBTRACT', 1.0, dr), math.pi / 2), rc.inputs['Z'])
+    e2r = nd.new('FunctionNodeEulerToRotation'); ln.new(rc.outputs[0], e2r.inputs[0])
+    ci = nd.new('GeometryNodeCollectionInfo'); ci.inputs['Collection'].default_value = frames
+    ci.inputs['Separate Children'].default_value = True; ci.inputs['Reset Children'].default_value = True
+    iop = nd.new('GeometryNodeInstanceOnPoints')
+    ln.new(setp.outputs[0], iop.inputs['Points']); ln.new(ci.outputs[0], iop.inputs['Instance'])
+    iop.inputs['Pick Instance'].default_value = True
+    ln.new(idx, iop.inputs['Instance Index']); ln.new(e2r.outputs[0], iop.inputs['Rotation'])
+    ln.new(iop.outputs[0], go.inputs[0])
+    return ng
+
+
+def build_crowd(cycles, count=500, width=30.0, length=60.0, seed=1, name="Crowd"):
+    """Walkers in two directions over a width x length area. cycles: [(collection, frames, speed)]."""
+    import random
+    rnd = random.Random(seed)
+    sc = bpy.context.scene
+    fps = sc.render.fps / sc.render.fps_base
+    allf = bpy.data.collections.new(name + " Frames"); sc.collection.children.link(allf)
+    bases, b = [], 0
+    for col, n, _ in cycles:  # one flat, ordered list of every frame of every person
+        bases.append(b); b += n
+        for ob in sorted(col.objects, key=lambda o: o.name):
+            allf.objects.link(ob)
+        if col.name in sc.collection.children:
+            sc.collection.children.unlink(col)
+    allf.hide_render = True
+    lc = bpy.context.view_layer.layer_collection.children.get(allf.name)
+    if lc:
+        lc.exclude = True
+    pm = bpy.data.meshes.new(name)
+    pm.from_pydata([(rnd.uniform(-width / 2, width / 2), rnd.uniform(-length / 2, length / 2), 0) for _ in range(count)], [], [])
+    pick = [rnd.randrange(len(cycles)) for _ in range(count)]
+    cols = {"offset": [rnd.uniform(0, cycles[p][1]) for p in pick],
+            "rate": [rnd.uniform(0.88, 1.12) for _ in pick],
+            "dir": [1.0 if rnd.random() < 0.5 else -1.0 for _ in pick],
+            "frames": [float(cycles[p][1]) for p in pick],
+            "base": [float(bases[p]) for p in pick],
+            "speed_f": [cycles[p][2] / fps for p in pick]}
+    for k, v in cols.items():
+        a = pm.attributes.new(k, 'FLOAT', 'POINT'); a.data.foreach_set("value", v)
+    ob = bpy.data.objects.new(name, pm); sc.collection.objects.link(ob)
+    mod = ob.modifiers.new("People", 'NODES'); mod.node_group = _crowd_nodes(allf, length)
+    return ob
+
+
+# ---------------------------------------------------------------- operators
+
+class PEOPLE_OT_import_y(bpy.types.Operator):
+    """Import a person from an Anima .y file, with textures and, for rigged people, the skeleton"""
+    bl_idname = "people.import_y"
+    bl_label = "Import Anima Person (.y)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: StringProperty(subtype='FILE_PATH')
+    filter_glob: StringProperty(default="*.y", options={'HIDDEN'})
+    texture_size: EnumProperty(name="Textures", items=(("render", "Full", ""), ("2048", "2K", ""),
+                                                      ("1024", "1K", ""), ("512", "512", "")), default="2048")
+
+    def execute(self, context):
+        try:
+            ob, arm, _ = import_y(self.filepath, self.texture_size)
+        except Exception as ex:
+            self.report({'ERROR'}, str(ex)); return {'CANCELLED'}
+        for o in context.selected_objects:
+            o.select_set(False)
+        top = arm or ob
+        top.location = context.scene.cursor.location
+        top.select_set(True); context.view_layer.objects.active = top
+        return {'FINISHED'}
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
+
+
+class PEOPLE_OT_apply_clip(bpy.types.Operator):
+    """Apply an Anima motion clip (.y) to the active rigged person"""
+    bl_idname = "people.apply_clip"
+    bl_label = "Apply Motion Clip (.y)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: StringProperty(subtype='FILE_PATH')
+    filter_glob: StringProperty(default="*.y", options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return ob and (ob.type == 'ARMATURE' or (ob.parent and ob.parent.type == 'ARMATURE'))
+
+    def execute(self, context):
+        ob = context.active_object
+        arm = ob if ob.type == 'ARMATURE' else ob.parent
+        try:
+            act = import_clip(self.filepath, arm)
+        except Exception as ex:
+            self.report({'ERROR'}, str(ex)); return {'CANCELLED'}
+        sc = context.scene
+        sc.frame_end = max(sc.frame_end, int(act.frame_range[1]))
+        return {'FINISHED'}
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
+
+
+def _menu_import(self, context):
+    self.layout.operator(PEOPLE_OT_import_y.bl_idname, text="Anima Person (.y)")
+
+
+classes = (PEOPLE_OT_import_y, PEOPLE_OT_apply_clip)
+
+
+def register():
+    for c in classes:
+        bpy.utils.register_class(c)
+    bpy.types.TOPBAR_MT_file_import.append(_menu_import)
+
+
+def unregister():
+    bpy.types.TOPBAR_MT_file_import.remove(_menu_import)
+    for c in reversed(classes):
+        bpy.utils.unregister_class(c)
