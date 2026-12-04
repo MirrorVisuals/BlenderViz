@@ -290,10 +290,21 @@ the stroke is the main vine, following the surfaces under it, and side branches 
 simple rules: they keep their direction, climb, cling to the nearest surface, slide along what
 they run into and hang down where nothing holds them. Three- and five-lobed ivy leaves sit along
 the stems, facing away from the surface, each with a random value (`ivy_random`) for its color.
-The ivy is one mesh object with a stem and a leaf material; its strokes are kept on the object
-(in its own space, so moving it moves them), and every setting grows it again live: Branch Length,
-Branches, Sub-Branches, Climb, Cling, Wander, Hang, Stem Thickness, Leaf Size, Density and Size
-Random, Seed and Detail. Draw Ivy with an ivy selected adds strokes to it; Remove Last Stroke
+The ivy is one mesh object; its strokes are kept on the object (in its own space, so moving it
+moves them), and every setting grows it again live:
+- Growth: Branch Length, Branches, Sub-Branches, Climb, Cling, Wander, Gravity (pulls every branch
+  down, for ivy that hangs like a curtain) and Hang (droop where nothing holds a branch).
+- Stems: thickness and color.
+- Leaves: shape (Ivy with three and five lobes, Heart, Round, Long, or your own mesh object: +Y
+  along the leaf, +Z its front, the origin at the stalk), size, density, size random, and colors
+  A and B (each leaf a random mix).
+- Flowers & Fruit: Flowers (five petals, facing out), Grapes (bunches hanging straight down, not
+  on stems lying on the ground), Berries, or your own object (hanging from its origin along -Z, or
+  facing out), with density, size and color.
+- Colors are stored per face (`ivy_color`), so every ivy has its own while the materials (Ivy
+  Stem, Leaf, Petal, Fruit, Flower Center) are shared.
+The surfaces are read once and kept while they do not change, so changing a setting regrows
+the ivy without reading the scene again. Draw Ivy with an ivy selected adds strokes to it; Remove Last Stroke
 takes one back.
 
 ### Slice Plane, as in other DCCs
