@@ -64,6 +64,61 @@ class PeopleBlenderTest(unittest.TestCase):
         self.assertEqual(inst, 50)
 
 
+class LibraryTest(unittest.TestCase):
+    """Scanning, pairing, texture finding, unit fixing and building, on a generated test person."""
+
+    def setUp(self):
+        import tempfile
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.tmp = tempfile.mkdtemp(prefix="bvz_people_")
+        d = os.path.join(self.tmp, "Vendor", "rp_test_posed_001_MAX")
+        os.makedirs(os.path.join(d, "tex"))
+        # a 180 cm tall box person saved in centimetres, Y up, in two detail levels
+        for k in ("100k", "30k"):
+            with open(os.path.join(d, "rp_test_posed_001_%s.obj" % k), "w") as f:
+                for x in (-20, 20):
+                    for y in (0, 180):
+                        for z in (-10, 10):
+                            f.write("v %d %d %d\n" % (x, y, z))
+                f.write("vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n")
+                for a, b, c, e in ((1, 2, 4, 3), (5, 7, 8, 6), (1, 5, 6, 2), (3, 4, 8, 7), (1, 3, 7, 5), (2, 6, 8, 4)):
+                    f.write("f %d/1 %d/2 %d/3 %d/4\n" % (a, b, c, e))
+        img = bpy.data.images.new("t", 8, 8)
+        for name in ("rp_test_posed_001_dif.png", "rp_test_posed_001_norm.png", "other_person_dif.png"):
+            img.filepath_raw = os.path.join(d, "tex", name); img.file_format = 'PNG'; img.save()
+        with open(os.path.join(d, "not_a_person_grill_100k.obj"), "w") as f:
+            f.write("v 0 0 0\nv 0 30000 0\nv 100 0 0\nf 1 2 3\n")
+        self.root = os.path.join(self.tmp, "Vendor")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_build(self):
+        import viz_people_library as L
+        people, clips, skipped = L.scan([self.root])
+        keys = {e["key"]: e for e in people}
+        self.assertIn("rp_test_posed_001", keys)
+        e = keys["rp_test_posed_001"]
+        self.assertTrue(e["files"]["render"].endswith("_100k.obj"))
+        self.assertTrue(e["files"]["proxy"].endswith("_30k.obj"))
+        tex = L.find_textures(e)
+        self.assertTrue(tex["D"].endswith("rp_test_posed_001_dif.png"))
+        self.assertTrue(tex["N"].endswith("rp_test_posed_001_norm.png"))
+        lib = os.path.join(self.tmp, "lib")
+        os.makedirs(lib)
+        rep = L.build_library([self.root], lib, only_new=False)
+        built = {b["id"]: b for b in rep["built"]}
+        b = built["vendor_rp_test_posed_001"]
+        self.assertAlmostEqual(b["height"], 1.8, delta=0.02)       # centimetres and Y-up fixed
+        self.assertTrue(os.path.exists(os.path.join(lib, "vendor_rp_test_posed_001.blend")))
+        self.assertTrue(os.path.exists(os.path.join(lib, "blender_assets.cats.txt")))
+        self.assertIn("vendor_not_a_person_grill", [f[0] for f in rep["failed"]])
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        with bpy.data.libraries.load(os.path.join(lib, "vendor_rp_test_posed_001.blend"), assets_only=True) as (src, dst):
+            self.assertEqual(list(src.collections), ["rp_test_posed_001"])
+
+
 if __name__ == "__main__":
     sys.argv = [__file__] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     r = unittest.main(exit=False).result
