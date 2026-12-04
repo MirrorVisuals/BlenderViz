@@ -8932,12 +8932,10 @@ void BPY_rna_exit()
    * for this list not being empty is a missing call to: #BKE_libblock_free_data_py. */
   const int id_weakref_pool_len = BLI_ghash_len(id_weakref_pool);
   if (id_weakref_pool_len != 0) {
+    /* Only the count: IDs left in the pool may already be freed (evaluated copies that the
+     * depsgraph frees without #BKE_libblock_free_data_py, after Python read
+     * `DepsgraphObjectInstance.object`), so reading their names would crash on exit. */
     printf("Found %d unreleased ID's\n", id_weakref_pool_len);
-    GHashIterator gh_iter;
-    GHASH_ITER (gh_iter, id_weakref_pool) {
-      ID *id = static_cast<ID *>(BLI_ghashIterator_getKey(&gh_iter));
-      printf("ID: %s\n", id->name);
-    }
   }
   BLI_ghash_free(id_weakref_pool, nullptr, id_weakref_pool_free_value_fn);
   id_weakref_pool = nullptr;

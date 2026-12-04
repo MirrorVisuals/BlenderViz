@@ -161,25 +161,6 @@ def curve_length(curve):
     return L
 
 
-def _frames_collection(ob, types):
-    name = ob.name + " Frames"
-    col = bpy.data.collections.get(name)
-    if col is None:
-        col = bpy.data.collections.new(name)
-        walkers_root().children.link(col)
-    for o in list(col.objects):
-        col.objects.unlink(o)
-    bases, b = [], 0
-    for t in types:
-        bases.append(b)
-        objs = sorted(t.objects, key=lambda o: o.name)
-        for o in objs:
-            if o.name not in col.objects:
-                col.objects.link(o)
-        b += len(objs)
-    return col, bases
-
-
 def rebuild(ob):
     """Make the walker points (and the node setup) for a path object from its settings."""
     p = ob.people_path
@@ -194,9 +175,8 @@ def rebuild(ob):
             seen.add(c.name); types.append((c, w.weight))
     L = curve_length(p.curve)
     rnd = random.Random(p.seed)
-    co, at = [], {k: [] for k in ("s0", "lat", "dir", "vel", "frames", "base", "rate", "offset")}
+    co, at = [], {k: [] for k in ("s0", "lat", "dir", "vel", "frames", "kind", "rate", "offset")}
     if types and L > 0.1:
-        frames_col, bases = _frames_collection(ob, [t for t, _ in types])
         total_w = sum(w for _, w in types)
         per_lane = max(1, int(L / p.spacing))
         dirs = [1] + ([-1] if p.both_ways else [])
@@ -218,28 +198,32 @@ def rebuild(ob):
                     at["dir"].append(float(d))
                     at["vel"].append(v / fps)
                     at["frames"].append(float(t["people_frames"]))
-                    at["base"].append(float(bases[ti]))
+                    at["kind"].append(float(ti))
                     at["rate"].append(max(0.7, min(1.4, v / max(nat, 0.1))))
                     at["offset"].append(rnd.uniform(0, t["people_frames"]))
-    else:
-        frames_col, _ = _frames_collection(ob, [])
+    old = bpy.data.collections.get(ob.name + " Frames")   # left by earlier versions
+    if old is not None:
+        bpy.data.collections.remove(old)
     me = ob.data
     me.clear_geometry()
     for k in list(me.attributes.keys()):
-        if k in at:
+        if k in at or k == "id":
             me.attributes.remove(me.attributes[k])
     me.vertices.add(len(co))
     for k, vals in at.items():
         a = me.attributes.new(k, 'FLOAT', 'POINT')
         if vals:
             a.data.foreach_set("value", vals)
+    ids = me.attributes.new("id", 'INT', 'POINT')   # stable per person: motion blur and tracking
+    if co:
+        ids.data.foreach_set("value", list(range(len(co))))
     me.update()
     ob["people_count"] = len(co)
     ob["people_length"] = round(L, 2)
-    _nodes(ob, frames_col)
+    _nodes(ob, [t for t, _ in types])
 
 
-def _nodes(ob, frames_col):
+def _nodes(ob, types):
     p = ob.people_path
     mod = next((m for m in ob.modifiers if m.type == 'NODES' and m.name == "People Path"), None)
     if mod is None:
@@ -318,15 +302,10 @@ def _nodes(ob, frames_col):
     face = vop('SCALE', fwd, scale=d)
     al = nd.new('FunctionNodeAlignRotationToVector'); al.axis = 'Y'
     ln.new(face, al.inputs['Vector'])
-    rate, off, nfr, base = attr("rate"), attr("offset"), attr("frames"), attr("base")
-    idx = op('ADD', base, op('FLOORED_MODULO', op('FLOOR', op('ADD', op('MULTIPLY', frame, rate), off)), nfr))
-    ci = nd.new('GeometryNodeCollectionInfo'); ci.inputs['Collection'].default_value = frames_col
-    ci.inputs['Separate Children'].default_value = True; ci.inputs['Reset Children'].default_value = True
-    iop = nd.new('GeometryNodeInstanceOnPoints')
-    ln.new(setp.outputs[0], iop.inputs['Points']); ln.new(ci.outputs[0], iop.inputs['Instance'])
-    iop.inputs['Pick Instance'].default_value = True
-    ln.new(idx, iop.inputs['Instance Index']); ln.new(al.outputs[0], iop.inputs['Rotation'])
-    ln.new(iop.outputs[0], go.inputs[0])
+    rate, off, nfr, kind = attr("rate"), attr("offset"), attr("frames"), attr("kind")
+    idx = op('FLOORED_MODULO', op('FLOOR', op('ADD', op('MULTIPLY', frame, rate), off)), nfr)
+    import viz_people
+    ln.new(viz_people.instance_by_type(nd, ln, setp.outputs[0], types, kind, idx, al.outputs[0]), go.inputs[0])
     for i, n in enumerate(nd):
         n.location = ((i % 8) * 220, -(i // 8) * 260)
 
