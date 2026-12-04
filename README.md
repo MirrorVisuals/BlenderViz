@@ -186,7 +186,8 @@ Work in the **Scatter** tab of the 3D Viewport sidebar (N): select the items, th
 Scatter modifier, which places instances, so large scatters stay light.
 
 - **Modes:** Area (fill the areas or surfaces), Path (along the include curves at a spacing, or one
-  item on every point of the curves; rows, side offset, random spacing, align to the path) and
+  item on every point of the curves; rows, side offset, random spacing, align to the path; with
+  several rows, Side grows them from the middle of the path to its left or right) and
   Reference (one item on every object of a marker collection, optionally with its rotation and
   scale). Path and Reference items stay at the curve or marker, or drop onto the surfaces.
 - **Geometry:** objects or collections, each with a probability, scale, Z offset and collision
@@ -198,7 +199,12 @@ Scatter modifier, which places instances, so large scatters stay light.
   does not shuffle the items elsewhere.
 - **Areas:** curves (closed: their inside, open: a band of the thickness along them) and meshes
   (their footprint, with a margin), each Include or Exclude; Boundary Check by point or by the
-  item's whole radius.
+  item's whole radius. Side moves the band of an open curve to one side of it (a hedge along one
+  edge of a road). Override gives an include area its own density, scale and set of items, so one
+  scatter can have a denser corner with only some of its plants.
+- **Avoid:** other scatters this one keeps clear of, each with a margin: no grass under the rocks
+  or bushes of another scatter. Each item's size comes from its collision radius and scale
+  (`scatter_radius`).
 - **Patterns:** Distribution > Pattern offers built-in tileable maps with thumbnails, as the
   standard bitmaps in other DCCs: Dense, Scattered, Very Scattered, Small Groups, Large Patches,
   Clearings, Random Bands, Rows and Natural Density (a density map). Each comes with a sensible
@@ -224,7 +230,8 @@ Scatter modifier, which places instances, so large scatters stay light.
   between).
 - **Falloff:** fewer (density) and/or smaller (scale, or height only) items near the edges of include
   curves and around exclude curves, over a distance, each with an editable curve and a strength.
-- **Transform:** random translation, rotation and scale per axis, Lock Aspect Ratio.
+- **Transform:** random translation, rotation and scale per axis, Lock Aspect Ratio. Look At turns
+  every item around its up axis to face the camera or an object (cards, billboards, sunflowers).
 - **Camera:** the scene camera or a chosen one. Limit to Visibility keeps only what the camera sees
   (with an expand margin, and items within the back offset behind it, for shadows), Far Clipping
   drops items beyond a distance, Distance Density and Scale thin out or resize items between a

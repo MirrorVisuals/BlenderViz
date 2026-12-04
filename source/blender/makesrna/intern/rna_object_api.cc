@@ -60,6 +60,7 @@ static const EnumPropertyItem space_items[] = {
 #  include "BKE_key.hh"
 #  include "BKE_layer.hh"
 #  include "BKE_main.hh"
+#  include "BKE_mesh_wrapper.hh"
 #  include "BKE_mball.hh"
 #  include "BKE_mesh.hh"
 #  include "BKE_mesh_runtime.hh"
@@ -643,6 +644,17 @@ static void rna_Object_ray_cast(Object *ob,
   }
 
   Mesh *mesh_eval = BKE_object_get_evaluated_mesh(ob);
+  if (mesh_eval == nullptr) {
+    /* BlenderViz: a curve or other object without faces has no evaluated mesh (a plain path
+     * curve), so there is nothing to hit (reading it crashed): report no hit. */
+    *r_success = false;
+    zero_v3(r_location);
+    zero_v3(r_normal);
+    *r_index = -1;
+    return;
+  }
+  /* BlenderViz: in Edit Mode the evaluated mesh can wrap the edit-mesh without its arrays. */
+  BKE_mesh_wrapper_ensure_mdata(mesh_eval);
 
   /* Test bounding box first (efficiency) */
   const std::optional<Bounds<float3>> bounds = mesh_eval->bounds_min_max();
@@ -717,6 +729,17 @@ static void rna_Object_closest_point_on_mesh(Object *ob,
   /* No need to managing allocation or freeing of the BVH data.
    * this is generated and freed as needed. */
   Mesh *mesh_eval = BKE_object_get_evaluated_mesh(ob);
+  if (mesh_eval == nullptr) {
+    /* BlenderViz: a curve or other object without faces has no evaluated mesh (a plain path
+     * curve), so there is nothing to hit (reading it crashed): report no hit. */
+    *r_success = false;
+    zero_v3(r_location);
+    zero_v3(r_normal);
+    *r_index = -1;
+    return;
+  }
+  /* BlenderViz: in Edit Mode the evaluated mesh can wrap the edit-mesh without its arrays. */
+  BKE_mesh_wrapper_ensure_mdata(mesh_eval);
   bke::BVHTreeFromMesh treeData = mesh_eval->bvh_corner_tris();
 
   if (treeData.tree == nullptr) {

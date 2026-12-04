@@ -122,6 +122,7 @@ static void copy_data(const ModifierData *md, ModifierData *target, const int fl
   tsmd->surfaces = dup_array(smd->surfaces);
   tsmd->custom_items = dup_array(smd->custom_items);
   tsmd->rules = dup_array(smd->rules);
+  tsmd->avoids = dup_array(smd->avoids);
   tsmd->falloff_density_curve = smd->falloff_density_curve ?
                                     BKE_curvemapping_copy(smd->falloff_density_curve) :
                                     nullptr;
@@ -143,6 +144,8 @@ static void free_data(ModifierData *md)
   smd->custom_items_num = 0;
   MEM_SAFE_DELETE(smd->rules);
   smd->rules_num = 0;
+  MEM_SAFE_DELETE(smd->avoids);
+  smd->avoids_num = 0;
   smd->items_num = smd->areas_num = smd->surfaces_num = 0;
   if (smd->falloff_density_curve) {
     BKE_curvemapping_free(smd->falloff_density_curve);
@@ -174,6 +177,10 @@ static void foreach_ID_link(ModifierData *md, Object *ob, IDWalkFunc walk, void 
   for (ScatterRule &rule : MutableSpan(smd->rules, smd->rules_num)) {
     walk(user_data, ob, reinterpret_cast<ID **>(&rule.object), IDWALK_CB_NOP);
   }
+  for (ScatterAvoid &avoid : MutableSpan(smd->avoids, smd->avoids_num)) {
+    walk(user_data, ob, reinterpret_cast<ID **>(&avoid.object), IDWALK_CB_NOP);
+  }
+  walk(user_data, ob, reinterpret_cast<ID **>(&smd->look_at_object), IDWALK_CB_NOP);
 }
 
 static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const ModifierData *md)
@@ -190,6 +197,7 @@ static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const Modi
   writer->write_struct_array(smd->surfaces_num, smd->surfaces);
   writer->write_struct_array(smd->custom_items_num, smd->custom_items);
   writer->write_struct_array(smd->rules_num, smd->rules);
+  writer->write_struct_array(smd->avoids_num, smd->avoids);
   if (smd->falloff_density_curve) {
     BKE_curvemapping_blend_write(writer, smd->falloff_density_curve);
   }
@@ -209,6 +217,7 @@ static void blend_read(BlendDataReader *reader, ModifierData *md)
   BLO_read_array_and_validate_size(reader, &smd->surfaces, &smd->surfaces_num);
   BLO_read_array_and_validate_size(reader, &smd->custom_items, &smd->custom_items_num);
   BLO_read_array_and_validate_size(reader, &smd->rules, &smd->rules_num);
+  BLO_read_array_and_validate_size(reader, &smd->avoids, &smd->avoids_num);
   for (CurveMapping **curve : {&smd->falloff_density_curve, &smd->falloff_scale_curve}) {
     BLO_read_struct(reader, CurveMapping, curve);
     if (*curve) {
@@ -265,6 +274,21 @@ static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphCont
       DEG_add_object_relation(ctx->node, rule.object, DEG_OB_COMP_TRANSFORM, "Scatter Effect");
     }
   }
+  for (const ScatterAvoid &avoid : Span(smd->avoids, smd->avoids_num)) {
+    if (avoid.object && avoid.object != ctx->object &&
+        !(avoid.flag & MOD_SCATTER_AVOID_DISABLED))
+    {
+      add_geometry_relation(ctx, avoid.object, "Scatter Avoid");
+      DEG_add_object_relation(ctx->node, avoid.object, DEG_OB_COMP_TRANSFORM, "Scatter Avoid");
+    }
+  }
+  if (smd->look_at == MOD_SCATTER_LOOK_AT_OBJECT && smd->look_at_object &&
+      smd->look_at_object != ctx->object)
+  {
+    DEG_add_object_relation(
+        ctx->node, smd->look_at_object, DEG_OB_COMP_TRANSFORM, "Scatter Look At");
+  }
+  camera_rule |= smd->look_at == MOD_SCATTER_LOOK_AT_CAMERA;
   if (camera_rule ||
       (smd->flag & (MOD_SCATTER_CAMERA_CLIP | MOD_SCATTER_CAMERA_FAR | MOD_SCATTER_DISTANCE_DENSITY |
                     MOD_SCATTER_DISTANCE_SCALE | MOD_SCATTER_LOD | MOD_SCATTER_SHADOW_DISTANCE)))
@@ -350,6 +374,13 @@ static const Mesh *evaluated_mesh(const Object *ob)
 /** An area in the scatter object's XY plane. */
 struct Area2D {
   bool exclude = false;
+  /** Open curves: the band's offset to the right of the curve, as a fraction of its half width. */
+  float side = 0.0f;
+  /** #MOD_SCATTER_AREA_OVERRIDE: this area's own density, scale and items. */
+  bool override = false;
+  float density = 1.0f;
+  float scale = 1.0f;
+  uint32_t items_mask = 0;
   /** Closed rings: the inside, by even-odd, so rings inside rings are holes. */
   Vector<Vector<float2>> rings;
   /** Open lines: a band of #half_width on both sides. */
@@ -453,6 +484,24 @@ static float line_distance(const Span<float2> line, const float2 &p)
   return d;
 }
 
+/** Distance to the nearest segment, positive on the left of the line (its direction), negative
+ * on the right. */
+static float line_signed_distance(const Span<float2> line, const float2 &p)
+{
+  float best = FLT_MAX;
+  float sign = 1.0f;
+  for (int i = 1; i < line.size(); i++) {
+    const float d = dist_to_segment(p, line[i - 1], line[i]);
+    if (d < best) {
+      best = d;
+      const float2 dir = line[i] - line[i - 1];
+      const float2 rel = p - line[i - 1];
+      sign = (dir.x * rel.y - dir.y * rel.x) >= 0.0f ? 1.0f : -1.0f;
+    }
+  }
+  return best * sign;
+}
+
 static bool footprint_hit(const Area2D &area, const float2 &p)
 {
   const float3 origin = math::transform_point(area.local_from_scatter, float3(p, 1.0e5f));
@@ -512,7 +561,14 @@ static float area_depth(const Area2D &area, const float2 &p)
     depth = inside ? edge : -edge;
   }
   for (const Vector<float2> &line : area.lines) {
-    depth = std::max(depth, area.half_width - line_distance(line, p));
+    if (area.side == 0.0f) {
+      depth = std::max(depth, area.half_width - line_distance(line, p));
+    }
+    else {
+      /* The band moved to one side: its middle lies `side` half widths to the right. */
+      const float middle = -area.side * area.half_width;
+      depth = std::max(depth, area.half_width - std::abs(line_signed_distance(line, p) - middle));
+    }
   }
   return depth;
 }
@@ -547,8 +603,9 @@ static void add_polylines(Area2D &area,
     }
   }
   if (!area.lines.is_empty()) {
-    area.bounds.min -= float2(area.half_width);
-    area.bounds.max += float2(area.half_width);
+    const float reach = area.half_width * (1.0f + std::abs(area.side));
+    area.bounds.min -= float2(reach);
+    area.bounds.max += float2(reach);
   }
 }
 
@@ -569,6 +626,10 @@ static std::optional<Area2D> build_area(const ScatterArea &src,
   }
   Area2D area;
   area.exclude = src.mode == MOD_SCATTER_AREA_EXCLUDE;
+  area.override = (src.flag & MOD_SCATTER_AREA_OVERRIDE) != 0;
+  area.density = std::clamp(src.density, 0.0f, 1.0f);
+  area.scale = std::max(src.scale, 0.0f);
+  area.items_mask = uint32_t(src.items_mask);
   if (ob == nullptr) {
     if (src.dabs == nullptr || src.dabs_num == 0) {
       return std::nullopt;
@@ -604,6 +665,7 @@ static std::optional<Area2D> build_area(const ScatterArea &src,
     return area;
   }
   area.half_width = std::max(src.thickness, 0.0f) * 0.5f;
+  area.side = std::clamp(src.side, -1.0f, 1.0f);
   area.margin = std::max(src.margin, 0.0f);
   const float4x4 scatter_from_local = scatter_from_world * ob->object_to_world();
   const bool force_open = src.flag & MOD_SCATTER_AREA_FORCE_OPEN;
@@ -1052,6 +1114,33 @@ static int pick_item(const Span<ItemInfo> items, const float weight_total, const
   return item;
 }
 
+/** #pick_item among the items of `mask` only (a bit per item, 0: all). */
+static int pick_item_masked(const Span<ItemInfo> items, const uint32_t mask, const float r)
+{
+  float total = 0.0f;
+  for (const int i : items.index_range()) {
+    if (items[i].valid && items[i].weight > 0.0f && i < 31 && (mask >> i) & 1u) {
+      total += items[i].weight;
+    }
+  }
+  if (total <= 0.0f) {
+    return -1;
+  }
+  float pick = r * total;
+  int item = -1;
+  for (const int i : items.index_range()) {
+    if (!(items[i].valid && items[i].weight > 0.0f && i < 31 && (mask >> i) & 1u)) {
+      continue;
+    }
+    item = i;
+    if (pick < items[i].weight) {
+      break;
+    }
+    pick -= items[i].weight;
+  }
+  return item;
+}
+
 /**
  * Clusters: the plane is split in patches (Voronoi cells of the cluster size), each with one
  * item. Roughness bends the patch borders with noise, the blur mixes the two nearest patches
@@ -1351,8 +1440,11 @@ static void path_emit(Vector<Candidate> &out,
     if (out.size() >= std::max(smd.max_items, 1)) {
       return;
     }
-    const float lateral = smd.path_lateral + (float(r) - float(rows - 1) * 0.5f) *
-                                                 smd.path_row_spacing;
+    /* `side` points to the left of the path. Side: -1 the rows go from the path to its left,
+     * 0 they are centred on it, 1 they go to its right. */
+    const float half_width = float(rows - 1) * 0.5f * smd.path_row_spacing;
+    const float lateral = smd.path_lateral + (float(r) * smd.path_row_spacing - half_width) -
+                          std::clamp(smd.path_side, -1.0f, 1.0f) * half_width;
     const float3 p = point + side * lateral;
     Candidate c;
     c.rnd = CellRandom{a, b, seed + uint32_t(r) * 101u};
@@ -1701,6 +1793,8 @@ static void modify_geometry_set(ModifierData *md,
       }
     }
   }
+  const bool has_overrides = std::any_of(
+      includes.begin(), includes.end(), [](const Area2D &area) { return area.override; });
   Vector<Surface> surfaces;
   float top = -FLT_MAX;
   for (const ScatterSurface &src : Span(smd->surfaces, smd->surfaces_num)) {
@@ -1782,12 +1876,80 @@ static void modify_geometry_set(ModifierData *md,
     camera_rule |= !(rule.flag & MOD_SCATTER_RULE_DISABLED) &&
                    rule.input == MOD_SCATTER_RULE_CAMERA;
   }
+  camera_rule |= smd->look_at == MOD_SCATTER_LOOK_AT_CAMERA;
   std::optional<CameraView> any_camera = camera;
   if (!any_camera && (camera_rule || (smd->flag & MOD_SCATTER_SHADOW_DISTANCE))) {
     any_camera = camera_view(*smd, *ctx, self->object_to_world());
   }
   const Vector<RuleEval> rules = build_rules(
       *smd, self, scatter_from_world, any_camera.has_value());
+
+  /* Look At: the point the items face, in the scatter's space. */
+  std::optional<float3> look_target;
+  if (smd->look_at == MOD_SCATTER_LOOK_AT_CAMERA && any_camera) {
+    look_target = any_camera->position;
+  }
+  else if (smd->look_at == MOD_SCATTER_LOOK_AT_OBJECT && smd->look_at_object &&
+           smd->look_at_object != self)
+  {
+    look_target = math::transform_point(scatter_from_world,
+                                        smd->look_at_object->object_to_world().location());
+  }
+
+  /* Avoid: the items of other scatters, with their radius, that these keep clear of. */
+  struct AvoidSet {
+    struct KDTreeFree {
+      void operator()(KDTree<float3> *tree) const
+      {
+        kdtree_free(tree);
+      }
+    };
+    std::unique_ptr<KDTree<float3>, KDTreeFree> tree;
+    Vector<float> radii;
+    float max_radius = 0.0f;
+    float margin = 0.0f;
+  };
+  Vector<AvoidSet> avoid_sets;
+  for (const ScatterAvoid &avoid : Span(smd->avoids, smd->avoids_num)) {
+    const Object *other = avoid.object;
+    if (other == nullptr || other == self || (avoid.flag & MOD_SCATTER_AVOID_DISABLED)) {
+      continue;
+    }
+    const bke::GeometrySet other_geometry = bke::object_get_evaluated_geometry_set(*other);
+    const float4x4 to_scatter = scatter_from_world * other->object_to_world();
+    Vector<float3> points;
+    AvoidSet set;
+    set.margin = std::max(avoid.margin, 0.0f);
+    if (const bke::Instances *instances = other_geometry.get_instances()) {
+      const VArray<float> radius = *instances->attributes().lookup_or_default<float>(
+          "scatter_radius", bke::AttrDomain::Instance, 0.0f);
+      const Span<float4x4> transforms = instances->transforms();
+      for (const int i : transforms.index_range()) {
+        points.append(math::transform_point(to_scatter, transforms[i].location()));
+        set.radii.append(radius[i]);
+      }
+    }
+    else if (const PointCloud *cloud = other_geometry.get_pointcloud()) {
+      /* The other scatter shows points in the viewport. */
+      const VArray<float> radius = *cloud->attributes().lookup_or_default<float>(
+          "scatter_radius", bke::AttrDomain::Point, 0.0f);
+      const Span<float3> positions = cloud->positions();
+      for (const int i : positions.index_range()) {
+        points.append(math::transform_point(to_scatter, positions[i]));
+        set.radii.append(radius[i]);
+      }
+    }
+    if (points.is_empty()) {
+      continue;
+    }
+    set.tree.reset(kdtree_new<float3>(uint(points.size())));
+    for (const int i : points.index_range()) {
+      kdtree_insert(set.tree.get(), i, points[i]);
+      set.max_radius = std::max(set.max_radius, set.radii[i]);
+    }
+    kdtree_balance(set.tree.get());
+    avoid_sets.append(std::move(set));
+  }
 
   const int mode = smd->distribution_mode;
   const bool uv_mode = mode == MOD_SCATTER_MODE_AREA && smd->surface_mode == MOD_SCATTER_SURFACE_UV;
@@ -1811,10 +1973,32 @@ static void modify_geometry_set(ModifierData *md,
       }
     }
 
+    /* An include area with its own density, scale or items: the last one the point is in. */
+    const Area2D *override_area = nullptr;
+    if (has_overrides && !c.skip_areas && !c.skip_includes) {
+      for (const Area2D &area : includes) {
+        if (area.override && p.x >= area.bounds.min.x && p.x <= area.bounds.max.x &&
+            p.y >= area.bounds.min.y && p.y <= area.bounds.max.y && area_depth(area, p) > 0.0f)
+        {
+          override_area = &area;
+        }
+      }
+      if (override_area && override_area->density < 1.0f &&
+          rnd.get(41) >= override_area->density)
+      {
+        return std::nullopt;
+      }
+    }
+
     /* Which item. */
-    const int item = smd->diversity == MOD_SCATTER_DIVERSITY_CLUSTERS ?
-                         pick_clustered(*smd, items, weight_total, p, rnd, seed) :
-                         pick_item(items, weight_total, rnd.get(3));
+    int item = smd->diversity == MOD_SCATTER_DIVERSITY_CLUSTERS ?
+                   pick_clustered(*smd, items, weight_total, p, rnd, seed) :
+                   pick_item(items, weight_total, rnd.get(3));
+    if (override_area && override_area->items_mask != 0 &&
+        (item < 0 || item >= 31 || !((override_area->items_mask >> item) & 1u)))
+    {
+      item = pick_item_masked(items, override_area->items_mask, rnd.get(42));
+    }
     if (item < 0 || items[item].disabled) {
       return std::nullopt;
     }
@@ -1831,6 +2015,9 @@ static void modify_geometry_set(ModifierData *md,
                      lerp(smd->scale_min[2], smd->scale_max[2], rnd.get(6)));
     }
     scale *= src.scale * smd->global_scale * c.scale;
+    if (override_area) {
+      scale *= override_area->scale;
+    }
     const float radius = items[item].radius * std::max(std::abs(scale.x), std::abs(scale.y));
     const float need = size_check ? radius : 0.0f;
 
@@ -1964,9 +2151,23 @@ static void modify_geometry_set(ModifierData *md,
                                                        std::nullopt);
     }
     frame.location() += math::normalize(up) * (translate.z + src.z_offset * scale.z);
-    const float3 rotation(lerp(smd->rotate_min[0], smd->rotate_max[0], rnd.get(10)),
-                          lerp(smd->rotate_min[1], smd->rotate_max[1], rnd.get(11)),
-                          lerp(smd->rotate_min[2], smd->rotate_max[2], rnd.get(12)));
+    float3 rotation(lerp(smd->rotate_min[0], smd->rotate_max[0], rnd.get(10)),
+                    lerp(smd->rotate_min[1], smd->rotate_max[1], rnd.get(11)),
+                    lerp(smd->rotate_min[2], smd->rotate_max[2], rnd.get(12)));
+    if (look_target) {
+      /* Look At: turn around the up axis so the item's front (-Y) faces the target. */
+      const float3 z = math::normalize(frame.z_axis());
+      float3 to_target = *look_target - frame.location();
+      to_target -= z * math::dot(to_target, z);
+      if (math::length_squared(to_target) > 1e-10f) {
+        const float3 y = -math::normalize(to_target);
+        const float3 x = math::cross(y, z);
+        frame.x_axis() = x;
+        frame.y_axis() = y;
+        frame.z_axis() = z;
+        rotation.z = 0.0f;
+      }
+    }
     float3x3 basis = float3x3(frame) * euler_xyz(rotation);
     basis.x_axis() *= scale.x;
     basis.y_axis() *= scale.y;
@@ -2058,6 +2259,30 @@ static void modify_geometry_set(ModifierData *md,
         transform.x_axis() *= rule_scale;
         transform.y_axis() *= rule_scale;
         transform.z_axis() *= rule_scale;
+      }
+    }
+
+    /* Avoid: keep clear of the items of the other scatters. */
+    if (!avoid_sets.is_empty()) {
+      const float my_radius = radius * smd->collision_scale * rule_scale;
+      const float3 at = transform.location();
+      for (const AvoidSet &set : avoid_sets) {
+        bool blocked = false;
+        kdtree_range_search_cb(
+            set.tree.get(),
+            at,
+            my_radius + set.max_radius + set.margin,
+            [&](const int index, const float3 & /*co*/, const float dist_sq) {
+              const float clear = my_radius + set.radii[index] + set.margin;
+              if (dist_sq < clear * clear) {
+                blocked = true;
+                return false;
+              }
+              return true;
+            });
+        if (blocked) {
+          return std::nullopt;
+        }
       }
     }
 
@@ -2254,6 +2479,13 @@ static void modify_geometry_set(ModifierData *md,
       radii.span[i] = std::max(kept[i].radius * 0.15f, 0.02f);
     }
     radii.finish();
+    bke::SpanAttributeWriter<float> item_radii =
+        points->attributes_for_write().lookup_or_add_for_write_only_span<float>(
+            "scatter_radius", bke::AttrDomain::Point);
+    for (const int i : kept.index_range()) {
+      item_radii.span[i] = kept[i].radius;
+    }
+    item_radii.finish();
     geometry_set->replace_pointcloud(points);
     return;
   }
@@ -2319,6 +2551,13 @@ static void modify_geometry_set(ModifierData *md,
   colors.finish();
   item_ids.finish();
   randoms.finish();
+  /* Each item's collision radius, for other scatters that avoid these items. */
+  bke::SpanAttributeWriter<float> radii_out = attributes.lookup_or_add_for_write_only_span<float>(
+      "scatter_radius", bke::AttrDomain::Instance);
+  for (const int i : kept.index_range()) {
+    radii_out.span[i] = kept[i].radius;
+  }
+  radii_out.finish();
 
   /* Shadows (Cycles): items set to cast none, and items beyond the shadow distance. */
   const bool shadow_by_distance = (smd->flag & MOD_SCATTER_SHADOW_DISTANCE) && any_camera;

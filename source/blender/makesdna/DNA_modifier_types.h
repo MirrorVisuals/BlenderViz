@@ -2465,6 +2465,8 @@ enum ScatterAreaFlag {
   MOD_SCATTER_AREA_DISABLED = (1 << 0),
   /** Every spline of the curve is a band of #ScatterArea.thickness, even closed ones. */
   MOD_SCATTER_AREA_FORCE_OPEN = (1 << 1),
+  /** Include areas: their own density, scale and items (#ScatterArea.density etc.). */
+  MOD_SCATTER_AREA_OVERRIDE = (1 << 2),
 };
 
 /**
@@ -2484,7 +2486,36 @@ struct ScatterArea {
   /** Exclude areas from objects: extra distance kept around the object. */
   float margin = 0.0f;
   int dabs_num = 0;
+  /** Open curves: where the band lies, -1 on the left of the curve, 0 centred, 1 on the right. */
+  float side = 0.0f;
+  /** #MOD_SCATTER_AREA_OVERRIDE: share of the items kept, and their size, inside this area. */
+  float density = 1.0f;
+  float scale = 1.0f;
+  /** #MOD_SCATTER_AREA_OVERRIDE: the items allowed in this area, a bit for each of the first 31 items (0: all). */
+  int items_mask = 0;
   char _pad[4] = {};
+};
+
+/** Another scatter whose items these keep clear of. */
+struct ScatterAvoid {
+  struct Object *object = nullptr;
+  /** Extra distance kept, on top of both items' radii. */
+  float margin = 0.0f;
+  /** #ScatterAvoidFlag. */
+  int flag = 0;
+};
+
+enum ScatterAvoidFlag {
+  MOD_SCATTER_AVOID_DISABLED = (1 << 0),
+};
+
+/** #ScatterModifierData.look_at */
+enum ScatterLookAt {
+  MOD_SCATTER_LOOK_AT_NONE = 0,
+  /** The items turn around their up axis to face the camera. */
+  MOD_SCATTER_LOOK_AT_CAMERA = 1,
+  /** ... to face #ScatterModifierData.look_at_object. */
+  MOD_SCATTER_LOOK_AT_OBJECT = 2,
 };
 
 enum ScatterSurfaceFlag {
@@ -2656,6 +2687,10 @@ struct ScatterModifierData {
   struct Collection *reference_collection = nullptr;
   /** Effects, applied in order. */
   ScatterRule *rules = nullptr;
+  /** Other scatters whose items these keep clear of. */
+  ScatterAvoid *avoids = nullptr;
+  /** #MOD_SCATTER_LOOK_AT_OBJECT: what the items face. */
+  struct Object *look_at_object = nullptr;
 
   int items_num = 0;
   int active_item = 0;
@@ -2772,6 +2807,12 @@ struct ScatterModifierData {
   float shadow_distance = 50.0f;
   int rules_num = 0;
   int active_rule = 0;
+  /** #ScatterLookAt. */
+  int look_at = MOD_SCATTER_LOOK_AT_NONE;
+  /** Path mode: where the rows lie, -1 on the left of the path, 0 centred, 1 on the right. */
+  float path_side = 0.0f;
+  int avoids_num = 0;
+  int active_avoid = 0;
 };
 
 /** \} */

@@ -281,6 +281,7 @@ class SCATTER_OT_select(Operator):
 
 def _paint_hit(context, scatter_ob, mod, region, rv3d, mouse):
     """Where the mouse is, in the scatter object's space (on a surface, else on its XY plane)."""
+    _refresh_after_undo(context)
     origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, mouse)
     direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, mouse)
     depsgraph = context.evaluated_depsgraph_get()
@@ -289,10 +290,15 @@ def _paint_hit(context, scatter_ob, mod, region, rv3d, mouse):
         ob = surface.object
         if ob is None or not surface.enabled:
             continue
+        ob_eval = ob.evaluated_get(depsgraph)
+        if ob.mode == 'EDIT' or ob_eval.mode == 'EDIT' or getattr(ob.data, "is_editmode", False):
+            # A mesh in Edit Mode is not safe to ray-cast (right after an undo its evaluated copy
+            # can still point to edit data that is gone): use the scatter's plane there.
+            continue
         inv = ob.matrix_world.inverted_safe()
         o = inv @ origin
         d = (inv.to_3x3() @ direction).normalized()
-        hit, loc, _normal, _index = ob.evaluated_get(depsgraph).ray_cast(o, d)
+        hit, loc, _normal, _index = ob_eval.ray_cast(o, d)
         if hit:
             world = ob.matrix_world @ loc
             dist = (world - origin).length
@@ -345,6 +351,28 @@ def _running(key):
         _drop_draw_handle(key)
         return None
     return op
+
+
+# Set after an undo or redo: the evaluated copies of the objects are stale until the depsgraph
+# updates, so the running tools refresh it before they look at the surfaces again.
+_UNDONE = [False]
+
+
+@bpy.app.handlers.persistent
+def _after_undo(*_args):
+    _UNDONE[0] = True
+
+
+def _refresh_after_undo(context):
+    """True when an undo happened since the last call (the view layer is updated then)."""
+    if not _UNDONE[0]:
+        return False
+    _UNDONE[0] = False
+    try:
+        context.view_layer.update()
+    except Exception:
+        pass
+    return True
 
 
 @bpy.app.handlers.persistent
@@ -1366,6 +1394,7 @@ class VIEW3D_PT_scatter_distribution(_ScatterPanel, Panel):
             col.prop(mod, "path_rows")
             if mod.path_rows > 1:
                 col.prop(mod, "path_row_spacing")
+                col.prop(mod, "path_side", slider=True)
             col.prop(mod, "path_lateral")
             box.prop(mod, "use_path_align")
             box.prop(mod, "use_on_surfaces")
@@ -1423,6 +1452,20 @@ class VIEW3D_PT_scatter_distribution(_ScatterPanel, Panel):
         sub = layout.column()
         sub.active = mod.use_collisions
         sub.prop(mod, "collision_scale")
+        # Keep clear of other scatters (bushes around the trees of another scatter).
+        layout.separator()
+        layout.label(text="Avoid Other Scatters")
+        row = layout.row()
+        row.template_list("SCATTER_UL_avoids", "", mod, "scatter_avoids", mod, "active_avoid_index",
+                          rows=2)
+        col = row.column(align=True)
+        col.operator("scatter.avoid_add", icon='ADD', text="")
+        col.operator("scatter.avoid_remove", icon='REMOVE', text="")
+        avoids = mod.scatter_avoids
+        if 0 <= mod.active_avoid_index < len(avoids):
+            a = avoids[mod.active_avoid_index]
+            layout.prop(a, "object")
+            layout.prop(a, "margin")
 
 
 class VIEW3D_PT_scatter_areas(_ScatterPanel, Panel):
@@ -1464,6 +1507,8 @@ class VIEW3D_PT_scatter_areas(_ScatterPanel, Panel):
             if area.object is None:
                 layout.label(text="Paint layer: %d dabs, the latest stroke wins." % area.dabs_num,
                              icon='BRUSH_DATA')
+                box = layout.box()
+                box.use_property_split = True
             else:
                 box = layout.box()
                 box.use_property_split = True
@@ -1473,7 +1518,20 @@ class VIEW3D_PT_scatter_areas(_ScatterPanel, Panel):
                     box.prop(area, "margin")
                 else:
                     box.prop(area, "thickness")
+                    box.prop(area, "side", slider=True)
                     box.prop(area, "use_force_open")
+            # Include areas can have their own density, scale and items.
+            if area.object is None or area.mode == 'INCLUDE':
+                box.prop(area, "use_override", text="Own Density, Scale, Items")
+                if area.use_override:
+                    col = box.column(align=True)
+                    col.prop(area, "density", slider=True)
+                    col.prop(area, "scale")
+                    col = box.column(heading="Items", align=True)
+                    for i, it in enumerate(mod.scatter_items[:31]):
+                        col.prop(area, "use_items", index=i, text=it.name)
+                    if not any(area.use_items[:len(mod.scatter_items)]):
+                        box.label(text="None ticked: all the items.", icon='INFO')
         layout.prop(mod, "boundary")
 
 
@@ -1559,6 +1617,13 @@ class VIEW3D_PT_scatter_transform(_ScatterPanel, Panel):
         else:
             row.column(align=True).prop(mod, "scale_min", text="Scale Min")
             row.column(align=True).prop(mod, "scale_max", text="Max")
+        layout.separator()
+        layout.prop(mod, "look_at")
+        if mod.look_at == 'OBJECT':
+            layout.prop(mod, "look_at_object")
+        elif mod.look_at == 'CAMERA' and mod.camera is None:
+            cam = context.scene.camera
+            layout.label(text="Scene camera: %s" % (cam.name if cam else "none"), icon='CAMERA_DATA')
 
 
 class VIEW3D_PT_scatter_camera(_ScatterPanel, Panel):
@@ -1676,6 +1741,40 @@ class SCATTER_MT_rule_add(bpy.types.Menu):
                 op.target = target
             if target == 'DENSITY':
                 layout.separator()
+
+
+class SCATTER_OT_avoid_add(_ScatterOperator, Operator):
+    """Keep clear of the items of the selected scatters (or add an empty entry to fill in)"""
+    bl_idname = "scatter.avoid_add"
+    bl_label = "Avoid Scatter"
+
+    def execute(self, context):
+        ob, mod = current_scatter(context)
+        others = [o for o in _selected_others(context, ob) if scatter_modifier(o) is not None]
+        if not others:
+            mod.avoid_add()
+        for o in others:
+            mod.avoid_add(object=o)
+        return {'FINISHED'}
+
+
+class SCATTER_OT_avoid_remove(_ScatterOperator, Operator):
+    """Stop avoiding the active scatter"""
+    bl_idname = "scatter.avoid_remove"
+    bl_label = "Remove Avoided Scatter"
+
+    def execute(self, context):
+        _ob, mod = current_scatter(context)
+        if 0 <= mod.active_avoid_index < len(mod.scatter_avoids):
+            mod.avoid_remove(index=mod.active_avoid_index)
+        return {'FINISHED'}
+
+
+class SCATTER_UL_avoids(UIList):
+    def draw_item(self, _context, layout, _data, item, _icon, _active_data, _active_prop, _index):
+        row = layout.row(align=True)
+        row.prop(item, "enabled", text="")
+        row.label(text=item.object.name if item.object else "(pick a scatter)", icon='OUTLINER_OB_POINTCLOUD')
 
 
 class SCATTER_UL_rules(UIList):
@@ -2001,6 +2100,9 @@ classes = (
     SCATTER_OT_rule_move,
     SCATTER_MT_rule_add,
     SCATTER_UL_rules,
+    SCATTER_OT_avoid_add,
+    SCATTER_OT_avoid_remove,
+    SCATTER_UL_avoids,
     SCATTER_OT_anim_variants,
     SCATTER_OT_anim_variants_remove,
     SCATTER_UL_items,
@@ -2036,12 +2138,17 @@ def register():
         default=2.0, min=0.01, soft_max=50.0, subtype='DISTANCE')
     bpy.types.VIEW3D_MT_add.append(add_menu_func)
     bpy.app.handlers.load_pre.append(_clear_running)
+    bpy.app.handlers.undo_post.append(_after_undo)
+    bpy.app.handlers.redo_post.append(_after_undo)
 
 
 def unregister():
     bpy.types.VIEW3D_MT_add.remove(add_menu_func)
     if _clear_running in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_clear_running)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _after_undo in handlers:
+            handlers.remove(_after_undo)
     del bpy.types.Scene.scatter_target
     del bpy.types.Scene.scatter_brush_radius
     del bpy.types.Scene.scatter_paint_mode

@@ -3550,6 +3550,11 @@ static const ScatterModifierData *rna_scatter_owner(const PointerRNA *ptr,
       *r_index = int(static_cast<ScatterSurface *>(ptr->data) - smd->surfaces);
       return smd;
     }
+    if (Span(smd->avoids, smd->avoids_num).contains_ptr(static_cast<ScatterAvoid *>(ptr->data))) {
+      *r_list = "scatter_avoids";
+      *r_index = int(static_cast<ScatterAvoid *>(ptr->data) - smd->avoids);
+      return smd;
+    }
     if (Span(smd->rules, smd->rules_num).contains_ptr(static_cast<ScatterRule *>(ptr->data))) {
       *r_list = "scatter_rules";
       *r_index = int(static_cast<ScatterRule *>(ptr->data) - smd->rules);
@@ -3659,6 +3664,47 @@ static bool rna_Scatter_surface_poll(PointerRNA *ptr, PointerRNA value)
 {
   const Object *ob = static_cast<const Object *>(value.data);
   return ob != reinterpret_cast<Object *>(ptr->owner_id) && ob->type == OB_MESH;
+}
+
+/** Other objects with a Scatter modifier. */
+static bool rna_Scatter_avoid_poll(PointerRNA *ptr, PointerRNA value)
+{
+  const Object *ob = static_cast<const Object *>(value.data);
+  if (ob == reinterpret_cast<Object *>(ptr->owner_id)) {
+    return false;
+  }
+  for (const ModifierData &md : ob->modifiers) {
+    if (md.type == eModifierType_Scatter) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static int rna_ScatterModifier_avoid_add(ID *id, ScatterModifierData *smd, Main *bmain, Object *object)
+{
+  ScatterAvoid avoid;
+  avoid.object = (object && reinterpret_cast<ID *>(object) != id) ? object : nullptr;
+  rna_scatter_array_append(smd->avoids, smd->avoids_num, smd->active_avoid, avoid);
+  rna_Scatter_changed(bmain, id);
+  return smd->avoids_num - 1;
+}
+
+static void rna_ScatterModifier_avoid_remove(
+    ID *id, ScatterModifierData *smd, Main *bmain, ReportList *reports, int index)
+{
+  if (!rna_scatter_array_remove(smd->avoids, smd->avoids_num, smd->active_avoid, index)) {
+    BKE_report(reports, RPT_ERROR, "No avoided scatter at this index");
+    return;
+  }
+  rna_Scatter_changed(bmain, id);
+}
+
+static void rna_ScatterModifier_avoids_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
+{
+  ScatterModifierData *smd = static_cast<ScatterModifierData *>(ptr->data);
+  rna_iterator_array_begin(
+      iter, ptr, smd->avoids, sizeof(ScatterAvoid), smd->avoids_num, false, nullptr);
 }
 
 
@@ -9143,6 +9189,37 @@ static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Thickness", "Width of the band along open curves");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
 
+  prop = RNA_def_property(srna, "side", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Side",
+                           "Where the band of an open curve lies: -1 on its left, 0 centred, "
+                           "1 on its right (looking along the curve)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "use_override", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_SCATTER_AREA_OVERRIDE);
+  RNA_def_property_ui_text(
+      prop, "Override", "This include area has its own density, scale and items");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "density", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Density", "Share of the items kept in this area");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "scale", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 5.0f, 10, 2);
+  RNA_def_property_ui_text(prop, "Scale", "Size of the items in this area");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "use_items", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_bitset_array_sdna(prop, nullptr, "items_mask", 1, 31);
+  RNA_def_property_ui_text(
+      prop, "Items", "The items allowed in this area, by index (none ticked: all of them)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
   prop = RNA_def_property(srna, "margin", PROP_FLOAT, PROP_DISTANCE);
   RNA_def_property_range(prop, 0.0f, FLT_MAX);
   RNA_def_property_ui_text(
@@ -9232,6 +9309,27 @@ static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", MOD_SCATTER_SURFACE_DISABLED);
   RNA_def_property_ui_text(prop, "Enabled", "Use this surface");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  RNA_define_lib_overridable(false);
+
+  srna = RNA_def_struct(brna, "ScatterAvoid", nullptr);
+  RNA_def_struct_ui_text(
+      srna, "Scatter Avoid", "Another scatter whose items these items keep clear of");
+  RNA_def_struct_sdna(srna, "ScatterAvoid");
+  RNA_def_struct_path_func(srna, "rna_ScatterEntry_path");
+  RNA_define_lib_overridable(true);
+  prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Scatter_avoid_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Scatter", "Object with a Scatter modifier");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+  prop = RNA_def_property(srna, "margin", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_text(prop, "Margin", "Extra distance kept, on top of both items' sizes");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", MOD_SCATTER_AVOID_DISABLED);
+  RNA_def_property_ui_text(prop, "Enabled", "Keep clear of this scatter");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
   RNA_define_lib_overridable(false);
 
   srna = RNA_def_struct(brna, "ScatterRule", nullptr);
@@ -9394,6 +9492,46 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   RNA_def_property_int_sdna(prop, nullptr, "active_surface");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
   RNA_def_property_ui_text(prop, "Active Surface", "");
+
+  static const EnumPropertyItem look_at_items[] = {
+      {MOD_SCATTER_LOOK_AT_NONE, "NONE", 0, "None", "The items keep their own rotation"},
+      {MOD_SCATTER_LOOK_AT_CAMERA,
+       "CAMERA",
+       0,
+       "Camera",
+       "The items turn around their up axis to face the camera (their -Y side)"},
+      {MOD_SCATTER_LOOK_AT_OBJECT, "OBJECT", 0, "Object", "The items turn to face an object"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "look_at", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, look_at_items);
+  RNA_def_property_ui_text(prop, "Look At", "Turn the items to face the camera or an object");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  prop = RNA_def_property(srna, "look_at_object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Scatter_not_self_poll");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Look At Object", "The object the items face");
+  RNA_def_property_update(prop, 0, "rna_Modifier_dependency_update");
+
+  prop = RNA_def_property(srna, "scatter_avoids", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "ScatterAvoid");
+  RNA_def_property_collection_sdna(prop, nullptr, "avoids", nullptr);
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_ScatterModifier_avoids_begin",
+                                    "rna_iterator_array_next",
+                                    "rna_iterator_array_end",
+                                    "rna_iterator_array_get",
+                                    nullptr,
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
+  RNA_def_property_ui_text(prop, "Avoid", "Other scatters whose items these keep clear of");
+
+  prop = RNA_def_property(srna, "active_avoid_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "active_avoid");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_ui_text(prop, "Active Avoid", "");
 
   prop = RNA_def_property(srna, "scatter_rules", PROP_COLLECTION, PROP_NONE);
   RNA_def_property_struct_type(prop, "ScatterRule");
@@ -9685,6 +9823,13 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   prop = RNA_def_property(srna, "path_offset", PROP_FLOAT, PROP_DISTANCE);
   RNA_def_property_ui_text(prop, "Start", "Where the first item is, along the path");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
+  prop = RNA_def_property(srna, "path_side", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Side",
+                           "Where the rows lie: -1 from the path to its left, 0 centred on the "
+                           "path, 1 from the path to its right (looking along the path)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
   prop = RNA_def_property(srna, "path_lateral", PROP_FLOAT, PROP_DISTANCE);
   RNA_def_property_ui_text(prop, "Side Offset", "Move the items sideways from the path");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
@@ -9926,6 +10071,18 @@ static void rna_def_modifier_scatter(BlenderRNA *brna)
   RNA_def_function_return(func, parm);
 
   func = RNA_def_function(srna, "surface_remove", "rna_ScatterModifier_surface_remove");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
+  func = RNA_def_function(srna, "avoid_add", "rna_ScatterModifier_avoid_add");
+  RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN);
+  RNA_def_function_ui_description(func, "Keep clear of the items of another scatter");
+  RNA_def_pointer(func, "object", "Object", "", "Object with a Scatter modifier");
+  parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "", "Index of the new entry", 0, INT_MAX);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "avoid_remove", "rna_ScatterModifier_avoid_remove");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_MAIN | FUNC_USE_REPORTS);
   parm = RNA_def_int(func, "index", 0, 0, INT_MAX, "Index", "", 0, INT_MAX);
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);

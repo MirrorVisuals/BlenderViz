@@ -278,6 +278,9 @@ def a_settings():
         ("scale_max", lambda: tuple(rng.choice([0.0, 1.0, 2.0]) for _ in range(3))),
         ("rotate_max", lambda: tuple(rng.uniform(-7, 7) for _ in range(3))),
         ("translate_max", lambda: tuple(rng.uniform(-3, 3) for _ in range(3))),
+        ("path_side", lambda: rng.choice([-1.0, -0.5, 0.0, 1.0])),
+        ("look_at", lambda: rng.choice(['NONE', 'CAMERA', 'OBJECT'])),
+        ("look_at_object", lambda: rng.choice([None, ob("House"), ob("Cam"), some_object()])),
     ]
     flags = ["use_collisions", "use_limit_altitude", "use_limit_slope", "use_lock_scale",
              "use_map_density", "use_map_invert", "use_surfaces_as_area", "use_falloff_density",
@@ -368,11 +371,20 @@ def a_areas():
         log("    dabs on area", i, "->", areas[i].dabs_num)
     elif len(areas):
         a = areas[rng.randrange(len(areas))]
-        attr, v = rng.choice([("enabled", rng.random() < 0.7), ("thickness", rng.choice([0.0, 1.0, 6.0])),
+        attr, v = rng.choice([("side", rng.choice([-1.0, 0.3, 1.0])),
+                              ("use_override", rng.random() < 0.6),
+                              ("density", rng.random()), ("scale", rng.choice([0.0, 0.5, 2.0])),
+                              ("use_items", None),
+                              ("enabled", rng.random() < 0.7), ("thickness", rng.choice([0.0, 1.0, 6.0])),
                               ("margin", rng.choice([0.0, 1.0])), ("use_force_open", rng.random() < 0.5),
                               ("mode", rng.choice(['INCLUDE', 'EXCLUDE']))])
-        setattr(a, attr, v)
-        log("    area %s.%s = %s" % (a.name, attr, v))
+        if attr == "use_items":
+            k = rng.randrange(31)
+            a.use_items[k] = not a.use_items[k]
+            log("    area %s.use_items[%d] toggled" % (a.name, k))
+        else:
+            setattr(a, attr, v)
+            log("    area %s.%s = %s" % (a.name, attr, v))
 
 
 def a_surfaces():
@@ -421,6 +433,29 @@ def a_rules():
             log("    effect %s.%s = %s" % (rule.name, attr, v))
         except Exception as e:
             log("    (refused: %s)" % str(e).splitlines()[0][:80])
+
+
+def a_avoid():
+    """Keep clear of other scatters, mutual ones too (a dependency cycle)."""
+    sc, mod = current()
+    others = [o for o in scatters() if o != sc]
+    if rng.random() < 0.6 and others:
+        o = rng.choice(others)
+        i = mod.avoid_add(object=o)
+        mod.scatter_avoids[i].margin = rng.choice([0.0, 0.5, 3.0])
+        log("    %s avoids %s" % (sc.name, o.name))
+        if rng.random() < 0.3:
+            omod = next(m for m in o.modifiers if m.type == 'SCATTER')
+            omod.avoid_add(object=sc)
+            log("    and %s avoids %s (a cycle)" % (o.name, sc.name))
+    elif len(mod.scatter_avoids):
+        i = rng.randrange(len(mod.scatter_avoids))
+        if rng.random() < 0.5:
+            mod.avoid_remove(index=i)
+            log("    remove avoid", i)
+        else:
+            mod.scatter_avoids[i].enabled = not mod.scatter_avoids[i].enabled
+            log("    toggle avoid", i)
 
 
 def a_pattern():
@@ -741,7 +776,7 @@ ACTIONS = [
     (a_undo, 8), (a_frame, 5), (a_shading, 3), (a_render, 1), (a_save_reload, 2),
     (a_copy_paste, 1), (a_duplicate, 2), (a_edit_items, 3), (a_anim_variants, 3),
     (a_make_real, 1), (a_tint, 1), (a_remove_modifier, 1), (a_paint, 4), (a_place, 3),
-    (a_new_scatter, 2),
+    (a_new_scatter, 2), (a_avoid, 4),
 ]
 
 

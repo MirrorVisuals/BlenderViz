@@ -350,6 +350,10 @@ void VelocityModule::step_swap()
 
 void VelocityModule::begin_sync()
 {
+  /* Geometry recorded by a sync that was never drawn (the viewport skipped the redraw, so
+   * #step_swap did not run) can reference batches freed since, for example by an undo. Drop it
+   * rather than reading it back in this sync. */
+  geometry_map.clear();
   step_ = STEP_CURRENT;
   step_camera_sync();
   object_steps_usage[step_] = 0;
