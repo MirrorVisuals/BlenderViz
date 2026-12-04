@@ -19,6 +19,7 @@ from mathutils import Vector, Matrix
 
 LIBRARY_NAME = "My People"
 PEOPLE_EXT = (".y", ".obj", ".fbx")
+MAX_EXT = ".max"
 _SKIP_DIRS = ("max 20", "texture maps", "\\tex", "/tex", "thumbs", "__macosx")
 
 
@@ -54,8 +55,9 @@ def _slug(s):
 def _person_key(path):
     """Name shared by the high and low versions of one person (rp_x_100k.obj / rp_x_30k.obj)."""
     base = os.path.splitext(os.path.basename(path))[0]
-    for _ in range(3):  # Humano_01Business_01_100K_vray -> Humano_01Business_01
+    for _ in range(3):  # Humano_01Business_01_100K_vray -> Humano_01Business_01, 10003_w_Myriam-V-Ray-2 -> 10003_w_Myriam
         base = re.sub(r"[_\-](\d+k|render|vray|v-ray|corona|native|std|octane|mr|arnold|redshift)$", "", base, flags=re.I)
+        base = re.sub(r"-\d$", "", base)   # "-2": a copy saved for another version of the application
     base = re.sub(r"_(zup|yup)_[at]$", "", base, flags=re.I)
     return base
 
@@ -72,6 +74,7 @@ def scan(folders):
     folder, root}; kind is posed, rigged or animated."""
     import anima_y
     found, clips, skipped = {}, [], []
+    max_files = []
     for root in folders:
         root = os.path.normpath(root)
         if not os.path.isdir(root):
@@ -82,6 +85,10 @@ def scan(folders):
                 if fn.startswith("._"):
                     continue
                 low = fn.lower()
+                if low.endswith(MAX_EXT):
+                    if not any(w in low for w in ("scene", "catalog", "_ani_", "render_default")):
+                        max_files.append((root, d, fn))
+                    continue
                 if not low.endswith(PEOPLE_EXT):
                     continue
                 path = os.path.join(d, fn)
@@ -124,14 +131,34 @@ def scan(folders):
                     e["files"]["render"] = path
                 elif cur != path:
                     e["files"]["proxy"] = path
+    # .max people, for those that exist in no other format (converted when first used)
+    norms = {(r, _norm_id(e["key"])) for (r, _), e in found.items()}
+    for root, d, fn in max_files:
+        path = os.path.join(d, fn)
+        key = _person_key(path)
+        nk = (root, _norm_id(key))
+        if nk in norms:
+            continue
+        e = found.get((root, "max:" + key.lower()))
+        if e is None:
+            found[(root, "max:" + key.lower())] = {"key": key, "name": key, "format": "max", "kind": "posed",
+                                                     "files": {"render": path}, "folder": d, "root": root}
+        else:
+            cur = e["files"]["render"]
+            if _detail(path) > _detail(cur):
+                e["files"]["proxy"], e["files"]["render"] = cur, path
+            elif _detail(path) < _detail(cur):
+                e["files"]["proxy"] = path
     people, keys = [], set()
     def depth(e):  # a copy tucked deeper inside another library loses to the original
         return os.path.relpath(e["folder"], e["root"]).count(os.sep)
     for e in sorted(found.values(), key=lambda e: (e["key"].lower(), depth(e), e["root"])):
-        if e["key"].lower() in keys:       # the same person copied into two library folders
+        if _norm_id(e["key"]) in keys:     # the same person copied into two library folders
             skipped.append((e["files"]["render"], "duplicate of a person in another folder")); continue
-        keys.add(e["key"].lower()); people.append(e)
+        keys.add(_norm_id(e["key"])); people.append(e)
     people.sort(key=lambda e: (e["root"], e["key"].lower()))
+    for e in people:   # look for textures beside the file that will be used
+        e["folder"] = os.path.dirname(e["files"]["render"])
     for e in people:
         e["id"] = _slug(os.path.basename(e["root"]) + "_" + e["key"])
         e["source"] = os.path.basename(e["root"])
@@ -141,8 +168,8 @@ def scan(folders):
 # ---------------------------------------------------------------- textures
 
 _ROLES = {
-    "D": (r"[-_](d|dif|diff|diffuse|albedo|color|col)([-_]?\d+k)?$",),
-    "N": (r"[-_](n|norm|normal|nrm)([-_]?\d+k)?$",),
+    "D": (r"[-_](d|dif|diff|diffuse|albedo|color|col)(0?1)?([-_]?\d+k)?$",),
+    "N": (r"[-_](n|norm|normal|nrm)(0?1)?([-_]?\d+k)?$",),
     "G": (r"[-_](gloss|glossiness)([-_]?\d+k)?$",),
     "R": (r"[-_](r|rough|roughness)([-_]?\d+k)?$",),
 }
@@ -171,9 +198,9 @@ def find_textures(entry, prefer_k=2):
         side = _sidecar(f) if f else {}
         if side.get("D"):
             return {k: v for k, v in side.items() if k in ("D", "N")}
-    d = entry["folder"]
-    dirs = [d, os.path.join(d, "tex"), os.path.join(d, "Texture Maps"),
-            os.path.join(os.path.dirname(d), "Texture Maps"), os.path.join(os.path.dirname(d), "tex")]
+    d = entry.get("source_folder") or entry["folder"]
+    up = os.path.dirname(d)
+    dirs = [d] + [os.path.join(b, s) for b in (d, up) for s in ("tex", "Texture Maps", "maps", "Maps", "textures")]
     want = _norm_id(entry["key"])
     best = {}
     for dd in dirs:
@@ -185,7 +212,7 @@ def find_textures(entry, prefer_k=2):
                 continue
             nb = _norm_id(base)
             # the texture belongs to this person when its name starts with the person's id
-            stem = re.sub(r"[-_][a-z]+([-_]?\d+k)?$", "", base.lower())
+            stem = re.sub(r"[-_][a-z]+\d{0,2}([-_]?\d+k)?$", "", base.lower())
             sn = _norm_id(stem)
             if len(sn) < 6 or not want.startswith(sn):
                 continue
@@ -377,6 +404,68 @@ def import_person(entry, which="render"):
 
 # ---------------------------------------------------------------- previews
 
+def _thumb_dir():
+    return bpy.utils.user_resource('DATAFILES', path=os.path.join("blenderviz_people", "thumbs"), create=True)
+
+
+_listing = {}
+
+
+def _listdir(d):
+    if d not in _listing:
+        try:
+            _listing[d] = os.listdir(d)
+        except OSError:
+            _listing[d] = None
+    return _listing[d]
+
+
+def find_thumbnail(entry):
+    """A preview image for the person without converting it: the library's own preview,
+    the vendor's picture next to the file, or the thumbnail inside an Anima .y file."""
+    own = os.path.join(library_dir(), "previews", entry["id"] + ".png")
+    if os.path.exists(own):
+        return own
+    path = entry["files"]["render"]
+    if entry["format"] == "y":
+        out = os.path.join(_thumb_dir(), entry["id"] + ".png")
+        if not os.path.exists(out):
+            try:
+                import anima_y
+                y = anima_y.YFile(path)
+                name = next((n for n in ("thumbnail_0.png", "thumbnail.png") if n in y.names), None)
+                if name:
+                    with open(out, "wb") as f:
+                        f.write(y.read(name))
+            except Exception:
+                return None
+        return out if os.path.exists(out) else None
+    want = _norm_id(entry["key"])
+    best = None
+    d = entry["folder"]
+    for depth in range(3):
+        names = _listdir(d)
+        if names is None:
+            break
+        for fn in names:
+            low = fn.lower()
+            if not low.endswith((".jpg", ".jpeg", ".png")) or fn.startswith("._"):
+                continue
+            stem = low.rsplit(".", 1)[0]
+            if stem.endswith(".max"):
+                stem = stem[:-4]
+            if any(re.search(p, stem) for pats in _ROLES.values() for p in pats) or "mask" in stem:
+                continue
+            n = _norm_id(_person_key(stem + ".x"))
+            if n == want or (n.startswith(want) and len(n) - len(want) <= 3):
+                score = (depth, len(n) - len(want), len(fn))
+                if best is None or score < best[0]:
+                    best = (score, os.path.join(d, fn))
+        if best:
+            break
+        d = os.path.dirname(d)
+    return best[1] if best else None
+
 def render_preview(objs, path, size=256):
     sc = bpy.context.scene
     meshes = [o for o in objs if o.type == 'MESH']
@@ -404,10 +493,14 @@ def render_preview(objs, path, size=256):
     return path
 
 
-def _set_preview(idb, png):
+def _set_preview(idb, png, size=256):
     img = bpy.data.images.load(png)
-    px = list(img.pixels)
     w, h = img.size
+    if max(w, h) > size:            # vendor pictures can be thousands of pixels wide
+        f = size / max(w, h)
+        img.scale(max(1, int(w * f)), max(1, int(h * f)))
+        w, h = img.size
+    px = list(img.pixels)
     p = idb.preview_ensure()
     p.image_size = (w, h)
     p.image_pixels_float = px
@@ -423,7 +516,16 @@ def _catalog_id(path):
 def write_catalogs(lib, paths):
     lines = ["# This is an Asset Catalog Definition file for Blender.", "", "VERSION 1", ""]
     seen = set()
-    for p in sorted(paths):
+    old = set()
+    try:
+        with open(os.path.join(lib, "blender_assets.cats.txt"), encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split(":")
+                if len(parts) == 3 and not line.startswith("#") and parts[0] != "VERSION 1":
+                    old.add(parts[1])
+    except OSError:
+        pass
+    for p in sorted(set(paths) | old):
         parts = p.split("/")
         for i in range(1, len(parts) + 1):
             sub = "/".join(parts[:i])
@@ -442,20 +544,14 @@ def catalog_of(entry):
 
 # ---------------------------------------------------------------- building
 
-def build_one(entry, lib):
-    """Import one person, save it as an asset .blend in the library. Runs in a fresh, empty file."""
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    t = time.time()
-    objs, arm = import_person(entry)
+def make_asset(entry, objs, arm, preview_png=None):
+    """Put the imported person in one collection marked as an asset. Returns the collection."""
     meshes = [o for o in objs if o.type == 'MESH']
-    if not meshes:
-        raise ValueError("no mesh")
     bpy.context.view_layer.update()
-    height = _bounds(_world_points(meshes))[1].z
+    height = _bounds(_world_points(meshes))[1].z if meshes else 0.0
     col = bpy.data.collections.new(entry["key"])
-    bpy.context.scene.collection.children.link(col)
     for o in objs:
-        for c in o.users_collection:
+        for c in list(o.users_collection):
             c.objects.unlink(o)
         col.objects.link(o)
     col.asset_mark()
@@ -469,6 +565,7 @@ def build_one(entry, lib):
                       ("kid", "child"), ("man", "man")):
         if word in low:
             meta.tags.new(tag, skip_if_exists=True); break
+    col["people_id"] = entry["id"]
     col["people_kind"] = entry["kind"]
     col["people_source"] = entry["files"]["render"]
     if entry["files"].get("proxy"):
@@ -479,6 +576,22 @@ def build_one(entry, lib):
             o.hide_viewport = True; o.hide_render = True
         elif o.type == 'EMPTY':
             o.empty_display_size = 0.0001
+    if preview_png:
+        _set_preview(col, preview_png)
+    return col
+
+
+def build_one(entry, lib):
+    """Import one person, save it as an asset .blend in the library. Runs in a fresh, empty file."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    t = time.time()
+    objs, arm = import_person(entry)
+    meshes = [o for o in objs if o.type == 'MESH']
+    if not meshes:
+        raise ValueError("no mesh")
+    col = make_asset(entry, objs, arm)
+    bpy.context.scene.collection.children.link(col)
+    height = col["people_height"]
     os.makedirs(os.path.join(lib, "previews"), exist_ok=True)
     png = render_preview(objs, os.path.join(lib, "previews", entry["id"] + ".png"))
     _set_preview(col, png)
@@ -498,6 +611,8 @@ def build_library(folders, lib=None, only_new=True, progress=None, limit=None):
     report = {"people": len(people), "clips": len(clips), "skipped": skipped, "built": [], "failed": []}
     with open(os.path.join(lib, "clips.json"), "w", encoding="utf-8") as f:
         json.dump(clips, f, indent=1)
+    report["max"] = sum(1 for e in people if e["format"] == "max")
+    people = [e for e in people if e["format"] != "max"]
     for i, e in enumerate(people):
         out = os.path.join(lib, e["id"] + ".blend")
         src = e["files"]["render"]
@@ -662,41 +777,8 @@ class PEOPLE_OT_open_library(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class VIEW3D_PT_people(bpy.types.Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "People"
-    bl_label = "People"
-
-    def draw(self, context):
-        layout = self.layout
-        s = load_settings()
-        col = layout.column(align=True)
-        col.label(text="My People folders:")
-        if not s["folders"]:
-            col.label(text="None yet", icon='INFO')
-        for i, d in enumerate(s["folders"]):
-            row = col.row(align=True)
-            row.label(text=d, icon='FILE_FOLDER')
-            row.operator(PEOPLE_OT_remove_folder.bl_idname, text="", icon='X').index = i
-        col.operator(PEOPLE_OT_add_folder.bl_idname, icon='ADD')
-        layout.separator()
-        if _job["proc"] is not None:
-            st = _job["state"]
-            row = layout.row(align=True)
-            done, total = st.get("done", 0), max(1, st.get("total", 0))
-            row.progress(factor=done / total, text="%d / %d  %s" % (done, st.get("total", 0), st.get("name", "")))
-            row.operator(PEOPLE_OT_cancel_build.bl_idname, text="", icon='CANCEL')
-        else:
-            layout.operator(PEOPLE_OT_build_library.bl_idname, icon='FILE_REFRESH')
-        row = layout.row(align=True)
-        row.operator(PEOPLE_OT_open_library.bl_idname, icon='FILEBROWSER')
-        layout.operator(PEOPLE_OT_save_export_script.bl_idname, icon='SCRIPT')
-        layout.label(text="People appear in the Asset Browser under \"%s\"" % LIBRARY_NAME, icon='ASSET_MANAGER')
-
-
 classes = (PEOPLE_OT_add_folder, PEOPLE_OT_remove_folder, PEOPLE_OT_build_library, PEOPLE_OT_cancel_build,
-           PEOPLE_OT_save_export_script, PEOPLE_OT_open_library, VIEW3D_PT_people)
+           PEOPLE_OT_save_export_script, PEOPLE_OT_open_library)
 
 
 def register():

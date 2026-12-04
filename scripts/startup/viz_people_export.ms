@@ -9,6 +9,7 @@
 
   Batch use (no interface):
     3dsmaxbatch.exe viz_people_export.ms -mxsString src:"D:\People" -mxsString dst:"D:\People_FBX"
+    3dsmaxbatch.exe viz_people_export.ms -mxsString file:"D:\People\a.max" -mxsString dst:"D:\Out" -mxsString name:"a"
 */
 
 global bvz_people_export
@@ -212,7 +213,18 @@ bvz_people_export = BVZPeopleExport()
 (
 -- batch mode: 3dsmaxbatch ... -mxsString src:"..." -mxsString dst:"..."
 local args = maxOps.mxsCmdLineArgs
-if args != undefined and args[#src] != undefined then
+if args != undefined and args[#file] != undefined then
+(
+    -- one person, converted when it is first used in BlenderViz
+    local f = args[#file]
+    local out = (trimRight args[#dst] "\\") + "\\" + args[#name] + ".fbx"
+    local r = "error"
+    try ( r = bvz_people_export.exportOne f out ) catch ( r = getCurrentException() )
+    local lf = createFile (out + ".log")
+    format "%\n" r to:lf
+    close lf
+)
+else if args != undefined and args[#src] != undefined then
 (
     local rec = true
     if args[#recursive] != undefined then rec = (args[#recursive] != "false")

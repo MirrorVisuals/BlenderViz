@@ -118,6 +118,21 @@ class LibraryTest(unittest.TestCase):
         with bpy.data.libraries.load(os.path.join(lib, "vendor_rp_test_posed_001.blend"), assets_only=True) as (src, dst):
             self.assertEqual(list(src.collections), ["rp_test_posed_001"])
 
+    def test_max_listing(self):
+        """.max people are listed once (versions and renderer copies folded), with their picture."""
+        import viz_people_library as L
+        d = os.path.join(self.root, "Max people")
+        os.makedirs(d)
+        for n in ("10001_w_Ann.max", "10001_w_Ann-2.max", "10001_w_Ann-V-Ray-2.max", "Ann_scene_all.max",
+                  "rp_test_posed_001_100k.max"):
+            open(os.path.join(d, n), "w").close()
+        img = bpy.data.images.new("t", 8, 8)
+        img.filepath_raw = os.path.join(d, "10001_w_Ann.max.jpg"); img.file_format = 'JPEG'; img.save()
+        people, clips, skipped = L.scan([self.root])
+        maxes = [e for e in people if e["format"] == "max"]
+        self.assertEqual([e["key"] for e in maxes], ["10001_w_Ann"])     # the OBJ person is not listed again
+        self.assertTrue(L.find_thumbnail(maxes[0]).endswith("10001_w_Ann.max.jpg"))
+
 
 if __name__ == "__main__":
     sys.argv = [__file__] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
