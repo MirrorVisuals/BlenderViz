@@ -1236,6 +1236,73 @@ try:
           "save and open keep sides, overrides, Look At and avoid")
     for o in [o for o in bpy.data.objects if o.name.startswith("SD ")]:
         bpy.data.objects.remove(o)
+
+    print("Grid layout")
+    bpy.ops.mesh.primitive_plane_add(size=20, location=(0, 0, 0))
+    gg = bpy.context.object
+    gg.name = "GR Ground"
+    gr_tree = make_tree("GR Tree", height=1.0, radius=0.2)
+    gro = bpy.data.objects.new("GR Grid", bpy.data.meshes.new("GR Grid"))
+    bpy.context.scene.collection.objects.link(gro)
+    grm = gro.modifiers.new("Scatter", 'SCATTER')
+    grm.surface_add(object=gg)
+    grm.item_add(object=gr_tree)
+    grm.area_layout = 'GRID'
+    grm.grid_spacing = (2.0, 4.0)
+    grm.max_items = 100000
+
+    def grid_xy():
+        return sorted((round(m.translation.x, 3), round(m.translation.y, 3)) for _n, m in instances(gro))
+
+    pts = grid_xy()
+    xs = sorted({p[0] for p in pts})
+    ys = sorted({p[1] for p in pts})
+    check(len(pts) == len(xs) * len(ys) and len(xs) in (10, 11) and len(ys) in (5, 6) and
+          all(abs(b - a - 2.0) < 1e-3 for a, b in zip(xs, xs[1:])) and
+          all(abs(b - a - 4.0) < 1e-3 for a, b in zip(ys, ys[1:])),
+          "grid: %d columns 2 m apart and %d rows 4 m apart (%d items)" % (len(xs), len(ys), len(pts)))
+    check(all(abs(x) <= 10.001 and abs(y) <= 10.001 for x, y in pts), "grid: only on the ground")
+    grm.grid_row_offset = 0.5
+    pts = grid_xy()
+    rows = {}
+    for x, y in pts:
+        rows.setdefault(y, []).append(x)
+    shifts = sorted({round(min(v) % 2.0, 3) for v in rows.values()})
+    check(len(shifts) == 2 and abs(abs(shifts[1] - shifts[0]) - 1.0) < 1e-3,
+          "row shift 0.5: every other row moves half a column (%s)" % shifts)
+    grm.grid_row_offset = 0.0
+    grm.grid_angle = math.radians(45)
+    pts = grid_xy()
+    p0 = min(pts, key=lambda p: p[0] ** 2 + p[1] ** 2)
+    nb = sorted(((x - p0[0]) ** 2 + (y - p0[1]) ** 2, x - p0[0], y - p0[1]) for x, y in pts if (x, y) != p0)[0]
+    check(abs(math.sqrt(nb[0]) - 2.0) < 1e-3 and abs(abs(nb[1]) - abs(nb[2])) < 1e-3,
+          "angle 45: the nearest neighbour is 2 m away along the diagonal")
+    grm.grid_angle = 0.0
+    grm.grid_offset = (0.5, 0.25)
+    pts2 = grid_xy()
+    check(all(abs((x - 0.5) / 2.0 - round((x - 0.5) / 2.0)) < 1e-3 and
+              abs((y - 0.25) / 4.0 - round((y - 0.25) / 4.0)) < 1e-3 for x, y in pts2),
+          "offset moves the whole grid")
+    grm.grid_offset = (0.0, 0.0)
+    grm.grid_jitter = 0.5
+    pts3 = grid_xy()
+    check(all(abs(x / 2.0 - round(x / 2.0)) <= 0.251 for x, _y in pts3) and
+          any(abs(x / 2.0 - round(x / 2.0)) > 0.01 for x, _y in pts3),
+          "jitter moves the items, within a quarter of the spacing")
+    grm.grid_jitter = 0.0
+    grm.max_items = 20
+    check(len(instances(gro)) <= 30, "Max Items widens the grid (%d items)" % len(instances(gro)))
+    grm.max_items = 100000
+    gr_path = os.path.join(TMP, "grid.blend")
+    ref = grid_xy()
+    bpy.ops.wm.save_as_mainfile(filepath=gr_path)
+    bpy.ops.wm.open_mainfile(filepath=gr_path)
+    gro = bpy.data.objects["GR Grid"]
+    check(grid_xy() == ref and gro.modifiers["Scatter"].area_layout == 'GRID' and
+          tuple(gro.modifiers["Scatter"].grid_spacing) == (2.0, 4.0),
+          "save and open keep the grid")
+    for o in [o for o in bpy.data.objects if o.name.startswith("GR ")]:
+        bpy.data.objects.remove(o)
     scatter = bpy.data.objects["Scatter"]
     mod = scatter.modifiers["Scatter"]
     scene = bpy.context.scene
