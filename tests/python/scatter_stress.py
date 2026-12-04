@@ -215,6 +215,18 @@ def scatters():
     return [o for o in bpy.data.objects if any(m.type == 'SCATTER' for m in o.modifiers)]
 
 
+MAX_SCATTERS = 120
+
+
+def too_many():
+    """The scene stops growing here: past this, the viewport's GPU buffers run out (as in any
+    Blender with millions of instances), which is not what this test is about."""
+    if len(scatters()) > MAX_SCATTERS:
+        log("    (scene full: %d scatters)" % len(scatters()))
+        return True
+    return False
+
+
 def current():
     """(scatter object, modifier) to act on; makes one when none is left."""
     lst = scatters()
@@ -486,7 +498,7 @@ def a_library():
     wm = bpy.context.window_manager
     setups = L.setups()
     r = rng.random()
-    if r < 0.4 and setups:
+    if r < 0.4 and setups and not too_many():
         s = rng.choice(setups)
         terrain = ob("Terrain") or make_terrain()
         for o in bpy.context.selected_objects:
@@ -560,7 +572,17 @@ def a_ivy():
             ("wander", rng.random()), ("hang", rng.random()), ("leaves", rng.random() < 0.8),
             ("leaf_size", rng.choice([0.01, 0.06, 0.2])), ("leaf_density", rng.choice([0.0, 30.0, 100.0])),
             ("seed", rng.randrange(100)), ("step", rng.choice([0.01, 0.025, 0.08])),
-            ("stem_radius", rng.choice([0.001, 0.008, 0.04]))])
+            ("stem_radius", rng.choice([0.001, 0.008, 0.04])),
+            ("gravity", rng.random()), ("stem_color", (rng.random(), rng.random(), rng.random())),
+            ("leaf_shape", rng.choice(['IVY', 'HEART', 'ROUND', 'LONG', 'CUSTOM'])),
+            ("leaf_object", some_object({'MESH'})), ("fruit_object", some_object({'MESH'})),
+            ("leaf_color_a", (rng.random(), rng.random(), rng.random())),
+            ("fruit", rng.choice(['NONE', 'FLOWERS', 'GRAPES', 'BERRIES', 'CUSTOM'])),
+            ("fruit_hang", rng.random() < 0.5), ("fruit_density", rng.choice([0.0, 2.0, 10.0])),
+            ("fruit_size", rng.choice([0.02, 0.12, 0.4]))])
+        if key in {"leaf_object", "fruit_object"} and value is not None and \
+                (value.ivy.is_ivy or len(value.data.polygons) > 5000):
+            return  # Only small meshes as leaves and fruit, and never an ivy.
         setattr(ob_ivy.ivy, key, value)
         log("    ivy %s.%s = %s: %d faces" % (ob_ivy.name, key, value, len(ob_ivy.data.polygons)))
     elif r < 0.9:
@@ -692,6 +714,8 @@ def a_save_reload():
 
 
 def a_copy_paste():
+    if too_many():
+        return
     with override():
         # A few scatters and some other objects: pasting brings the scatters' items along, so
         # copying every scatter each time doubles the scene.
@@ -704,6 +728,8 @@ def a_copy_paste():
 
 
 def a_duplicate():
+    if too_many():
+        return
     sc, _mod = current()
     if sc.name not in bpy.context.view_layer.objects:
         return
@@ -888,6 +914,8 @@ def a_place():
 
 
 def a_new_scatter():
+    if too_many():
+        return
     new_scatter()
     log("    new scatter, now", len(scatters()))
 

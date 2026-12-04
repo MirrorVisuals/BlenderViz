@@ -16,7 +16,8 @@ import random
 
 import bpy
 import gpu
-from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty,
+                       IntProperty, PointerProperty)
 from bpy.types import Operator, PropertyGroup
 from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
@@ -34,6 +35,28 @@ def _regrow(self, context):
     ob = self.id_data
     if isinstance(ob, bpy.types.Object) and ob.ivy.is_ivy and ob.ivy.live:
         grow(ob, context.evaluated_depsgraph_get() if context else None)
+
+
+def _mesh_poll(_self, ob):
+    return ob.type == 'MESH' and not ob.ivy.is_ivy
+
+
+LEAF_SHAPES = [
+    ('IVY', "Ivy", "Three and five lobed leaves"),
+    ('HEART', "Heart", "Heart-shaped leaves with a pointed tip"),
+    ('ROUND', "Round", "Round leaves"),
+    ('LONG', "Long", "Narrow, pointed leaves"),
+    ('CUSTOM', "Object", "Your own leaf: a mesh object, its +Y along the leaf, +Z its front, "
+                         "the origin where it joins the stem"),
+]
+FRUITS = [
+    ('NONE', "None", ""),
+    ('FLOWERS', "Flowers", "Five-petal flowers facing out"),
+    ('GRAPES', "Grapes", "Bunches hanging straight down"),
+    ('BERRIES', "Berries", "Small round clusters of berries"),
+    ('CUSTOM', "Object", "Your own flower or fruit: a mesh object, hanging from its origin along "
+                         "its -Z (or facing out along +Z when Hang Down is off)"),
+]
 
 
 class IvySettings(PropertyGroup):
@@ -54,18 +77,46 @@ class IvySettings(PropertyGroup):
                          update=_regrow)
     wander: FloatProperty(name="Wander", default=0.35, min=0.0, max=1.0, subtype='FACTOR',
                           description="Random turns of the stems", update=_regrow)
+    gravity: FloatProperty(name="Gravity", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+                           description="Pulls every branch down, also where it holds to a surface: "
+                                       "high values make the ivy hang like a curtain",
+                           update=_regrow)
     hang: FloatProperty(name="Hang", default=0.6, min=0.0, max=1.0, subtype='FACTOR',
-                        description="How much branches hang down where nothing holds them",
+                        description="How much branches hang down where nothing holds them "
+                                    "(over edges, in the air)",
                         update=_regrow)
     stem_radius: FloatProperty(name="Stem Thickness", default=0.008, min=0.0005, soft_max=0.05,
                                unit='LENGTH', update=_regrow)
+    stem_color: FloatVectorProperty(name="Stem Color", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                    default=(0.09, 0.055, 0.03), update=_regrow)
     leaves: BoolProperty(name="Leaves", default=True, update=_regrow)
+    leaf_shape: EnumProperty(name="Leaf", items=LEAF_SHAPES, default='IVY', update=_regrow)
+    leaf_object: PointerProperty(name="Leaf Object", type=bpy.types.Object, poll=_mesh_poll,
+                                 update=_regrow,
+                                 description="Mesh used as the leaf (its largest side becomes "
+                                             "the leaf size)")
     leaf_size: FloatProperty(name="Leaf Size", default=0.06, min=0.005, soft_max=0.3, unit='LENGTH',
                              update=_regrow)
     leaf_density: FloatProperty(name="Leaf Density", default=30.0, min=0.0, soft_max=120.0,
                                 description="Leaves per meter of stem", update=_regrow)
     leaf_random: FloatProperty(name="Size Random", default=0.4, min=0.0, max=1.0, subtype='FACTOR',
                                update=_regrow)
+    leaf_color_a: FloatVectorProperty(name="Leaf Color A", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                      default=(0.012, 0.045, 0.008), update=_regrow)
+    leaf_color_b: FloatVectorProperty(name="Leaf Color B", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                      default=(0.05, 0.11, 0.018), update=_regrow,
+                                      description="Each leaf gets a random color between A and B")
+    fruit: EnumProperty(name="Flowers & Fruit", items=FRUITS, default='NONE', update=_regrow)
+    fruit_object: PointerProperty(name="Object", type=bpy.types.Object, poll=_mesh_poll,
+                                  update=_regrow)
+    fruit_hang: BoolProperty(name="Hang Down", default=True, update=_regrow,
+                             description="The object hangs from the stem; off: it faces out")
+    fruit_density: FloatProperty(name="Density", default=2.0, min=0.0, soft_max=30.0,
+                                 description="Per meter of stem", update=_regrow)
+    fruit_size: FloatProperty(name="Size", default=0.12, min=0.005, soft_max=0.5, unit='LENGTH',
+                              update=_regrow)
+    fruit_color: FloatVectorProperty(name="Color", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                     default=(0.16, 0.03, 0.12), update=_regrow)
     step: FloatProperty(name="Detail", default=0.025, min=0.005, soft_max=0.1, unit='LENGTH',
                         description="Length of the stem segments (smaller: smoother, heavier)",
                         update=_regrow)
@@ -75,12 +126,23 @@ class IvySettings(PropertyGroup):
 # Surfaces
 # ---------------------------------------------------------------------------
 
+# Geometry of the objects ivy grows on, in world space, kept until the object changes or moves;
+# and the combined tree of each ivy, kept while none of its objects change. Changing a setting
+# of an ivy then grows it again without reading the scene again.
+_GEOMETRY = {}
+_TREES = {}
+
+
+def _matrix_key(m):
+    return tuple(round(v, 6) for row in m for v in row)
+
+
 class Surfaces:
     """The meshes the ivy grows on, near its strokes, in one BVH (world space)."""
 
-    def __init__(self, depsgraph, center, radius, skip=()):
-        verts, polys = [], []
+    def __init__(self, depsgraph, center, radius, skip=(), cache=None):
         depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
+        found = []
         for ev in depsgraph.objects:
             ob = ev.original
             if ev.type != 'MESH' or ob in skip or ob.ivy.is_ivy:
@@ -91,16 +153,33 @@ class Surfaces:
             nearest = Vector([min(max(center[i], lo[i]), hi[i]) for i in range(3)])
             if (nearest - center).length > radius:
                 continue
-            try:
-                me = ev.to_mesh()
-            except RuntimeError:
-                continue
+            key = (ob.name, ev.data.as_pointer(), len(ev.data.vertices), _matrix_key(ev.matrix_world))
+            found.append((key, ev))
+        tree_key = tuple(k for k, _ev in found)
+        if cache is not None and cache in _TREES and _TREES[cache][0] == tree_key:
+            self.bvh = _TREES[cache][1]
+            return
+        verts, polys = [], []
+        for key, ev in found:
+            geo = _GEOMETRY.get(key)
+            if geo is None:
+                try:
+                    me = ev.to_mesh()
+                except RuntimeError:
+                    continue
+                mw = ev.matrix_world
+                geo = ([mw @ v.co for v in me.vertices], [tuple(p.vertices) for p in me.polygons])
+                ev.to_mesh_clear()
+                # One entry per object: drop what it was before it changed.
+                for old in [k for k in _GEOMETRY if k[0] == key[0]]:
+                    del _GEOMETRY[old]
+                _GEOMETRY[key] = geo
             base = len(verts)
-            mw = ev.matrix_world
-            verts.extend(mw @ v.co for v in me.vertices)
-            polys.extend([base + i for i in p.vertices] for p in me.polygons)
-            ev.to_mesh_clear()
+            verts.extend(geo[0])
+            polys.extend([base + i for i in poly] for poly in geo[1])
         self.bvh = BVHTree.FromPolygons(verts, polys, all_triangles=False) if polys else None
+        if cache is not None:
+            _TREES[cache] = (tree_key, self.bvh)
 
     def nearest(self, p, dist):
         if self.bvh is None:
@@ -235,6 +314,7 @@ def grow_stems(settings, strokes, surfaces):
                     new += up_on.normalized() * s.climb * 0.6
             else:
                 new += Vector((0, 0, -1)) * s.hang * (0.9 if over_edge else 0.7)
+            new += Vector((0, 0, -1)) * s.gravity * 1.2
             new = new.normalized() if new.length > 1e-9 else d
             nxt = pos + new * step
             hit, hit_n = surfaces.ray(pos, new, step + offset)
@@ -280,36 +360,136 @@ def grow_stems(settings, strokes, surfaces):
 # Mesh
 # ---------------------------------------------------------------------------
 
-def _leaf_template(lobes):
-    """Outline of an ivy leaf in its plane (base at the origin, along +Y), and a center point."""
+def _outline_lobed(lobes):
+    """Ivy leaf: lobes at the tip and evenly to both sides, a notch at the base."""
     pts = []
     n = 16
     for k in range(n + 1):
         a = math.pi * k / n  # From the right of the base, round the tip, to the left.
-        # Lobes at the tip and evenly to both sides (3 or 5 in all).
         lobe = abs(math.cos((a - math.pi / 2) * (lobes - 1))) ** 1.5
         r = 0.6 + 0.4 * lobe
-        x = math.cos(a) * r * 0.6
-        y = math.sin(a) * r * 0.9 + 0.05
-        pts.append(Vector((x, y, 0.0)))
-    # A notch at the base, as ivy leaves have.
+        pts.append(Vector((math.cos(a) * r * 0.6, math.sin(a) * r * 0.9 + 0.05, 0.0)))
     pts.append(Vector((0.0, 0.12, 0.0)))
     return pts, Vector((0.0, 0.45, 0.0))
 
 
-_TEMPLATES = {k: _leaf_template(k) for k in (3, 5)}
+def _outline_profile(width, notch=0.0, n=10):
+    """A leaf from its half width along the midrib (t from base 0 to tip 1)."""
+    right = [Vector((width(t), t, 0.0)) for t in (k / n for k in range(1, n))]
+    pts = [Vector((0.0, notch, 0.0))] + right + [Vector((0.0, 1.0, 0.0))] + \
+        [Vector((-p.x, p.y, 0.0)) for p in reversed(right)]
+    return pts, Vector((0.0, 0.42, 0.0))
 
 
-def build_mesh(me, settings, stems, rng, to_local=None):
+LEAF_OUTLINES = {
+    'IVY': [_outline_lobed(3), _outline_lobed(5)],
+    'HEART': [_outline_profile(lambda t: 0.5 * math.sin(math.pi * (0.18 + 0.82 * t)) ** 0.7 *
+                                (1.0 - t) ** 0.3, notch=0.1)],
+    'ROUND': [_outline_profile(lambda t: 0.46 * math.sin(math.pi * t) ** 0.75)],
+    'LONG': [_outline_profile(lambda t: 0.17 * math.sin(math.pi * t ** 0.75) ** 0.9)],
+}
+
+
+def _sphere(radius, seg=8, rings=5):
+    """A small UV sphere: (verts, faces) around the origin."""
+    verts = [Vector((0, 0, radius))]
+    for r in range(1, rings):
+        phi = math.pi * r / rings
+        for k in range(seg):
+            th = math.tau * k / seg
+            verts.append(Vector((math.sin(phi) * math.cos(th), math.sin(phi) * math.sin(th),
+                                 math.cos(phi))) * radius)
+    verts.append(Vector((0, 0, -radius)))
+    faces = [(0, 1 + k, 1 + (k + 1) % seg) for k in range(seg)]
+    for r in range(rings - 2):
+        a, b = 1 + r * seg, 1 + (r + 1) * seg
+        faces += [(a + k, b + k, b + (k + 1) % seg, a + (k + 1) % seg) for k in range(seg)]
+    last = len(verts) - 1
+    a = 1 + (rings - 2) * seg
+    faces += [(a + k, last, a + (k + 1) % seg) for k in range(seg)]
+    return verts, faces
+
+
+_SPHERE = _sphere(1.0, 7, 4)
+_SPHERE_SMALL = _sphere(1.0, 6, 4)
+
+
+class MeshBuilder:
+    def __init__(self):
+        self.verts, self.faces, self.mats, self.rand, self.colors = [], [], [], [], []
+
+    def add(self, verts, faces, mat, color, rand=0.0):
+        base = len(self.verts)
+        self.verts.extend(verts)
+        for f in faces:
+            self.faces.append(tuple(base + i for i in f))
+            self.mats.append(mat)
+            self.rand.append(rand)
+            self.colors.append(color)
+
+    def add_custom(self, data, matrix, slot_base, color, rand):
+        verts, faces, mats = data[:3]
+        base = len(self.verts)
+        self.verts.extend(matrix @ v for v in verts)
+        for f, m in zip(faces, mats):
+            self.faces.append(tuple(base + i for i in f))
+            self.mats.append(slot_base + m)
+            self.rand.append(rand)
+            self.colors.append(color)
+
+
+def _object_geometry(ob, depsgraph):
+    """(verts, faces, material indices, material list) of a mesh object, scaled so that its largest
+    side is 1 (around its origin)."""
+    if ob is None:
+        return None
+    def read(me):
+        return ([v.co.copy() for v in me.vertices], [tuple(p.vertices) for p in me.polygons],
+                [p.material_index for p in me.polygons])
+
+    verts, faces, mats = [], [], []
+    try:
+        ev = ob.evaluated_get(depsgraph) if depsgraph else ob
+        me = ev.to_mesh()
+        verts, faces, mats = read(me)
+        ev.to_mesh_clear()
+    except (RuntimeError, ReferenceError):
+        pass
+    if not faces:
+        # Not evaluated yet (just added, or hidden): its mesh without modifiers.
+        verts, faces, mats = read(ob.data)
+    materials = [m for m in ob.data.materials]
+    if not verts or not faces:
+        return None
+    size = max(max(v[i] for v in verts) - min(v[i] for v in verts) for i in range(3)) or 1.0
+    verts = [v / size for v in verts]
+    return verts, faces, mats, materials
+
+
+def _mix(a, b, t):
+    return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 1.0)
+
+
+def _vary(c, rng, amount=0.15):
+    f = 1.0 + rng.uniform(-amount, amount)
+    return (min(c[0] * f, 1.0), min(c[1] * f, 1.0), min(c[2] * f, 1.0), 1.0)
+
+
+# Material slots: the ivy's own, then those of a custom leaf and a custom flower or fruit.
+SLOT_STEM, SLOT_LEAF, SLOT_PETAL, SLOT_FRUIT, SLOT_CENTER = range(5)
+
+
+def build_mesh(me, settings, stems, rng, to_local=None, depsgraph=None):
     s = settings
-    verts, faces, mats, rand = [], [], [], []
+    mb = MeshBuilder()
     sides = 5
+    stem_color = tuple(s.stem_color) + (1.0,)
     # Stems: a tube along each, thinner to the tip.
     for stem in stems:
         count = len(stem.points)
         if count < 2:
             continue
-        base = len(verts)
+        verts, faces = [], []
         prev_side = None
         for i, p in enumerate(stem.points):
             a = stem.points[max(i - 1, 0)]
@@ -322,44 +502,75 @@ def build_mesh(me, settings, stems, rng, to_local=None):
             side = side.normalized()
             prev_side = side
             other = t.cross(side).normalized()
-            taper = 1.0 - 0.75 * (i / (count - 1))
-            r = stem.radius * taper
+            r = stem.radius * (1.0 - 0.75 * (i / (count - 1)))
             for k in range(sides):
                 ang = math.tau * k / sides
                 verts.append(p + (side * math.cos(ang) + other * math.sin(ang)) * r)
         for i in range(count - 1):
             for k in range(sides):
-                a = base + i * sides + k
-                b = base + i * sides + (k + 1) % sides
+                a = i * sides + k
+                b = i * sides + (k + 1) % sides
                 faces.append((a, b, b + sides, a + sides))
-                mats.append(0)
-                rand.append(0.0)
-    # Leaves.
-    if s.leaves and s.leaf_density > 0:
-        spacing = 1.0 / s.leaf_density
+        mb.add(verts, faces, SLOT_STEM, stem_color)
+
+    materials = _ivy_materials()
+    custom_leaf = _object_geometry(s.leaf_object, depsgraph) if s.leaf_shape == 'CUSTOM' else None
+    custom_fruit = _object_geometry(s.fruit_object, depsgraph) if s.fruit == 'CUSTOM' else None
+    leaf_base = len(materials)
+    if custom_leaf:
+        materials += custom_leaf[3] or [materials[SLOT_LEAF]]
+    fruit_base = len(materials)
+    if custom_fruit:
+        materials += custom_fruit[3] or [materials[SLOT_FRUIT]]
+
+    def along(density, place, skip_vine=False):
+        if density <= 0:
+            return
+        spacing = 1.0 / density
         for stem in stems:
+            if skip_vine and stem.depth == 0:
+                continue
             pts = stem.points
             acc = rng.random() * spacing
             for i in range(1, len(pts)):
-                seg = (pts[i] - pts[i - 1]).length
-                acc += seg
+                acc += (pts[i] - pts[i - 1]).length
                 while acc >= spacing:
                     acc -= spacing
-                    _add_leaf(verts, faces, mats, rand, s, stem, i, rng)
+                    place(stem, i)
+
+    if s.leaves:
+        along(s.leaf_density, lambda stem, i: _add_leaf(mb, s, stem, i, rng, custom_leaf, leaf_base))
+    if s.fruit != 'NONE' and (s.fruit != 'CUSTOM' or custom_fruit):
+        along(s.fruit_density, lambda stem, i: _add_fruit(mb, s, stem, i, rng, custom_fruit, fruit_base),
+              skip_vine=s.fruit in {'GRAPES', 'BERRIES'})
+
     me.clear_geometry()
-    if to_local is not None:
-        verts = [to_local @ v for v in verts]
-    me.from_pydata([tuple(v) for v in verts], [], faces)
-    if faces:
-        me.polygons.foreach_set("material_index", mats)
-        me.polygons.foreach_set("use_smooth", [True] * len(faces))
+    me.materials.clear()
+    for m in materials:
+        me.materials.append(m)
+    verts = mb.verts if to_local is None else [to_local @ v for v in mb.verts]
+    me.from_pydata([tuple(v) for v in verts], [], mb.faces)
+    n = len(mb.faces)
+    if n:
+        me.polygons.foreach_set("material_index", mb.mats)
+        me.polygons.foreach_set("use_smooth", [True] * n)
     attr = me.attributes.get("ivy_random") or me.attributes.new("ivy_random", 'FLOAT', 'FACE')
-    if faces:
-        attr.data.foreach_set("value", rand)
+    col = me.attributes.get("ivy_color") or me.attributes.new("ivy_color", 'FLOAT_COLOR', 'FACE')
+    if n:
+        attr.data.foreach_set("value", mb.rand)
+        col.data.foreach_set("color", [c for rgba in mb.colors for c in rgba])
     me.update()
 
 
-def _add_leaf(verts, faces, mats, rand, s, stem, i, rng):
+def _frame(normal, forward):
+    """Leaf axes: y along forward (in the leaf plane), z the normal."""
+    y = forward - normal * forward.dot(normal)
+    y = y.normalized() if y.length > 1e-6 else normal.orthogonal().normalized()
+    x = y.cross(normal).normalized()
+    return x, y, normal
+
+
+def _add_leaf(mb, s, stem, i, rng, custom, slot_base):
     p = stem.points[i]
     n = stem.normals[i]
     t = stem.points[i] - stem.points[i - 1]
@@ -368,82 +579,164 @@ def _add_leaf(verts, faces, mats, rand, s, stem, i, rng):
     side = side.normalized() if side.length > 1e-6 else t.orthogonal().normalized()
     # The leaf stalk points sideways and a bit down, the leaf faces away from the surface.
     sgn = 1.0 if rng.random() < 0.5 else -1.0
-    stalk = (side * sgn * 0.8 - UP * 0.35 + n * 0.3 + t * rng.uniform(-0.3, 0.3))
+    stalk = side * sgn * 0.8 - UP * 0.35 + n * 0.3 + t * rng.uniform(-0.3, 0.3)
     stalk = stalk.normalized() if stalk.length > 1e-9 else side
     size = s.leaf_size * (1.0 - s.leaf_random * rng.random())
     if stem.depth >= 2:
         size *= 0.8
     normal = (n * 1.0 + UP * 0.35 + _random_unit(rng) * 0.25).normalized()
-    y_axis = stalk - normal * stalk.dot(normal)
-    y_axis = y_axis.normalized() if y_axis.length > 1e-6 else normal.orthogonal().normalized()
-    x_axis = y_axis.cross(normal).normalized()
+    x_axis, y_axis, z_axis = _frame(normal, stalk)
     origin = p + stalk * size * 0.35 + normal * s.stem_radius
-    outline, center = _TEMPLATES[3 if rng.random() < 0.5 else 5]
+    r = rng.random()
+    color = _mix(s.leaf_color_a, s.leaf_color_b, r)
+    if custom is not None:
+        m = Matrix((x_axis * size, y_axis * size, z_axis * size)).transposed().to_4x4()
+        m.translation = origin
+        mb.add_custom(custom, m, slot_base, color, r)
+        return
+    outlines = LEAF_OUTLINES.get(s.leaf_shape) or LEAF_OUTLINES['IVY']
+    outline, center = outlines[rng.randrange(len(outlines))]
     cup = 0.12 + 0.1 * rng.random()
-    base = len(verts)
 
     def place(v):
         z = -cup * (v.x * v.x * 4.0) + 0.08 * v.y
-        return origin + (x_axis * v.x + y_axis * v.y + normal * z) * size
+        return origin + (x_axis * v.x + y_axis * v.y + z_axis * z) * size
 
-    verts.append(place(center))
-    for v in outline:
-        verts.append(place(v))
-    r = rng.random()
+    verts = [place(center)] + [place(v) for v in outline]
     m = len(outline)
-    for k in range(m):
-        faces.append((base, base + 1 + k, base + 1 + (k + 1) % m))
-        mats.append(1)
-        rand.append(r)
+    faces = [(0, 1 + k, 1 + (k + 1) % m) for k in range(m)]
+    mb.add(verts, faces, SLOT_LEAF, color, r)
 
 
-def _materials(me):
-    if len(me.materials) >= 2:
-        return
-    stem = bpy.data.materials.get("Ivy Stem") or bpy.data.materials.new("Ivy Stem")
-    if not stem.get("ivy_made"):
-        stem["ivy_made"] = True
-        bsdf = stem.node_tree.nodes.get("Principled BSDF")
-        if bsdf:
-            bsdf.inputs["Base Color"].default_value = (0.09, 0.055, 0.03, 1.0)
-            bsdf.inputs["Roughness"].default_value = 0.85
-    leaf = bpy.data.materials.get("Ivy Leaf") or bpy.data.materials.new("Ivy Leaf")
-    if not leaf.get("ivy_made"):
-        leaf["ivy_made"] = True
-        nt = leaf.node_tree
-        bsdf = nt.nodes.get("Principled BSDF")
-        attr = nt.nodes.new("ShaderNodeAttribute")
-        attr.attribute_type = 'GEOMETRY'
-        attr.attribute_name = "ivy_random"
-        ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].color = (0.012, 0.045, 0.008, 1.0)
-        ramp.color_ramp.elements[1].color = (0.05, 0.11, 0.018, 1.0)
-        nt.links.new(attr.outputs["Fac"], ramp.inputs["Fac"])
-        if bsdf:
-            nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-            bsdf.inputs["Roughness"].default_value = 0.45
-            if "Coat Weight" in bsdf.inputs:
-                bsdf.inputs["Coat Weight"].default_value = 0.15
-        leaf.use_backface_culling = False
-    me.materials.clear()
-    me.materials.append(stem)
-    me.materials.append(leaf)
+def _add_fruit(mb, s, stem, i, rng, custom, slot_base):
+    p = stem.points[i]
+    n = stem.normals[i]
+    hanging = s.fruit == 'GRAPES' or (s.fruit == 'CUSTOM' and s.fruit_hang)
+    if hanging and n.dot(UP) > 0.7:
+        return  # The stem lies on the ground or a top: no room to hang.
+    size = s.fruit_size * rng.uniform(0.75, 1.15)
+    color = _vary(tuple(s.fruit_color), rng)
+    r = rng.random()
+    down = Vector((0, 0, -1))
+    if s.fruit == 'CUSTOM':
+        if s.fruit_hang:
+            x_axis, y_axis, z_axis = _frame(-down, n)  # -Z of the object hangs down.
+        else:
+            x_axis, y_axis, z_axis = _frame(n, UP)  # +Z of the object faces out.
+        m = Matrix((x_axis * size, y_axis * size, z_axis * size)).transposed().to_4x4()
+        m.translation = p + n * s.stem_radius * 2.0
+        mb.add_custom(custom, m, slot_base, color, r)
+    elif s.fruit == 'FLOWERS':
+        facing = (n + UP * 0.3 + _random_unit(rng) * 0.2).normalized()
+        x_axis, y_axis, z_axis = _frame(facing, UP)
+        center = p + facing * (s.stem_radius * 2.0 + size * 0.1)
+        petals = 5
+        twist = rng.random() * math.tau
+        for k in range(petals):
+            a = twist + math.tau * k / petals
+            d = x_axis * math.cos(a) + y_axis * math.sin(a)
+            w = x_axis * -math.sin(a) + y_axis * math.cos(a)
+            outline = [center + d * size * 0.08 + z_axis * size * 0.02]
+            for j in range(1, 8):
+                t = j / 8.0
+                half = math.sin(math.pi * t) ** 0.8 * size * 0.16
+                along = size * (0.08 + 0.42 * t)
+                lift = z_axis * size * 0.12 * t * t
+                outline.append(center + d * along + w * half + lift)
+            outline.append(center + d * size * 0.52 + z_axis * size * 0.12)
+            for j in range(7, 0, -1):
+                t = j / 8.0
+                half = math.sin(math.pi * t) ** 0.8 * size * 0.16
+                along = size * (0.08 + 0.42 * t)
+                lift = z_axis * size * 0.12 * t * t
+                outline.append(center + d * along - w * half + lift)
+            verts = [center + d * size * 0.25 + z_axis * size * 0.04] + outline
+            faces = [(0, 1 + j, 1 + (j + 1) % len(outline)) for j in range(len(outline))]
+            mb.add(verts, faces, SLOT_PETAL, color, r)
+        sv, sf = _SPHERE_SMALL
+        mb.add([center + v * size * 0.09 for v in sv], sf, SLOT_CENTER, (0.8, 0.55, 0.05, 1.0), r)
+    elif s.fruit == 'GRAPES':
+        top = p + n * (s.stem_radius * 2.0 + size * 0.25)
+        # The stalk, then the bunch: rings of grapes, narrower to the bottom.
+        stalk = [top + down * size * 0.15 * j for j in range(3)]
+        mb.add([q + v for q in stalk for v in (Vector((0.002, 0, 0)), Vector((-0.001, 0.0017, 0)),
+                                                Vector((-0.001, -0.0017, 0)))],
+               [(0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5), (3, 4, 7, 6), (4, 5, 8, 7), (5, 3, 6, 8)],
+               SLOT_STEM, tuple(s.stem_color) + (1.0,), r)
+        grape = size * 0.085
+        rows = 7
+        sv, sf = _SPHERE
+        start = top + down * size * 0.25
+        for row in range(rows):
+            f = row / (rows - 1)
+            ring = size * 0.28 * (1.0 - f) ** 0.7 + grape * 0.3
+            count = max(1, int(round(math.tau * ring / (grape * 2.1))))
+            off = rng.random() * math.tau
+            for k in range(count):
+                a = off + math.tau * k / count
+                c = start + down * (f * size * 0.75) + Vector((math.cos(a), math.sin(a), 0)) * ring
+                c += _random_unit(rng) * grape * 0.25
+                g = grape * rng.uniform(0.85, 1.1)
+                mb.add([c + v * g for v in sv], sf, SLOT_FRUIT, _vary(color, rng, 0.1), r)
+    elif s.fruit == 'BERRIES':
+        base = p + n * (s.stem_radius * 2.0 + size * 0.1)
+        berry = size * 0.12
+        sv, sf = _SPHERE_SMALL
+        for k in range(rng.randrange(5, 10)):
+            d = (_random_unit(rng) + n * 0.8 + down * 0.3).normalized()
+            c = base + d * size * rng.uniform(0.2, 0.35)
+            mb.add([c + v * berry for v in sv], sf, SLOT_FRUIT, _vary(color, rng, 0.1), r)
+
+
+def _ivy_materials():
+    """Stem, leaf, petal, fruit and flower center materials, all colored by the ivy's ivy_color
+    face attribute (so each ivy has its own colors), shared by every ivy."""
+    specs = [("Ivy Stem", 0.85, 0.0, (0.09, 0.055, 0.03)),
+             ("Ivy Leaf", 0.45, 0.15, (0.03, 0.08, 0.012)),
+             ("Ivy Petal", 0.5, 0.0, (0.8, 0.8, 0.8)),
+             ("Ivy Fruit", 0.25, 0.3, (0.16, 0.03, 0.12)),
+             ("Ivy Flower Center", 0.6, 0.0, (0.8, 0.55, 0.05))]
+    out = []
+    for name, rough, coat, viewport in specs:
+        mat = bpy.data.materials.get(name)
+        if mat is None or mat.get("ivy_version", 0) < 2:
+            mat = mat or bpy.data.materials.new(name)
+            mat["ivy_version"] = 2
+            nt = mat.node_tree
+            for node in [n for n in nt.nodes if n.type == 'ATTRIBUTE' or n.type == 'VALTORGB']:
+                nt.nodes.remove(node)
+            bsdf = nt.nodes.get("Principled BSDF")
+            attr = nt.nodes.new("ShaderNodeAttribute")
+            attr.attribute_type = 'GEOMETRY'
+            attr.attribute_name = "ivy_color"
+            attr.location = (-300, 200)
+            if bsdf:
+                nt.links.new(attr.outputs["Color"], bsdf.inputs["Base Color"])
+                bsdf.inputs["Roughness"].default_value = rough
+                if "Coat Weight" in bsdf.inputs:
+                    bsdf.inputs["Coat Weight"].default_value = coat
+            mat.diffuse_color = viewport + (1.0,)
+            mat.use_backface_culling = False
+        out.append(mat)
+    return out
 
 
 def grow(ob, depsgraph=None):
     """Grow the ivy object again from its strokes and settings."""
     strokes = strokes_of(ob)
     me = ob.data
-    _materials(me)
     if not strokes:
         me.clear_geometry()
+        ob["ivy_stems"] = 0
         return 0
+    depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
     pts = [p for st in strokes for p, _n in st]
     center = sum(pts, Vector()) / len(pts)
     radius = max((p - center).length for p in pts) + ob.ivy.length * 1.5 + 1.0
-    surfaces = Surfaces(depsgraph, center, radius, skip={ob})
+    surfaces = Surfaces(depsgraph, center, radius, skip={ob}, cache=ob.name)
     stems = grow_stems(ob.ivy, strokes, surfaces)
-    build_mesh(me, ob.ivy, stems, random.Random(ob.ivy.seed + 7), ob.matrix_world.inverted_safe())
+    build_mesh(me, ob.ivy, stems, random.Random(ob.ivy.seed + 7), ob.matrix_world.inverted_safe(),
+               depsgraph)
     ob["ivy_stems"] = len(stems)
     return len(stems)
 
@@ -453,7 +746,8 @@ def new_ivy(context):
     ob = bpy.data.objects.new("Ivy", me)
     (context.collection or context.scene.collection).objects.link(ob)
     ob.ivy.is_ivy = True
-    _materials(me)
+    for m in _ivy_materials():
+        me.materials.append(m)
     return ob
 
 
@@ -617,29 +911,59 @@ def draw_ivy(layout, context):
     box = layout.box()
     row = box.row(align=True)
     row.scale_y = 1.2
-    row.operator("object.ivy_draw", icon='GREASEPENCIL',
-                 text="Draw on Ivy" if ob is not None and ob.ivy.is_ivy else "Draw Ivy")
-    if ob is None or not ob.ivy.is_ivy:
+    is_ivy = ob is not None and ob.ivy.is_ivy
+    row.operator("object.ivy_draw", icon='GREASEPENCIL', text="Draw on Ivy" if is_ivy else "Draw Ivy")
+    if not is_ivy:
         return
     s = ob.ivy
     col = box.column(align=True)
     col.use_property_split = True
+    col.label(text="Growth")
     col.prop(s, "length")
     col.prop(s, "branches")
     col.prop(s, "sub_branches")
     col.prop(s, "climb", slider=True)
     col.prop(s, "cling", slider=True)
     col.prop(s, "wander", slider=True)
+    col.prop(s, "gravity", slider=True)
     col.prop(s, "hang", slider=True)
+
+    col = box.column(align=True)
+    col.use_property_split = True
+    col.label(text="Stems")
     col.prop(s, "stem_radius")
-    col.separator()
-    col.prop(s, "leaves")
+    col.prop(s, "stem_color")
+
+    col = box.column(align=True)
+    col.use_property_split = True
+    row = col.row()
+    row.label(text="Leaves")
+    row.prop(s, "leaves", text="")
     sub = col.column(align=True)
     sub.active = s.leaves
+    sub.prop(s, "leaf_shape")
+    if s.leaf_shape == 'CUSTOM':
+        sub.prop(s, "leaf_object")
     sub.prop(s, "leaf_size")
     sub.prop(s, "leaf_density")
     sub.prop(s, "leaf_random", slider=True)
-    col.separator()
+    sub.prop(s, "leaf_color_a", text="Color A")
+    sub.prop(s, "leaf_color_b", text="Color B")
+
+    col = box.column(align=True)
+    col.use_property_split = True
+    col.label(text="Flowers & Fruit")
+    col.prop(s, "fruit", text="Type")
+    if s.fruit != 'NONE':
+        if s.fruit == 'CUSTOM':
+            col.prop(s, "fruit_object")
+            col.prop(s, "fruit_hang")
+        col.prop(s, "fruit_density")
+        col.prop(s, "fruit_size")
+        col.prop(s, "fruit_color")
+
+    col = box.column(align=True)
+    col.use_property_split = True
     col.prop(s, "seed")
     col.prop(s, "step")
     row = box.row(align=True)

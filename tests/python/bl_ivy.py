@@ -67,6 +67,25 @@ try:
     near = sum(1 for v in verts if v.y < -0.12 and v.y > -0.6) / max(len(verts), 1)
     check(near > 0.8, "the ivy holds to the wall's face (%.0f%% of points within 0.45 m)" % (near * 100))
 
+    print("The scene changes")
+    ivy.ivy.live = False
+    t0 = time.time()
+    V.grow(ivy)
+    again = time.time() - t0
+    check(len(ivy.data.polygons) == stems + leaves, "growing again with nothing changed: same result in %.2f s" % again)
+    wall.location.y = 0.2  # The wall moves back 0.2 m; the ivy's stroke stays.
+    bpy.context.view_layer.update()
+    V.grow(ivy)
+    verts = world_verts(ivy)
+    inside = [v for v in verts if -2.95 < v.x < 2.95 and 0.07 < v.y < 0.33 and 0.02 < v.z < 2.98]
+    on_new = sum(1 for v in verts if -0.1 < v.y < 0.05) / len(verts)
+    check(not inside and on_new > 0.3,
+          "after the wall moved, the ivy grows on it where it is now (%.0f%% of points at its face)" % (on_new * 100))
+    wall.location.y = 0.0
+    bpy.context.view_layer.update()
+    V.grow(ivy)
+    ivy.ivy.live = True
+
     print("Settings")
     ivy.ivy.live = False
     before = len(ivy.data.polygons)
@@ -92,8 +111,75 @@ try:
     ivy.ivy.climb = 0.0
     ivy.ivy.climb = 0.45
     mats = [m.name for m in ivy.data.materials]
-    check(mats == ["Ivy Stem", "Ivy Leaf"] and ivy.data.attributes.get("ivy_random") is not None,
-          "stem and leaf materials, and a random value per leaf for its color")
+    check(mats[:2] == ["Ivy Stem", "Ivy Leaf"] and ivy.data.attributes.get("ivy_random") is not None and
+          ivy.data.attributes.get("ivy_color") is not None,
+          "stem and leaf materials, a color and a random value per face")
+
+    print("Leaves, stems, gravity")
+    per_leaf = {}
+    for shape in ('IVY', 'HEART', 'ROUND', 'LONG'):
+        ivy.ivy.leaf_shape = shape
+        per_leaf[shape] = faces_of(ivy, 1)
+    check(all(v > 100 for v in per_leaf.values()), "every leaf shape grows leaves %s" % per_leaf)
+    bpy.ops.mesh.primitive_cube_add(size=0.2, location=(0, 5, -5))
+    my_leaf = bpy.context.object
+    my_leaf.name = "My Leaf"
+    my_mat = bpy.data.materials.new("My Leaf Material")
+    my_leaf.data.materials.append(my_mat)
+    ivy.ivy.leaf_object = my_leaf
+    ivy.ivy.leaf_shape = 'CUSTOM'
+    custom_faces = sum(1 for p in ivy.data.polygons if ivy.data.materials[p.material_index] == my_mat)
+    check(custom_faces > 0 and custom_faces % 6 == 0,
+          "Object leaves: a cube per leaf with its own material (%d cubes)" % (custom_faces // 6))
+    ivy.ivy.leaf_shape = 'IVY'
+    ivy.ivy.leaf_color_a = (1.0, 0.0, 0.0)
+    ivy.ivy.leaf_color_b = (1.0, 0.0, 0.0)
+    ivy.ivy.stem_color = (0.0, 0.0, 1.0)
+    colors = ivy.data.attributes["ivy_color"].data
+    leaf_red = all(abs(colors[p.index].color[0] - 1.0) < 1e-4 and colors[p.index].color[1] < 1e-4
+                   for p in ivy.data.polygons if p.material_index == 1)
+    stem_blue = all(colors[p.index].color[2] > 0.999 and colors[p.index].color[0] < 1e-4
+                    for p in ivy.data.polygons if p.material_index == 0)
+    check(leaf_red and stem_blue, "leaf colors A and B and the stem color color the faces")
+    ivy.ivy.leaf_color_a = (0.012, 0.045, 0.008)
+    ivy.ivy.leaf_color_b = (0.05, 0.11, 0.018)
+    ivy.ivy.stem_color = (0.09, 0.055, 0.03)
+    ivy.ivy.leaves = False
+    z0 = sum(v.z for v in world_verts(ivy)) / len(ivy.data.vertices)
+    ivy.ivy.gravity = 1.0
+    z1 = sum(v.z for v in world_verts(ivy)) / len(ivy.data.vertices)
+    check(z1 < z0 - 0.1, "Gravity pulls the branches down (average height %.2f m -> %.2f m)" % (z0, z1))
+    ivy.ivy.gravity = 0.0
+    ivy.ivy.leaves = True
+
+    print("Flowers and fruit")
+    ivy.ivy.fruit = 'FLOWERS'
+    check(faces_of(ivy, 2) > 0 and faces_of(ivy, 4) > 0, "Flowers: petals and centers (%d petal faces)" % faces_of(ivy, 2))
+    ivy.ivy.fruit = 'GRAPES'
+    ivy.ivy.fruit_size = 0.15
+    grape_faces = [p for p in ivy.data.polygons if p.material_index == 3]
+    check(len(grape_faces) > 200, "Grapes: bunches (%d faces)" % len(grape_faces))
+    ivy.ivy.fruit = 'BERRIES'
+    check(faces_of(ivy, 3) > 0, "Berries")
+    bpy.ops.mesh.primitive_cone_add(radius1=0.05, depth=0.2, location=(0, 6, -5))
+    my_fruit = bpy.context.object
+    ivy.ivy.fruit_object = my_fruit
+    ivy.ivy.fruit = 'CUSTOM'
+    n_cone = len(my_fruit.data.polygons)
+    last = len(ivy.data.materials) - 1
+    fruit_faces = sum(1 for p in ivy.data.polygons if p.material_index == last)
+    check(fruit_faces > 0 and fruit_faces % n_cone == 0,
+          "Object fruit: %d cones hanging from the stems" % (fruit_faces // n_cone))
+    ivy.ivy.fruit_density = 0.0
+    no_fruit = len(ivy.data.polygons)
+    ivy.ivy.fruit_density = 2.0
+    check(len(ivy.data.polygons) > no_fruit, "density 0: no fruit; 2 per meter: %d more faces" %
+          (len(ivy.data.polygons) - no_fruit))
+    ivy.ivy.fruit = 'NONE'
+    ivy.ivy.leaf_object = None
+    ivy.ivy.fruit_object = None
+    bpy.data.objects.remove(my_leaf)
+    bpy.data.objects.remove(my_fruit)
 
     print("Hanging where nothing holds it")
     bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 10, 2.0))
