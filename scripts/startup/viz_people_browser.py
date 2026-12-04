@@ -129,9 +129,10 @@ def _loaded(entry):
 def convert(context, entry):
     """Convert one person (not .max) in this session, save it to My People, return the collection."""
     win = context.window
-    keep = win.scene
-    tmp = bpy.data.scenes.new("_people_import")
-    win.scene = tmp
+    keep = win.scene if win else None
+    tmp = bpy.data.scenes.new("_people_import") if win else None
+    if win:
+        win.scene = tmp       # import out of sight; without a window (background) the current scene is used
     try:
         objs, arm = L.import_person(entry)
         thumb = L.find_thumbnail(entry)
@@ -149,8 +150,9 @@ def convert(context, entry):
         col["people_id"] = entry["id"]
         return col
     finally:
-        win.scene = keep
-        bpy.data.scenes.remove(tmp)
+        if win:
+            win.scene = keep
+            bpy.data.scenes.remove(tmp)
 
 
 def get_person(context, entry):
