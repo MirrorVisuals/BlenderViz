@@ -169,6 +169,57 @@ class PathTest(unittest.TestCase):
             self.assertEqual(len(who), ob["people_count"])     # every person tracked once
 
 
+class AreaTest(unittest.TestCase):
+    @unittest.skipUnless(HAVE, "Anima files not installed")
+    def test_area(self):
+        import viz_people_browser as B
+        import viz_people_library as L
+        import viz_people_places as A
+        from mathutils import Vector
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc = bpy.context.scene
+        sc.render.fps = 30
+        bpy.ops.mesh.primitive_plane_add(size=12)
+        area = bpy.context.object
+        bpy.ops.mesh.primitive_cube_add(size=1, location=(3, 3, 0.25))
+        box = bpy.context.object
+        clear = bpy.data.collections.new("clear"); clear.objects.link(box)
+        seats = bpy.data.collections.new("seats"); sc.collection.children.link(seats)
+        for i in range(2):
+            e = bpy.data.objects.new("seat", None); e.location = (-3 + i, -4, 0.45); seats.objects.link(e)
+        bpy.context.view_layer.update()
+        entry = {"id": "test_area_man", "key": "cman_area_test", "kind": "rigged", "format": "y", "source": "Test",
+                 "root": os.path.dirname(MODEL), "folder": os.path.dirname(MODEL), "files": {"render": MODEL}}
+        clip = lambda n: {"id": "clip:" + n, "name": n, "kind": "anima", "path": os.path.join(CLIPS, n + ".y"), "group": "Anima"}
+        B.convert(bpy.context, entry)
+        os.remove(os.path.join(L.library_dir(), entry["id"] + ".blend"))
+        stand = A.make_actor(bpy.context, entry, clip("emo0001-Idle_01"), "STAND", frames=20, step=2)
+        sit = A.make_actor(bpy.context, entry, clip("emo0005-Sit_Loop_Male"), "SIT", frames=20, step=2)
+        self.assertEqual(stand["people_frames"], 20)
+        self.assertLess(sit["people_hip_z"], 0.75)            # sitting hips are low
+        ob = A.new_area(bpy.context, area, seats=seats, auto=False)
+        for c in (stand, sit):
+            a = ob.people_area.actors.add(); a.collection = c
+        ob.people_area.keep_clear = clear
+        ob.people_area.density = 20.0                          # rebuilds: 144 m2 -> 28 people + 2 seated
+        self.assertEqual(ob["people_count"], 30)
+        me = ob.data
+        snap = [d.value for d in me.attributes["snap"].data]
+        zoff = [d.value for d in me.attributes["zoff"].data]
+        self.assertEqual(snap.count(0.0), 2)
+        for i, v in enumerate(me.vertices):
+            if snap[i] > 0.5:
+                self.assertFalse(2.3 <= v.co.x <= 3.7 and 2.3 <= v.co.y <= 3.7, "someone stands in the box")
+            else:
+                # the seated person's seat (hips minus a little) is at the seat marker's height
+                self.assertAlmostEqual(zoff[i] + sit["people_hip_z"] - 0.09, 0.45, delta=0.01)
+        sc.frame_set(33)
+        dg = bpy.context.evaluated_depsgraph_get()
+        n = sum(1 for i in dg.object_instances if i.is_instance and i.parent and i.parent.name == ob.name)
+        del dg
+        self.assertEqual(n, 30)
+
+
 class LibraryTest(unittest.TestCase):
     """Scanning, pairing, texture finding, unit fixing and building, on a generated test person."""
 
