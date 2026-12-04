@@ -289,7 +289,7 @@ def _paint_hit(context, scatter_ob, mod, region, rv3d, mouse):
         ob = surface.object
         if ob is None or not surface.enabled:
             continue
-        inv = ob.matrix_world.inverted()
+        inv = ob.matrix_world.inverted_safe()
         o = inv @ origin
         d = (inv.to_3x3() @ direction).normalized()
         hit, loc, _normal, _index = ob.evaluated_get(depsgraph).ray_cast(o, d)
@@ -306,12 +306,52 @@ def _paint_hit(context, scatter_ob, mod, region, rv3d, mouse):
                                      (mw.to_3x3() @ Vector((0, 0, 1))).normalized())
         if world is None:
             return None, None
-    return scatter_ob.matrix_world.inverted() @ world, world
+    return scatter_ob.matrix_world.inverted_safe() @ world, world
 
 
 # Running tools: clicking their button again stops them, and they let the sidebar and the
 # other editors work while they run.
+def _clean_matrix(m):
+    """A transform an object can take: location, rotation and scale (no shear, no zero scale).
+    Items of a scatter that is scaled unevenly, or to zero, can carry shear or a zero axis."""
+    loc, rot, sca = m.decompose()
+    sca = Vector([c if abs(c) > 1e-6 else 1e-6 for c in sca])
+    return Matrix.LocRotScale(loc, rot.normalized(), sca)
+
+
 _RUNNING = {}
+_DRAW_HANDLES = {}
+
+
+def _drop_draw_handle(key):
+    handle = _DRAW_HANDLES.pop(key, None)
+    if handle is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(handle, 'WINDOW')
+        except (ValueError, RuntimeError):
+            pass
+
+
+def _running(key):
+    """The running paint or place tool, or None. Blender can end a modal tool by itself (a file is
+    opened, the window closes), which leaves a dead entry here: those are dropped."""
+    op = _RUNNING.get(key)
+    if op is None:
+        return None
+    try:
+        op.properties  # Raises when the operator is gone.
+    except ReferenceError:
+        del _RUNNING[key]
+        _drop_draw_handle(key)
+        return None
+    return op
+
+
+@bpy.app.handlers.persistent
+def _clear_running(*_args):
+    for key in list(_DRAW_HANDLES):
+        _drop_draw_handle(key)
+    _RUNNING.clear()
 
 
 def _viewport_mouse(area, region, event):
@@ -429,7 +469,7 @@ class SCATTER_OT_paint(Operator):
 
     def invoke(self, context, event):
         scene = context.scene
-        running = _RUNNING.get('paint')
+        running = _running('paint')
         if running is not None:
             # The tool is already on: the button of the current brush stops it, the other one
             # switches the brush.
@@ -463,6 +503,7 @@ class SCATTER_OT_paint(Operator):
         self.stop = False
         self.handle = bpy.types.SpaceView3D.draw_handler_add(
             _draw_brush, (self, context), 'WINDOW', 'POST_VIEW')
+        _DRAW_HANDLES['paint'] = self.handle
         self._status(context)
         _RUNNING['paint'] = self
         context.window_manager.modal_handler_add(self)
@@ -475,7 +516,8 @@ class SCATTER_OT_paint(Operator):
             "sidebar stays live   |   Enter / right-click: done" % self.radius_now(context))
 
     def _finish(self, context):
-        bpy.types.SpaceView3D.draw_handler_remove(self.handle, 'WINDOW')
+        if _DRAW_HANDLES.get('paint') is self.handle:
+            _drop_draw_handle('paint')
         context.workspace.status_text_set(None)
         if _RUNNING.get('paint') is self:
             del _RUNNING['paint']
@@ -754,7 +796,7 @@ class SCATTER_OT_edit_items(_ScatterOperator, Operator):
             if not (0 <= custom.item < len(mod.scatter_items)):
                 continue
             stand_in = _item_stand_in(context, mod, custom.item, collection)
-            stand_in.matrix_world = mw @ Matrix(custom.matrix)
+            stand_in.matrix_world = _clean_matrix(mw @ Matrix(custom.matrix))
             made += 1
         mod.is_editing = True
         _remember(context.scene, ob)
@@ -777,7 +819,7 @@ class SCATTER_OT_finish_items(Operator):
     def execute(self, context):
         ob, mod = current_scatter(context)
         collection = bpy.data.collections.get(edit_collection_name(ob))
-        inv = ob.matrix_world.inverted()
+        inv = ob.matrix_world.inverted_safe()
         mod.custom_clear()
         n = 0
         if collection is not None:
@@ -837,7 +879,7 @@ class SCATTER_OT_place_items(Operator):
         return True
 
     def invoke(self, context, event):
-        running = _RUNNING.get('place')
+        running = _running('place')
         if running is not None:
             running.stop = True
             _redraw_sidebars(context)
@@ -898,7 +940,8 @@ class SCATTER_OT_place_items(Operator):
                     rest = base.copy()
                     rest.translation = (0, 0, 0)
                     up = (rest.to_3x3() @ Vector((0, 0, 1))).normalized()
-                    ob.matrix_world = Matrix.Translation(loc) @ Matrix.Rotation(angle, 4, up) @ rest
+                    ob.matrix_world = _clean_matrix(
+                        Matrix.Translation(loc) @ Matrix.Rotation(angle, 4, up) @ rest)
             return {'RUNNING_MODAL'}
 
         if mouse is None:
@@ -916,7 +959,7 @@ class SCATTER_OT_place_items(Operator):
                 index = min(max(self.mod.active_item_index, 0), len(self.mod.scatter_items) - 1)
                 ob = _item_stand_in(context, self.mod, index, self.collection)
                 rot = self.scatter.matrix_world.to_3x3().normalized()
-                ob.matrix_world = Matrix.Translation(world) @ rot.to_4x4() @ \
+                ob.matrix_world = _clean_matrix(Matrix.Translation(world) @ rot.to_4x4()) @ \
                     Matrix.Diagonal((self.scale, self.scale, self.scale, 1.0))
                 self.placed += 1
                 self.turning = (ob.name, (event.mouse_x, event.mouse_y), ob.matrix_world.copy())
@@ -1250,7 +1293,7 @@ class VIEW3D_PT_scatter_items_editor(_ScatterPanel, Panel):
         if mod.is_editing:
             layout.label(text="Move, rotate, scale, delete or duplicate the items.", icon='INFO')
             row = layout.row(align=True)
-            on = 'place' in _RUNNING
+            on = _running('place') is not None
             row.operator("scatter.place_items", icon='PAUSE' if on else 'ADD',
                          text="Stop Placing" if on else "Place Items", depress=on)
             row.operator("scatter.finish_items", icon='CHECKMARK')
@@ -1401,7 +1444,7 @@ class VIEW3D_PT_scatter_areas(_ScatterPanel, Panel):
         col.operator("scatter.area_move", icon='TRIA_DOWN', text="").direction = 'DOWN'
         layout.label(text="+ includes, x excludes the selected curves or meshes.")
         # Painting: one layer, two brushes. The latest stroke wins.
-        on = 'paint' in _RUNNING
+        on = _running('paint') is not None
         brush = context.scene.scatter_paint_mode
         col = layout.column(align=True)
         row = col.row(align=True)
@@ -1992,10 +2035,13 @@ def register():
         name="Brush Size", description="Radius of the brush for painted scatter areas",
         default=2.0, min=0.01, soft_max=50.0, subtype='DISTANCE')
     bpy.types.VIEW3D_MT_add.append(add_menu_func)
+    bpy.app.handlers.load_pre.append(_clear_running)
 
 
 def unregister():
     bpy.types.VIEW3D_MT_add.remove(add_menu_func)
+    if _clear_running in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_clear_running)
     del bpy.types.Scene.scatter_target
     del bpy.types.Scene.scatter_brush_radius
     del bpy.types.Scene.scatter_paint_mode

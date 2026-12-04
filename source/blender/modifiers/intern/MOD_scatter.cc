@@ -42,6 +42,7 @@
 #include "DNA_curve_types.h"
 #include "DNA_image_types.h"
 #include "DNA_layer_types.h"
+#include "DNA_light_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
 #include "DNA_pointcloud_types.h"
@@ -63,6 +64,7 @@
 #include "BKE_lib_id.hh"
 #include "BKE_lib_query.hh"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_wrapper.hh"
 #include "BKE_modifier.hh"
 #include "BKE_object.hh"
 #include "BKE_pointcloud.hh"
@@ -225,18 +227,31 @@ static bool is_disabled(const Scene * /*scene*/, ModifierData *md, bool /*use_re
   return smd->items_num == 0;
 }
 
+/** A relation to an object's geometry, or to its transform when it has none (lights, cameras). */
+static void add_geometry_relation(const ModifierUpdateDepsgraphContext *ctx,
+                                  Object *ob,
+                                  const char *name)
+{
+  if (OB_TYPE_IS_GEOMETRY(ob->type)) {
+    DEG_add_object_relation(ctx->node, ob, DEG_OB_COMP_GEOMETRY, name);
+  }
+  else {
+    DEG_add_object_relation(ctx->node, ob, DEG_OB_COMP_TRANSFORM, name);
+  }
+}
+
 static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphContext *ctx)
 {
   ScatterModifierData *smd = reinterpret_cast<ScatterModifierData *>(md);
   for (const ScatterItem &item : Span(smd->items, smd->items_num)) {
     if (item.object && item.object != ctx->object) {
-      DEG_add_object_relation(ctx->node, item.object, DEG_OB_COMP_GEOMETRY, "Scatter Item");
+      add_geometry_relation(ctx, item.object, "Scatter Item");
     }
     if (item.collection) {
       DEG_add_collection_geometry_relation(ctx->node, item.collection, "Scatter Item");
     }
     if (item.lod_object && item.lod_object != ctx->object) {
-      DEG_add_object_relation(ctx->node, item.lod_object, DEG_OB_COMP_GEOMETRY, "Scatter LOD");
+      add_geometry_relation(ctx, item.lod_object, "Scatter LOD");
     }
   }
   bool camera_rule = false;
@@ -246,7 +261,7 @@ static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphCont
     }
     camera_rule |= rule.input == MOD_SCATTER_RULE_CAMERA;
     if (rule.input == MOD_SCATTER_RULE_OBJECT && rule.object && rule.object != ctx->object) {
-      DEG_add_object_relation(ctx->node, rule.object, DEG_OB_COMP_GEOMETRY, "Scatter Effect");
+      add_geometry_relation(ctx, rule.object, "Scatter Effect");
       DEG_add_object_relation(ctx->node, rule.object, DEG_OB_COMP_TRANSFORM, "Scatter Effect");
     }
   }
@@ -268,13 +283,13 @@ static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphCont
   }
   for (const ScatterArea &area : Span(smd->areas, smd->areas_num)) {
     if (area.object && area.object != ctx->object) {
-      DEG_add_object_relation(ctx->node, area.object, DEG_OB_COMP_GEOMETRY, "Scatter Area");
+      add_geometry_relation(ctx, area.object, "Scatter Area");
       DEG_add_object_relation(ctx->node, area.object, DEG_OB_COMP_TRANSFORM, "Scatter Area");
     }
   }
   for (const ScatterSurface &surface : Span(smd->surfaces, smd->surfaces_num)) {
     if (surface.object && surface.object != ctx->object) {
-      DEG_add_object_relation(ctx->node, surface.object, DEG_OB_COMP_GEOMETRY, "Scatter Surface");
+      add_geometry_relation(ctx, surface.object, "Scatter Surface");
       DEG_add_object_relation(
           ctx->node, surface.object, DEG_OB_COMP_TRANSFORM, "Scatter Surface");
     }
@@ -314,6 +329,19 @@ static float lerp(const float a, const float b, const float t)
 }
 
 /** \} */
+
+/**
+ * The evaluated mesh of another object, ready to read. In Edit Mode the evaluated mesh can be a
+ * wrapper around the edit-mesh whose arrays are only made on request.
+ */
+static const Mesh *evaluated_mesh(const Object *ob)
+{
+  Mesh *mesh = BKE_modifier_get_evaluated_mesh_from_evaluated_object(const_cast<Object *>(ob));
+  if (mesh != nullptr) {
+    BKE_mesh_wrapper_ensure_mdata(mesh);
+  }
+  return mesh;
+}
 
 /* -------------------------------------------------------------------- */
 /** \name Areas
@@ -593,7 +621,7 @@ static std::optional<Area2D> build_area(const ScatterArea &src,
     }
   }
   else if (ob->type == OB_MESH) {
-    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+    const Mesh *mesh = evaluated_mesh(ob);
     if (mesh == nullptr || mesh->faces_num == 0) {
       return std::nullopt;
     }
@@ -854,7 +882,7 @@ static Vector<RuleEval> build_rules(const ScatterModifierData &smd,
       rule.local_from_scatter = math::invert(rule.scatter_from_local);
       rule.origin = rule.scatter_from_local.location();
       if (ob->type == OB_MESH) {
-        if (const Mesh *mesh = BKE_object_get_evaluated_mesh(ob)) {
+        if (const Mesh *mesh = evaluated_mesh(ob)) {
           if (mesh->faces_num > 0) {
             rule.tree_data = mesh->bvh_corner_tris();
             rule.tree = rule.tree_data.tree;
@@ -896,7 +924,7 @@ static void gather_item_points(const ScatterItem &src, Vector<float3> &r_points)
     if (ob->type != OB_MESH) {
       return;
     }
-    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+    const Mesh *mesh = evaluated_mesh(ob);
     if (mesh == nullptr) {
       return;
     }
@@ -1512,7 +1540,7 @@ static Vector<Candidate> uv_candidates(const ScatterModifierData &smd,
     {
       continue;
     }
-    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+    const Mesh *mesh = evaluated_mesh(ob);
     if (mesh == nullptr || mesh->faces_num == 0) {
       continue;
     }
@@ -1615,7 +1643,10 @@ static void modify_geometry_set(ModifierData *md,
     std::optional<Bounds<float3>> bounds;
     if (src.object && src.object != self) {
       bounds = BKE_object_boundbox_get(src.object);
-      info.valid = true;
+      /* Sun lamps light the whole scene from a direction: copies of one only add up, and Cycles
+       * takes at most 32 of them. Point, spot and area lights scatter fine (lamps along a path). */
+      info.valid = !(src.object->type == OB_LAMP && src.object->data &&
+                     reinterpret_cast<const Light *>(src.object->data)->type == LA_SUN);
     }
     else if (src.collection) {
       bounds = collection_bounds(src.collection);
@@ -1679,7 +1710,7 @@ static void modify_geometry_set(ModifierData *md,
     {
       continue;
     }
-    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+    const Mesh *mesh = evaluated_mesh(ob);
     if (mesh == nullptr || mesh->faces_num == 0) {
       continue;
     }
