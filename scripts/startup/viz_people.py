@@ -386,7 +386,31 @@ def bake_cycle(mesh_ob, arm, action, name, frames_parent=None):
     return col, n, speed
 
 
-def _crowd_nodes(frames, length):
+def instance_by_type(nd, ln, points, types, kind, frame_index, rotation):
+    """Instances for points from several walkers: each walker's frames come from its own
+    collection, picked by the point's walker number. (One combined collection would depend on
+    the order Blender sorts its objects in, and people would swap bodies mid-walk.)"""
+    joins = []
+    for i, col in enumerate(types):
+        ci = nd.new('GeometryNodeCollectionInfo'); ci.inputs['Collection'].default_value = col
+        ci.inputs['Separate Children'].default_value = True; ci.inputs['Reset Children'].default_value = True
+        cmp = nd.new('FunctionNodeCompare'); cmp.data_type = 'FLOAT'; cmp.operation = 'EQUAL'
+        cmp.inputs['Epsilon'].default_value = 0.1
+        ln.new(kind, cmp.inputs['A']); cmp.inputs['B'].default_value = float(i)
+        iop = nd.new('GeometryNodeInstanceOnPoints')
+        ln.new(points, iop.inputs['Points']); ln.new(cmp.outputs['Result'], iop.inputs['Selection'])
+        ln.new(ci.outputs[0], iop.inputs['Instance'])
+        iop.inputs['Pick Instance'].default_value = True
+        ln.new(frame_index, iop.inputs['Instance Index'])
+        ln.new(rotation, iop.inputs['Rotation'])
+        joins.append(iop.outputs[0])
+    join = nd.new('GeometryNodeJoinGeometry')
+    for j in reversed(joins):
+        ln.new(j, join.inputs[0])
+    return join.outputs[0]
+
+
+def _crowd_nodes(types, length):
     ng = bpy.data.node_groups.new("People Crowd", 'GeometryNodeTree')
     ng.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
     ng.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
@@ -408,10 +432,10 @@ def _crowd_nodes(frames, length):
                 ln.new(v, m.inputs[i])
         return m.outputs[0]
     frame = nd.new('GeometryNodeInputSceneTime').outputs['Frame']
-    rate, off, dr, nfr, base, spd = (attr(k) for k in ("rate", "offset", "dir", "frames", "base", "speed_f"))
+    rate, off, dr, nfr, kind, spd = (attr(k) for k in ("rate", "offset", "dir", "frames", "kind", "speed_f"))
     vl = nd.new('ShaderNodeValue'); vl.outputs[0].default_value = length; vl.label = "Length"
     length = vl.outputs[0]
-    idx = op('ADD', base, op('FLOORED_MODULO', op('FLOOR', op('ADD', op('MULTIPLY', frame, rate), off)), nfr))
+    idx = op('FLOORED_MODULO', op('FLOOR', op('ADD', op('MULTIPLY', frame, rate), off)), nfr)
     dist = op('MULTIPLY', op('MULTIPLY', dr, op('MULTIPLY', rate, spd)), frame)
     sep = nd.new('ShaderNodeSeparateXYZ'); ln.new(nd.new('GeometryNodeInputPosition').outputs[0], sep.inputs[0])
     half = op('MULTIPLY', length, 0.5)
@@ -420,13 +444,7 @@ def _crowd_nodes(frames, length):
     setp = nd.new('GeometryNodeSetPosition'); ln.new(gi.outputs[0], setp.inputs['Geometry']); ln.new(comb.outputs[0], setp.inputs['Position'])
     rc = nd.new('ShaderNodeCombineXYZ'); ln.new(op('MULTIPLY', op('SUBTRACT', 1.0, dr), math.pi / 2), rc.inputs['Z'])
     e2r = nd.new('FunctionNodeEulerToRotation'); ln.new(rc.outputs[0], e2r.inputs[0])
-    ci = nd.new('GeometryNodeCollectionInfo'); ci.inputs['Collection'].default_value = frames
-    ci.inputs['Separate Children'].default_value = True; ci.inputs['Reset Children'].default_value = True
-    iop = nd.new('GeometryNodeInstanceOnPoints')
-    ln.new(setp.outputs[0], iop.inputs['Points']); ln.new(ci.outputs[0], iop.inputs['Instance'])
-    iop.inputs['Pick Instance'].default_value = True
-    ln.new(idx, iop.inputs['Instance Index']); ln.new(e2r.outputs[0], iop.inputs['Rotation'])
-    ln.new(iop.outputs[0], go.inputs[0])
+    ln.new(instance_by_type(nd, ln, setp.outputs[0], types, kind, idx, e2r.outputs[0]), go.inputs[0])
     return ng
 
 
@@ -436,16 +454,13 @@ def build_crowd(cycles, count=500, width=30.0, length=60.0, seed=1, name="Crowd"
     rnd = random.Random(seed)
     sc = bpy.context.scene
     fps = sc.render.fps / sc.render.fps_base
-    allf = bpy.data.collections.new(name + " Frames"); sc.collection.children.link(allf)
-    bases, b = [], 0
-    for col, n, _ in cycles:  # one flat, ordered list of every frame of every person
-        bases.append(b); b += n
-        for ob in sorted(col.objects, key=lambda o: o.name):
-            allf.objects.link(ob)
+    holder = bpy.data.collections.new(name + " Frames"); sc.collection.children.link(holder)
+    for col, n, _ in cycles:
         if col.name in sc.collection.children:
             sc.collection.children.unlink(col)
-    allf.hide_render = True
-    lc = bpy.context.view_layer.layer_collection.children.get(allf.name)
+        holder.children.link(col)
+    holder.hide_render = True
+    lc = bpy.context.view_layer.layer_collection.children.get(holder.name)
     if lc:
         lc.exclude = True
     pm = bpy.data.meshes.new(name)
@@ -455,12 +470,13 @@ def build_crowd(cycles, count=500, width=30.0, length=60.0, seed=1, name="Crowd"
             "rate": [rnd.uniform(0.88, 1.12) for _ in pick],
             "dir": [1.0 if rnd.random() < 0.5 else -1.0 for _ in pick],
             "frames": [float(cycles[p][1]) for p in pick],
-            "base": [float(bases[p]) for p in pick],
+            "kind": [float(p) for p in pick],
             "speed_f": [cycles[p][2] / fps for p in pick]}
     for k, v in cols.items():
         a = pm.attributes.new(k, 'FLOAT', 'POINT'); a.data.foreach_set("value", v)
+    pm.attributes.new("id", 'INT', 'POINT').data.foreach_set("value", list(range(count)))
     ob = bpy.data.objects.new(name, pm); sc.collection.objects.link(ob)
-    mod = ob.modifiers.new("People", 'NODES'); mod.node_group = _crowd_nodes(allf, length)
+    mod = ob.modifiers.new("People", 'NODES'); mod.node_group = _crowd_nodes([c for c, _, _ in cycles], length)
     return ob
 
 

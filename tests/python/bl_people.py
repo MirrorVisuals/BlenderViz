@@ -129,14 +129,44 @@ class PathTest(unittest.TestCase):
         dg = bpy.context.evaluated_depsgraph_get()
         gi = ground.matrix_world.inverted()
         n = 0
-        for inst in dg.object_instances:
-            if inst.is_instance and inst.parent and inst.parent.name == ob.name:
-                p = inst.matrix_world.translation
+        spots = [i.matrix_world.translation.copy() for i in dg.object_instances
+                 if i.is_instance and i.parent and i.parent.name == ob.name]
+        del dg
+        for p in spots:
+            if True:
                 ok, loc, *_ = ground.ray_cast(gi @ (p + Vector((0, 0, 20))), Vector((0, 0, -1)))
                 self.assertTrue(ok)
                 self.assertLess(abs((ground.matrix_world @ loc).z - p.z), 0.02)
                 n += 1
         self.assertEqual(n, 40)
+
+        # a second walker: nobody may change body while walking
+        entry2 = dict(entry, id="test_anima_woman", key="cwom_test",
+                      files={"render": os.path.join(os.path.dirname(MODEL), "cwom0400m4_ANI.y")})
+        if os.path.exists(entry2["files"]["render"]):
+            B.convert(bpy.context, entry2)
+            os.remove(os.path.join(L.library_dir(), entry2["id"] + ".blend"))
+            walker2 = PP.make_walker(bpy.context, entry2, walk)
+            w = ob.people_path.walkers.add(); w.collection = walker2
+            PP.rebuild(ob)
+            import gc
+
+            def bodies():
+                # plain strings only: evaluated copies are freed when the frame changes, so no
+                # reference to them may outlive this function
+                dg = bpy.context.evaluated_depsgraph_get()
+                out = [(tuple(i.persistent_id), i.object.name.rsplit("_", 1)[0]) for i in dg.object_instances
+                       if i.is_instance and i.parent and i.parent.name == ob.name]
+                del dg
+                return out
+            who = {}
+            for f in range(1, 61, 3):
+                sc.frame_set(f)
+                for key, body in bodies():
+                    self.assertEqual(who.setdefault(key, body), body, "a person changed body at frame %d" % f)
+                gc.collect()
+            self.assertEqual(len(set(who.values())), 2)
+            self.assertEqual(len(who), ob["people_count"])     # every person tracked once
 
 
 class LibraryTest(unittest.TestCase):
