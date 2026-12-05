@@ -1911,7 +1911,7 @@ class PedSim:
                wl.point(leave + d * 1.6, u)]
         p.path, p.acc = _path(pts)
         p.ps, p.wait = 0.0, 1
-        p.key = (cx["key"], cx, None)
+        p.key = (cx["key"], cx["junction"][0], cx["junction"][1]) if cx["junction"] else (cx["key"], cx, None)
         p.then = ("walk", wl, leave + d * 1.6, d, u)
         _, tt, _ = wl.line.at(entry)
         p.face = tt * d
@@ -2069,15 +2069,30 @@ def make_walklines(scene, roads, cuts):
         for curve, line in roads:
             r = curve.traffic_road
             for s_w, s_r, sin in _seg_hits(wl.line, line):
-                if any(lo - 1.0 <= s_r <= hi + 1.0 for lo, hi, J in cuts.get(curve.name, ())):
+                if any(lo + 0.5 <= s_r <= hi - 0.5 for lo, hi, J in cuts.get(curve.name, ())):
                     continue                             # inside a junction: not here
+                # on a junction's own zebra: the junction's lights decide
+                jx = None
+                for lo, hi, J in cuts.get(curve.name, ()):
+                    if not J.jp.signals or J.jp.walk <= 0:
+                        continue
+                    for edge, sg in ((lo, -1), (hi, 1)):
+                        if -1.0 <= (s_r - edge) * sg <= ZEBRA + 1.5:
+                            jx = (J, arm_at(J, curve, edge))
                 sin = max(0.35, sin)
                 half_w = half_width(r) / sin + 0.4       # the road part, along the walk line
                 zh = wl.width / 2 / sin + 0.3            # the zebra, along the road
                 p, _, _ = wl.line.at(s_w)
                 cx = {"walk": wl, "road": curve, "line": line, "s_walk": s_w, "s_road": s_r, "in": s_w - half_w,
                       "out": s_w + half_w, "zh": zh, "light": None, "point": p,
-                      "key": ("w", wl.ob.name, len(wl.crossings))}
+                      "key": ("w", wl.ob.name, len(wl.crossings)), "junction": None}
+                if jx is not None and jx[1] is not None:
+                    J, arm = jx
+                    cx["junction"] = jx
+                    cx["key"] = ("j", id(J), arm["index"])
+                    wl.crossings.append(cx)
+                    crossings.append(cx)
+                    continue
                 best = None
                 for lo, lp in lights:
                     d = (lp - p).length
@@ -2112,6 +2127,8 @@ def make_walklines(scene, roads, cuts):
 def walk_stops(crossings, tracks):
     """Cars stop before the walk-line crossings of their road: for the light, or for people (zebra)."""
     for cx in crossings:
+        if cx["junction"] is not None:
+            continue                                     # the junction's own stop lines and lights
         s_r, zh = cx["s_road"], cx["zh"]
         for t in tracks:
             if t.kind != "lane" or t.road is not cx["road"] or not (t.a + 0.5 < s_r < t.b - 0.5):
@@ -2400,7 +2417,8 @@ def rebuild_all(scene=None):
         lines, wcross = make_walklines(scene, roads, cuts)
         keep = set()
         for curve, line in roads:
-            extra = [(cx["s_road"], cx["zh"], cx["light"] is not None) for cx in wcross if cx["road"] is curve]
+            extra = [(cx["s_road"], cx["zh"], cx["light"] is not None) for cx in wcross
+                     if cx["road"] is curve and cx["junction"] is None]
             build_road(curve, line, pieces_of(line, cuts[curve.name]), juncs, extra)
             curve["traffic_length"] = line.length
             keep.add((curve.name, "Road"))
