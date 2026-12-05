@@ -371,6 +371,115 @@ class PeopleTest(unittest.TestCase):
         self.assertEqual(hits, 0)
 
 
+def make_test_people(frames=1800):
+    """A fresh scene with the test man baked as a walker and a waiting actor; False without Anima files."""
+    import os
+    sys.path.insert(0, os.path.dirname(__file__))
+    import bl_people as T
+    if not T.HAVE:
+        return False
+    import viz_people_browser as B
+    import viz_people_library as L
+    import viz_people_paths as PP
+    import viz_people_places as PL
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc = bpy.context.scene
+    sc.render.fps = 30
+    sc.frame_start, sc.frame_end = 1, frames
+    entry = {"id": "traffic_test_man", "key": "cman_traffic", "kind": "rigged", "format": "y", "source": "Test",
+             "root": os.path.dirname(T.MODEL), "folder": os.path.dirname(T.MODEL), "files": {"render": T.MODEL}}
+    walk = {"id": "clip:test_walk", "name": "Walk_Default", "kind": "anima",
+            "path": os.path.join(T.CLIPS, "Walk_Default.y"), "group": "Anima"}
+    wait = {"id": "clip:test_wait", "name": "Waiting idle_Male", "kind": "anima",
+            "path": os.path.join(T.CLIPS, "emo0002-Waiting idle_Male.y"), "group": "Anima"}
+    B.convert(bpy.context, entry)
+    os.remove(os.path.join(L.library_dir(), entry["id"] + ".blend"))
+    PP.make_walker(bpy.context, entry, walk)
+    PL.make_actor(bpy.context, entry, wait, "STAND", frames=40, step=3)
+    return True
+
+
+def poly(name, pts):
+    cd = bpy.data.curves.new(name, 'CURVE'); cd.dimensions = '3D'
+    sp = cd.splines.new('POLY'); sp.points.add(len(pts) - 1)
+    for q, (x, y) in zip(sp.points, pts):
+        q.co = (x, y, 0, 1)
+    ob = bpy.data.objects.new(name, cd); bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+class LinesTest(unittest.TestCase):
+    def test_lines(self):
+        if not make_test_people():
+            self.skipTest("Anima files not installed")
+        sc = bpy.context.scene
+        from mathutils import Vector
+        car = poly("Cars", [(0, 0), (200, 0)])
+        w1 = poly("Walk1", [(60, -14), (60, 14)])
+        w2 = poly("Walk2", [(140, -14), (140, 14)])
+        w3 = poly("Walk3", [(60, -14), (140, -14)])            # joins the two crossings on one side
+        for o in bpy.data.objects:
+            o.select_set(o.name in ("Cars",))
+        bpy.context.view_layer.objects.active = car
+        bpy.ops.traffic.car_line()
+        self.assertTrue(car.traffic_road.enabled)
+        self.assertEqual(car.traffic_road.pavement, 0.0)
+        TR._BUSY = True
+        car.traffic_road.flow = 12
+        for w in (w1, w2, w3):
+            w.traffic_walk.enabled = True
+            w.traffic_walk.people = 14
+        TR._BUSY = False
+        light = TR.add_light(bpy.context, Vector((61, 3, 0)))
+        self.assertIsNotNone(light)
+        lines, wcross = TR.LAST["lines"], TR.LAST["wcross"]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(wcross), 2)
+        lit = [cx for cx in wcross if cx["light"] is not None]
+        self.assertEqual(len(lit), 1)
+        self.assertAlmostEqual(lit[0]["point"].x, 60.0, delta=0.1)
+        sig = [o for o in bpy.data.objects if o.get("traffic_kind") == "Signals"]
+        self.assertEqual(len(sig), 1)
+        peds, cars = TR.LAST["peds"], TR.LAST["cars"]
+        print("TRAFFIC lines: %d people, %d cars" % (len(peds), len(cars)))
+        lp = light.traffic_light
+        cars_at = {}
+        for c in cars:
+            for f in c.frames:
+                cars_at.setdefault(f[0], []).append((c, f))
+        crossed = {60: 0, 140: 0}
+        waited = hits = red_walk = 0
+        for p in peds:
+            ys = [f[2] for f in p.frames]
+            xs = [f[1] for f in p.frames]
+            if min(ys) < -4 and max(ys) > 4:
+                crossed[60 if abs(sum(xs) / len(xs) - 60) < abs(sum(xs) / len(xs) - 140) else 140] += 1
+            waited += any(f[5] == 1 for f in p.frames)
+            for f in p.frames:
+                if abs(f[2]) < 3.0:
+                    if abs(f[1] - 60) < 2 and TR.light_state(lp, (f[0] - 1) / 30.0)[0] == "G":
+                        red_walk += 1
+                    for c, cf in cars_at.get(f[0], ()):
+                        if abs(cf[1] - f[1]) < c.L / 2 + 0.3 and abs(cf[2] - f[2]) < c.W / 2 + 0.3:
+                            hits += 1
+        print("TRAFFIC lines: crossed %s, waited %d, on the road at car green %d, touched %d" % (
+            crossed, waited, red_walk, hits))
+        self.assertGreater(crossed[60], 5)
+        self.assertGreater(crossed[140], 5)
+        self.assertGreater(waited, 3)
+        self.assertEqual(red_walk, 0)
+        self.assertEqual(hits, 0)
+        # a second car line across the first: a junction appears by itself
+        TR._BUSY = True
+        car2 = poly("Cars2", [(100, -80), (100, 80)])
+        car2.traffic_road.enabled = True
+        car2.traffic_road.pavement = 0.0
+        TR._BUSY = False
+        TR.rebuild_all(sc)
+        self.assertEqual(len(TR.LAST["juncs"]), 1)
+        self.assertEqual(len(TR.LAST["juncs"][0].arms), 4)
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0]] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     r = unittest.main(exit=False).result
