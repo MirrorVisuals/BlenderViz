@@ -283,6 +283,8 @@ class TrafficRoad(bpy.types.PropertyGroup):
     flow: FloatProperty(name="Cars a Minute", default=8.0, min=0.0, max=40.0, update=_upd,
                         description="Cars entering each lane a minute at an open end (and how full the road starts)")
     lights: BoolProperty(name="Headlights", default=True, update=_upd)
+    surface: BoolProperty(name="Road Surface", default=True, update=_upd,
+                          description="Build asphalt and markings along the line (off: only the cars, on your own street)")
     people: FloatProperty(name="People", default=4.0, min=0.0, soft_max=40.0, update=_upd,
                           description="People walking on each pavement, per 100 m (they need walkers: Add People)")
     cross: FloatProperty(name="Crossing", default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
@@ -557,8 +559,13 @@ def _samples(line, a, b):
     return [a + (b - a) * i / k for i in range(k + 1)]
 
 
-def build_road(curve, line, pieces, juncs):
+def build_road(curve, line, pieces, juncs, extra=()):
+    """The street surface: carriageway, kerbs, pavements, markings. extra: walk-line crossings on it,
+    (s, half length along the road, with lights)."""
     r = curve.traffic_road
+    if not r.surface:
+        me = bpy.data.meshes.new(curve.name + " Road")
+        return _own_object(curve.name, "Road", me, curve.name + " Road")
     half = half_width(r)
     pw, kb = r.pavement, r.kerb
     prof = [(-half - pw, 0.0, 2), (-half - pw, kb, 1), (-half, kb, 2), (-half, 0.0, 0), (half, 0.0, 2), (half, kb, 1),
@@ -594,6 +601,12 @@ def build_road(curve, line, pieces, juncs):
     # where lane lines stop: crossings, and the zebra and stop line before each junction
     blocked = [(cr.s - ZEBRA / 2 - STOP_BACK - 0.4, cr.s + ZEBRA / 2 + STOP_BACK + 0.4) for cr in r.crossings]
     zebras, stops = [], []
+    for s_x, zh, lit in extra:
+        zebras.append((s_x - zh, s_x + zh))
+        blocked.append((s_x - zh - STOP_BACK - 0.4, s_x + zh + STOP_BACK + 0.4))
+        if lit:
+            for d in ((1,) if r.one_way else (1, -1)):
+                stops.append((s_x - zh - STOP_BACK if d > 0 else s_x + zh + STOP_BACK, d))
     for cr in r.crossings:
         zebras.append((cr.s - ZEBRA / 2, cr.s + ZEBRA / 2))
         for d in ((1,) if r.one_way else (1, -1)):
@@ -1402,6 +1415,20 @@ class Walk:
         z = self.kerb if u >= 0.0 else 0.0
         return p + n * (self.side * (self.half + u)) + Vector((0, 0, z))
 
+    def u_range(self):
+        return 0.35, max(0.4, self.pw - 0.45)
+
+    def band(self, d):
+        """Keep right: the kerb half when the kerb is on the walker's right."""
+        lo, hi = self.u_range()
+        if hi - lo < 0.9:
+            return lo, hi
+        mid = (lo + hi) / 2
+        return (lo, mid - 0.1) if d * self.side > 0 else (mid + 0.1, hi)
+
+    def right_sign(self, d):
+        return -1.0 if d * self.side > 0 else 1.0
+
 
 def make_walks(roads, juncs, cuts):
     """Pavements of every road stretch, their crossings, and how they meet at junction corners."""
@@ -1466,11 +1493,8 @@ class Ped:
 def keep_right(w, d, rng):
     """Where on the pavement someone walking way d keeps: their right-hand half (the kerb side when
     the kerb is on their right), so people coming the other way pass them."""
-    lo, hi = 0.35, max(0.4, w.pw - 0.45)
-    if hi - lo < 0.9:
-        return rng.uniform(lo, hi)
-    mid = (lo + hi) / 2
-    return rng.uniform(lo, mid - 0.1) if d * w.side > 0 else rng.uniform(mid + 0.1, hi)
+    lo, hi = w.band(d)
+    return rng.uniform(lo, hi)
 
 
 def _path(pts):
@@ -1522,8 +1546,9 @@ class PedSim:
     """People walking the pavements, crossing at zebras: they wait at the kerb for the green man (or,
     at a zebra without lights, until the cars have stopped or are far enough off)."""
 
-    def __init__(self, scene, roads, juncs, walks, ends, types, rng, fps):
+    def __init__(self, scene, roads, juncs, walks, ends, types, rng, fps, lines=()):
         self.walks, self.ends, self.types, self.rng, self.fps = walks, ends, types, rng, fps
+        self.lines = list(lines)
         self.juncs = {id(J): J for J in juncs}
         self.peds, self.done = [], []
         self.on_zebra = {}            # crossing key -> people on the road part of it
@@ -1541,6 +1566,24 @@ class PedSim:
             for end, sg in (("a", 1), ("b", -1)):
                 if (w.end_a if end == "a" else w.end_b) is None and not w.cyclic:
                     self.arrive[(w.id, end)] = rng.expovariate(dens * 1.3 / 2.0) - 30.0
+        self.line_arrive = {}
+        for wl in self.lines:
+            dens = wl.wp.people / 100.0
+            if dens <= 0 or not types:
+                continue
+            for i in range(int(round(wl.line.length * dens))):
+                self.peds.append(self.new_ped(wl, rng.uniform(0.0, wl.line.length), self.line_dir(wl), -30.0))
+            for end in ("a", "b"):
+                if not wl.cyclic and not wl.links[end] and self.enters(wl, end):
+                    self.line_arrive[(wl, end)] = rng.expovariate(dens * 1.3 / 2.0) - 30.0
+
+    def line_dir(self, wl):
+        m = wl.wp.direction
+        return 1 if m == "FORWARD" else (-1 if m == "BACKWARD" else self.rng.choice((1, -1)))
+
+    def enters(self, wl, end):
+        m = wl.wp.direction
+        return m == "BOTH" or (m == "FORWARD" and end == "a") or (m == "BACKWARD" and end == "b")
 
     def new_ped(self, w, s, d, t):
         p = Ped()
@@ -1561,6 +1604,8 @@ class PedSim:
     # -- signals and zebras
 
     def walk_light(self, key, ref, arm, t):
+        if key[0] == "w":
+            return "G" if ref["light"] is None else light_state(ref["light"].traffic_light, t)[1]
         if key[0] == "c":
             return "G" if not ref.signals else signal_state(ref, t)[1]
         J = ref
@@ -1576,6 +1621,19 @@ class PedSim:
     def may_cross(self, p, t, cars):
         key, ref, arm = p.key
         across = p.acc[p.wait + 2] - p.acc[p.wait] if p.wait + 2 < len(p.acc) else 8.0
+        if key[0] == "w" and ref["light"] is None:
+            # a zebra on a drawn walk line: go when no car is too close to stop
+            for c in cars:
+                tr = c.track
+                if tr.kind != "lane" or tr.road is not ref["road"]:
+                    continue
+                sr = (tr.a + c.s) if tr.d > 0 else (tr.b - c.s)
+                d_ = (ref["s_road"] - sr) * tr.d - c.L / 2 - ref["zh"]
+                if -(c.L + 2 * ref["zh"] + 0.5) < d_ <= 0.0:
+                    return False
+                if 0.0 < d_ < c.v * c.v / (2 * 3.0) + 2.0 and c.v > 0.5:
+                    return False
+            return True
         if key[0] == "c" and not ref.signals:
             # a zebra without lights: go when no car is too close to stop
             w = p.walk
@@ -1669,7 +1727,7 @@ class PedSim:
         ents = [(q.s, q.u, q.v, q.dir, q) for q in lst] + [(s_, u_, 0.0, 0, None) for s_, u_ in obstacles]
         for p in lst:
             w = p.walk
-            lo, hi = 0.35, max(0.4, w.pw - 0.45)
+            lo, hi = w.u_range()
             blocker, bd = None, 9.0
             for e in ents:
                 if e[4] is p:
@@ -1683,7 +1741,7 @@ class PedSim:
             p.v = p.vb
             if blocker is not None:
                 qs, qu, qv, qd, q = blocker
-                right = -1.0 if p.dir * w.side > 0 else 1.0     # u goes down towards the kerb
+                right = w.right_sign(p.dir)
                 moved = False
                 for side in (right, -right):
                     u2 = qu + side * 0.7
@@ -1694,8 +1752,7 @@ class PedSim:
                 if not moved:
                     p.v = min(p.vb, qv) if qd == p.dir else 0.4       # behind them, or squeeze past
             elif hi - lo >= 0.9:
-                mid = (lo + hi) / 2
-                band = (lo, mid - 0.1) if p.dir * w.side > 0 else (mid + 0.1, hi)
+                band = w.band(p.dir)
                 if not band[0] <= p.ut <= band[1]:
                     u2 = min(max(p.ut, band[0]), band[1])
                     if not any(e[4] is not p and abs(e[0] - p.s) < 2.5 and abs(e[1] - u2) < 0.5 for e in ents):
@@ -1711,6 +1768,12 @@ class PedSim:
                 self.peds.append(self.new_ped(w, (w.a - 0.5) if end == "a" else (w.b + 0.5), 1 if end == "a" else -1, t))
                 dens = w.road.traffic_road.people / 100.0
                 self.arrive[(wid, end)] = t + max(0.8, rng.expovariate(dens * 1.3 / 2.0))
+        for (wl, end), ta in list(self.line_arrive.items()):
+            if t >= ta:
+                s0, d0 = (-0.5, 1) if end == "a" else (wl.line.length + 0.5, -1)
+                self.peds.append(self.new_ped(wl, s0, d0, t))
+                dens = wl.wp.people / 100.0
+                self.line_arrive[(wl, end)] = t + max(0.8, rng.expovariate(dens * 1.3 / 2.0))
         on_walk, waiting = {}, {}
         for p in self.peds:
             if p.path is None:
@@ -1720,6 +1783,9 @@ class PedSim:
         for wid, lst in on_walk.items():
             self.give_way(lst, waiting.get(wid, ()), dt)
         for p in self.peds:
+            if p.path is None and isinstance(p.walk, WalkLine):
+                self.step_line(p, t, dt)
+                continue
             if p.path is None:
                 w = p.walk
                 s_old = p.s
@@ -1782,6 +1848,75 @@ class PedSim:
             self.peds.remove(p)
             self.done.append(p)
 
+    def step_line(self, p, t, dt):
+        """Someone on a walk line: on to the next crossing (and its waiting grid), or on to the
+        line that joins at the end."""
+        wl = p.walk
+        s_old = p.s
+        p.s += p.dir * p.v * dt
+        p.walked += p.v * dt
+        for cx in wl.crossings:
+            entry = cx["in"] if p.dir > 0 else cx["out"]
+            if 0.0 < (entry - s_old) * p.dir <= 4.0 + p.v * dt and p.key is None:
+                p.s = s_old
+                self.start_line_crossing(p, cx, t)
+                return
+        if wl.cyclic:
+            p.s %= wl.line.length
+            return
+        if 0.0 <= p.s <= wl.line.length:
+            return
+        end = "a" if p.s < 0.0 else "b"
+        links = wl.links[end]
+        if not links:
+            if p.s < -1.0 or p.s > wl.line.length + 1.0:
+                p.gone = True
+            return
+        ahead = [k for k in links if not (k[0] is wl)]
+        o, s2, d2 = self.rng.choice(ahead or links)
+        if o.wp.direction == "FORWARD":
+            d2 = 1
+        elif o.wp.direction == "BACKWARD":
+            d2 = -1
+        u2 = min(max(p.u, o.u_range()[0]), o.u_range()[1])
+        p0 = wl.point(min(max(p.s, 0.0), wl.line.length), p.u)
+        p1 = o.point(s2 + d2 * 0.8, u2)
+        p.path, p.acc = _path([p0, p1])
+        p.ps, p.wait, p.key = 0.0, None, None
+        p.then = ("walk", o, s2 + d2 * 0.8, d2, u2)
+        p.ut = keep_right(o, d2, self.rng)
+
+    def start_line_crossing(self, p, cx, t):
+        """Walk up to the crossing's waiting grid (rows across the line's width, then behind), wait if
+        need be, then cross straight over."""
+        wl = p.walk
+        d = p.dir
+        entry = cx["in"] if d > 0 else cx["out"]
+        leave = cx["out"] if d > 0 else cx["in"]
+        sp = cx["light"].traffic_light.spacing if cx["light"] is not None else 0.8
+        lo, hi = wl.u_range()
+        ncol = max(1, int((hi - lo) / sp) + 1)
+        cols = [lo + (hi - lo) * (i + 0.5) / ncol for i in range(ncol)] if ncol > 1 else [(lo + hi) / 2]
+        cols.sort(key=lambda u: u * d)               # the walker's right first
+        side = (cx["key"], d)
+        taken = self.queue.setdefault(side, set())
+        idx = next(i for i in range(256) if i not in taken)
+        taken.add(idx)
+        row, j = divmod(idx, len(cols))
+        u = cols[j]
+        s_slot = entry - d * (0.4 + row * sp)
+        p.slot = (side, idx, (s_slot, u))
+        cur = wl.point(p.s, p.u)
+        pts = [cur, wl.point(s_slot, u), wl.point(entry, u), wl.point(leave, u), wl.point(leave + d * 0.6, u),
+               wl.point(leave + d * 1.6, u)]
+        p.path, p.acc = _path(pts)
+        p.ps, p.wait = 0.0, 1
+        p.key = (cx["key"], cx, None)
+        p.then = ("walk", wl, leave + d * 1.6, d, u)
+        _, tt, _ = wl.line.at(entry)
+        p.face = tt * d
+        self.want[cx["key"]] = self.want.get(cx["key"], 0) + 1
+
     def record(self, frame, t):
         for p in self.peds:
             ty = self.types[p.typ]
@@ -1810,6 +1945,224 @@ class PedSim:
             yaw = math.atan2(head.y, head.x) - math.pi / 2
             state = 0 if p.path is None else (1 if p.key is not None else 2)
             p.frames.append((frame, pos.x, pos.y, pos.z, yaw, mode, fi, state))
+
+
+# ---------------------------------------------------------------- drawn lines: walk lines and traffic lights
+
+class TrafficWalk(bpy.types.PropertyGroup):
+    enabled: BoolProperty(default=False)
+    width: FloatProperty(name="Width", default=2.4, min=0.6, max=12.0, unit='LENGTH', update=_upd,
+                         description="How wide the stream of people is")
+    people: FloatProperty(name="People", default=8.0, min=0.0, soft_max=60.0, update=_upd,
+                          description="People on the line, per 100 m")
+    direction: EnumProperty(name="Direction", items=(("BOTH", "Both Ways", ""), ("FORWARD", "Forward", "The way the curve is drawn"),
+                                                     ("BACKWARD", "Backward", "Against the way the curve is drawn")),
+                            update=_upd)
+
+
+class TrafficLight(bpy.types.PropertyGroup):
+    enabled: BoolProperty(default=False)
+    cycle: FloatProperty(name="Cycle", default=40.0, min=15.0, soft_max=180.0, unit='TIME_ABSOLUTE', update=_upd,
+                         description="Seconds for the whole cycle")
+    walk: FloatProperty(name="Walk", default=10.0, min=3.0, soft_max=60.0, unit='TIME_ABSOLUTE', update=_upd,
+                        description="Seconds of green for the people (cars have red then, and a little longer)")
+    offset: FloatProperty(name="Offset", default=0.0, unit='TIME_ABSOLUTE', update=_upd)
+    spacing: FloatProperty(name="Spacing", default=0.8, min=0.5, max=2.0, unit='LENGTH', update=_upd,
+                           description="Space between people waiting (the waiting grid)")
+    reach: FloatProperty(name="Reach", default=15.0, min=2.0, max=60.0, unit='LENGTH', update=_upd,
+                         description="Crossings of its walk line this near are controlled by this light")
+    poles: BoolProperty(name="Poles", default=True, update=_upd, description="Show signal poles for cars and people")
+
+
+def light_state(lp, t):
+    """A light at time t: (cars, walkers). Walk first, cars wait a little longer, then drive."""
+    cyc = max(lp.cycle, lp.walk + PED_CLEAR + AMBER + ALL_RED + 4.0)
+    x = (t + lp.offset) % cyc
+    walk = "G" if x < lp.walk else "R"
+    if x < lp.walk + PED_CLEAR:
+        car = "R"
+    elif x < cyc - AMBER - ALL_RED:
+        car = "G"
+    elif x < cyc - ALL_RED:
+        car = "A"
+    else:
+        car = "R"
+    return car, walk
+
+
+class WalkLine:
+    """A walk line drawn by the user: people walk along it, u metres left of it (u < 0: right)."""
+
+    def __init__(self, ob, line):
+        wp = ob.traffic_walk
+        self.ob, self.line, self.wp = ob, line, wp
+        self.width = wp.width
+        self.a, self.b = 0.0, line.length
+        self.cyclic = line.cyclic
+        self.crossings, self.links = [], {"a": [], "b": []}
+        self.id = ("line", ob.name)
+        self.road = None
+
+    def point(self, s, u):
+        p, t, n = self.line.at(s)
+        return p + n * u
+
+    def u_range(self):
+        h = max(0.05, self.width / 2 - 0.3)
+        return -h, h
+
+    def band(self, d):
+        lo, hi = self.u_range()
+        if hi - lo < 0.9:
+            return lo, hi
+        return (lo, -0.1) if d > 0 else (0.1, hi)
+
+    def right_sign(self, d):
+        return -float(d)
+
+
+def _seg_hits(la, lb):
+    """Where two centre lines cross: [(s on la, s on lb, sin of the angle)]."""
+    out = []
+    for i in range(len(la.P) - 1):
+        a0, a1 = la.P[i], la.P[i + 1]
+        lo_x, hi_x = min(a0.x, a1.x), max(a0.x, a1.x)
+        lo_y, hi_y = min(a0.y, a1.y), max(a0.y, a1.y)
+        for j in range(len(lb.P) - 1):
+            b0, b1 = lb.P[j], lb.P[j + 1]
+            if max(b0.x, b1.x) < lo_x or min(b0.x, b1.x) > hi_x or max(b0.y, b1.y) < lo_y or min(b0.y, b1.y) > hi_y:
+                continue
+            da, db = a1 - a0, b1 - b0
+            den = da.x * db.y - da.y * db.x
+            if abs(den) < 1e-9:
+                continue
+            w = b0 - a0
+            fa = (w.x * db.y - w.y * db.x) / den
+            fb = (w.x * da.y - w.y * da.x) / den
+            if 0.0 <= fa <= 1.0 and 0.0 <= fb <= 1.0:
+                sa = la.S[i] + (la.S[i + 1] - la.S[i]) * fa
+                sb = lb.S[j] + (lb.S[j + 1] - lb.S[j]) * fb
+                if any(abs(sa - o[0]) < 1.0 and abs(sb - o[1]) < 1.0 for o in out):
+                    continue                             # the same crossing, at a sample boundary
+                sin = abs(den) / max(1e-9, da.length * db.length)
+                out.append((sa, sb, sin))
+    return out
+
+
+def _lights(scene):
+    return [o for o in scene.objects if o.type == 'EMPTY' and o.traffic_light.enabled]
+
+
+def make_walklines(scene, roads, cuts):
+    """The walk lines of the scene, where they cross car lines (with the light that controls each
+    crossing, or none: a zebra), and how their ends join other walk lines."""
+    lines = []
+    for ob in scene.objects:
+        if ob.type == 'CURVE' and ob.traffic_walk.enabled:
+            try:
+                lines.append(WalkLine(ob, Line(ob)))
+            except Exception as e:
+                print("traffic:", e)
+    lights = [(o, o.matrix_world.translation.copy()) for o in _lights(scene)]
+    crossings = []
+    for wl in lines:
+        for curve, line in roads:
+            r = curve.traffic_road
+            for s_w, s_r, sin in _seg_hits(wl.line, line):
+                if any(lo - 1.0 <= s_r <= hi + 1.0 for lo, hi, J in cuts.get(curve.name, ())):
+                    continue                             # inside a junction: not here
+                sin = max(0.35, sin)
+                half_w = half_width(r) / sin + 0.4       # the road part, along the walk line
+                zh = wl.width / 2 / sin + 0.3            # the zebra, along the road
+                p, _, _ = wl.line.at(s_w)
+                cx = {"walk": wl, "road": curve, "line": line, "s_walk": s_w, "s_road": s_r, "in": s_w - half_w,
+                      "out": s_w + half_w, "zh": zh, "light": None, "point": p,
+                      "key": ("w", wl.ob.name, len(wl.crossings))}
+                best = None
+                for lo, lp in lights:
+                    d = (lp - p).length
+                    if d < lo.traffic_light.reach and (best is None or d < best[0]):
+                        best = (d, lo)
+                if best is not None:
+                    cx["light"] = best[1]
+                wl.crossings.append(cx)
+                crossings.append(cx)
+    # ends join other lines they touch
+    for wl in lines:
+        if wl.cyclic:
+            continue
+        for end, s_end in (("a", 0.0), ("b", wl.line.length)):
+            p, _, _ = wl.line.at(s_end)
+            for o in lines:
+                if o is wl:
+                    continue
+                s, d = o.line.nearest(p)
+                if d > 1.5:
+                    continue
+                dirs = []
+                if s > 0.5 or o.cyclic:
+                    dirs.append(-1)
+                if s < o.line.length - 0.5 or o.cyclic:
+                    dirs.append(1)
+                for dd in dirs:
+                    wl.links[end].append((o, s, dd))
+    return lines, crossings
+
+
+def walk_stops(crossings, tracks):
+    """Cars stop before the walk-line crossings of their road: for the light, or for people (zebra)."""
+    for cx in crossings:
+        s_r, zh = cx["s_road"], cx["zh"]
+        for t in tracks:
+            if t.kind != "lane" or t.road is not cx["road"] or not (t.a + 0.5 < s_r < t.b - 0.5):
+                continue
+            ss = (s_r - zh - STOP_BACK - 0.6 - t.a) if t.d > 0 else (t.b - (s_r + zh + STOP_BACK + 0.6))
+            if cx["light"] is not None:
+                lp = cx["light"].traffic_light
+                t.stops.append((ss, "signal", ((lambda tt, lp=lp: light_state(lp, tt)[0]), cx["key"])))
+            else:
+                t.stops.append((ss + STOP_BACK - 0.5, "zebra", cx["key"]))
+
+
+def build_lights(scene, crossings):
+    """Poles for each traffic light: a car signal at each stop line, a walk signal at each waiting place."""
+    keep = set()
+    Z = Vector((0, 0, 1))
+    by_light = {}
+    for cx in crossings:
+        if cx["light"] is not None:
+            by_light.setdefault(cx["light"], []).append(cx)
+    for lo, cxs in by_light.items():
+        lp = lo.traffic_light
+        if not lp.poles:
+            continue
+        bm = bmesh.new()
+        for cx in cxs:
+            r = cx["road"].traffic_road
+            line, s_r, zh = cx["line"], cx["s_road"], cx["zh"]
+            half = half_width(r)
+            for d in ((1,) if r.one_way else (1, -1)):
+                sl = s_r - zh - STOP_BACK - 0.4 if d > 0 else s_r + zh + STOP_BACK + 0.4
+                p, t, n = line.at(sl)
+                fwd = t * d
+                right = -n * d if r.drive == 'RIGHT' else n * d
+                _signal_head(bm, p + right * (half + 0.45) + Z * (r.kerb if r.pavement > 0 else 0.0), -fwd,
+                             -right, with_walk=False)
+            wl = cx["walk"]
+            for d, s_at in ((1, cx["in"] - 0.4), (-1, cx["out"] + 0.4)):
+                p, t, n = wl.line.at(s_at)
+                across = t * d
+                side = Vector((across.y, -across.x, 0.0))          # the walker's right
+                base = p + side * (wl.width / 2 + 0.25)
+                _box(bm, base + Z * 1.3, (across, across.cross(Z), Z), (0.09, 0.09, 2.6), 0)
+                ph = base + Z * 2.3 + across * 0.12
+                _box(bm, ph, (across, across.cross(Z), Z), (0.16, 0.26, 0.5), 1)
+                for i, mat in enumerate((5, 6)):      # seen by the people waiting across the road
+                    _quad(bm, ph + across * 0.082 + Z * (0.11 - 0.22 * i), across.cross(Z), Z, 0.18, 0.18, mat)
+        tag = lo.name
+        _signal_object(tag, "Signals", bm, lambda tt, lp=lp: light_state(lp, tt), scene)
+        keep.add((tag, "Signals"))
+    return keep
 
 
 _PED_GROUP = "Traffic Person"
@@ -1932,7 +2285,7 @@ def build_peds(scene, peds, types):
     return col
 
 
-def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None):
+def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=()):
     col = bpy.data.collections.get("Traffic Cars")
     if col is None:
         col = bpy.data.collections.new("Traffic Cars")
@@ -1943,9 +2296,10 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None):
         if act is not None and act.users == 0:
             bpy.data.actions.remove(act)
     rng = random.Random(seed * 7919 + 17)
-    types = ped_types() if walks else []
+    types = ped_types() if (walks or lines) else []
     fps = scene.render.fps / scene.render.fps_base
-    pedsim = PedSim(scene, None, juncs, walks, ends, types, random.Random(seed * 31 + 5), fps) if types else None
+    pedsim = PedSim(scene, None, juncs, walks or [], ends or {}, types, random.Random(seed * 31 + 5), fps,
+                    lines) if types else None
     cars = simulate(scene, tracks, juncs, rng, pedsim)
     peds = [p for p in (pedsim.done + pedsim.peds) if p.frames] if pedsim else []
     build_peds(scene, peds, types)
@@ -1998,6 +2352,40 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None):
     return col, cars
 
 
+def auto_junctions(scene):
+    """A junction wherever two car lines cross, or one ends on another (unless one is there)."""
+    roads = []
+    for c in _roads(scene):
+        try:
+            roads.append((c, Line(c)))
+        except Exception:
+            pass
+    have = [o.matrix_world.translation.copy() for o in _junction_objects(scene)]
+    for i, (ca, la) in enumerate(roads):
+        for cb, lb in roads[i + 1:]:
+            pts = [la.at(sa)[0] for sa, sb, sin in _seg_hits(la, lb)]
+            for l1, l2 in ((la, lb), (lb, la)):
+                if l1.cyclic:
+                    continue
+                for s_end in (0.0, l1.length):
+                    p = l1.at(s_end)[0]
+                    s2, d = l2.nearest(p)
+                    if d < 3.0:
+                        pts.append(l2.at(s2)[0])
+            for p in pts:
+                if any((p.xy - h.xy).length < 6.0 for h in have):
+                    continue
+                ob = bpy.data.objects.new("Junction", None)
+                ob.empty_display_type = 'CIRCLE'
+                ob.empty_display_size = 3.0
+                ob.rotation_euler.x = math.pi / 2
+                _root().objects.link(ob)
+                ob.location = p
+                ob.traffic_junction.enabled = True
+                ob["traffic_auto"] = True
+                have.append(p.copy())
+
+
 def rebuild_all(scene=None):
     """Build every road, junction, light and car of the scene again."""
     global _BUSY
@@ -2006,23 +2394,30 @@ def rebuild_all(scene=None):
     scene = scene or bpy.context.scene
     _BUSY = True
     try:
+        if scene.traffic_auto_junctions:
+            auto_junctions(scene)
         roads, juncs, cuts = layout(scene)
+        lines, wcross = make_walklines(scene, roads, cuts)
         keep = set()
         for curve, line in roads:
-            build_road(curve, line, pieces_of(line, cuts[curve.name]), juncs)
+            extra = [(cx["s_road"], cx["zh"], cx["light"] is not None) for cx in wcross if cx["road"] is curve]
+            build_road(curve, line, pieces_of(line, cuts[curve.name]), juncs, extra)
             curve["traffic_length"] = line.length
             keep.add((curve.name, "Road"))
         for J in juncs:
             build_junction(J)
             keep.add((J.ob.name, "Junction"))
         keep |= build_signals(scene, roads, juncs)
+        keep |= build_lights(scene, wcross)
         _clear_owned(keep)
         tracks = make_tracks(roads, juncs, cuts)
+        walk_stops(wcross, tracks)
         walks, ends = make_walks(roads, juncs, cuts)
         seed = sum(c.traffic_road.seed for c, _ in roads)
         lights = any(c.traffic_road.lights for c, _ in roads)
-        build_cars(scene, tracks, juncs, seed, lights, walks, ends)
+        build_cars(scene, tracks, juncs, seed, lights, walks, ends, lines)
         LAST["juncs"] = juncs
+        LAST["lines"], LAST["wcross"] = lines, wcross
         return roads, juncs
     finally:
         _BUSY = False
@@ -2313,14 +2708,190 @@ class TRAFFIC_OT_add_people(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class TRAFFIC_OT_car_line(bpy.types.Operator):
+    """Make the selected curves car lines: cars drive along them the way they are drawn (set the lanes
+    each way), with or without a road surface; where car lines cross, a junction is made"""
+    bl_idname = "traffic.car_line"
+    bl_label = "Car Line"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return any(o.type == 'CURVE' for o in context.selected_objects)
+
+    def execute(self, context):
+        global _BUSY
+        _BUSY = True
+        try:
+            for ob in context.selected_objects:
+                if ob.type == 'CURVE' and not ob.traffic_walk.enabled:
+                    r = ob.traffic_road
+                    r.enabled = True
+                    r.pavement = 0.0
+                    r.people = 0.0
+        finally:
+            _BUSY = False
+        rebuild_all(context.scene)
+        return {'FINISHED'}
+
+
+class TRAFFIC_OT_walk_line(bpy.types.Operator):
+    """Make the selected curves walk lines: people walk along them; where one crosses a car line,
+    cars give way (or a traffic light on it decides)"""
+    bl_idname = "traffic.walk_line"
+    bl_label = "Walk Line"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return any(o.type == 'CURVE' for o in context.selected_objects)
+
+    def execute(self, context):
+        global _BUSY
+        _BUSY = True
+        try:
+            for ob in context.selected_objects:
+                if ob.type == 'CURVE' and not ob.traffic_road.enabled:
+                    ob.traffic_walk.enabled = True
+        finally:
+            _BUSY = False
+        rebuild_all(context.scene)
+        return {'FINISHED'}
+
+
+class TRAFFIC_OT_remove_line(bpy.types.Operator):
+    """This curve is no longer a walk line"""
+    bl_idname = "traffic.remove_line"
+    bl_label = "Remove Walk Line"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        ob = context.active_object
+        if ob is not None and ob.type == 'CURVE':
+            ob.traffic_walk.enabled = False
+        rebuild_all(context.scene)
+        return {'FINISHED'}
+
+
+def add_light(context, at):
+    """A traffic light on the walk line nearest to at, where it crosses a car line if one is near."""
+    scene = context.scene
+    roads = []
+    for c in _roads(scene):
+        try:
+            roads.append((c, Line(c)))
+        except Exception:
+            pass
+    cands = []                                     # (distance, point, at a crossing)
+    for ob in scene.objects:
+        if ob.type != 'CURVE' or not ob.traffic_walk.enabled:
+            continue
+        wl = Line(ob)
+        s, d = wl.nearest(at)
+        cands.append((d, wl.at(s)[0], False))
+        for c, line in roads:                      # snap to a crossing when there is one near
+            for s_w, s_r, sin in _seg_hits(wl, line):
+                q = wl.at(s_w)[0]
+                cands.append(((q - at).length, q, True))
+    near_x = [c for c in cands if c[2] and c[0] < 15.0]
+    best = min(near_x or cands, key=lambda c: c[0], default=None)
+    if best is None:
+        return None
+    global _BUSY
+    ob = bpy.data.objects.new("Traffic Light", None)
+    ob.empty_display_type = 'CUBE'
+    ob.empty_display_size = 0.6
+    _root().objects.link(ob)
+    ob.location = best[1] + Vector((0, 0, 0.6))
+    _BUSY = True
+    ob.traffic_light.enabled = True
+    _BUSY = False
+    rebuild_all(scene)
+    return ob
+
+
+class TRAFFIC_OT_add_light(bpy.types.Operator):
+    """Put a traffic light on a walk line where it crosses a car line, near the 3D cursor: people wait
+    at it for the green man, cars stop when it is red for them"""
+    bl_idname = "traffic.add_light"
+    bl_label = "Add Traffic Light at Cursor"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        ob = add_light(context, context.scene.cursor.location.copy())
+        if ob is None:
+            self.report({'WARNING'}, "Draw a walk line first")
+            return {'CANCELLED'}
+        for o in context.selected_objects:
+            o.select_set(False)
+        ob.select_set(True)
+        context.view_layer.objects.active = ob
+        return {'FINISHED'}
+
+
+class TRAFFIC_OT_remove_light(bpy.types.Operator):
+    """Remove this traffic light (the crossing becomes a zebra)"""
+    bl_idname = "traffic.remove_light"
+    bl_label = "Remove Traffic Light"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        ob = context.active_object
+        if ob is not None and ob.type == 'EMPTY' and ob.traffic_light.enabled:
+            bpy.data.objects.remove(ob)
+        rebuild_all(context.scene)
+        return {'FINISHED'}
+
+
+def _light_ob(context):
+    ob = context.active_object
+    if ob is not None and ob.type == 'EMPTY' and ob.traffic_light.enabled:
+        return ob
+    name = ob.get("traffic_owner") if ob else None
+    o = bpy.data.objects.get(name) if name else None
+    return o if o is not None and o.type == 'EMPTY' and o.traffic_light.enabled else None
+
+
 class TRAFFIC_PT_road(bpy.types.Panel):
     bl_label = "Traffic"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "Traffic"
 
+    def footer(self, context, lay):
+        box = lay.box()
+        try:
+            import viz_people_paths as PP
+            n_types = len(PP.walker_types())
+        except Exception:
+            n_types = 0
+        row = box.row()
+        row.label(text="%d people to pick from" % n_types, icon='COMMUNITY')
+        row.operator("traffic.add_people", text="Add People", icon='ADD')
+        cars = bpy.data.collections.get("Traffic Cars")
+        peds = bpy.data.collections.get("Traffic People")
+        box.label(text="%d cars, %d people in the scene" % (cars.get("traffic_cars", 0) if cars else 0,
+                                                             peds.get("traffic_people", 0) if peds else 0))
+        row = lay.row(align=True)
+        row.operator("traffic.add_light", icon='LIGHT')
+        row.operator("traffic.add_junction", text="Junction", icon='ADD')
+        lay.prop(context.scene, "traffic_auto_junctions")
+        lay.operator("traffic.update", icon='FILE_REFRESH')
+
     def draw(self, context):
         lay = self.layout
+        lo = _light_ob(context)
+        if lo is not None:
+            lp = lo.traffic_light
+            lay.label(text="Traffic Light", icon='LIGHT')
+            col = lay.column(align=True)
+            col.prop(lp, "cycle"); col.prop(lp, "walk"); col.prop(lp, "offset")
+            col = lay.column(align=True)
+            col.prop(lp, "spacing"); col.prop(lp, "reach"); col.prop(lp, "poles")
+            row = lay.row(align=True)
+            row.operator("traffic.update", icon='FILE_REFRESH')
+            row.operator("traffic.remove_light", icon='TRASH', text="")
+            return
         jo = _junction(context)
         if jo is not None:
             j = jo.traffic_junction
@@ -2337,56 +2908,64 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             row.operator("traffic.update", icon='FILE_REFRESH')
             row.operator("traffic.remove_junction", icon='TRASH', text="")
             return
-        curve = _road_curve(context)
+        ob = context.active_object
+        curve = ob if ob is not None and ob.type == 'CURVE' else _road_curve(context)
         if curve is None:
-            lay.label(text="Select a curve to make a road")
-            lay.operator("traffic.add_junction", icon='ADD')
+            lay.label(text="Draw a curve, then make it a car line or a walk line")
+            self.footer(context, lay)
+            return
+        if curve.traffic_walk.enabled:
+            w = curve.traffic_walk
+            lay.label(text="Walk Line", icon='MOD_DASH')
+            col = lay.column(align=True)
+            col.prop(w, "width"); col.prop(w, "people"); col.prop(w, "direction", text="")
+            lay.operator("traffic.remove_line", icon='TRASH')
+            self.footer(context, lay)
             return
         r = curve.traffic_road
         if not r.enabled:
-            lay.operator("traffic.new_road", icon='AUTO')
+            col = lay.column(align=True)
+            col.operator("traffic.car_line", icon='AUTO')
+            col.operator("traffic.walk_line", icon='MOD_DASH')
+            col.separator()
+            col.operator("traffic.new_road", text="Street with Pavements", icon='MESH_GRID')
+            self.footer(context, lay)
             return
+        lay.label(text="Car Line" if r.pavement <= 0 else "Street", icon='AUTO')
         col = lay.column(align=True)
         col.prop(r, "lanes"); col.prop(r, "one_way"); col.prop(r, "drive", expand=True)
         col = lay.column(align=True)
-        col.prop(r, "lane_width"); col.prop(r, "pavement"); col.prop(r, "kerb")
+        col.prop(r, "surface")
+        col.prop(r, "lane_width")
+        if r.surface:
+            col.prop(r, "pavement"); col.prop(r, "kerb")
         col = lay.column(align=True)
         col.prop(r, "speed"); col.prop(r, "flow"); col.prop(r, "lights"); col.prop(r, "seed")
-        box = lay.box()
-        box.label(text="Pedestrians")
-        col = box.column(align=True)
-        col.prop(r, "people"); col.prop(r, "cross")
-        try:
-            import viz_people_paths as PP
-            n_types = len(PP.walker_types())
-        except Exception:
-            n_types = 0
-        row = box.row()
-        row.label(text="%d people to pick from" % n_types)
-        row.operator("traffic.add_people", text="Add People", icon='ADD')
-        cars = bpy.data.collections.get("Traffic Cars")
-        lay.label(text="%.0f m; %d cars in the scene" % (curve.get("traffic_length", 0.0),
-                                                         cars.get("traffic_cars", 0) if cars else 0))
-        box = lay.box()
-        box.label(text="Crossings")
-        for i, cr in enumerate(r.crossings):
-            row = box.row(align=True)
-            row.prop(cr, "s", text="")
-            row.prop(cr, "signals", text="", icon='LIGHT')
-            row.operator("traffic.remove_crossing", text="", icon='X').index = i
-            if cr.signals:
+        if r.pavement > 0:
+            box = lay.box()
+            box.label(text="People on the pavements")
+            col = box.column(align=True)
+            col.prop(r, "people"); col.prop(r, "cross")
+            box.label(text="Crossings")
+            for i, cr in enumerate(r.crossings):
                 row = box.row(align=True)
-                row.prop(cr, "green"); row.prop(cr, "walk"); row.prop(cr, "offset")
-        box.operator("traffic.add_crossing", icon='ADD')
-        lay.operator("traffic.add_junction", icon='ADD')
-        row = lay.row(align=True)
-        row.operator("traffic.update", icon='FILE_REFRESH')
-        row.operator("traffic.remove_road", icon='TRASH', text="")
+                row.prop(cr, "s", text="")
+                row.prop(cr, "signals", text="", icon='LIGHT')
+                row.operator("traffic.remove_crossing", text="", icon='X').index = i
+                if cr.signals:
+                    row = box.row(align=True)
+                    row.prop(cr, "green"); row.prop(cr, "walk"); row.prop(cr, "offset")
+            box.operator("traffic.add_crossing", icon='ADD')
+        lay.label(text="%.0f m long" % curve.get("traffic_length", 0.0))
+        lay.operator("traffic.remove_road", icon='TRASH')
+        self.footer(context, lay)
 
 
-CLASSES = (TrafficCrossing, TrafficRoad, TrafficJunction, TRAFFIC_OT_new_road, TRAFFIC_OT_update,
-           TRAFFIC_OT_remove_road, TRAFFIC_OT_add_crossing, TRAFFIC_OT_remove_crossing, TRAFFIC_OT_add_junction,
-           TRAFFIC_OT_remove_junction, TRAFFIC_OT_add_people, TRAFFIC_PT_road)
+CLASSES = (TrafficCrossing, TrafficRoad, TrafficJunction, TrafficWalk, TrafficLight, TRAFFIC_OT_new_road,
+           TRAFFIC_OT_update, TRAFFIC_OT_remove_road, TRAFFIC_OT_add_crossing, TRAFFIC_OT_remove_crossing,
+           TRAFFIC_OT_add_junction, TRAFFIC_OT_remove_junction, TRAFFIC_OT_add_people, TRAFFIC_OT_car_line,
+           TRAFFIC_OT_walk_line, TRAFFIC_OT_remove_line, TRAFFIC_OT_add_light, TRAFFIC_OT_remove_light,
+           TRAFFIC_PT_road)
 
 
 def register():
@@ -2394,9 +2973,17 @@ def register():
         bpy.utils.register_class(c)
     bpy.types.Object.traffic_road = PointerProperty(type=TrafficRoad)
     bpy.types.Object.traffic_junction = PointerProperty(type=TrafficJunction)
+    bpy.types.Object.traffic_walk = PointerProperty(type=TrafficWalk)
+    bpy.types.Object.traffic_light = PointerProperty(type=TrafficLight)
+    bpy.types.Scene.traffic_auto_junctions = BoolProperty(
+        name="Junctions Where Lines Cross", default=True, update=_upd,
+        description="Make a junction wherever car lines cross or one ends on another")
 
 
 def unregister():
+    del bpy.types.Scene.traffic_auto_junctions
+    del bpy.types.Object.traffic_light
+    del bpy.types.Object.traffic_walk
     del bpy.types.Object.traffic_junction
     del bpy.types.Object.traffic_road
     for c in reversed(CLASSES):
