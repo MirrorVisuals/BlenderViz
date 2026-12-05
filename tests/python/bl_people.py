@@ -319,6 +319,134 @@ class FootTest(unittest.TestCase):
         self.assertLess(locked, steady * 0.5)
 
 
+def make_stairs(n=8, rise=0.17, going=0.28, y0=2.0, width=2.0):
+    """One mesh: a floor in front, n - 1 treads and a top landing, climbing along +Y from y0."""
+    import bmesh
+    bm = bmesh.new()
+
+    def box(x0, x1, y0_, y1, z0, z1):
+        vs = [bm.verts.new((x, y, z)) for x in (x0, x1) for y in (y0_, y1) for z in (z0, z1)]
+        for f in ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)):
+            bm.faces.new([vs[i] for i in f])
+    w = width / 2
+    box(-3, 3, y0 - 8, y0, -0.1, 0.0)                                   # floor
+    for j in range(1, n):
+        box(-w, w, y0 + (j - 1) * going, y0 + j * going, 0.0, j * rise)  # treads
+    box(-w, w, y0 + (n - 1) * going, y0 + (n - 1) * going + 2.0, 0.0, n * rise)   # landing
+    bm.normal_update()
+    me = bpy.data.meshes.new("Stairs"); bm.to_mesh(me); bm.free()
+    ob = bpy.data.objects.new("Stairs", me); bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def stair_surface(y, n=8, rise=0.17, going=0.28, y0=2.0, up=True):
+    c = y - y0
+    if c < 0:
+        return 0.0
+    j = min(n, int(c // going) + 1)
+    return j * rise if up else -j * rise
+
+
+def stair_surface_np(y, n=8, rise=0.17, going=0.28, y0=2.0):
+    import numpy as np
+    c = y - y0
+    j = np.clip(np.floor(c / going) + 1, 0, n)
+    return np.where(c < 0, 0.0, j * rise)
+
+
+class StairsTest(unittest.TestCase):
+    @unittest.skipUnless(HAVE, "Anima files not installed")
+    def test_stairs(self):
+        import numpy as np
+        import viz_people_browser as B
+        import viz_people_library as L
+        import viz_people_paths as PP
+        import viz_people_stairs as ST
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc = bpy.context.scene
+        sc.render.fps = 30
+        st = make_stairs()
+        bpy.context.view_layer.update()
+        info = ST.measure(st)
+        self.assertIsNotNone(info)
+        self.assertAlmostEqual(info["rise"], 0.17, delta=0.005)
+        self.assertAlmostEqual(info["going"], 0.28, delta=0.005)
+        self.assertEqual(info["risers"], 8)
+        self.assertAlmostEqual(info["floor"], 0.0, delta=0.005)
+        self.assertAlmostEqual(info["top"], 7 * 0.28, delta=0.01)
+        self.assertAlmostEqual(info["axis"][1], 1.0, delta=0.01)
+        st["people_stairs"] = True
+
+        entry = {"id": "test_stairs_man", "key": "cman_stairs", "kind": "rigged", "format": "y", "source": "Test",
+                 "root": os.path.dirname(MODEL), "folder": os.path.dirname(MODEL), "files": {"render": MODEL}}
+        walk = {"id": "clip:test_walk", "name": "Walk_Default", "kind": "anima", "path": os.path.join(CLIPS, "Walk_Default.y"),
+                "group": "Anima"}
+        B.convert(bpy.context, entry)
+        os.remove(os.path.join(L.library_dir(), entry["id"] + ".blend"))
+        walker = PP.make_walker(bpy.context, entry, walk)
+
+        # the stair walks: the lowest point rests on a tread, and next to nothing sinks into the stairs
+        for up in (True, False):
+            col = ST.bake_stair_cycle(bpy.context, walker, 0.17, 0.28, up, 8)
+            m = col["people_frames"]
+            first_end, last = ST.strides_plan(8)
+            plan = [0, -2, -1] + list(range(first_end, last + 1))
+            self.assertEqual(len(col.objects), m * len(plan))
+            self.assertGreaterEqual(m, 16)
+            sg = 1.0 if up else -1.0
+            obs = sorted(col.objects, key=lambda o: o.name)
+            worst_gap, sunk = 0.0, 0
+            total = 0
+            for i, o in enumerate(obs):
+                u = (i % m) / m + plan[i // m]
+                co = np.empty(len(o.data.vertices) * 3, np.float32); o.data.vertices.foreach_get("co", co)
+                co = co.reshape(-1, 3) + np.array([0.0, 2 * 0.28 * u, sg * 2 * 0.17 * u], np.float32)
+                # at a step's edge a point may stand on either step
+                surf = np.array([min(stair_surface(y - 0.015, n=8, y0=0.0, up=up), stair_surface(y + 0.015, n=8, y0=0.0, up=up))
+                                 for y in co[:, 1]], np.float32)
+                gap = co[:, 2] - surf
+                worst_gap = max(worst_gap, float(gap.min()) if gap.min() > 0 else 0.0)
+                sunk += int((gap < -0.03).sum())
+                total += len(gap)
+                self.assertLess(abs(float(gap.min())), 0.04, "frame %d floats or sinks (%s)" % (i, "up" if up else "down"))
+            print("STAIRS %s: %d frames, %.2f m/s, sunk %.3f%%" % ("up" if up else "down", m, col["people_speed"],
+                                                              100.0 * sunk / total))
+            self.assertLess(sunk / total, 0.01)
+
+        # a path over the stairs: people climb and descend, feet on the treads
+        cd = bpy.data.curves.new("p", 'CURVE'); cd.dimensions = '3D'
+        sp = cd.splines.new('POLY'); sp.points.add(1)
+        sp.points[0].co = (0, -4, 0, 1); sp.points[1].co = (0, 5.5, 0, 1)
+        curve = bpy.data.objects.new("p", cd); sc.collection.objects.link(curve)
+        ob = PP.new_path(bpy.context, curve, st, auto_walkers=False)
+        p = ob.people_path
+        w = p.walkers.add(); w.collection = walker
+        p.lanes = 1; p.lane_width = 0.5; p.spacing = 2.5; p.side_jitter = 0.0
+        PP.rebuild(ob)
+        self.assertEqual(ob["people_stairs_n"], 1)
+        seen = {"up": 0, "down": 0}
+        for f in range(1, 120, 3):
+            sc.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            for inst in dg.object_instances:
+                if not (inst.is_instance and inst.parent and inst.parent.name == ob.name):
+                    continue
+                name = inst.object.original.name
+                me = inst.object.original.data
+                co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get("co", co)
+                mw = np.array(inst.matrix_world)
+                wco = co.reshape(-1, 3) @ mw[:3, :3].T + mw[:3, 3]
+                surf = np.minimum(stair_surface_np(wco[:, 1] - 0.015), stair_surface_np(wco[:, 1] + 0.015))
+                gap = float((wco[:, 2] - surf).min())        # something touches the stairs, nothing sinks in
+                if "stairs up" in name or "stairs down" in name:
+                    seen["up" if "stairs up" in name else "down"] += 1
+                self.assertLess(abs(gap), 0.05, "%s at frame %d: closest point %.3f from the stairs" % (name, f, gap))
+            del dg
+        print("STAIRS on the path:", seen)
+        self.assertGreater(seen["up"], 3)
+        self.assertGreater(seen["down"], 3)
+
+
 class AreaTest(unittest.TestCase):
     @unittest.skipUnless(HAVE, "Anima files not installed")
     def test_area(self):
