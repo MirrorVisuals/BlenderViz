@@ -385,31 +385,42 @@ class StairsTest(unittest.TestCase):
         os.remove(os.path.join(L.library_dir(), entry["id"] + ".blend"))
         walker = PP.make_walker(bpy.context, entry, walk)
 
-        # the stair walks: the lowest point rests on a tread, and next to nothing sinks into the stairs
+        # the stair walks: something rests on a tread at every frame, next to nothing sinks into
+        # the stairs, and the walk starts and ends as the person's plain walk (no jump)
+        walk_frames = sorted(walker.objects, key=lambda o: o.name)
+
+        def co_of(o):
+            c = np.empty(len(o.data.vertices) * 3, np.float32); o.data.vertices.foreach_get("co", c)
+            return c.reshape(-1, 3)
         for up in (True, False):
             col = ST.bake_stair_cycle(bpy.context, walker, 0.17, 0.28, up, 8)
-            m = col["people_frames"]
-            first_end, last = ST.strides_plan(8)
-            plan = [0, -2, -1] + list(range(first_end, last + 1))
-            self.assertEqual(len(col.objects), m * len(plan))
-            self.assertGreaterEqual(m, 16)
-            sg = 1.0 if up else -1.0
+            Ps = [v.co.x for v in bpy.data.objects[col["people_P"]].data.vertices]
             obs = sorted(col.objects, key=lambda o: o.name)
-            worst_gap, sunk = 0.0, 0
-            total = 0
+            self.assertEqual(len(Ps), len(obs))
+            self.assertTrue(all(b_ >= a_ - 1e-6 for a_, b_ in zip(Ps, Ps[1:])))      # never walks backwards
+            sg = 1.0 if up else -1.0
+            sunk, total, bad = 0, 0, []
+            # the walk clip itself dips a little into flat ground at some frames: allow as much
+            tol = max(0.04, 0.01 + max(abs(float(co_of(o)[:, 2].min())) for o in walk_frames))
             for i, o in enumerate(obs):
-                u = (i % m) / m + plan[i // m]
-                co = np.empty(len(o.data.vertices) * 3, np.float32); o.data.vertices.foreach_get("co", co)
-                co = co.reshape(-1, 3) + np.array([0.0, 2 * 0.28 * u, sg * 2 * 0.17 * u], np.float32)
-                # at a step's edge a point may stand on either step
+                co = co_of(o) + np.array([0.0, Ps[i], sg * 0.17 / 0.28 * Ps[i]], np.float32)
                 surf = np.array([min(stair_surface(y - 0.015, n=8, y0=0.0, up=up), stair_surface(y + 0.015, n=8, y0=0.0, up=up))
                                  for y in co[:, 1]], np.float32)
                 gap = co[:, 2] - surf
-                worst_gap = max(worst_gap, float(gap.min()) if gap.min() > 0 else 0.0)
-                sunk += int((gap < -0.03).sum())
-                total += len(gap)
-                self.assertLess(abs(float(gap.min())), 0.04, "frame %d floats or sinks (%s)" % (i, "up" if up else "down"))
-            print("STAIRS %s: %d frames, %.2f m/s, sunk %.3f%%" % ("up" if up else "down", m, col["people_speed"],
+                sunk += int((gap < -0.03).sum()); total += len(gap)
+                if abs(float(gap.min())) >= tol:
+                    bad.append((i, round(float(gap.min()), 3), round(float(co[int(gap.argmin()), 1]), 2)))
+            print("STAIRS BAD", "up" if up else "down", bad)
+            self.assertFalse(bad, "frames float or sink (%s)" % ("up" if up else "down"))
+            for which, i, ph in (("start", 0, col["people_phase_in"]), ("end", len(obs) - 1, col["people_phase_out"])):
+                if which == "end" and "people_periodic" in col and False:
+                    continue
+                flat = co_of(walk_frames[int(round(ph)) % len(walk_frames)])
+                mine = co_of(obs[i]) + np.array([0.0, 0.0, sg * 0.17 / 0.28 * Ps[i] - (8 * 0.17 * sg if which == "end" else 0.0)], np.float32)
+                off = float(np.abs(mine - flat).max())
+                print("STAIRS %s %s: %.3f m from the plain walk" % ("up" if up else "down", which, off))
+                self.assertLess(off, 0.06)
+            print("STAIRS %s: %d frames, %.2f m/s, sunk %.3f%%" % ("up" if up else "down", len(obs), col["people_speed"],
                                                               100.0 * sunk / total))
             self.assertLess(sunk / total, 0.01)
 
@@ -440,7 +451,7 @@ class StairsTest(unittest.TestCase):
                 gap = float((wco[:, 2] - surf).min())        # something touches the stairs, nothing sinks in
                 if "stairs up" in name or "stairs down" in name:
                     seen["up" if "stairs up" in name else "down"] += 1
-                self.assertLess(abs(gap), 0.05, "%s at frame %d: closest point %.3f from the stairs" % (name, f, gap))
+                self.assertLess(abs(gap), max(0.05, tol + 0.005), "%s at frame %d: closest point %.3f from the stairs" % (name, f, gap))
             del dg
         print("STAIRS on the path:", seen)
         self.assertGreater(seen["up"], 3)

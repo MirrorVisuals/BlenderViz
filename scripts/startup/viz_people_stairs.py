@@ -15,10 +15,12 @@ import math
 import bpy
 import numpy as np
 from bpy.props import BoolProperty
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 STAIRS_KEY = "people_stairs"
 STANCE = 0.58          # share of a step cycle a foot stays on its tread
+MARGIN = 3.5           # metres before and after a flight where people already adapt their steps
+BIN = 0.01             # metres: position table resolution for the steps onto and off a flight
 DEBUG = None           # a list to collect what the stair walk did, for tests
 
 
@@ -134,10 +136,7 @@ def path_intervals(curve, step=0.05):
     for o, info in found:
         O, A, S = Vector(info["origin"]), Vector(info["axis"]), Vector(info["side"])
         half = info["width"] / 2 + 0.3
-        g = info["going"]
-        _, last = strides_plan(info["risers"])
-        lo = min(-4 * g, info["top"] - 2 * g * (last + 1)) - 0.02
-        hi = max(2 * g * (last + 1), info["top"] + 4 * g) + 0.02
+        lo, hi = -MARGIN, info["top"] + MARGIN       # room for the steps onto and off the flight
         run = []
         for sd, P in samples + [(None, None)]:
             inside = False
@@ -158,17 +157,6 @@ def path_intervals(curve, step=0.05):
 
 # ---------------------------------------------------------------- making a stair walk
 
-def strides_plan(risers):
-    """How a flight is walked, in strides of two treads (k counts strides from the foot of the
-    flight): two lead-in strides on the floor before it (k = -2, -1), the repeating stride while
-    every foot meets a step (k = 0 .. first_end - 1), and lead-out strides that end with both
-    feet on the landing (k = first_end .. last). Frames in a stair-walk collection: the repeating
-    stride first, then the two lead-in strides, then the lead-out strides."""
-    first_end = max(1, (risers - 1) // 2)
-    last = (risers + 1) // 2
-    return first_end, last
-
-
 def _hermite(keys, s):
     """A smooth curve through (s, value) keys, starting and ending at rest."""
     for i in range(len(keys) - 1):
@@ -185,51 +173,6 @@ def _hermite(keys, s):
             return ((2 * t3 - 3 * t2 + 1) * p0 + (t3 - 2 * t2 + t) * h * tangent(i) +
                     (-2 * t3 + 3 * t2) * p1 + (t3 - t2) * h * tangent(i + 1))
     return keys[-1][1]
-
-
-def _foot_target(u, off, j0, lat, up, rise, going, ankle_h, back, k=0, risers=99, heel=0.05):
-    """Where a foot's ankle goes at time u (0..1) of stride k: (position, on its tread, toes
-    down in degrees, landing height or None). On its tread it stands `back` behind the tread's
-    front. Treads below the floor or above the landing are the floor or the landing.
-
-    Going down, the step has two parts: the foot comes forward, low, to just past the edge of
-    the step the other foot stands on; then it reaches down. While reaching, the landing height
-    is returned: the foot goes as low as the straightened leg reaches from the hips, which come
-    down as the standing knee bends, so the reaching leg extends while the other one bends."""
-    sg = 1.0 if up else -1.0
-    v = (u - off) % 1.0
-    t = j0 + 2 * math.floor(u - off) + 2 * k
-
-    def z(t):
-        return sg * min(max(t, 0), risers) * rise + ankle_h
-
-    def at(t):
-        return Vector((lat, (t - 1) * going + back, z(t)))
-    if v < STANCE:
-        return at(t), True, 0.0, None
-    s = (v - STANCE) / (1.0 - STANCE)
-    a, b = at(t), at(t + 2)
-    if up:
-        x = min(1.0, max(0.0, (s - 0.15) / 0.85)); sx = x * x * (3 - 2 * x)
-        sz = math.sin(s * math.pi / 2); clear = 0.07
-        return (Vector((lat, a.y + (b.y - a.y) * sx, a.z + (b.z - a.z) * sz + clear * math.sin(math.pi * s))),
-                False, 0.0, None)
-    # with the toes pointing down the heel swings back: keep it clear of the edge
-    ey, ez = (t + 1) * going + heel + 0.35 * ankle_h + 0.01, z(t + 1) + 0.01
-    if s < 0.5:
-        ys = [(0.0, a.y), (0.2, t * going + heel + 0.01), (0.5, ey)]
-        zs = [(0.0, a.z), (0.2, z(t) + 0.03), (0.5, ez)]
-        return Vector((lat, _hermite(ys, s), _hermite(zs, s))), False, 0.0, None
-    w = (s - 0.5) / 0.5
-    return Vector((lat, ey + (b.y - ey) * w, ez)), False, 18.0 * math.sin(math.pi * w), b.z
-
-
-def _down_line(x, rise):
-    """Hips going down, in treads below the landing, for x steps taken: they stay up while the
-    moving foot comes forward and come down one tread while it reaches down."""
-    n = math.floor(x)
-    f = min(1.0, max(0.0, (x - n - STANCE) / (1.0 - STANCE)))
-    return -rise * (1 + n + f * f * (3 - 2 * f))
 
 
 def _turn_bone(pb, arm, joint_w, cur_w, want_w):
@@ -278,14 +221,68 @@ def _heel_strikes(rel):
     return out
 
 
+def _ease(x):
+    x = min(1.0, max(0.0, x))
+    return x * x * (3 - 2 * x)
+
+
+def _hips_up(x):
+    """Going up: the body rises early in the step, a little past its new height, then settles."""
+    return 1.1 * _ease(x / 0.45) if x < 0.45 else 1.1 - 0.1 * _ease((x - 0.45) / 0.55)
+
+
+def _hips_down(x):
+    """Going down: the body stays up, then lowers while the moving foot reaches down."""
+    return _ease((x - 0.3) / 0.7)
+
+
+def _leg_up(x):
+    """Going up: the moving foot rises quickly, a little above the step, then settles on it."""
+    return 1 - (1 - x) ** 3 + 0.12 * math.sin(math.pi * x)
+
+
+def plan_flight(up, rise, going, risers, ws, back, heel, ankle_h, Tw):
+    """The footfalls of a person walking onto, along and off a flight of stairs.
+
+    Positions are in the flight's own frame: y the way of walking, from the first riser (going
+    up) or from the edge of the landing (going down); z up. Footfall j = 1 .. risers - 1 is on
+    tread j, j = 0 and j <= 0 before the flight, j >= risers after it. Two steps on each side
+    blend between the walk (step ws, the person's own) and one tread per step; weight w says how
+    far the stair walk has taken over (0: the plain walk). Returns lists of y, z, w, step times."""
+    sg = 1.0 if up else -1.0
+    N = risers
+    js = list(range(-2, N + 3))
+    y, z, w = {}, {}, {}
+    for j in range(0, N + 1):
+        y[j] = (j - 1) * going + back
+    y[-1] = y[0] - (ws + going) / 2
+    y[-2] = y[-1] - ws
+    y[N + 1] = y[N] + (ws + going) / 2
+    y[N + 2] = y[N + 1] + ws
+    for j in js:
+        z[j] = sg * min(max(j, 0), N) * rise
+        w[j] = 1.0 if 0 <= j <= N else (0.5 if j in (-1, N + 1) else 0.0)
+    slow = 1.15 if up else 1.1
+    T = {j: Tw * (1 + (slow - 1) * (w[j] + w[j + 1]) / 2) for j in js[:-1]}
+    tau, t = {}, 0.0
+    for j in js:
+        tau[j] = t
+        if j in T:
+            t += T[j]
+    return js, y, z, w, T, tau
+
+
 def bake_stair_cycle(context, walker, rise, going, up, risers=8):
-    """The stair walk of a walker (person + walk) for a flight of this rise, going and number of
-    risers, up or down. Made once and kept with the walkers. Returns the frames collection."""
+    """The stair walk of a walker (person + walk) for one flight: rise, going, number of risers,
+    up or down. Made once and kept with the walkers. Returns the frames collection.
+
+    It starts and ends as the person's plain walk (at the same moment of the stride), so a
+    walker on a path changes to it and back without a jump."""
     import viz_people
     import viz_people_paths as PP
     import viz_people_retarget as RT
-    key = "%s|stairs|%s|%d|%d|%d" % (walker["people_walker"], "up" if up else "down",
-                                     round(rise * 1000), round(going * 1000), risers)
+    key = "%s|stairs2|%s|%d|%d|%d" % (walker["people_walker"], "up" if up else "down",
+                                      round(rise * 1000), round(going * 1000), risers)
     root = PP.walkers_root()
     for c in root.children:
         if c.get("people_stair_key") == key:
@@ -299,6 +296,8 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
     fps = sc.render.fps / sc.render.fps_base
     vl = context.view_layer
     keep_frame = sc.frame_current
+    prog_ob = PP.progress_of(walker)
+    wprog = [v.co.x for v in prog_ob.data.vertices]
     with PP.posed_person(context, entry, motion) as (objs, arm, act, body):
         rm = RT.rig_map(arm)
         legs = {}
@@ -317,133 +316,240 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
             top = top.parent
         base = top.matrix_world.copy()
         R = Matrix.Rotation(math.atan2(fwd.x, fwd.y), 4, 'Z')     # walk along +Y
+        stepR = R.to_3x3() @ step
 
         def place(offset):
             top.matrix_world = Matrix.Translation(offset) @ R @ base
             vl.update()
         place(Vector())
+        arm_w0 = arm.matrix_world.copy()
         mw = lambda: arm.matrix_world
         dg = context.evaluated_depsgraph_get()
-        hipz, ank, rel = [], {"L": [], "R": []}, {"L": [], "R": []}
-        frames = list(range(s, s + n + 1))
-        hp = []
-        for f in frames:
+        # the walk: where hips and ankles are, when each foot lands
+        hp, ank = [], {"L": [], "R": []}
+        for f in range(s, s + n + 1):
             sc.frame_set(f)
-            h = mw() @ hips.head
-            hp.append(h)
+            hp.append(arm_w0 @ hips.head)
             for side in ("L", "R"):
-                ank[side].append(mw() @ legs[side][2].head)
-        for side in ("L", "R"):
-            rel[side] = [(ank[side][i + 1].y - ank[side][i].y) - (hp[i + 1].y - hp[i].y) for i in range(len(frames) - 1)]
-        strikes = _heel_strikes(rel["L"])
-        if len(strikes) >= 2 and strikes[1] - strikes[0] > 8:
-            f0, Lf = s + strikes[0], strikes[1] - strikes[0]
+                ank[side].append(arm_w0 @ legs[side][2].head)
+        rel = {side: [(ank[side][i + 1].y - ank[side][i].y) - (hp[i + 1].y - hp[i].y) for i in range(n)]
+               for side in ("L", "R")}
+        stL, stR = _heel_strikes(rel["L"]), _heel_strikes(rel["R"])
+        if len(stL) >= 2 and stL[1] - stL[0] > 8:
+            i0, Lf = stL[0], stL[1] - stL[0]
         else:
-            f0, Lf = s, n
+            i0, Lf = 0, n
+        f0 = s + i0
+        iR = min(stR, key=lambda i: abs(i - (i0 + Lf / 2))) if stR else int(i0 + Lf / 2)
         sc.frame_set(f0)
-        _, p0 = viz_people._world_points(body, dg)
+        tmp, p0 = viz_people._world_points(body, dg)
+        bpy.data.meshes.remove(tmp)
         floor0 = float(p0[:, 2].min())
-        bpy.data.meshes.remove(_)
-        seg = range(f0 - s, min(f0 - s + Lf, len(frames)))
-        hip_h = float(np.mean([hp[i].z for i in seg])) - floor0
-        ankle_h = min(ank["L"][i].z for i in seg) - floor0
-        lat = {side: float(np.mean([ank[side][i].x - hp[i].x for i in seg])) for side in ("L", "R")}
+
+        def local(v, frame):
+            """A point of the walk in the walker's own frame (as a walker on a path has it)."""
+            return Vector((v.x - hp[0].x, v.y - stepR.y * (frame - s) - hp[0].y, v.z - floor0))
+        ankle_h = min(ank["L"][i].z for i in range(i0, min(n, i0 + Lf))) - floor0
+        lat = {side: float(np.mean([ank[side][i].x - hp[i].x for i in range(i0, min(n, i0 + Lf))])) for side in ("L", "R")}
+        A = {"L": local(ank["L"][i0], s + i0).y, "R": local(ank["R"][iR], s + iR).y}
+        ws = (wprog[min(n, i0 + Lf)] - wprog[i0]) / 2 if i0 + Lf <= n else speed * Lf / fps / 2
         foot_rot = {}
         for side, at_ in (("L", 0.3), ("R", 0.8)):
             sc.frame_set(f0 + int(at_ * Lf))
-            foot_rot[side] = (mw() @ legs[side][2].matrix).to_3x3().normalized()
-        # the foot's reach in front of and behind the ankle, from the mesh (left foot, mid-stance)
+            foot_rot[side] = (arm_w0 @ legs[side][2].matrix).to_3x3().normalized()
         sc.frame_set(f0 + int(0.3 * Lf))
         tmp, pm = viz_people._world_points(body, dg)
         bpy.data.meshes.remove(tmp)
-        a_ = mw() @ legs["L"][2].head
+        a_ = arm_w0 @ legs["L"][2].head
         near = pm[(pm[:, 2] < floor0 + 0.06) & (np.abs(pm[:, 0] - a_.x) < 0.12) & (np.abs(pm[:, 1] - a_.y) < 0.35)]
         toe = float(near[:, 1].max() - a_.y) if len(near) else 0.18
         heel = float(a_.y - near[:, 1].min()) if len(near) else 0.06
-        # going up the toes stop short of the next riser; going down the heel is at the riser behind
         back = max(0.02, going - toe - 0.015) if up else min(going - 0.02, heel + 0.35 * ankle_h + 0.02)
-        if DEBUG is not None:
-            DEBUG.append({"f0": f0, "Lf": Lf, "n": n, "strikes": strikes[:4], "hip_h": hip_h, "ankle_h": ankle_h,
-                          "lat": lat, "floor0": floor0, "toe": toe, "heel": heel, "back": back})
-        m = max(16, int(round(Lf * (1.0 if up else 0.95))))
         sg = 1.0 if up else -1.0
         slope = rise / going
-        bend = 0.08 if up else 0.02
-        pole = Vector((0.0, 1.0, 0.25))
-        first_end, last = strides_plan(risers)
-        plan = [0, -2, -1] + list(range(first_end, last + 1))
-        name = "%s %s stairs %s %d" % (entry["key"][:20], motion["name"][:12], "up" if up else "down", risers)
+        N = risers
+        js, Y, Z, W, T, tau = plan_flight(up, rise, going, N, ws, back, heel, ankle_h, Lf / 2)
+        foot = {j: ("L" if (j + 2) % 2 == 0 else "R") for j in js + [-3]}
+        Y[-3], Z[-3], W[-3] = Y[-2] - ws, 0.0, 0.0
+        P = {j: Y[j] - A[foot[j]] for j in js}          # where the walker's origin is at each footfall
+        if DEBUG is not None:
+            DEBUG.append({"f0": f0, "Lf": Lf, "n": n, "ws": ws, "back": back, "ankle_h": ankle_h, "lat": lat,
+                          "toe": toe, "heel": heel, "A": A})
+
+        def state(t):
+            """(step j, fraction x) at time t."""
+            for j in js[:-1]:
+                if t < tau[j + 1] - 1e-9:
+                    return j, (t - tau[j]) / T[j]
+            return js[-2], 1.0
+
+        def swing_path(j, x, side):
+            """The plan for the foot that lands at footfall j + 1, during step j."""
+            x0 = 0.12
+            ya, za = Y[j - 1], Z[j - 1]
+            yb, zb = Y[j + 1], Z[j + 1]
+            if x < x0:
+                return Vector((lat[side], ya, za + ankle_h)), 0.0, None
+            sw = (x - x0) / (1 - x0)
+            if abs(zb - za) < 1e-4:
+                return Vector((lat[side], ya + (yb - ya) * _ease(sw), za + ankle_h + 0.05 * math.sin(math.pi * sw))), 0.0, None
+            if up:
+                yy = ya + (yb - ya) * _ease((sw - 0.15) / 0.85)
+                zz = za + (zb - za) * _leg_up(sw) + 0.03 * math.sin(math.pi * sw)
+                return Vector((lat[side], yy, zz + ankle_h)), 0.0, None
+            # down: forward, low, to just past the edge of the step the other foot stands on,
+            # then reach down with the toes pointing down
+            ey, ez = j * going + heel + 0.35 * ankle_h + 0.01, Z[j] + ankle_h + 0.01
+            if sw < 0.5:
+                ys = [(0.0, ya), (0.2, (j - 1) * going + heel + 0.01), (0.5, ey)]
+                zs = [(0.0, za + ankle_h), (0.2, za + ankle_h + 0.03), (0.5, ez)]
+                return Vector((lat[side], _hermite(ys, sw), _hermite(zs, sw))), 0.0, None
+            r_ = (sw - 0.5) / 0.5
+            return Vector((lat[side], ey + (yb - ey) * r_, ez)), 18.0 * math.sin(math.pi * r_), zb + ankle_h
+
+        def segment_times(j_from, j_to, include_end):
+            t0, t1 = tau[j_from], tau[j_to]
+            k = max(1, int(round(t1 - t0)))
+            out = [t0 + (t1 - t0) * i / k for i in range(k)]
+            if include_end:
+                out.append(t1)
+            return out
+        # which steps are baked: all of them for a short flight; for a longer one the steps
+        # onto the flight, one repeating stride (two treads) and the steps off it
+        jb = 2 + 2 * ((N - 1 - 2) // 2)
+        periodic = N >= 6 and jb >= 4
+        segs = [("in", -2, 2, False), ("per", 2, 4, False), ("out", jb, N + 2, True)] if periodic else \
+               [("in", -2, N + 2, True)]
+        name = "%s %s stairs %s %d" % (entry["key"][:20], motion["name"][:12], "up" if up else "down", N)
         col = bpy.data.collections.new(name)
         root.children.link(col)
-        place(Vector())
-        arm_w0 = arm.matrix_world.copy()
-        pts, meshes = [], []
-        for k in plan:
-            for i in range(m):
-                u = i / m
-                fw = f0 + u * Lf
-                sc.frame_set(int(fw), subframe=fw - int(fw))
+        pts, meshes, Ps, seg_ranges = [], [], [], {}
+        q_up = Quaternion((1, 0, 0, 0))
+        # the bones as the walk leaves them: channels the walk does not key keep these, so
+        # what is turned on one frame must not carry over into the next
+        sc.frame_set(f0)
+        rest = [(pb, pb.location.copy(), pb.rotation_quaternion.copy(), pb.rotation_euler.copy(),
+                 pb.rotation_axis_angle[:], pb.scale.copy()) for pb in arm.pose.bones]
+
+        def reset_pose():
+            for pb, lo, rq, re_, ra, scl in rest:
+                pb.location, pb.rotation_quaternion, pb.rotation_euler = lo, rq, re_
+                pb.rotation_axis_angle, pb.scale = ra, scl
+        for seg, ja, jb_, inc in segs:
+            first = len(meshes)
+            for t in segment_times(ja, jb_, inc):
+                j, x = state(t)
+                ww = W[j] + (W[j + 1] - W[j]) * _ease(x)
+                pnow = P[j] + (P[j + 1] - P[j]) * x
+                phase = f0 + (j + 2 + x) * Lf / 2
+                fr = s + ((phase - s) % n)
+                reset_pose()
+                sc.frame_set(int(fr), subframe=fr - int(fr))
                 h = arm_w0 @ hips.head
-                yh = (back - 0.5 * going) + 2 * going * (u + k) + (0.06 if up else 0.0)
+                hl = local(h, fr)
                 if up:
-                    line = max(0.0, min(risers * rise, (2 * going * (u + k)) * slope + rise * 0.5))
+                    support = Z[j - 1] + (Z[j] - Z[j - 1]) * _hips_up(x)
                 else:
-                    line = min(0.0, max(-risers * rise, _down_line(2 * (u + k), rise)))
-                zh = hip_h - bend + line + 0.012 * math.cos(4 * math.pi * u)
-                place(Vector((-h.x, yh - h.y, zh - h.z)))
-                if not up and spine and head_b is not None:
-                    # going down people hold their back upright, if anything leaning back a little
+                    support = Z[j] + (Z[j + 1] - Z[j]) * _hips_down(x)
+                want = Vector((hl.x, pnow + hl.y, hl.z + support - (0.03 if up else 0.02) * ww))
+                place(Vector((want.x - h.x, want.y - h.y, want.z + floor0 - h.z)))
+                # posture: a little forward going up; upright, head down a little, going down
+                if spine and head_b is not None and ww > 0:
                     base_w = mw() @ spine[0].head
                     v = mw() @ head_b.head - base_w
-                    want = Vector((v.x, -0.03 * v.length, 0.0))
-                    want.z = math.sqrt(max(1e-6, v.length ** 2 - want.x ** 2 - want.y ** 2))
-                    _turn_bone(spine[0], arm, base_w, base_w + v, base_w + want)
+                    if up:
+                        lean = math.radians(6) * ww
+                        want_v = Matrix.Rotation(-lean, 3, 'X') @ v
+                    else:
+                        want_v = v.copy()
+                        straight = Vector((v.x, -0.03 * v.length, 0.0))
+                        straight.z = math.sqrt(max(1e-6, v.length ** 2 - straight.x ** 2 - straight.y ** 2))
+                        want_v = v.lerp(straight, ww)
+                    _turn_bone(spine[0], arm, base_w, base_w + v, base_w + want_v)
                     vl.update()
-                for side, off, j0 in (("L", 0.0, 1), ("R", 0.5, 2)):
-                    tgt, _stance, pitch, land = _foot_target(u, off, j0, lat[side], up, rise, going, ankle_h, back,
-                                                             k, risers, heel)
+                    if not up:
+                        hb = mw() @ head_b.head
+                        hv = mw() @ head_b.tail - hb
+                        _turn_bone(head_b, arm, hb, hb + hv, hb + Matrix.Rotation(-math.radians(10) * ww, 3, 'X') @ hv)
+                        vl.update()
+                for side in ("L", "R"):
                     th, sh, ft = legs[side]
+                    fk_pos = mw() @ ft.head
+                    fk_rot = (mw() @ ft.matrix).to_3x3().normalized()
+                    if foot[j] == side:
+                        plan, pitch, land = Vector((lat[side], Y[j], Z[j] + ankle_h)), 0.0, None
+                    else:
+                        plan, pitch, land = swing_path(j, x, side)
                     if land is not None:
-                        # reaching down: as low as the leg, nearly straight, reaches from the hip,
-                        # but not below the step (the toes, pointing down, touch it first)
                         H = mw() @ th.head
                         leg = (mw() @ sh.head - H).length + (mw() @ ft.head - mw() @ sh.head).length
-                        horiz = math.hypot(tgt.x - H.x, tgt.y - H.y)
+                        horiz = math.hypot(plan.x - H.x, plan.y - H.y)
                         zext = H.z - math.sqrt(max(0.0, (0.97 * leg) ** 2 - horiz ** 2))
-                        floor_z = land + toe * math.sin(math.radians(pitch))
-                        tgt = Vector((tgt.x, tgt.y, max(floor_z, min(tgt.z, zext))))
-                    rot = Matrix.Rotation(-math.radians(pitch), 3, 'X') @ foot_rot[side] if pitch else foot_rot[side]
-                    _solve_leg(arm, th, sh, ft, tgt, pole, rot)
-                    if DEBUG is not None:
-                        vl.update()
-                        got = mw() @ ft.head
-                        DEBUG.append({"k": k, "i": i, "side": side, "stance": _stance, "target": tuple(round(x, 3) for x in tgt),
-                                      "got": tuple(round(x, 3) for x in got),
-                                      "hips": tuple(round(x, 3) for x in (mw() @ hips.head))})
+                        plan = Vector((plan.x, plan.y, max(land + toe * math.sin(math.radians(pitch)), min(plan.z, zext))))
+                    # the plan, in the stair frame (z from the flight's foot or landing)
+                    plan_w = Vector((plan.x, plan.y, plan.z + floor0))
+                    tgt = fk_pos.lerp(plan_w, ww)
+                    rot_plan = Matrix.Rotation(-math.radians(pitch), 3, 'X') @ foot_rot[side] if pitch else foot_rot[side]
+                    rot = fk_rot.to_quaternion().slerp(rot_plan.to_quaternion(), ww).to_matrix()
+                    _solve_leg(arm, th, sh, ft, tgt, Vector((0.0, 1.0, 0.25)), rot)
                 vl.update()
                 me, p = viz_people._world_points(body, dg)
-                shift = np.array([0.0, 2 * going * (u + k), sg * 2 * rise * (u + k)], np.float32)
+                shift = np.array([0.0, pnow, floor0 + sg * slope * pnow], np.float32)
                 p = p - shift
                 me.vertices.foreach_set("co", p.ravel())
                 me.update()
                 me.name = "%s_%03d" % (name, len(meshes))
-                pts.append(p); meshes.append(me)
+                pts.append(p); meshes.append(me); Ps.append(pnow)
+            seg_ranges[seg] = (first, len(meshes))
         for i, me in enumerate(meshes):
-            nxt = pts[(i + 1) % m] if i < m else pts[min(i + 1, len(pts) - 1)]
-            vel = (nxt - pts[i]) * fps
-            a = me.attributes.new("velocity", 'FLOAT_VECTOR', 'POINT'); a.data.foreach_set("vector", vel.ravel())
+            nxt = pts[min(i + 1, len(pts) - 1)]
+            a = me.attributes.new("velocity", 'FLOAT_VECTOR', 'POINT'); a.data.foreach_set("vector", ((nxt - pts[i]) * fps).ravel())
             col.objects.link(bpy.data.objects.new(me.name, me))
         top.matrix_world = base
     sc.frame_set(keep_frame)
-    col["people_frames"] = m                          # frames in one stride
+    # position tables for playback: bins (BIN metres) -> frame, and frame -> position
+    bins = []
+
+    def add_bins(lo_i, hi_i):
+        c0, c1 = Ps[lo_i], Ps[hi_i - 1]
+        nb = max(1, int(math.ceil((c1 - c0) / BIN)) + 1)
+        start = len(bins)
+        k = lo_i
+        for b in range(nb):
+            c = c0 + b * BIN
+            while k + 1 < hi_i and Ps[k + 1] <= c + 1e-9:
+                k += 1
+            bins.append(k)
+        return start, nb, c0
+    in_s, in_n, in_c0 = add_bins(*seg_ranges["in"])
+    col["people_bins_in"] = (in_s, in_n, in_c0)
+    if "per" in seg_ranges:
+        o_s, o_n, o_c0 = add_bins(*seg_ranges["out"])
+        col["people_bins_out"] = (o_s, o_n, o_c0)
+        pa, pb = seg_ranges["per"]
+        col["people_periodic"] = (pa, pb - pa, Ps[pa], 2 * going)
+    for nm, vals in (("table", bins), ("P", Ps)):
+        tme = bpy.data.meshes.new(col.name + " " + nm)
+        tme.vertices.add(len(vals))
+        tme.vertices.foreach_set("co", [c for v in vals for c in (float(v), 0.0, 0.0)])
+        tme.update()
+        tob = bpy.data.objects.new(tme.name, tme)
+        root.objects.link(tob)
+        col["people_" + nm] = tob.name
+    n_steps = len(js) - 1
+    col["people_frames"] = seg_ranges["per"][1] - seg_ranges["per"][0] if "per" in seg_ranges else len(meshes)
     col["people_frames_all"] = len(meshes)
+    col["people_range"] = (Ps[0], Ps[-1])                  # in the flight's own frame
+    col["people_phase_in"] = float(i0)                     # walk frame (of the walker) at the start ...
+    col["people_phase_out"] = float((i0 + n_steps * Lf / 2) % n)   # ... and at the end
     col["people_risers"] = risers
     col["people_stair_key"] = key
     col["people_up"] = up
     col["people_rise"] = rise
     col["people_going"] = going
     col["people_stride"] = 2 * going
-    col["people_speed"] = 2 * going * fps / m       # along the stairs, measured flat
+    col["people_speed"] = (Ps[-1] - Ps[0]) * fps / max(1.0, tau[js[-1]])
+    col["people_time"] = tau[js[-1]]
     col["people_person"] = walker.get("people_person", "")
     return col
 
