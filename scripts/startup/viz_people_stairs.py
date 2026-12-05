@@ -169,29 +169,67 @@ def strides_plan(risers):
     return first_end, last
 
 
-def _foot_target(u, off, j0, lat, up, rise, going, ankle_h, back, k=0, risers=99):
-    """Where a foot's ankle goes at time u (0..1) of stride k: on its tread, `back` behind the
-    tread's front, or on the way from one tread to the one two higher (lower going down).
-    Treads below the floor or above the landing are the floor or the landing."""
+def _hermite(keys, s):
+    """A smooth curve through (s, value) keys, starting and ending at rest."""
+    for i in range(len(keys) - 1):
+        s0, p0 = keys[i]
+        s1, p1 = keys[i + 1]
+        if s <= s1 or i == len(keys) - 2:
+            def tangent(j):
+                if j == 0 or j == len(keys) - 1:
+                    return 0.0
+                return (keys[j + 1][1] - keys[j - 1][1]) / (keys[j + 1][0] - keys[j - 1][0])
+            h = s1 - s0
+            t = min(1.0, max(0.0, (s - s0) / h))
+            t2, t3 = t * t, t * t * t
+            return ((2 * t3 - 3 * t2 + 1) * p0 + (t3 - 2 * t2 + t) * h * tangent(i) +
+                    (-2 * t3 + 3 * t2) * p1 + (t3 - t2) * h * tangent(i + 1))
+    return keys[-1][1]
+
+
+def _foot_target(u, off, j0, lat, up, rise, going, ankle_h, back, k=0, risers=99, heel=0.05):
+    """Where a foot's ankle goes at time u (0..1) of stride k: (position, on its tread, toes
+    down in degrees, landing height or None). On its tread it stands `back` behind the tread's
+    front. Treads below the floor or above the landing are the floor or the landing.
+
+    Going down, the step has two parts: the foot comes forward, low, to just past the edge of
+    the step the other foot stands on; then it reaches down. While reaching, the landing height
+    is returned: the foot goes as low as the straightened leg reaches from the hips, which come
+    down as the standing knee bends, so the reaching leg extends while the other one bends."""
     sg = 1.0 if up else -1.0
     v = (u - off) % 1.0
     t = j0 + 2 * math.floor(u - off) + 2 * k
 
+    def z(t):
+        return sg * min(max(t, 0), risers) * rise + ankle_h
+
     def at(t):
-        return Vector((lat, (t - 1) * going + back, sg * min(max(t, 0), risers) * rise + ankle_h))
+        return Vector((lat, (t - 1) * going + back, z(t)))
     if v < STANCE:
-        return at(t), True
+        return at(t), True, 0.0, None
     s = (v - STANCE) / (1.0 - STANCE)
     a, b = at(t), at(t + 2)
     if up:
         x = min(1.0, max(0.0, (s - 0.15) / 0.85)); sx = x * x * (3 - 2 * x)
         sz = math.sin(s * math.pi / 2); clear = 0.07
-    else:
-        # going down: reach forward over the edge first, then lower the foot onto the tread
-        x = min(1.0, s / 0.5); sx = x * x * (3 - 2 * x)
-        z = min(1.0, max(0.0, (s - 0.45) / 0.55)); sz = z * z * (3 - 2 * z)
-        clear = 0.03
-    return Vector((lat, a.y + (b.y - a.y) * sx, a.z + (b.z - a.z) * sz + clear * math.sin(math.pi * s))), False
+        return (Vector((lat, a.y + (b.y - a.y) * sx, a.z + (b.z - a.z) * sz + clear * math.sin(math.pi * s))),
+                False, 0.0, None)
+    # with the toes pointing down the heel swings back: keep it clear of the edge
+    ey, ez = (t + 1) * going + heel + 0.35 * ankle_h + 0.01, z(t + 1) + 0.01
+    if s < 0.5:
+        ys = [(0.0, a.y), (0.2, t * going + heel + 0.01), (0.5, ey)]
+        zs = [(0.0, a.z), (0.2, z(t) + 0.03), (0.5, ez)]
+        return Vector((lat, _hermite(ys, s), _hermite(zs, s))), False, 0.0, None
+    w = (s - 0.5) / 0.5
+    return Vector((lat, ey + (b.y - ey) * w, ez)), False, 18.0 * math.sin(math.pi * w), b.z
+
+
+def _down_line(x, rise):
+    """Hips going down, in treads below the landing, for x steps taken: they stay up while the
+    moving foot comes forward and come down one tread while it reaches down."""
+    n = math.floor(x)
+    f = min(1.0, max(0.0, (x - n - STANCE) / (1.0 - STANCE)))
+    return -rise * (1 + n + f * f * (3 - 2 * f))
 
 
 def _turn_bone(pb, arm, joint_w, cur_w, want_w):
@@ -321,14 +359,14 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
         toe = float(near[:, 1].max() - a_.y) if len(near) else 0.18
         heel = float(a_.y - near[:, 1].min()) if len(near) else 0.06
         # going up the toes stop short of the next riser; going down the heel is at the riser behind
-        back = max(0.02, going - toe - 0.015) if up else min(going - 0.02, heel + 0.025)
+        back = max(0.02, going - toe - 0.015) if up else min(going - 0.02, heel + 0.35 * ankle_h + 0.02)
         if DEBUG is not None:
             DEBUG.append({"f0": f0, "Lf": Lf, "n": n, "strikes": strikes[:4], "hip_h": hip_h, "ankle_h": ankle_h,
                           "lat": lat, "floor0": floor0, "toe": toe, "heel": heel, "back": back})
         m = max(16, int(round(Lf * (1.0 if up else 0.95))))
         sg = 1.0 if up else -1.0
         slope = rise / going
-        bend = 0.08 if up else 0.045
+        bend = 0.08 if up else 0.02
         pole = Vector((0.0, 1.0, 0.25))
         first_end, last = strides_plan(risers)
         plan = [0, -2, -1] + list(range(first_end, last + 1))
@@ -345,19 +383,33 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
                 sc.frame_set(int(fw), subframe=fw - int(fw))
                 h = arm_w0 @ hips.head
                 yh = (back - 0.5 * going) + 2 * going * (u + k) + (0.06 if up else 0.0)
-                line = sg * (2 * going * (u + k)) * slope + sg * rise * 0.5
-                line = max(0.0, min(risers * rise, line)) if up else min(0.0, max(-risers * rise, line))
+                if up:
+                    line = max(0.0, min(risers * rise, (2 * going * (u + k)) * slope + rise * 0.5))
+                else:
+                    line = min(0.0, max(-risers * rise, _down_line(2 * (u + k), rise)))
                 zh = hip_h - bend + line + 0.012 * math.cos(4 * math.pi * u)
                 place(Vector((-h.x, yh - h.y, zh - h.z)))
                 for side, off, j0 in (("L", 0.0, 1), ("R", 0.5, 2)):
-                    tgt, _stance = _foot_target(u, off, j0, lat[side], up, rise, going, ankle_h, back, k, risers)
+                    tgt, _stance, pitch, land = _foot_target(u, off, j0, lat[side], up, rise, going, ankle_h, back,
+                                                             k, risers, heel)
                     th, sh, ft = legs[side]
-                    _solve_leg(arm, th, sh, ft, tgt, pole, foot_rot[side])
+                    if land is not None:
+                        # reaching down: as low as the leg, nearly straight, reaches from the hip,
+                        # but not below the step (the toes, pointing down, touch it first)
+                        H = mw() @ th.head
+                        leg = (mw() @ sh.head - H).length + (mw() @ ft.head - mw() @ sh.head).length
+                        horiz = math.hypot(tgt.x - H.x, tgt.y - H.y)
+                        zext = H.z - math.sqrt(max(0.0, (0.97 * leg) ** 2 - horiz ** 2))
+                        floor_z = land + toe * math.sin(math.radians(pitch))
+                        tgt = Vector((tgt.x, tgt.y, max(floor_z, min(tgt.z, zext))))
+                    rot = Matrix.Rotation(-math.radians(pitch), 3, 'X') @ foot_rot[side] if pitch else foot_rot[side]
+                    _solve_leg(arm, th, sh, ft, tgt, pole, rot)
                     if DEBUG is not None:
                         vl.update()
                         got = mw() @ ft.head
                         DEBUG.append({"k": k, "i": i, "side": side, "stance": _stance, "target": tuple(round(x, 3) for x in tgt),
-                                      "got": tuple(round(x, 3) for x in got)})
+                                      "got": tuple(round(x, 3) for x in got),
+                                      "hips": tuple(round(x, 3) for x in (mw() @ hips.head))})
                 vl.update()
                 me, p = viz_people._world_points(body, dg)
                 shift = np.array([0.0, 2 * going * (u + k), sg * 2 * rise * (u + k)], np.float32)
