@@ -234,6 +234,91 @@ class JunctionTest(unittest.TestCase):
         self.assertGreater(turns.get("L", 0), 2)
 
 
+class PeopleTest(unittest.TestCase):
+    def test_people(self):
+        import os
+        sys.path.insert(0, os.path.dirname(__file__))
+        import bl_people as T
+        if not T.HAVE:
+            self.skipTest("Anima files not installed")
+        import viz_people_browser as B
+        import viz_people_library as L
+        import viz_people_paths as PP
+        import viz_people_places as PL
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc = bpy.context.scene
+        sc.render.fps = 30
+        sc.frame_start, sc.frame_end = 1, 1800
+        entry = {"id": "traffic_test_man", "key": "cman_traffic", "kind": "rigged", "format": "y", "source": "Test",
+                 "root": os.path.dirname(T.MODEL), "folder": os.path.dirname(T.MODEL), "files": {"render": T.MODEL}}
+        walk = {"id": "clip:test_walk", "name": "Walk_Default", "kind": "anima",
+                "path": os.path.join(T.CLIPS, "Walk_Default.y"), "group": "Anima"}
+        wait = {"id": "clip:test_wait", "name": "Waiting idle_Male", "kind": "anima",
+                "path": os.path.join(T.CLIPS, "emo0002-Waiting idle_Male.y"), "group": "Anima"}
+        B.convert(bpy.context, entry)
+        os.remove(os.path.join(L.library_dir(), entry["id"] + ".blend"))
+        PP.make_walker(bpy.context, entry, walk)
+        PL.make_actor(bpy.context, entry, wait, "STAND", frames=40, step=3)
+        types = TR.ped_types()
+        self.assertEqual(len(types), 1)
+        self.assertIsNotNone(types[0]["idle"])
+        # a street with a crossing with lights and a zebra without
+        cd = bpy.data.curves.new("street", 'CURVE'); cd.dimensions = '3D'
+        sp = cd.splines.new('POLY'); sp.points.add(1)
+        sp.points[0].co = (0, 0, 0, 1); sp.points[1].co = (200, 0, 0, 1)
+        curve = bpy.data.objects.new("Street", cd); sc.collection.objects.link(curve)
+        r = curve.traffic_road
+        TR._BUSY = True
+        r.enabled = True; r.lanes = 1; r.flow = 10; r.people = 10; r.cross = 0.8
+        c1 = r.crossings.add(); c1.s = 60.0; c1.green = 15.0; c1.walk = 8.0
+        c2 = r.crossings.add(); c2.s = 140.0; c2.signals = False
+        TR._BUSY = False
+        TR.rebuild_all(sc)
+        peds, cars = TR.LAST["peds"], TR.LAST["cars"]
+        print("TRAFFIC people", len(peds))
+        self.assertGreater(len(peds), 20)
+        half = 3.25
+        crossed = waited = 0
+        byf = {}
+        for p in peds:
+            ys = [f[2] for f in p.frames]
+            if min(ys) < -half and max(ys) > half:
+                crossed += 1
+            if any(f[5] == 1 for f in p.frames):
+                waited += 1
+            for f in p.frames:
+                byf.setdefault(f[0], []).append(f)
+        print("TRAFFIC people crossing %d, waiting %d" % (crossed, waited))
+        self.assertGreater(crossed, 8)
+        self.assertGreater(waited, 3)
+        cars_at = {}
+        for c in cars:
+            for f in c.frames:
+                cars_at.setdefault(f[0], []).append((c, f))
+        on_road_green = hits = 0
+        for fr, lst in byf.items():
+            car_st, walk_st = TR.signal_state(c1, (fr - 1) / 30.0)
+            for f in lst:
+                if abs(f[2]) < half - 0.2 and f[3] < 0.05:           # on the road
+                    if abs(f[1] - 60.0) < 3 and car_st == "G":
+                        on_road_green += 1
+                    for c, cf in cars_at.get(fr, ()):
+                        if abs(cf[1] - f[1]) < c.L / 2 + 0.3 and abs(cf[2] - f[2]) < c.W / 2 + 0.3:
+                            hits += 1
+                            if hits < 6:
+                                print("TRAFFIC HIT frame %d person %.1f %.1f car %d at %.1f %.1f brake %d light %s" % (
+                                    fr, f[1], f[2], c.id, cf[1], cf[2], cf[5], car_st))
+        print("TRAFFIC people on the road at car green: %d frames, touched by cars: %d" % (on_road_green, hits))
+        self.assertEqual(on_road_green, 0)
+        self.assertEqual(hits, 0)
+        obs = [o for o in bpy.data.objects if o.get("traffic_kind") == "Person"]
+        self.assertEqual(len(obs), len(peds))
+        sc.frame_set(300)
+        dg = bpy.context.evaluated_depsgraph_get()
+        n_inst = sum(1 for i in dg.object_instances if i.is_instance and i.parent and i.parent.get("traffic_kind") == "Person")
+        self.assertGreater(n_inst, 5)
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0]] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     r = unittest.main(exit=False).result
