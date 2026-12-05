@@ -283,6 +283,10 @@ class TrafficRoad(bpy.types.PropertyGroup):
     flow: FloatProperty(name="Cars a Minute", default=8.0, min=0.0, max=40.0, update=_upd,
                         description="Cars entering each lane a minute at an open end (and how full the road starts)")
     lights: BoolProperty(name="Headlights", default=True, update=_upd)
+    people: FloatProperty(name="People", default=4.0, min=0.0, soft_max=40.0, update=_upd,
+                          description="People walking on each pavement, per 100 m (they need walkers: Add People)")
+    cross: FloatProperty(name="Crossing", default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                         description="Share of people who cross at each crossing they pass")
     seed: IntProperty(name="Seed", default=0, update=_upd)
     crossings: CollectionProperty(type=TrafficCrossing)
 
@@ -869,11 +873,15 @@ def make_tracks(roads, juncs, cuts):
                     None if t.cyclic else ("open",))
                 group.setdefault(d, {})[k] = t
                 # mid-block crossings on this stretch
-                for cr in r.crossings:
-                    if not (a + 1.0 < cr.s < b - 1.0) or not cr.signals:
+                for ci, cr in enumerate(r.crossings):
+                    if not (a + 1.0 < cr.s < b - 1.0):
                         continue
                     ss = (cr.s - ZEBRA / 2 - STOP_BACK - 0.6 - a) if d > 0 else (b - (cr.s + ZEBRA / 2 + STOP_BACK + 0.6))
-                    t.stops.append((ss, "signal", (lambda tt, cr=cr: signal_state(cr, tt)[0])))
+                    key = ("c", curve.name, ci)
+                    if cr.signals:
+                        t.stops.append((ss, "signal", ((lambda tt, cr=cr: signal_state(cr, tt)[0]), key)))
+                    else:
+                        t.stops.append((ss + STOP_BACK - 0.5, "zebra", key))
                 if t.end and t.end[0] == "junction":
                     J, arm = t.end[1], t.end[2]
                     incoming.setdefault((id(J), arm["index"]), []).append(t)
@@ -969,7 +977,7 @@ def _choose(rng, c):
     c.stuck = 0.0
 
 
-def simulate(scene, tracks, juncs, rng):
+def simulate(scene, tracks, juncs, rng, peds=None):
     """Drive the cars; returns every car with its frames: (frame, x, y, z, yaw, brake, ind_l, ind_r)."""
     fps = scene.render.fps / scene.render.fps_base
     f0, f1 = scene.frame_start, scene.frame_end
@@ -1202,6 +1210,8 @@ def simulate(scene, tracks, juncs, rng):
                     changing.append(c)
                     break
         sort_tracks()
+        zon = peds.on_zebra if peds is not None else {}
+        zwant = peds.want if peds is not None else {}
         # accelerations
         for c in cars:
             tr = c.track
@@ -1229,8 +1239,14 @@ def simulate(scene, tracks, juncs, rng):
                 if kind == "signal":
                     if gap < -0.5:
                         continue
-                    st = what(t)
-                    if st == "G" or (st == "A" and c.v * c.v / (2 * 3.5) > gap + 1.0):
+                    fn, key = what
+                    st = fn(t)
+                    if (st == "G" or (st == "A" and c.v * c.v / (2 * 3.5) > gap + 1.0)) and not zon.get(key):
+                        continue
+                elif kind == "zebra":                    # no lights: stop for people on it or waiting to cross
+                    if gap < -0.5:
+                        continue
+                    if not zon.get(what) and not (zwant.get(what) and c.v * c.v / (2 * 3.0) < gap + 0.5):
                         continue
                 elif kind == "jsignal":
                     fn, J, arm = what
@@ -1254,6 +1270,9 @@ def simulate(scene, tracks, juncs, rng):
                             wait = True                  # wait for a gap in the oncoming traffic
                         elif st == "A" and gap < 3.0:
                             go = True                    # at amber, the one waiting at the line goes
+                    if zon.get(("j", id(J), arm)) or (c.next is not None and
+                                                       zon.get(("j", id(J), c.next.exit.start[2]["index"]))):
+                        wait = True                      # people still on the crossing
                     if c.next is not None:               # do not block the junction: room beyond it?
                         o, _ = ahead_on(c.next.exit, c, 0.0, 0.0)
                         if o is not None and o.s - o.L / 2 < c.L + 2.5 and o.v < 2.0:
@@ -1313,9 +1332,13 @@ def simulate(scene, tracks, juncs, rng):
         for c in gone:
             cars.remove(c)
             done.append(c)
+        if peds is not None:
+            peds.step(t, dt, cars)
         # record at frames
         if step % sub == 0 and t >= -1e-9:
             frame = f0 + int(round(t * fps))
+            if peds is not None:
+                peds.record(frame, t)
             for c in cars:
                 pos, fwd = c.track.pos(c.s)
                 il = ir = 0.0
@@ -1350,7 +1373,462 @@ def simulate(scene, tracks, juncs, rng):
     return [c for c in done + cars if c.frames]
 
 
-def build_cars(scene, tracks, juncs, seed, lights):
+# ---------------------------------------------------------------- pedestrians
+
+class Walk:
+    """One side of a road stretch: the pavement people walk along."""
+    __slots__ = ("road", "line", "a", "b", "side", "half", "pw", "kerb", "cyclic", "end_a", "end_b", "crossings",
+                 "other", "id")
+
+    def point(self, s, u):
+        """On the pavement at s, u metres in from the kerb (u < 0: on the road)."""
+        p, t, n = self.line.at(s)
+        z = self.kerb if u >= 0.0 else 0.0
+        return p + n * (self.side * (self.half + u)) + Vector((0, 0, z))
+
+
+def make_walks(roads, juncs, cuts):
+    """Pavements of every road stretch, their crossings, and how they meet at junction corners."""
+    walks, ends = [], {}
+    for curve, line in roads:
+        r = curve.traffic_road
+        if r.pavement < 0.6:
+            continue
+        for a, b, ea, eb in pieces_of(line, cuts[curve.name]):
+            pair = []
+            for side in (1, -1):
+                w = Walk()
+                w.id = len(walks)
+                w.road, w.line, w.a, w.b, w.side = curve, line, a, b, side
+                w.half, w.pw, w.kerb = half_width(r), r.pavement, r.kerb
+                w.cyclic = line.cyclic and not cuts[curve.name]
+                w.end_a = (ea, arm_at(ea, curve, a)) if ea is not None else None
+                w.end_b = (eb, arm_at(eb, curve, b)) if eb is not None else None
+                w.crossings = []
+                for ci, cr in enumerate(r.crossings):
+                    if a + 1.0 < cr.s < b - 1.0:
+                        w.crossings.append((cr.s, ("c", curve.name, ci), cr, None))
+                for J, s_at, sg in ((ea, a, 1), (eb, b, -1)):
+                    if J is not None and J.jp.signals and J.jp.walk > 0:
+                        arm = arm_at(J, curve, s_at)
+                        w.crossings.append((s_at + sg * ZEBRA / 2, ("j", id(J), arm["index"]), J, arm))
+                walks.append(w)
+                pair.append(w)
+                for J, arm, end in ((ea, w.end_a and w.end_a[1], "a"), (eb, w.end_b and w.end_b[1], "b")):
+                    if J is None:
+                        continue
+                    # which side of the arm this pavement is on, looking out of the junction
+                    sign = arm["side"]
+                    armside = "L" if side == sign else "R"
+                    ends[(id(J), arm["index"], armside)] = (w, end)
+            pair[0].other, pair[1].other = pair[1], pair[0]
+    return walks, ends
+
+
+def _corner(J, arm_a, side_a, arm_b, side_b, u_a, u_b, p0, p1):
+    """A curve round a junction corner from p0 (on arm_a) to p1 (on arm_b)."""
+    def kerb_line(arm, side, u):
+        ua = arm["u"]
+        right = Vector((ua.y, -ua.x, 0.0))
+        h = half_width(arm["road"].traffic_road) + u
+        p = arm["p"] + (right * h if side == "R" else -right * h)
+        return p, -ua
+    pa, da = kerb_line(arm_a, side_a, u_a)
+    pb, db = kerb_line(arm_b, side_b, u_b)
+    c = _meet(pa, da, pb, db)
+    if c is None or (c - J.at).length > 3 * J.R:
+        c = (p0 + p1) / 2
+    c = Vector((c.x, c.y, (p0.z + p1.z) / 2))
+    return _bez(p0, c, p1, 10)
+
+
+class Ped:
+    __slots__ = ("id", "typ", "walk", "s", "dir", "u", "v", "walked", "path", "acc", "ps", "wait", "key", "then",
+                 "standing", "t_stand", "frames", "on_road", "face", "gone")
+
+
+def _path(pts):
+    acc = [0.0]
+    for x, y in zip(pts, pts[1:]):
+        acc.append(acc[-1] + (y - x).length)
+    return pts, acc
+
+
+def _along(pts, acc, s):
+    s = min(max(s, 0.0), acc[-1])
+    i = min(len(acc) - 2, max(0, bisect.bisect_right(acc, s) - 1))
+    seg = acc[i + 1] - acc[i]
+    f = (s - acc[i]) / seg if seg > 1e-9 else 0.0
+    d = pts[i + 1] - pts[i]
+    d.z = 0.0
+    return pts[i].lerp(pts[i + 1], f), (d.normalized() if d.length > 1e-9 else Vector((1, 0, 0)))
+
+
+def ped_types():
+    """The people who walk the streets: every walker baked in the file, with a standing motion of the
+    same person when one is baked (else they stand still in a step of their walk)."""
+    import viz_people_paths as PP
+    try:
+        import viz_people_places as PL
+        stands = PL.actor_types("STAND")
+    except Exception:
+        stands = []
+    out = []
+    for w in PP.walker_types():
+        prog_ob = PP.progress_of(w)
+        prog = [v.co.x for v in prog_ob.data.vertices] if prog_ob is not None else None
+        n = int(w.get("people_frames", 0))
+        if n < 2:
+            continue
+        if not prog or prog[-1] < 0.2:
+            stride = w.get("people_speed", 1.3) * n / 30.0
+            prog = [stride * i / n for i in range(n + 1)]
+        idle = next((a for a in stands if a.get("people_person") == w.get("people_person")
+                     and "wait" in a.get("people_motion", "").lower()), None) or \
+            next((a for a in stands if a.get("people_person") == w.get("people_person")), None)
+        out.append({"walk": w, "idle": idle, "prog": prog, "n": n, "speed": float(w.get("people_speed", 1.3)),
+                    "idle_n": int(idle.get("people_frames", 0)) if idle else 0,
+                    "idle_step": int(idle.get("people_step", 2)) if idle else 2})
+    return out
+
+
+class PedSim:
+    """People walking the pavements, crossing at zebras: they wait at the kerb for the green man (or,
+    at a zebra without lights, until the cars have stopped or are far enough off)."""
+
+    def __init__(self, scene, roads, juncs, walks, ends, types, rng, fps):
+        self.walks, self.ends, self.types, self.rng, self.fps = walks, ends, types, rng, fps
+        self.juncs = {id(J): J for J in juncs}
+        self.peds, self.done = [], []
+        self.on_zebra = {}            # crossing key -> people on the road part of it
+        self.want = {}                # crossing key -> people waiting at its kerbs
+        self.queue = {}               # (crossing key, side) -> how many wait there (for rows)
+        self.ids = 0
+        self.arrive = {}
+        for w in walks:
+            dens = w.road.traffic_road.people / 100.0
+            if dens <= 0 or not types:
+                continue
+            n = int(round((w.b - w.a) * dens))
+            for i in range(n):
+                self.peds.append(self.new_ped(w, rng.uniform(w.a, w.b), rng.choice((1, -1)), -30.0))
+            for end, sg in (("a", 1), ("b", -1)):
+                if (w.end_a if end == "a" else w.end_b) is None and not w.cyclic:
+                    self.arrive[(w.id, end)] = rng.expovariate(dens * 1.3 / 2.0) - 30.0
+
+    def new_ped(self, w, s, d, t):
+        p = Ped()
+        p.id = self.ids; self.ids += 1
+        p.typ = self.rng.randrange(len(self.types))
+        ty = self.types[p.typ]
+        p.walk, p.s, p.dir = w, s, d
+        p.u = self.rng.uniform(0.35, max(0.4, w.pw - 0.45))
+        p.v = ty["speed"] * self.rng.uniform(0.92, 1.08)
+        p.walked = self.rng.uniform(0.0, ty["prog"][-1])
+        p.path = None
+        p.standing, p.t_stand, p.frames, p.on_road, p.gone = False, 0.0, [], False, False
+        p.key = None
+        p.face = None
+        return p
+
+    # -- signals and zebras
+
+    def walk_light(self, key, ref, arm, t):
+        if key[0] == "c":
+            return "G" if not ref.signals else signal_state(ref, t)[1]
+        J = ref
+        return arm_state(J.jp, len(J.groups), J.group_of[arm["index"]], t)[1]
+
+    def time_left(self, key, ref, arm, t):
+        """Seconds of green man left."""
+        for k in range(1, 120):
+            if self.walk_light(key, ref, arm, t + 0.5 * k) != "G":
+                return 0.5 * (k - 1)
+        return 60.0
+
+    def may_cross(self, p, t, cars):
+        key, ref, arm = p.key
+        across = p.acc[p.wait + 2] - p.acc[p.wait] if p.wait + 2 < len(p.acc) else 8.0
+        if key[0] == "c" and not ref.signals:
+            # a zebra without lights: go when no car is too close to stop
+            w = p.walk
+            for c in cars:
+                tr = c.track
+                if tr.kind != "lane" or tr.road is not w.road:
+                    continue
+                sr = (tr.a + c.s) if tr.d > 0 else (tr.b - c.s)
+                d_ = (ref.s - sr) * tr.d - c.L / 2 - ZEBRA / 2
+                if -(c.L + ZEBRA + 0.5) < d_ <= 0.0:
+                    return False                         # a car on the zebra
+                if 0.0 < d_ < c.v * c.v / (2 * 3.0) + 2.0 and c.v > 0.5:
+                    return False                         # one too close to stop
+            return True
+        if self.walk_light(key, ref, arm, t) != "G":
+            return False
+        return self.time_left(key, ref, arm, t) + PED_CLEAR >= across / max(0.5, p.v)
+
+    # -- moving
+
+    def start_crossing(self, p, s_c, key, ref, arm, t):
+        w, o = p.walk, p.walk.other
+        rng = self.rng
+        side = (key, w.side)
+        row = self.queue.get(side, 0)
+        self.queue[side] = row + 1
+        off = rng.uniform(-1.1, 1.1)
+        sk = s_c + off
+        cur = w.point(p.s, p.u)
+        kerb = w.point(sk, 0.3 + 0.55 * (row % 3))
+        edge = w.point(sk, -0.15)
+        edge2 = o.point(sk, -0.15)
+        kerb2 = o.point(sk, 0.3)
+        d2 = p.dir if rng.random() < 0.7 else -p.dir
+        u2 = rng.uniform(0.35, max(0.4, o.pw - 0.45))
+        s2 = sk + d2 * 1.5
+        exitp = o.point(s2, u2)
+        pts = [cur, kerb, edge, edge2, kerb2, exitp]
+        p.path, p.acc = _path(pts)
+        p.ps, p.wait = 0.0, 1
+        p.key = (key, ref, arm)
+        p.then = ("walk", o, s2, d2, u2)
+        p.face = (edge2 - edge).normalized()
+        self.want[key] = self.want.get(key, 0) + 1
+
+    def start_corner(self, p, J, arm, armside):
+        if armside == "L":
+            nb = J.arms[(arm["index"] + 1) % len(J.arms)]; nside = "R"
+        else:
+            nb = J.arms[(arm["index"] - 1) % len(J.arms)]; nside = "L"
+        target = self.ends.get((id(J), nb["index"], nside))
+        if target is None or nb is arm:
+            p.dir = -p.dir                               # nowhere to go: turn back
+            return
+        w2, end = target
+        u2 = min(max(0.35, p.u), max(0.4, w2.pw - 0.45))
+        s2 = w2.a if end == "a" else w2.b
+        d2 = 1 if end == "a" else -1
+        p0 = p.walk.point(p.s, p.u)
+        p1 = w2.point(s2, u2)
+        pts = _corner(J, arm, armside, nb, nside, p.u, u2, p0, p1)
+        p.path, p.acc = _path(pts)
+        p.ps, p.wait, p.key = 0.0, None, None
+        p.then = ("walk", w2, s2, d2, u2)
+
+    def step(self, t, dt, cars):
+        rng = self.rng
+        for (wid, end), ta in list(self.arrive.items()):
+            if t >= ta:
+                w = self.walks[wid]
+                self.peds.append(self.new_ped(w, (w.a - 0.5) if end == "a" else (w.b + 0.5), 1 if end == "a" else -1, t))
+                dens = w.road.traffic_road.people / 100.0
+                self.arrive[(wid, end)] = t + max(0.8, rng.expovariate(dens * 1.3 / 2.0))
+        for p in self.peds:
+            if p.path is None:
+                w = p.walk
+                s_old = p.s
+                p.s += p.dir * p.v * dt
+                p.walked += p.v * dt
+                for s_c, key, ref, arm in w.crossings:
+                    if (s_old - s_c) * (p.s - s_c) <= 0.0 and s_old != s_c:
+                        share = w.road.traffic_road.cross
+                        if rng.random() < share:
+                            p.s = s_old
+                            self.start_crossing(p, s_c, key, ref, arm, t)
+                            break
+                if p.path is not None:
+                    continue
+                if w.cyclic:
+                    L = w.line.length
+                    p.s %= L
+                elif p.s < w.a or p.s > w.b:
+                    end = w.end_a if p.s < w.a else w.end_b
+                    if end is None:
+                        if p.s < w.a - 1.0 or p.s > w.b + 1.0:
+                            p.gone = True
+                        continue
+                    J, arm = end
+                    p.s = min(max(p.s, w.a), w.b)
+                    armside = "L" if w.side == arm["side"] else "R"
+                    self.start_corner(p, J, arm, armside)
+                continue
+            # on a path (crossing or corner)
+            if p.wait is not None and p.ps >= p.acc[p.wait] - 0.02 and p.key is not None and not p.on_road:
+                if not self.may_cross(p, t, cars):
+                    if not p.standing:
+                        p.standing, p.t_stand = True, t
+                    continue
+                p.standing = False
+                p.on_road = True
+                key = p.key[0]
+                self.want[key] = max(0, self.want.get(key, 0) - 1)
+                self.on_zebra[key] = self.on_zebra.get(key, 0) + 1
+                side = (key, p.walk.side)
+                self.queue[side] = max(0, self.queue.get(side, 0) - 1)
+            p.ps += p.v * dt
+            p.walked += p.v * dt
+            if p.on_road and p.wait is not None and p.ps >= p.acc[p.wait + 3]:
+                p.on_road = False
+                key = p.key[0]
+                self.on_zebra[key] = max(0, self.on_zebra.get(key, 0) - 1)
+            if p.ps >= p.acc[-1]:
+                _, w2, s2, d2, u2 = p.then
+                p.walk, p.s, p.dir, p.u = w2, s2, d2, u2
+                p.path, p.key, p.wait, p.face = None, None, None, None
+        gone = [p for p in self.peds if p.gone]
+        for p in gone:
+            self.peds.remove(p)
+            self.done.append(p)
+
+    def record(self, frame, t):
+        for p in self.peds:
+            ty = self.types[p.typ]
+            if p.path is None:
+                pos = p.walk.point(p.s, p.u)
+                _, tt, _ = p.walk.line.at(p.s)
+                head = tt * p.dir
+            else:
+                pos, head = _along(p.path, p.acc, p.ps)
+            if p.standing:
+                if p.face is not None:
+                    head = p.face
+                if ty["idle"] is not None and ty["idle_n"] > 1:
+                    k = int((t - p.t_stand) * self.fps / ty["idle_step"])
+                    per = 2 * (ty["idle_n"] - 1)
+                    k %= per
+                    fi = k if k < ty["idle_n"] else per - k
+                else:
+                    fi = 0
+                mode = 1
+            else:
+                prog = ty["prog"]
+                x = p.walked % prog[-1]
+                fi = min(ty["n"] - 1, max(0, bisect.bisect_right(prog, x) - 1))
+                mode = 0
+            yaw = math.atan2(head.y, head.x) - math.pi / 2
+            p.frames.append((frame, pos.x, pos.y, pos.z, yaw, mode, fi))
+
+
+_PED_GROUP = "Traffic Person"
+
+
+def ped_group():
+    ng = bpy.data.node_groups.get(_PED_GROUP)
+    if ng is not None:
+        return ng
+    ng = bpy.data.node_groups.new(_PED_GROUP, 'GeometryNodeTree')
+    ng.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    ng.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    ng.interface.new_socket("Walk", in_out='INPUT', socket_type='NodeSocketCollection')
+    ng.interface.new_socket("Stand", in_out='INPUT', socket_type='NodeSocketCollection')
+    ng.interface.new_socket("Standing", in_out='INPUT', socket_type='NodeSocketInt')
+    ng.interface.new_socket("Frame", in_out='INPUT', socket_type='NodeSocketInt')
+    nd, ln = ng.nodes, ng.links
+    gi = nd.new('NodeGroupInput'); go = nd.new('NodeGroupOutput')
+    pts = nd.new('GeometryNodePoints')
+    pts.inputs['Count'].default_value = 1
+    joins = []
+    for name, want in (("Walk", 0), ("Stand", 1)):
+        ci = nd.new('GeometryNodeCollectionInfo')
+        ci.inputs['Separate Children'].default_value = True
+        ci.inputs['Reset Children'].default_value = True
+        ln.new(gi.outputs[name], ci.inputs['Collection'])
+        cmp = nd.new('FunctionNodeCompare'); cmp.data_type = 'INT'; cmp.operation = 'EQUAL'
+        ln.new(gi.outputs['Standing'], cmp.inputs['A']); cmp.inputs['B'].default_value = want
+        iop = nd.new('GeometryNodeInstanceOnPoints')
+        ln.new(pts.outputs[0], iop.inputs['Points'])
+        ln.new(cmp.outputs[0], iop.inputs['Selection'])
+        ln.new(ci.outputs[0], iop.inputs['Instance'])
+        iop.inputs['Pick Instance'].default_value = True
+        ln.new(gi.outputs['Frame'], iop.inputs['Instance Index'])
+        joins.append(iop.outputs[0])
+    join = nd.new('GeometryNodeJoinGeometry')
+    for j in joins:
+        ln.new(j, join.inputs[0])
+    ln.new(join.outputs[0], go.inputs[0])
+    return ng
+
+
+def _set_input(md, ident, value):
+    """Set a geometry nodes modifier input (newer Blender keeps them under .properties.inputs)."""
+    props = getattr(md, "properties", None)
+    if props is not None and hasattr(props, "inputs"):
+        getattr(props.inputs, ident).value = value
+    else:
+        md[ident] = value
+
+
+def _input_path(mod_name, ident):
+    probe = bpy.types.NodesModifier.bl_rna.properties.get("properties")
+    if probe is not None:
+        return 'modifiers["%s"].properties.inputs.%s.value' % (mod_name, ident)
+    return 'modifiers["%s"]["%s"]' % (mod_name, ident)
+
+
+def build_peds(scene, peds, types):
+    col = bpy.data.collections.get("Traffic People")
+    if col is None:
+        col = bpy.data.collections.new("Traffic People")
+        _root().children.link(col)
+    for o in list(col.objects):
+        act = o.animation_data.action if o.animation_data else None
+        me = o.data
+        bpy.data.objects.remove(o)
+        if act is not None and act.users == 0:
+            bpy.data.actions.remove(act)
+        if me is not None and me.users == 0:
+            bpy.data.meshes.remove(me)
+    if not peds:
+        col["traffic_people"] = 0
+        return col
+    ng = ped_group()
+    ids = {s.name: s.identifier for s in ng.interface.items_tree if s.item_type == 'SOCKET' and s.in_out == 'INPUT'}
+    for p in peds:
+        ty = types[p.typ]
+        me = bpy.data.meshes.new("person")
+        ob = bpy.data.objects.new("person %03d" % p.id, me)
+        col.objects.link(ob)
+        ob["traffic_kind"] = "Person"
+        md = ob.modifiers.new("Person", 'NODES')
+        md.node_group = ng
+        _set_input(md, ids["Walk"], ty["walk"])
+        _set_input(md, ids["Stand"], ty["idle"] if ty["idle"] is not None else ty["walk"])
+        fr = p.frames
+        ob.location = fr[0][1:4]
+        ob.rotation_euler = (0, 0, fr[0][4])
+        yaws, prev = [], None
+        for f in fr:
+            y = f[4]
+            if prev is not None:
+                while y - prev > math.pi:
+                    y -= 2 * math.pi
+                while y - prev < -math.pi:
+                    y += 2 * math.pi
+            yaws.append(y); prev = y
+        _keys(ob, {("location", 0): [(f[0], f[1]) for f in fr], ("location", 1): [(f[0], f[2]) for f in fr],
+                   ("location", 2): [(f[0], f[3]) for f in fr],
+                   ("rotation_euler", 2): [(f[0], y) for f, y in zip(fr, yaws)]})
+        steps = {}
+        for i, name in ((5, "Standing"), (6, "Frame")):
+            kv, pv = [], None
+            for f in fr:
+                if f[i] != pv:
+                    kv.append((float(f[0]), float(f[i]))); pv = f[i]
+            steps[(_input_path("Person", ids[name]), 0)] = kv
+        first, last = fr[0][0], fr[-1][0]
+        vis = []
+        if first > scene.frame_start:
+            vis.append((float(first - 1), 1.0))
+        vis.append((float(first), 0.0))
+        if last < scene.frame_end:
+            vis.append((float(last + 1), 1.0))
+        steps[("hide_render", 0)] = vis
+        steps[("hide_viewport", 0)] = vis
+        _keys(ob, steps, constant=True)
+    col["traffic_people"] = len(peds)
+    return col
+
+
+def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None):
     col = bpy.data.collections.get("Traffic Cars")
     if col is None:
         col = bpy.data.collections.new("Traffic Cars")
@@ -1361,7 +1839,14 @@ def build_cars(scene, tracks, juncs, seed, lights):
         if act is not None and act.users == 0:
             bpy.data.actions.remove(act)
     rng = random.Random(seed * 7919 + 17)
-    cars = simulate(scene, tracks, juncs, rng)
+    types = ped_types() if walks else []
+    fps = scene.render.fps / scene.render.fps_base
+    pedsim = PedSim(scene, None, juncs, walks, ends, types, random.Random(seed * 31 + 5), fps) if types else None
+    cars = simulate(scene, tracks, juncs, rng, pedsim)
+    peds = [p for p in (pedsim.done + pedsim.peds) if p.frames] if pedsim else []
+    build_peds(scene, peds, types)
+    LAST["peds"] = peds
+    LAST["walks"] = walks
     for c in cars:
         ob = bpy.data.objects.new("car %03d" % c.id, car_mesh(c.kind))
         col.objects.link(ob)
@@ -1429,9 +1914,10 @@ def rebuild_all(scene=None):
         keep |= build_signals(scene, roads, juncs)
         _clear_owned(keep)
         tracks = make_tracks(roads, juncs, cuts)
+        walks, ends = make_walks(roads, juncs, cuts)
         seed = sum(c.traffic_road.seed for c, _ in roads)
         lights = any(c.traffic_road.lights for c, _ in roads)
-        build_cars(scene, tracks, juncs, seed, lights)
+        build_cars(scene, tracks, juncs, seed, lights, walks, ends)
         LAST["juncs"] = juncs
         return roads, juncs
     finally:
@@ -1666,6 +2152,63 @@ class TRAFFIC_OT_remove_junction(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def add_people(context, count=6, report=None):
+    """Bake walkers (and a waiting motion) for a few people from the people folders, for the streets."""
+    import viz_people_browser as B
+    import viz_people_paths as PP
+    import viz_people_places as PL
+    import viz_people_retarget as RT
+    motions = RT.find_motions()
+    have = {w.get("people_person") for w in PP.walker_types()}
+    people = [e for e in B.people() if e["kind"] == "rigged" and e["format"] != "max" and e["key"] not in have]
+    rnd = random.Random(len(have) + 7)
+    rnd.shuffle(people)
+    made = 0
+    for e in people:
+        if made >= count:
+            break
+        woman = PP.is_woman(e["key"])
+        walk = PP.default_walk(e, motions)
+        if walk is None:
+            continue
+        try:
+            PP.make_walker(context, e, walk)
+        except Exception as ex:
+            if report:
+                report("%s: %s" % (e["key"], ex))
+            continue
+        waits = PL.motions_for("STAND", motions, woman)
+        waits.sort(key=lambda m: ("wait" not in m["name"].lower(), m["name"]))
+        if waits:
+            try:
+                PL.make_actor(context, e, waits[0], "STAND", frames=60, step=2)
+            except Exception as ex:
+                if report:
+                    report("%s, %s: %s" % (e["key"], waits[0]["name"], ex))
+        made += 1
+    return made
+
+
+class TRAFFIC_OT_add_people(bpy.types.Operator):
+    """Bake a few people from your people folders to walk the pavements and cross the streets"""
+    bl_idname = "traffic.add_people"
+    bl_label = "Add People"
+    bl_options = {'REGISTER', 'UNDO'}
+    count: IntProperty(name="People", default=6, min=1, max=40)
+
+    def execute(self, context):
+        msgs = []
+        n = add_people(context, self.count, msgs.append)
+        for m in msgs[:5]:
+            self.report({'WARNING'}, m)
+        if n == 0 and not ped_types():
+            self.report({'ERROR'}, "No rigged people found in the people folders")
+            return {'CANCELLED'}
+        rebuild_all(context.scene)
+        self.report({'INFO'}, "%d people added" % n)
+        return {'FINISHED'}
+
+
 class TRAFFIC_PT_road(bpy.types.Panel):
     bl_label = "Traffic"
     bl_space_type = 'VIEW_3D'
@@ -1705,6 +2248,18 @@ class TRAFFIC_PT_road(bpy.types.Panel):
         col.prop(r, "lane_width"); col.prop(r, "pavement"); col.prop(r, "kerb")
         col = lay.column(align=True)
         col.prop(r, "speed"); col.prop(r, "flow"); col.prop(r, "lights"); col.prop(r, "seed")
+        box = lay.box()
+        box.label(text="Pedestrians")
+        col = box.column(align=True)
+        col.prop(r, "people"); col.prop(r, "cross")
+        try:
+            import viz_people_paths as PP
+            n_types = len(PP.walker_types())
+        except Exception:
+            n_types = 0
+        row = box.row()
+        row.label(text="%d people to pick from" % n_types)
+        row.operator("traffic.add_people", text="Add People", icon='ADD')
         cars = bpy.data.collections.get("Traffic Cars")
         lay.label(text="%.0f m; %d cars in the scene" % (curve.get("traffic_length", 0.0),
                                                          cars.get("traffic_cars", 0) if cars else 0))
@@ -1727,7 +2282,7 @@ class TRAFFIC_PT_road(bpy.types.Panel):
 
 CLASSES = (TrafficCrossing, TrafficRoad, TrafficJunction, TRAFFIC_OT_new_road, TRAFFIC_OT_update,
            TRAFFIC_OT_remove_road, TRAFFIC_OT_add_crossing, TRAFFIC_OT_remove_crossing, TRAFFIC_OT_add_junction,
-           TRAFFIC_OT_remove_junction, TRAFFIC_PT_road)
+           TRAFFIC_OT_remove_junction, TRAFFIC_OT_add_people, TRAFFIC_PT_road)
 
 
 def register():
