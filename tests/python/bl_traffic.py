@@ -311,12 +311,64 @@ class PeopleTest(unittest.TestCase):
         print("TRAFFIC people on the road at car green: %d frames, touched by cars: %d" % (on_road_green, hits))
         self.assertEqual(on_road_green, 0)
         self.assertEqual(hits, 0)
+        # people do not walk through each other on the pavements
+        close = total = 0
+        kinds = {}
+        for fr, lst in byf.items():
+            walking = [f for f in lst if f[3] > 0.05]
+            total += len(walking)
+            for i, f in enumerate(walking):
+                for g in walking[i + 1:]:
+                    if (f[1] - g[1]) ** 2 + (f[2] - g[2]) ** 2 < 0.4 ** 2:
+                        close += 1
+                        k = tuple(sorted(((f[7], f[5]), (g[7], g[5]))))
+                        kinds[k] = kinds.get(k, 0) + 1
+                        if k == ((1, 1), (1, 1)) and kinds[k] < 4:
+                            print("TRAFFIC CLOSE", fr, [round(x, 2) for x in f[:4]], [round(x, 2) for x in g[:4]])
+        print("TRAFFIC people too close: %d of %d person-frames %s" % (close, total, kinds))
+        self.assertLess(close / max(1, total), 0.003)
         obs = [o for o in bpy.data.objects if o.get("traffic_kind") == "Person"]
         self.assertEqual(len(obs), len(peds))
         sc.frame_set(300)
         dg = bpy.context.evaluated_depsgraph_get()
         n_inst = sum(1 for i in dg.object_instances if i.is_instance and i.parent and i.parent.get("traffic_kind") == "Person")
         self.assertGreater(n_inst, 5)
+        # a crossroads with lights: people get the green man and cross every arm, cars give way
+        TR._BUSY = True
+        curve.traffic_road.crossings.clear()
+        cd2 = bpy.data.curves.new("side", 'CURVE'); cd2.dimensions = '3D'
+        sp = cd2.splines.new('POLY'); sp.points.add(1)
+        sp.points[0].co = (100, -100, 0, 1); sp.points[1].co = (100, 100, 0, 1)
+        side = bpy.data.objects.new("Side", cd2); sc.collection.objects.link(side)
+        r2 = side.traffic_road
+        r2.enabled = True; r2.lanes = 1; r2.flow = 8; r2.people = 10; r2.cross = 0.8
+        TR._BUSY = False
+        from mathutils import Vector
+        TR.add_junction(bpy.context, Vector((100, 0, 0)))
+        J = TR.LAST["juncs"][0]
+        greens = sum(1 for k in range(0, 1200) if TR.arm_state(J.jp, len(J.groups), J.group_of[0], k * 0.05, False)[1] == "G")
+        self.assertGreater(greens, 50)                  # the green man shows within the first minute
+        peds, cars = TR.LAST["peds"], TR.LAST["cars"]
+        cars_at = {}
+        for c in cars:
+            for f in c.frames:
+                cars_at.setdefault(f[0], []).append((c, f))
+        crossed = hits = 0
+        for p in peds:
+            on = False
+            for f in p.frames:
+                if f[3] < 0.05 and abs(f[1] - 100) < 25 and abs(f[2]) < 25:
+                    on = True
+                    for c, cf in cars_at.get(f[0], ()):
+                        if abs(cf[1] - f[1]) < 3 and abs(cf[2] - f[2]) < 3:
+                            ca, sa = math.cos(cf[4]), math.sin(cf[4])
+                            dx, dy = f[1] - cf[1], f[2] - cf[2]
+                            if abs(dx * ca + dy * sa) < c.L / 2 + 0.2 and abs(-dx * sa + dy * ca) < c.W / 2 + 0.2:
+                                hits += 1
+            crossed += on
+        print("TRAFFIC junction: %d people crossed, touched by cars %d" % (crossed, hits))
+        self.assertGreater(crossed, 5)
+        self.assertEqual(hits, 0)
 
 
 if __name__ == "__main__":
