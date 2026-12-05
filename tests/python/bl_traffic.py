@@ -61,7 +61,7 @@ class RoadTest(unittest.TestCase):
 class CarsTest(unittest.TestCase):
     def test_cars(self):
         curve = straight_road()
-        cars = TR.LAST[curve.name]
+        cars = TR.LAST["cars"]
         print("TRAFFIC cars", len(cars))
         self.assertGreater(len(cars), 15)
         cr = curve.traffic_road.crossings[0]
@@ -111,7 +111,7 @@ class CarsTest(unittest.TestCase):
         sc = bpy.context.scene
         obs = [o for o in bpy.data.objects if o.get("traffic_kind") == "Car"]
         self.assertEqual(len(obs), len(cars))
-        sc.frame_set(450)
+        sc.frame_set(600)
         self.assertTrue(any(o["brake"] == 1.0 for o in obs if not o.hide_render))
 
     def test_one_way_and_curved(self):
@@ -125,12 +125,113 @@ class CarsTest(unittest.TestCase):
         r.enabled = True; r.lanes = 2; r.one_way = True; r.flow = 10
         TR._BUSY = False
         TR.rebuild(curve)
-        cars = TR.LAST[curve.name]
+        cars = TR.LAST["cars"]
         self.assertGreater(len(cars), 5)
         for c in cars:
             for fr in c.frames:
                 rad = math.hypot(fr[1], fr[2])
                 self.assertLess(abs(rad - 40.0), 3.25 + 0.2)
+
+
+def overlap(a, fa, b, fb, margin=0.15):
+    """Do two cars (as boxes in plan) overlap?"""
+    def axes(f):
+        c, s_ = math.cos(f[4]), math.sin(f[4])
+        return (c, s_), (-s_, c)
+    def corners(car, f):
+        (ux, uy), (vx, vy) = axes(f)
+        hl, hw = car.L / 2 - margin, car.W / 2 - margin
+        return [(f[1] + ux * x + vx * y, f[2] + uy * x + vy * y) for x in (-hl, hl) for y in (-hw, hw)]
+    ca, cb = corners(a, fa), corners(b, fb)
+    for ax in axes(fa) + axes(fb):
+        pa = [x * ax[0] + y * ax[1] for x, y in ca]
+        pb = [x * ax[0] + y * ax[1] for x, y in cb]
+        if max(pa) < min(pb) or max(pb) < min(pa):
+            return False
+    return True
+
+
+def cross_roads(signals=True, tee=False, frames=1800, lanes=1, flow=10.0):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc = bpy.context.scene
+    sc.render.fps = 30
+    sc.frame_start, sc.frame_end = 1, frames
+    TR._BUSY = True
+    for name, a, b in (("A", (-100, 0), (100, 0)), ("B", (0, -100), (0, 0 if tee else 100))):
+        cd = bpy.data.curves.new(name, 'CURVE'); cd.dimensions = '3D'
+        sp = cd.splines.new('POLY'); sp.points.add(1)
+        sp.points[0].co = (a[0], a[1], 0, 1); sp.points[1].co = (b[0], b[1], 0, 1)
+        ob = bpy.data.objects.new(name, cd); sc.collection.objects.link(ob)
+        r = ob.traffic_road
+        r.enabled = True; r.lanes = lanes; r.flow = flow
+    TR._BUSY = False
+    from mathutils import Vector
+    j = TR.add_junction(bpy.context, Vector((1.0, 1.0, 0.0)))
+    if not signals:
+        j.traffic_junction.signals = False       # rebuilds
+    return j
+
+
+class JunctionTest(unittest.TestCase):
+    def check(self, cars, tracks, name):
+        byf = {}
+        for c in cars:
+            for fr in c.frames:
+                if fr[0] % 3 == 0:
+                    byf.setdefault(fr[0], []).append((c, fr))
+        for f, lst in byf.items():
+            for i, (a, fa) in enumerate(lst):
+                for b, fb in lst[i + 1:]:
+                    if abs(fa[1] - fb[1]) < 6 and abs(fa[2] - fb[2]) < 6:
+                        def what(fr):
+                            tr = tracks[fr[8]]
+                            return "%s %s arm %s s?" % (tr.kind, tr.turn or tr.k, tr.arm_in)
+                        self.assertFalse(overlap(a, fa, b, fb), "%s: cars %d and %d touch at frame %d (%.1f %.1f): %s / %s"
+                                         % (name, a.id, b.id, f, fa[1], fa[2], what(fa), what(fb)))
+        turns = {}
+        for c in cars:
+            seen = {fr[8] for fr in c.frames}
+            for tid in seen:
+                tr = tracks[tid]
+                if tr.kind == "turn":
+                    turns[tr.turn] = turns.get(tr.turn, 0) + 1
+                    # signalling before and while turning left or right
+                    if tr.turn in "LR":
+                        idx = 6 if tr.turn == "L" else 7
+                        before = [fr for fr in c.frames if fr[8] == tr.src.id][-30:]
+                        if len(before) >= 30:
+                            self.assertTrue(any(fr[idx] for fr in before), "%s: car %d turns without signalling"
+                                            % (name, c.id))
+        print("TRAFFIC %s turns %s, cars %d" % (name, turns, len(cars)))
+        return turns
+
+    def test_crossroads(self):
+        j = cross_roads(frames=3600)
+        road = bpy.data.objects["A Road"]
+        R = TR.LAST["juncs"][0].R
+        self.assertEqual(len(TR.LAST["juncs"][0].arms), 4)
+        self.assertFalse(any(abs(v.co.x) < R - 0.1 for v in road.data.vertices))
+        self.assertIsNotNone(bpy.data.objects.get("Junction Surface"))
+        sig = [o for o in bpy.data.objects if o.get("traffic_kind") == "Signals"]
+        self.assertEqual(len(sig), 4)
+        turns = self.check(TR.LAST["cars"], TR.LAST["tracks"], "crossroads")
+        for k in "LRS":
+            self.assertGreater(turns.get(k, 0), 1)
+
+    def test_tee_without_lights(self):
+        cross_roads(signals=False, tee=True)
+        self.assertEqual(len(TR.LAST["juncs"][0].arms), 3)
+        turns = self.check(TR.LAST["cars"], TR.LAST["tracks"], "tee")
+        self.assertGreater(turns.get("L", 0), 2)
+        self.assertGreater(turns.get("R", 0), 2)
+        out = sum(1 for c in TR.LAST["cars"] if c.frames[-1][0] < bpy.context.scene.frame_end)
+        print("TRAFFIC tee: %d cars drove through and away" % out)
+        self.assertGreater(out, 12)
+
+    def test_two_lanes(self):
+        cross_roads(lanes=2, flow=14.0, frames=3000)
+        turns = self.check(TR.LAST["cars"], TR.LAST["tracks"], "two lanes")
+        self.assertGreater(turns.get("L", 0), 2)
 
 
 if __name__ == "__main__":
