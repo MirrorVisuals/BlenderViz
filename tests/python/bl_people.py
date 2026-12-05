@@ -248,6 +248,77 @@ class PathTest(unittest.TestCase):
         self.assertGreater(min(xs), -17.1)
 
 
+def foot_slide(ob, frames):
+    """Median sideways slip (metres per frame) of vertices touching the ground, over all walkers."""
+    import numpy as np
+    sc = bpy.context.scene
+    last, slips = {}, []
+    for f in frames:
+        sc.frame_set(f)
+        dg = bpy.context.evaluated_depsgraph_get()
+        now = {}
+        for i in dg.object_instances:
+            if i.is_instance and i.parent and i.parent.name == ob.name:
+                me = i.object.original.data
+                co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get("co", co)
+                co = co.reshape(-1, 3)
+                m = np.array(i.matrix_world)
+                w = co @ m[:3, :3].T + m[:3, 3]
+                now[tuple(i.persistent_id)] = w
+        del dg
+        for k, w in now.items():
+            if k in last and len(last[k]) == len(w):
+                low = (w[:, 2] < 0.025) & (last[k][:, 2] < 0.025)
+                if low.sum() > 10:
+                    d = np.linalg.norm((w[low] - last[k][low])[:, :2], axis=1)
+                    slips.append(float(np.median(d)))
+        last = now
+    return float(np.median(slips)) if slips else None
+
+
+class FootTest(unittest.TestCase):
+    @unittest.skipUnless(HAVE, "Anima files not installed")
+    def test_feet_stay_planted(self):
+        import viz_people_browser as B
+        import viz_people_library as L
+        import viz_people_paths as PP
+        import viz_people
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc = bpy.context.scene
+        sc.render.fps = 30
+        cd = bpy.data.curves.new("p", 'CURVE'); cd.dimensions = '3D'
+        sp = cd.splines.new('POLY'); sp.points.add(1)
+        sp.points[0].co = (-20, 0, 0, 1); sp.points[1].co = (20, 0, 0, 1)
+        curve = bpy.data.objects.new("p", cd); sc.collection.objects.link(curve)
+        entry = {"id": "test_foot_man", "key": "cman_foot", "kind": "rigged", "format": "y", "source": "Test",
+                 "root": os.path.dirname(MODEL), "folder": os.path.dirname(MODEL), "files": {"render": MODEL}}
+        walk = {"id": "clip:test_walk", "name": "Walk_Default", "kind": "anima", "path": os.path.join(CLIPS, "Walk_Default.y"),
+                "group": "Anima"}
+        B.convert(bpy.context, entry)
+        os.remove(os.path.join(L.library_dir(), entry["id"] + ".blend"))
+        walker = PP.make_walker(bpy.context, entry, walk)
+        prog = bpy.data.objects.get(walker.get("people_progress", ""))
+        self.assertIsNotNone(prog)
+        xs = [v.co.x for v in prog.data.vertices]
+        self.assertTrue(all(b >= a for a, b in zip(xs, xs[1:])))           # never walks backwards
+        self.assertAlmostEqual(walker["people_stride"], xs[-1], places=4)
+        ob = PP.new_path(bpy.context, curve, None, auto_walkers=False)
+        p = ob.people_path
+        w = p.walkers.add(); w.collection = walker
+        p.direction = 'ALONG'; p.lanes = 1; p.spacing = 4.0; p.side_jitter = 0.0; p.speed = walker["people_speed"] * 1.15
+        PP.rebuild(ob)
+        locked = foot_slide(ob, range(10, 50))
+        # the old way: a steady speed (an even progress table)
+        n = int(walker["people_frames"])
+        even = [xs[-1] * i / n for i in range(n + 1)]
+        prog.data.vertices.foreach_set("co", [c for v in even for c in (v, 0.0, 0.0)]); prog.data.update()
+        PP.rebuild(ob)
+        steady = foot_slide(ob, range(10, 50))
+        print("FOOT SLIDE per frame: locked %.4f m, steady %.4f m" % (locked, steady))
+        self.assertLess(locked, 0.004)
+        self.assertLess(locked, steady * 0.5)
+
+
 class AreaTest(unittest.TestCase):
     @unittest.skipUnless(HAVE, "Anima files not installed")
     def test_area(self):

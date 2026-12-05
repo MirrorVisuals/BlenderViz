@@ -45,6 +45,18 @@ def walker_types():
     return [c for c in root.children if c.get("people_frames") and c.get("people_walker")] if root else []
 
 
+def progress_of(col):
+    """The walker's progress table object; walkers baked before foot locking get an even one."""
+    ob = bpy.data.objects.get(col.get("people_progress", ""))
+    if ob is not None:
+        return ob
+    import viz_people
+    sc = bpy.context.scene
+    n = int(col["people_frames"])
+    stride = col["people_speed"] * n / (sc.render.fps / sc.render.fps_base)
+    return viz_people.progress_object(col, [stride * i / n for i in range(n + 1)], walkers_root())
+
+
 def make_walker(context, entry, motion):
     """Bake a person walking with a motion; reused when it exists. Returns the frames collection."""
     import viz_people
@@ -229,7 +241,7 @@ def rebuild(ob):
     ext = 0.0 if cyclic else p.past_ends
     Lt = L + 2 * ext          # length a walker covers before coming back in
     rnd = random.Random(p.seed)
-    co, at = [], {k: [] for k in ("s0", "lat", "dir", "vel", "frames", "kind", "rate", "offset")}
+    co, at = [], {k: [] for k in ("s0", "lat", "dir", "vel", "frames", "kind", "rate", "offset", "stride")}
     if types and L > 0.1:
         total_w = sum(w for _, w in types)
         full = max(1, int(Lt / p.spacing))
@@ -260,7 +272,9 @@ def rebuild(ob):
                     at["vel"].append(v / fps)
                     at["frames"].append(float(t["people_frames"]))
                     at["kind"].append(float(ti))
-                    at["rate"].append(max(0.7, min(1.4, v / max(nat, 0.1))))
+                    at["rate"].append(max(0.5, min(2.0, v / max(nat, 0.1))))
+                    progress_of(t)
+                    at["stride"].append(float(t.get("people_stride") or nat * t["people_frames"] / fps))
                     at["offset"].append(rnd.uniform(0, t["people_frames"]))
     old = bpy.data.collections.get(ob.name + " Frames")   # left by earlier versions
     if old is not None:
@@ -336,7 +350,25 @@ def _nodes(ob, types, cyclic=True, ext=0.0):
     clen = nd.new('GeometryNodeCurveLength'); ln.new(oi.outputs['Geometry'], clen.inputs[0])
     s0, lat, d, vel = attr("s0"), attr("lat"), attr("dir"), attr("vel")
     d_attr = d
-    run = op('ADD', s0, op('MULTIPLY', op('MULTIPLY', d, vel), frame))
+    # foot locking: the frame of the walk shown, and how far the feet have carried the person by
+    # then (whole strides plus the progress table within the stride), so planted feet stay put
+    rate, off, nfr, kind = attr("rate"), attr("offset"), attr("frames"), attr("kind")
+    phase = op('FLOOR', op('ADD', op('MULTIPLY', frame, rate), off))
+    idx = op('FLOORED_MODULO', phase, nfr)
+    strides = op('FLOOR', op('DIVIDE', phase, nfr))
+    prog = None
+    for i, t in enumerate(types):
+        po = nd.new('GeometryNodeObjectInfo'); po.transform_space = 'ORIGINAL'
+        po.inputs['Object'].default_value = progress_of(t)
+        si = nd.new('GeometryNodeSampleIndex'); si.data_type = 'FLOAT_VECTOR'; si.domain = 'POINT'
+        ln.new(po.outputs['Geometry'], si.inputs['Geometry'])
+        ln.new(nd.new('GeometryNodeInputPosition').outputs[0], si.inputs['Value'])
+        ln.new(idx, si.inputs['Index'])
+        x = nd.new('ShaderNodeSeparateXYZ'); ln.new(si.outputs[0], x.inputs[0])
+        mine = op('MULTIPLY', x.outputs['X'], op('COMPARE', kind, float(i)))
+        prog = mine if prog is None else op('ADD', prog, mine)
+    walked = op('ADD', op('MULTIPLY', strides, attr("stride")), prog if prog is not None else 0.0)
+    run = op('ADD', s0, op('MULTIPLY', d, walked))
     if cyclic:
         s = op('FLOORED_MODULO', run, clen.outputs[0])
         past = None
@@ -455,8 +487,6 @@ def _nodes(ob, types, cyclic=True, ext=0.0):
     setp = nd.new('GeometryNodeSetPosition'); ln.new(gi.outputs[0], setp.inputs['Geometry']); ln.new(pos, setp.inputs['Position'])
     al = nd.new('FunctionNodeAlignRotationToVector'); al.axis = 'Y'
     ln.new(face, al.inputs['Vector'])
-    rate, off, nfr, kind = attr("rate"), attr("offset"), attr("frames"), attr("kind")
-    idx = op('FLOORED_MODULO', op('FLOOR', op('ADD', op('MULTIPLY', frame, rate), off)), nfr)
     import viz_people
     ln.new(viz_people.instance_by_type(nd, ln, setp.outputs[0], types, kind, idx, al.outputs[0]), go.inputs[0])
     for i, n in enumerate(nd):
