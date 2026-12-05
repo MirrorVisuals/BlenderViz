@@ -353,6 +353,54 @@ def measure_cycle(arm, action, fps):
     return n, (speed if speed > 0.05 else 0.0), fwd, Vector()
 
 
+def _contacts(arm):
+    """Points that touch the ground: for each foot, its ankle and its ball (head and tail of the bone)."""
+    feet = [pb for pb in arm.pose.bones if "foot" in pb.name.lower()
+            and not any(a in pb.name.lower() for a in ("end", "toe", "twist", "ik", "target"))]
+    if not feet:
+        feet = [pb for pb in arm.pose.bones if any(k in pb.name.lower() for k in ("ankle", "calf", "shin"))]
+    return feet
+
+
+def foot_progress(arm, s, n, fwd, root):
+    """How far the body really moves at each frame of the loop, read from the foot on the ground.
+
+    root(i) is the offset taken out of frame i when it is baked. The walker is then moved by
+    progress[i] instead of at a steady speed, so the planted foot stays where it is: the
+    foot-locking that keeps feet from sliding. Returns n + 1 values (the last one is the stride)."""
+    sc = bpy.context.scene
+    feet = _contacts(arm)
+    if not feet:
+        return None
+    mw = arm.matrix_world
+    pts = []
+    for i in range(n + 1):
+        sc.frame_set(s + i)
+        r = root(i)
+        pts.append([((mw @ pb.head) - r, (mw @ pb.tail) - r) for pb in feet])
+    prog = [0.0]
+    for i in range(n):
+        # the lowest contact point now, followed to the next frame
+        f, k = min(((f, k) for f in range(len(feet)) for k in (0, 1)), key=lambda fk: pts[i][fk[0]][fk[1]].z)
+        dv = pts[i + 1][f][k] - pts[i][f][k]
+        prog.append(prog[-1] + max(0.0, -(dv.x * fwd.x + dv.y * fwd.y)))
+    return prog
+
+
+def progress_object(col, prog, parent):
+    """A small point cloud holding the progress table (x of point i = progress at frame i) for the nodes."""
+    name = col.name + " progress"
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(prog))
+    me.vertices.foreach_set("co", [c for v in prog for c in (v, 0.0, 0.0)])
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    parent.objects.link(ob)
+    col["people_progress"] = ob.name
+    col["people_stride"] = prog[-1]
+    return ob
+
+
 def bake_cycle(mesh_ob, arm, action, name, frames_parent=None):
     """Bake one motion loop of a rigged person into a hidden collection of frame meshes.
 
@@ -369,6 +417,12 @@ def bake_cycle(mesh_ob, arm, action, name, frames_parent=None):
     align = Matrix.Rotation(math.atan2(fwd.x, fwd.y), 4, 'Z') @ Matrix.Translation(Vector((-c.x, -c.y, 0)))
     col = bpy.data.collections.new(name)
     (frames_parent or sc.collection).children.link(col)
+    to_local = Matrix.Rotation(math.atan2(fwd.x, fwd.y), 3, 'Z')
+    prog = None
+    try:
+        prog = foot_progress(arm, s, n, fwd, lambda i: step * i)
+    except Exception as ex:
+        print("people: no foot progress for", name, ex)
     pts, meshes = [], []
     for i in range(n):
         sc.frame_set(s + i)
@@ -377,11 +431,32 @@ def bake_cycle(mesh_ob, arm, action, name, frames_parent=None):
         me.name = "%s_%03d" % (name, i)
         p = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get("co", p)
         pts.append(p.reshape(-1, 3)); meshes.append(me)
+    # progress from the shoe soles themselves: whatever touches the ground in two frames running
+    # should not move, so the walker moves forward by as much as those points go back
+    mesh_prog, used = [0.0], 0
+    for i in range(n):
+        a, b = pts[i], pts[(i + 1) % n]
+        ground = min(float(a[:, 2].min()), float(b[:, 2].min()))
+        low = (a[:, 2] < ground + 0.02) & (b[:, 2] < ground + 0.02)
+        if low.sum() >= 3:
+            inc = max(0.0, -float(np.median(b[low, 1] - a[low, 1])))
+            used += 1
+        elif prog:
+            inc = prog[i + 1] - prog[i]       # nothing on the ground in both frames: use the foot bones
+        else:
+            mesh_prog = None
+            break
+        mesh_prog.append(mesh_prog[-1] + inc)
+    if mesh_prog and mesh_prog[-1] > 0.2:
+        prog = mesh_prog
     for i, me in enumerate(meshes):
         vel = (pts[(i + 1) % n] - pts[i]) * fps
         a = me.attributes.new("velocity", 'FLOAT_VECTOR', 'POINT'); a.data.foreach_set("vector", vel.ravel())
         col.objects.link(bpy.data.objects.new(me.name, me))
     col["people_frames"] = n
+    if prog and prog[-1] > 0.2:
+        speed = prog[-1] * fps / n          # the speed the feet really give
+        progress_object(col, prog, frames_parent or sc.collection)
     col["people_speed"] = speed
     return col, n, speed
 
