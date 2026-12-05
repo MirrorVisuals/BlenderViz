@@ -308,6 +308,8 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
                 raise ValueError("%s: no %s leg found" % (entry["key"], side))
             legs[side] = [arm.pose.bones[n] for n in names]
         hips = arm.pose.bones[rm[("hips", "")]] if ("hips", "") in rm else viz_people._bone(arm, "hip") or arm.pose.bones[0]
+        spine = [arm.pose.bones[n] for n in rm.get(("spine", "chain"), [])]
+        head_b = arm.pose.bones[rm[("head", "")]] if ("head", "") in rm else None
         n, speed, fwd, step = viz_people.measure_cycle(arm, act, fps)
         s = int(round(act.frame_range[0]))
         top = arm
@@ -389,6 +391,14 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
                     line = min(0.0, max(-risers * rise, _down_line(2 * (u + k), rise)))
                 zh = hip_h - bend + line + 0.012 * math.cos(4 * math.pi * u)
                 place(Vector((-h.x, yh - h.y, zh - h.z)))
+                if not up and spine and head_b is not None:
+                    # going down people hold their back upright, if anything leaning back a little
+                    base_w = mw() @ spine[0].head
+                    v = mw() @ head_b.head - base_w
+                    want = Vector((v.x, -0.03 * v.length, 0.0))
+                    want.z = math.sqrt(max(1e-6, v.length ** 2 - want.x ** 2 - want.y ** 2))
+                    _turn_bone(spine[0], arm, base_w, base_w + v, base_w + want)
+                    vl.update()
                 for side, off, j0 in (("L", 0.0, 1), ("R", 0.5, 2)):
                     tgt, _stance, pitch, land = _foot_target(u, off, j0, lat[side], up, rise, going, ankle_h, back,
                                                              k, risers, heel)
