@@ -480,6 +480,59 @@ class LinesTest(unittest.TestCase):
         self.assertEqual(len(TR.LAST["juncs"][0].arms), 4)
 
 
+class JunctionLinesTest(unittest.TestCase):
+    def test_junction_lines(self):
+        if not make_test_people(frames=2400):
+            self.skipTest("Anima files not installed")
+        sc = bpy.context.scene
+        TR._BUSY = True
+        for name, pts in (("A", [(-100, 0), (100, 0)]), ("B", [(0, -100), (0, 100)])):
+            ob = poly(name, pts)
+            r = ob.traffic_road
+            r.enabled = True; r.pavement = 0.0; r.people = 0.0; r.flow = 10
+        d = 7.75                                        # on the zebras of the four arms
+        for name, pts in (("W1", [(d, -22), (d, 22)]), ("W2", [(-d, -22), (-d, 22)]),
+                          ("W3", [(-22, d), (22, d)]), ("W4", [(-22, -d), (22, -d)])):
+            ob = poly(name, pts)
+            ob.traffic_walk.enabled = True
+            ob.traffic_walk.people = 20
+        TR._BUSY = False
+        TR.rebuild_all(sc)
+        juncs = TR.LAST["juncs"]
+        self.assertEqual(len(juncs), 1)
+        J = juncs[0]
+        print("TRAFFIC junction lines: R %.2f, crossings %s" % (J.R, [cx["key"][0] for cx in TR.LAST["wcross"]]))
+        self.assertTrue(all(cx["junction"] is not None for cx in TR.LAST["wcross"]))
+        cars, peds, tracks = TR.LAST["cars"], TR.LAST["peds"], TR.LAST["tracks"]
+        turns = {}
+        for c in cars:
+            for tid in {fr[8] for fr in c.frames}:
+                if tracks[tid].kind == "turn":
+                    turns[tracks[tid].turn] = turns.get(tracks[tid].turn, 0) + 1
+        cars_at = {}
+        for c in cars:
+            for f in c.frames:
+                cars_at.setdefault(f[0], []).append((c, f))
+        crossed = hits = 0
+        for p in peds:
+            on = False
+            for f in p.frames:
+                if (abs(f[2]) < 3.2 and abs(f[1]) > 6) or (abs(f[1]) < 3.2 and abs(f[2]) > 6):
+                    on = True
+                    for c, cf in cars_at.get(f[0], ()):
+                        if abs(cf[1] - f[1]) < 3 and abs(cf[2] - f[2]) < 3:
+                            ca, sa = math.cos(cf[4]), math.sin(cf[4])
+                            dx, dy = f[1] - cf[1], f[2] - cf[2]
+                            if abs(dx * ca + dy * sa) < c.L / 2 + 0.2 and abs(-dx * sa + dy * ca) < c.W / 2 + 0.2:
+                                hits += 1
+            crossed += on
+        print("TRAFFIC junction lines: turns %s, %d people crossed, touched %d" % (turns, crossed, hits))
+        for k in "LRS":
+            self.assertGreater(turns.get(k, 0), 1)
+        self.assertGreater(crossed, 8)
+        self.assertEqual(hits, 0)
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0]] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     r = unittest.main(exit=False).result
