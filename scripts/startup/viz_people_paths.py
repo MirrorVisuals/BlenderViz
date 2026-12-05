@@ -238,6 +238,122 @@ def curve_length(curve):
     return L
 
 
+def _prog_at(wp, phase):
+    n = len(wp) - 1
+    phase %= n
+    i = int(phase)
+    return wp[i] + (wp[min(i + 1, n)] - wp[i]) * (phase - i)
+
+
+def _stair_timing(at, stairs, cycles, t, d, L, ext, cyclic):
+    """For one walker: where on the path it shows a stair walk (one region per flight it can
+    climb), and how far its walk carries it there. Each region's length in "effort" (walked
+    distance) is chosen so that the walk is at the stride moment the stair walk starts with when
+    the walker reaches it, and at the one it ends with when it leaves; the flat stretches between
+    regions are stretched or shrunk a little for the same reason, and the start position is
+    snapped, so walkers change between their walk and the stair walk without a jump."""
+    S = float(t.get("people_stride") or 1.0)
+    wp = [v.co.x for v in progress_of(t).data.vertices]
+    regs = []
+    for i, iv in enumerate(stairs):
+        span = max(iv["b"] - iv["a"], 1e-3)
+        dcds = (iv["cb"] - iv["ca"]) / span
+        at.setdefault("ra%d" % i, []).append(0.0)
+        at.setdefault("rl%d" % i, []).append(0.0)
+        at.setdefault("rok%d" % i, []).append(0.0)
+        if abs(dcds) < 0.2:
+            continue
+        up = d * dcds > 0
+        cyc = cycles[i].get((t.name, up))
+        if cyc is None:
+            continue
+        p0, p1 = cyc["people_range"]
+        top = iv["info"]["top"]
+        c_lo, c_hi = (p0, p1) if up else (top - p1, top - p0)
+        sa, sb = sorted((iv["a"] + (c_lo - iv["ca"]) / dcds, iv["a"] + (c_hi - iv["ca"]) / dcds))
+        sa, sb = max(sa, iv["a"]), min(sb, iv["b"])
+        if sb - sa < 0.3:
+            continue
+        pin, pout = _prog_at(wp, cyc["people_phase_in"]), _prog_at(wp, cyc["people_phase_out"])
+        base = (pout - pin) % S
+        nat = cyc["people_time"] * S / (len(wp) - 1)
+        E = base + S * max(0, round((nat - base) / S))
+        if E < 0.3:
+            E += S
+        regs.append({"i": i, "sa": sa, "sb": sb, "E": E, "pin": pin, "pout": pout})
+        at["ra%d" % i][-1] = sa
+        at["rl%d" % i][-1] = sb - sa
+        at["rok%d" % i][-1] = 1.0
+    segs = []                     # (start, real length, effort length), in path order
+    for r in regs:
+        segs.append([r["sa"], r["sb"] - r["sa"], r["E"]])
+    if regs:
+        order = sorted(regs, key=lambda r: r["sa"], reverse=(d < 0))
+        entry = lambda r: r["sa"] if d > 0 else r["sb"]
+        leave = lambda r: r["sb"] if d > 0 else r["sa"]
+
+        def gap(r0, r1, pieces):
+            """Stretch the flat path from leaving r0 to reaching r1 (given as path pieces)."""
+            real = sum(l for _, l in pieces)
+            if real < 0.3:
+                return
+            dlt = ((r1["pin"] - r0["pout"] - real) % S)
+            if dlt > S / 2:
+                dlt -= S
+            want = real + dlt
+            if want < 0.3:
+                want += S
+            st, ln = max(pieces, key=lambda pc: pc[1])
+            segs.append([st, ln, ln + (want - real)])
+        for r0, r1 in zip(order, order[1:]):
+            a_, b_ = sorted((leave(r0), entry(r1)))
+            gap(r0, r1, [(a_, b_ - a_)])
+        # back round to the first flight: over the path's end (and the walk past the ends)
+        last, first = order[-1], order[0]
+        if d > 0:
+            pieces = [(leave(last), L - leave(last)), (0.0, entry(first))]
+        else:
+            pieces = [(0.0, leave(last)), (entry(first), L - entry(first))]
+        if not cyclic:
+            pieces = [(st, ln) for st, ln in pieces]
+            # the walk past both ends counts as path too (not stretched)
+            gap_real_extra = 2 * ext
+            pc = max(pieces, key=lambda pc: pc[1])
+            real = sum(l for _, l in pieces) + gap_real_extra
+            dlt = ((first["pin"] - last["pout"] - real) % S)
+            if dlt > S / 2:
+                dlt -= S
+            if pc[1] > 0.3 and pc[1] + dlt > 0.1:
+                segs.append([pc[0], pc[1], pc[1] + dlt])
+        else:
+            gap(last, first, pieces)
+    segs.sort(key=lambda sg: sg[0])
+    extra = 0.0
+    nseg = 2 * len(stairs) + 2
+    for k in range(nseg):
+        if k < len(segs):
+            st, ln, eff = segs[k]
+            f = ln / eff if eff > 1e-6 else 1.0
+        else:
+            st, ln, eff, f = 0.0, 0.0, 0.0, 1.0
+        at.setdefault("sa%d" % k, []).append(st)
+        at.setdefault("sl%d" % k, []).append(ln)
+        at.setdefault("sf%d" % k, []).append(f)
+        at.setdefault("ea%d" % k, []).append(st + extra)
+        extra += eff - ln
+    elen = L + extra
+    at.setdefault("elen", []).append(elen)
+    # spread the start over the longer walk, then snap it to the stride moment for the first flight
+    s0 = at["s0"][-1] * (elen + 2 * ext) / (L + 2 * ext)
+    if regs:
+        first = sorted(regs, key=lambda r: r["sa"], reverse=(d < 0))[0]
+        s_in = first["sa"] if d > 0 else first["sb"]
+        e_in = s_in + sum((eff - ln) for st, ln, eff in segs if st + ln <= s_in + 1e-9)
+        target = e_in - d * first["pin"]
+        s0 = target + S * round((s0 - target) / S)
+    at["s0"][-1] = s0
+
+
 def rebuild(ob):
     """Make the walker points (and the node setup) for a path object from its settings."""
     p = ob.people_path
@@ -299,44 +415,16 @@ def rebuild(ob):
                     at["offset"].append(rnd.uniform(0, t["people_frames"]))
                     # stairs: slower along them (an "effort" distance longer than the real one),
                     # and which stair walk this person uses on each flight
-                    extra = 0.0
-                    for i, iv in enumerate(stairs):
-                        span = max(iv["b"] - iv["a"], 1e-3)
-                        dcds = (iv["cb"] - iv["ca"]) / span
-                        up = d * dcds > 0
-                        # the stretch of path this person uses the stair walk on: lead-in, flight, lead-out
-                        info = iv["info"]
-                        g = info["going"]
-                        _, last = ST.strides_plan(info["risers"])
-                        c_lo, c_hi = ((-4 * g, 2 * g * (last + 1)) if up else
-                                      (info["top"] - 2 * g * (last + 1), info["top"] + 4 * g))
-                        s_of = lambda c: iv["a"] + (c - iv["ca"]) / dcds if abs(dcds) > 1e-6 else iv["a"]
-                        sa, sb = sorted((s_of(c_lo), s_of(c_hi)))
-                        sa, sb = max(sa, iv["a"]), min(sb, iv["b"])
-                        Li = max(sb - sa, 1e-3)
-                        cyc = cycles[i].get((t.name, up))
-                        if cyc is None or sb <= sa:
-                            f, ok, m = 1.0, 0.0, 1.0
-                        else:
-                            f = max(0.2, min(1.0, cyc["people_speed"] / max(abs(dcds), 0.3) / max(nat, 0.1)))
-                            ok, m = 1.0, float(cyc["people_frames"])
-                        at.setdefault("sf%d" % i, []).append(f)
-                        at.setdefault("sa%d" % i, []).append(sa)
-                        at.setdefault("sl%d" % i, []).append(Li)
-                        at.setdefault("ea%d" % i, []).append(sa + extra)
-                        at.setdefault("sok%d" % i, []).append(ok)
-                        at.setdefault("stm%d" % i, []).append(m)
-                        if ok:
-                            extra += Li / f - Li
-                    at.setdefault("elen", []).append(L + extra)
-                    at["s0"][-1] *= (L + extra + 2 * ext) / Lt
+                    if stairs:
+                        _stair_timing(at, stairs, cycles, t, d, L, ext, cyclic)
     old = bpy.data.collections.get(ob.name + " Frames")   # left by earlier versions
     if old is not None:
         bpy.data.collections.remove(old)
     me = ob.data
     me.clear_geometry()
     for k in list(me.attributes.keys()):
-        if k in at or k == "id" or k[:2] in ("sf", "ea", "sa", "sl") or k[:3] in ("sok", "stm") or k == "elen":
+        if k in at or k == "id" or k[:2] in ("sf", "ea", "sa", "sl", "ra", "rl") or k[:3] in ("sok", "stm", "rok") \
+                or k == "elen":
             me.attributes.remove(me.attributes[k])
     me.vertices.add(len(co))
     for k, vals in at.items():
@@ -432,10 +520,10 @@ def _nodes(ob, types, cyclic=True, ext=0.0, stairs=(), cycles=None):
         # open path: walk the curve plus a stretch past each end, then come back in at the other end
         e = op('SUBTRACT', op('FLOORED_MODULO', run, op('ADD', elen, 2 * ext)), ext)
     real = e
-    for i, iv in enumerate(stairs):
-        f = attr("sf%d" % i)
-        span = op('MULTIPLY', op('DIVIDE', attr("sl%d" % i), f), attr("sok%d" % i))
-        spent = op('MINIMUM', op('MAXIMUM', op('SUBTRACT', e, attr("ea%d" % i)), 0.0), span)
+    for k in range(2 * len(stairs) + 2 if stairs else 0):
+        f = attr("sf%d" % k)
+        span = op('DIVIDE', attr("sl%d" % k), f)
+        spent = op('MINIMUM', op('MAXIMUM', op('SUBTRACT', e, attr("ea%d" % k)), 0.0), span)
         real = op('SUBTRACT', real, op('MULTIPLY', op('SUBTRACT', 1.0, f), spent))
     if cyclic:
         s = op('FLOORED_MODULO', real, clen.outputs[0])
@@ -555,34 +643,81 @@ def _nodes(ob, types, cyclic=True, ext=0.0, stairs=(), cycles=None):
     on_stairs, st_sets = None, []
     if stairs:
         import viz_people_stairs as ST
+
+    def table(obj_name, index):
+        """Value number `index` of a table object (a row of points; the value is x)."""
+        po = nd.new('GeometryNodeObjectInfo'); po.transform_space = 'ORIGINAL'
+        po.inputs['Object'].default_value = bpy.data.objects.get(obj_name)
+        si = nd.new('GeometryNodeSampleIndex'); si.data_type = 'FLOAT_VECTOR'; si.domain = 'POINT'
+        ln.new(po.outputs['Geometry'], si.inputs['Geometry'])
+        ln.new(nd.new('GeometryNodeInputPosition').outputs[0], si.inputs['Value'])
+        ln.new(index, si.inputs['Index'])
+        x = nd.new('ShaderNodeSeparateXYZ'); ln.new(si.outputs[0], x.inputs[0])
+        return x.outputs['X']
+
+    def clamp_(v, lo, hi):
+        return op('MINIMUM', op('MAXIMUM', v, lo), hi)
+
+    def lookup(cd, cyc):
+        """(frame, position) of a stair walk for the walker's place cd on the flight."""
+        bs, bn, bc0 = cyc["people_bins_in"]
+        bin_in = op('ADD', bs, clamp_(op('FLOOR', op('DIVIDE', op('SUBTRACT', cd, bc0), ST.BIN)), 0.0, bn - 1))
+        per = cyc.get("people_periodic")
+        if per is None:
+            fr = table(cyc["people_table"], bin_in)
+            return fr, table(cyc["people_P"], fr)
+        pa, m, p0, plen = per
+        os_, on, oc0 = cyc["people_bins_out"]
+        bin_out = op('ADD', os_, clamp_(op('FLOOR', op('DIVIDE', op('SUBTRACT', cd, oc0), ST.BIN)), 0.0, on - 1))
+        before = op('LESS_THAN', cd, p0)
+        after = op('GREATER_THAN', cd, oc0 - 1e-6)
+        mid = op('MULTIPLY', op('SUBTRACT', 1.0, before), op('SUBTRACT', 1.0, after))
+        fr_bin = table(cyc["people_table"], op('ADD', op('MULTIPLY', bin_in, before), op('MULTIPLY', bin_out, op('SUBTRACT', 1.0, before))))
+        rel = op('DIVIDE', op('SUBTRACT', cd, p0), plen)
+        fr_per = op('ADD', pa, clamp_(op('FLOOR', op('MULTIPLY', op('FRACT', rel), m)), 0.0, m - 1))
+        fr = op('ADD', op('MULTIPLY', fr_per, mid), op('MULTIPLY', fr_bin, op('SUBTRACT', 1.0, mid)))
+        pv = table(cyc["people_P"], fr)
+        pv = op('ADD', pv, op('MULTIPLY', op('MULTIPLY', op('FLOOR', rel), plen), mid))
+        return fr, pv
+
     for i, iv in enumerate(stairs):
         info = iv["info"]
-        g = info["going"]
-        first_end, last = ST.strides_plan(info["risers"])
         span = max(iv["b"] - iv["a"], 1e-3)
-        sa, sl = attr("sa%d" % i), attr("sl%d" % i)
-        ins = op('MULTIPLY', op('MULTIPLY', op('GREATER_THAN', s, op('SUBTRACT', sa, 1e-4)),
-                                op('LESS_THAN', s, op('ADD', op('ADD', sa, sl), 1e-4))), attr("sok%d" % i))
-        c = op('ADD', iv["ca"], op('MULTIPLY', op('SUBTRACT', s, iv["a"]), (iv["cb"] - iv["ca"]) / span))
-        climbs = op('GREATER_THAN', op('MULTIPLY', d_attr, 1.0 if iv["cb"] >= iv["ca"] else -1.0), 0.0)
-        # the stair walk going up is measured from the foot of the flight, going down from the
-        # landing at the top, one step higher on the same slope
-        zst = op('ADD', op('ADD', info["floor"], op('MULTIPLY', op('SUBTRACT', 1.0, climbs), info["rise"])),
-                 op('MULTIPLY', c, info["rise"] / g))
-        stm = attr("stm%d" % i)
+        dcds = (iv["cb"] - iv["ca"]) / span
+        ra, rl = attr("ra%d" % i), attr("rl%d" % i)
+        ins = op('MULTIPLY', op('MULTIPLY', op('GREATER_THAN', s, op('SUBTRACT', ra, 1e-4)),
+                                op('LESS_THAN', s, op('ADD', op('ADD', ra, rl), 1e-4))), attr("rok%d" % i))
+        c = op('ADD', iv["ca"], op('MULTIPLY', op('SUBTRACT', s, iv["a"]), dcds))
+        climbs = op('GREATER_THAN', op('MULTIPLY', d_attr, 1.0 if dcds >= 0 else -1.0), 0.0)
+        pdir = {}
         for up in (True, False):
-            dist = c if up else op('SUBTRACT', info["top"], c)
-            lead_in = op('LESS_THAN', dist, 0.0)
-            lead_out = op('GREATER_THAN', dist, 2 * g * first_end - 1e-5)
-            rep_idx = op('FLOOR', op('MULTIPLY', op('FRACT', op('DIVIDE', dist, 2 * g)), stm))
-            in_idx = op('ADD', stm, op('FLOOR', op('MULTIPLY', op('DIVIDE', op('ADD', dist, 4 * g), 2 * g), stm)))
-            out_idx = op('ADD', op('MULTIPLY', stm, 3.0),
-                         op('FLOOR', op('MULTIPLY', op('DIVIDE', op('SUBTRACT', dist, 2 * g * first_end), 2 * g), stm)))
-            middle = op('MULTIPLY', op('SUBTRACT', 1.0, lead_in), op('SUBTRACT', 1.0, lead_out))
-            sidx = op('ADD', op('ADD', op('MULTIPLY', rep_idx, middle), op('MULTIPLY', in_idx, lead_in)),
-                      op('MULTIPLY', out_idx, lead_out))
+            cd = c if up else op('SUBTRACT', info["top"], c)
+            frs, pvs, sel_types = None, None, []
+            for kk, t in enumerate(types):
+                cyc = cycles[i].get((t.name, up))
+                sel_types.append(cyc)
+                if cyc is None:
+                    continue
+                fr, pv = lookup(cd, cyc)
+                mine = op('COMPARE', kind, float(kk))
+                frs = op('MULTIPLY', fr, mine) if frs is None else op('ADD', frs, op('MULTIPLY', fr, mine))
+                pvs = op('MULTIPLY', pv, mine) if pvs is None else op('ADD', pvs, op('MULTIPLY', pv, mine))
+            if frs is None:
+                pdir[up] = (cd, cd)
+                continue
             sel = op('MULTIPLY', ins, climbs if up else op('SUBTRACT', 1.0, climbs))
-            st_sets.append(([cycles[i].get((t.name, up)) for t in types], sidx, sel))
+            st_sets.append((sel_types, frs, sel))
+            pdir[up] = (cd, pvs)
+        # place the walker where its stair frame says (frames step, like walking feet), on the
+        # slope of the flight measured from its foot (up) or from the landing (down)
+        cd_now = op('ADD', op('MULTIPLY', pdir[True][0], climbs), op('MULTIPLY', pdir[False][0], op('SUBTRACT', 1.0, climbs)))
+        pv_now = op('ADD', op('MULTIPLY', pdir[True][1], climbs), op('MULTIPLY', pdir[False][1], op('SUBTRACT', 1.0, climbs)))
+        nudge = op('MULTIPLY', op('DIVIDE', op('SUBTRACT', pv_now, cd_now), abs(dcds)), ins)
+        pos = vop('ADD', pos, vop('SCALE', face, scale=nudge))
+        slope = info["rise"] / info["going"]
+        z_up = op('ADD', info["floor"], op('MULTIPLY', pv_now, slope))
+        z_dn = op('SUBTRACT', info["floor"] + info["risers"] * info["rise"], op('MULTIPLY', pv_now, slope))
+        zst = op('ADD', op('MULTIPLY', z_up, climbs), op('MULTIPLY', z_dn, op('SUBTRACT', 1.0, climbs)))
         pz = nd.new('ShaderNodeSeparateXYZ'); ln.new(pos, pz.inputs[0])
         zz = nd.new('GeometryNodeSwitch'); zz.input_type = 'FLOAT'
         ln.new(op('GREATER_THAN', ins, 0.5), zz.inputs['Switch']); ln.new(pz.outputs['Z'], zz.inputs['False']); ln.new(zst, zz.inputs['True'])
