@@ -461,19 +461,29 @@ def bake_cycle(mesh_ob, arm, action, name, frames_parent=None):
     return col, n, speed
 
 
-def instance_by_type(nd, ln, points, types, kind, frame_index, rotation):
+def instance_by_type(nd, ln, points, types, kind, frame_index, rotation, selection=None):
     """Instances for points from several walkers: each walker's frames come from its own
     collection, picked by the point's walker number. (One combined collection would depend on
     the order Blender sorts its objects in, and people would swap bodies mid-walk.)"""
     joins = []
     for i, col in enumerate(types):
+        if col is None:
+            continue
         ci = nd.new('GeometryNodeCollectionInfo'); ci.inputs['Collection'].default_value = col
         ci.inputs['Separate Children'].default_value = True; ci.inputs['Reset Children'].default_value = True
         cmp = nd.new('FunctionNodeCompare'); cmp.data_type = 'FLOAT'; cmp.operation = 'EQUAL'
         cmp.inputs['Epsilon'].default_value = 0.1
         ln.new(kind, cmp.inputs['A']); cmp.inputs['B'].default_value = float(i)
         iop = nd.new('GeometryNodeInstanceOnPoints')
-        ln.new(points, iop.inputs['Points']); ln.new(cmp.outputs['Result'], iop.inputs['Selection'])
+        ln.new(points, iop.inputs['Points'])
+        if selection is None:
+            ln.new(cmp.outputs['Result'], iop.inputs['Selection'])
+        else:
+            gt = nd.new('FunctionNodeCompare'); gt.data_type = 'FLOAT'; gt.operation = 'GREATER_THAN'
+            ln.new(selection, gt.inputs['A']); gt.inputs['B'].default_value = 0.5
+            both = nd.new('FunctionNodeBooleanMath'); both.operation = 'AND'
+            ln.new(cmp.outputs['Result'], both.inputs[0]); ln.new(gt.outputs['Result'], both.inputs[1])
+            ln.new(both.outputs[0], iop.inputs['Selection'])
         ln.new(ci.outputs[0], iop.inputs['Instance'])
         iop.inputs['Pick Instance'].default_value = True
         ln.new(frame_index, iop.inputs['Instance Index'])

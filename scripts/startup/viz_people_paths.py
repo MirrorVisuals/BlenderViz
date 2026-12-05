@@ -5,8 +5,10 @@ person in a lane walks at the lane's speed, with their step rate matched to it, 
 footing and nobody walks through the person ahead. People stay on a ground object (slopes, steps)
 when one is set. Walkers are baked once (person + walking motion) and shared by all paths.
 """
+import json
 import math
 import random
+from contextlib import contextmanager
 
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty,
@@ -57,15 +59,12 @@ def progress_of(col):
     return viz_people.progress_object(col, [stride * i / n for i in range(n + 1)], walkers_root())
 
 
-def make_walker(context, entry, motion):
-    """Bake a person walking with a motion; reused when it exists. Returns the frames collection."""
-    import viz_people
+@contextmanager
+def posed_person(context, entry, motion):
+    """The person made real in the scene with the motion on its rig: (objects, armature, action,
+    body mesh). Everything is removed again afterwards."""
     import viz_people_browser as B
     import viz_people_retarget as RT
-    key = "%s|%s" % (entry["id"], motion["id"])
-    for c in walker_types():
-        if c.get("people_walker") == key:
-            return c
     person = B.get_person(context, entry)
     sc = context.scene
     keep_frame = sc.frame_current
@@ -81,14 +80,7 @@ def make_walker(context, entry, motion):
         if not skinned:
             raise ValueError("%s has no skinned body" % entry["key"])
         body = max(skinned, key=lambda o: len(o.data.vertices))
-        col, n, speed = viz_people.bake_cycle(body, arm, act, "%s %s" % (entry["key"][:24], motion["name"][:16]),
-                                              frames_parent=walkers_root())
-        if speed < 0.2:
-            raise ValueError("%s does not walk (%.2f m/s)" % (motion["name"], speed))
-        col["people_walker"] = key
-        col["people_person"] = entry["key"]
-        col["people_motion"] = motion["name"]
-        return col
+        yield objs, arm, act, body
     finally:
         for o in objs:
             data = o.data if o.type == 'ARMATURE' else None
@@ -96,6 +88,26 @@ def make_walker(context, entry, motion):
             if data is not None and data.users == 0:
                 bpy.data.armatures.remove(data)
         sc.frame_set(keep_frame)
+
+
+def make_walker(context, entry, motion):
+    """Bake a person walking with a motion; reused when it exists. Returns the frames collection."""
+    import viz_people
+    key = "%s|%s" % (entry["id"], motion["id"])
+    for c in walker_types():
+        if c.get("people_walker") == key:
+            return c
+    with posed_person(context, entry, motion) as (objs, arm, act, body):
+        col, n, speed = viz_people.bake_cycle(body, arm, act, "%s %s" % (entry["key"][:24], motion["name"][:16]),
+                                              frames_parent=walkers_root())
+        if speed < 0.2:
+            raise ValueError("%s does not walk (%.2f m/s)" % (motion["name"], speed))
+        col["people_walker"] = key
+        col["people_person"] = entry["key"]
+        col["people_motion"] = motion["name"]
+        col["people_entry"] = json.dumps(entry)          # kept so stairs walks can be made later
+        col["people_motion_def"] = json.dumps(motion)
+        return col
 
 
 def default_walk(entry, motions):
@@ -180,6 +192,8 @@ class PeoplePath(bpy.types.PropertyGroup):
                              description="Open paths: people come in at one end and leave at the other, walking this "
                                          "far past the end first (put the ends behind a door or out of view). "
                                          "Closed curves loop")
+    use_stairs: BoolProperty(name="Climb Stairs", default=True, update=_upd,
+                             description="People walk up and down objects marked as stairs, one tread per step")
     walkers: CollectionProperty(type=PeopleWalkerRef)
     walker_index: IntProperty()
 
@@ -240,6 +254,13 @@ def rebuild(ob):
     cyclic = is_closed(p.curve)
     ext = 0.0 if cyclic else p.past_ends
     Lt = L + 2 * ext          # length a walker covers before coming back in
+    stairs, cycles = [], {}
+    if p.use_stairs and types:
+        import viz_people_stairs as ST
+        stairs = ST.path_intervals(p.curve)[:4]
+        for i, iv in enumerate(stairs):
+            cycles[i] = ST.stair_cycles(bpy.context, [t for t, _ in types], iv["info"]["rise"], iv["info"]["going"],
+                                        iv["info"]["risers"])
     rnd = random.Random(p.seed)
     co, at = [], {k: [] for k in ("s0", "lat", "dir", "vel", "frames", "kind", "rate", "offset", "stride")}
     if types and L > 0.1:
@@ -276,13 +297,46 @@ def rebuild(ob):
                     progress_of(t)
                     at["stride"].append(float(t.get("people_stride") or nat * t["people_frames"] / fps))
                     at["offset"].append(rnd.uniform(0, t["people_frames"]))
+                    # stairs: slower along them (an "effort" distance longer than the real one),
+                    # and which stair walk this person uses on each flight
+                    extra = 0.0
+                    for i, iv in enumerate(stairs):
+                        span = max(iv["b"] - iv["a"], 1e-3)
+                        dcds = (iv["cb"] - iv["ca"]) / span
+                        up = d * dcds > 0
+                        # the stretch of path this person uses the stair walk on: lead-in, flight, lead-out
+                        info = iv["info"]
+                        g = info["going"]
+                        _, last = ST.strides_plan(info["risers"])
+                        c_lo, c_hi = ((-4 * g, 2 * g * (last + 1)) if up else
+                                      (info["top"] - 2 * g * (last + 1), info["top"] + 4 * g))
+                        s_of = lambda c: iv["a"] + (c - iv["ca"]) / dcds if abs(dcds) > 1e-6 else iv["a"]
+                        sa, sb = sorted((s_of(c_lo), s_of(c_hi)))
+                        sa, sb = max(sa, iv["a"]), min(sb, iv["b"])
+                        Li = max(sb - sa, 1e-3)
+                        cyc = cycles[i].get((t.name, up))
+                        if cyc is None or sb <= sa:
+                            f, ok, m = 1.0, 0.0, 1.0
+                        else:
+                            f = max(0.2, min(1.0, cyc["people_speed"] / max(abs(dcds), 0.3) / max(nat, 0.1)))
+                            ok, m = 1.0, float(cyc["people_frames"])
+                        at.setdefault("sf%d" % i, []).append(f)
+                        at.setdefault("sa%d" % i, []).append(sa)
+                        at.setdefault("sl%d" % i, []).append(Li)
+                        at.setdefault("ea%d" % i, []).append(sa + extra)
+                        at.setdefault("sok%d" % i, []).append(ok)
+                        at.setdefault("stm%d" % i, []).append(m)
+                        if ok:
+                            extra += Li / f - Li
+                    at.setdefault("elen", []).append(L + extra)
+                    at["s0"][-1] *= (L + extra + 2 * ext) / Lt
     old = bpy.data.collections.get(ob.name + " Frames")   # left by earlier versions
     if old is not None:
         bpy.data.collections.remove(old)
     me = ob.data
     me.clear_geometry()
     for k in list(me.attributes.keys()):
-        if k in at or k == "id":
+        if k in at or k == "id" or k[:2] in ("sf", "ea", "sa", "sl") or k[:3] in ("sok", "stm") or k == "elen":
             me.attributes.remove(me.attributes[k])
     me.vertices.add(len(co))
     for k, vals in at.items():
@@ -296,10 +350,11 @@ def rebuild(ob):
     ob["people_count"] = len(co)
     ob["people_length"] = round(L, 2)
     ob["people_open"] = not cyclic
-    _nodes(ob, [t for t, _ in types], cyclic, ext)
+    ob["people_stairs_n"] = len(stairs)
+    _nodes(ob, [t for t, _ in types], cyclic, ext, stairs, cycles)
 
 
-def _nodes(ob, types, cyclic=True, ext=0.0):
+def _nodes(ob, types, cyclic=True, ext=0.0, stairs=(), cycles=None):
     p = ob.people_path
     mod = next((m for m in ob.modifiers if m.type == 'NODES' and m.name == "People Path"), None)
     if mod is None:
@@ -369,14 +424,25 @@ def _nodes(ob, types, cyclic=True, ext=0.0):
         prog = mine if prog is None else op('ADD', prog, mine)
     walked = op('ADD', op('MULTIPLY', strides, attr("stride")), prog if prog is not None else 0.0)
     run = op('ADD', s0, op('MULTIPLY', d, walked))
+    # distances are "effort": stairs count longer than they are, so people slow down on them
+    elen = attr("elen") if stairs else clen.outputs[0]
     if cyclic:
-        s = op('FLOORED_MODULO', run, clen.outputs[0])
-        past = None
+        e = op('FLOORED_MODULO', run, elen)
     else:
         # open path: walk the curve plus a stretch past each end, then come back in at the other end
-        u = op('SUBTRACT', op('FLOORED_MODULO', run, op('ADD', clen.outputs[0], 2 * ext)), ext)
-        s = op('MINIMUM', op('MAXIMUM', u, 0.0), clen.outputs[0])
-        past = op('SUBTRACT', u, s)          # < 0 before the start, > 0 after the end
+        e = op('SUBTRACT', op('FLOORED_MODULO', run, op('ADD', elen, 2 * ext)), ext)
+    real = e
+    for i, iv in enumerate(stairs):
+        f = attr("sf%d" % i)
+        span = op('MULTIPLY', op('DIVIDE', attr("sl%d" % i), f), attr("sok%d" % i))
+        spent = op('MINIMUM', op('MAXIMUM', op('SUBTRACT', e, attr("ea%d" % i)), 0.0), span)
+        real = op('SUBTRACT', real, op('MULTIPLY', op('SUBTRACT', 1.0, f), spent))
+    if cyclic:
+        s = op('FLOORED_MODULO', real, clen.outputs[0])
+        past = None
+    else:
+        s = op('MINIMUM', op('MAXIMUM', real, 0.0), clen.outputs[0])
+        past = op('SUBTRACT', real, s)          # < 0 before the start, > 0 after the end
     smp = nd.new('GeometryNodeSampleCurve'); smp.mode = 'LENGTH'
     try:
         smp.use_all_curves = True
@@ -484,11 +550,61 @@ def _nodes(ob, types, cyclic=True, ext=0.0):
         ln.new(rc.outputs['Is Hit'], sw.inputs['Switch'])
         ln.new(pos, sw.inputs['False']); ln.new(rc.outputs['Hit Position'], sw.inputs['True'])
         pos = sw.outputs[0]
+    # stairs: on a flight, people follow the slope of the stairs, and the frame of their stair
+    # walk comes from where they are on it, so each foot lands on a tread
+    on_stairs, st_sets = None, []
+    if stairs:
+        import viz_people_stairs as ST
+    for i, iv in enumerate(stairs):
+        info = iv["info"]
+        g = info["going"]
+        first_end, last = ST.strides_plan(info["risers"])
+        span = max(iv["b"] - iv["a"], 1e-3)
+        sa, sl = attr("sa%d" % i), attr("sl%d" % i)
+        ins = op('MULTIPLY', op('MULTIPLY', op('GREATER_THAN', s, op('SUBTRACT', sa, 1e-4)),
+                                op('LESS_THAN', s, op('ADD', op('ADD', sa, sl), 1e-4))), attr("sok%d" % i))
+        c = op('ADD', iv["ca"], op('MULTIPLY', op('SUBTRACT', s, iv["a"]), (iv["cb"] - iv["ca"]) / span))
+        climbs = op('GREATER_THAN', op('MULTIPLY', d_attr, 1.0 if iv["cb"] >= iv["ca"] else -1.0), 0.0)
+        # the stair walk going up is measured from the foot of the flight, going down from the
+        # landing at the top, one step higher on the same slope
+        zst = op('ADD', op('ADD', info["floor"], op('MULTIPLY', op('SUBTRACT', 1.0, climbs), info["rise"])),
+                 op('MULTIPLY', c, info["rise"] / g))
+        stm = attr("stm%d" % i)
+        for up in (True, False):
+            dist = c if up else op('SUBTRACT', info["top"], c)
+            lead_in = op('LESS_THAN', dist, 0.0)
+            lead_out = op('GREATER_THAN', dist, 2 * g * first_end - 1e-5)
+            rep_idx = op('FLOOR', op('MULTIPLY', op('FRACT', op('DIVIDE', dist, 2 * g)), stm))
+            in_idx = op('ADD', stm, op('FLOOR', op('MULTIPLY', op('DIVIDE', op('ADD', dist, 4 * g), 2 * g), stm)))
+            out_idx = op('ADD', op('MULTIPLY', stm, 3.0),
+                         op('FLOOR', op('MULTIPLY', op('DIVIDE', op('SUBTRACT', dist, 2 * g * first_end), 2 * g), stm)))
+            middle = op('MULTIPLY', op('SUBTRACT', 1.0, lead_in), op('SUBTRACT', 1.0, lead_out))
+            sidx = op('ADD', op('ADD', op('MULTIPLY', rep_idx, middle), op('MULTIPLY', in_idx, lead_in)),
+                      op('MULTIPLY', out_idx, lead_out))
+            sel = op('MULTIPLY', ins, climbs if up else op('SUBTRACT', 1.0, climbs))
+            st_sets.append(([cycles[i].get((t.name, up)) for t in types], sidx, sel))
+        pz = nd.new('ShaderNodeSeparateXYZ'); ln.new(pos, pz.inputs[0])
+        zz = nd.new('GeometryNodeSwitch'); zz.input_type = 'FLOAT'
+        ln.new(op('GREATER_THAN', ins, 0.5), zz.inputs['Switch']); ln.new(pz.outputs['Z'], zz.inputs['False']); ln.new(zst, zz.inputs['True'])
+        pc = nd.new('ShaderNodeCombineXYZ')
+        ln.new(pz.outputs['X'], pc.inputs['X']); ln.new(pz.outputs['Y'], pc.inputs['Y']); ln.new(zz.outputs[0], pc.inputs['Z'])
+        pos = pc.outputs[0]
+        on_stairs = ins if on_stairs is None else op('MAXIMUM', on_stairs, ins)
     setp = nd.new('GeometryNodeSetPosition'); ln.new(gi.outputs[0], setp.inputs['Geometry']); ln.new(pos, setp.inputs['Position'])
     al = nd.new('FunctionNodeAlignRotationToVector'); al.axis = 'Y'
     ln.new(face, al.inputs['Vector'])
     import viz_people
-    ln.new(viz_people.instance_by_type(nd, ln, setp.outputs[0], types, kind, idx, al.outputs[0]), go.inputs[0])
+    flat_sel = None if on_stairs is None else op('SUBTRACT', 1.0, on_stairs)
+    out = viz_people.instance_by_type(nd, ln, setp.outputs[0], types, kind, idx, al.outputs[0], selection=flat_sel)
+    if st_sets:
+        join = nd.new('GeometryNodeJoinGeometry')
+        for st_types, sidx, sel in reversed(st_sets):
+            if any(st_types):
+                ln.new(viz_people.instance_by_type(nd, ln, setp.outputs[0], st_types, kind, sidx, al.outputs[0], selection=sel),
+                       join.inputs[0])
+        ln.new(out, join.inputs[0])
+        out = join.outputs[0]
+    ln.new(out, go.inputs[0])
     for i, n in enumerate(nd):
         n.location = ((i % 8) * 220, -(i // 8) * 260)
 
@@ -687,6 +803,11 @@ class VIEW3D_PT_people_paths(bpy.types.Panel):
         col.prop(p, "jitter"); col.prop(p, "side_jitter"); col.prop(p, "seed")
         col = layout.column(align=True)
         col.prop(p, "avoid_people"); col.prop(p, "obstacles"); col.prop(p, "avoid_distance")
+        row = layout.row(align=True)
+        row.prop(p, "use_stairs")
+        n = ob.get("people_stairs_n", 0)
+        row.label(text=("%d flight%s" % (n, "" if n == 1 else "s")) if n else "", icon='MOD_ARRAY' if n else 'NONE')
+        layout.operator("people.mark_stairs", icon='MOD_ARRAY')
         col = layout.column(align=True)
         sub = col.column(align=True); sub.active = p.direction == 'BOTH'
         sub.prop(p, "avoid_walkers"); sub.prop(p, "personal_space")
