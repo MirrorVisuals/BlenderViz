@@ -348,11 +348,13 @@ def signal_state(cr, t):
 
 def arm_state(jp, n_groups, g, t, far=False):
     """A junction arm (in signal group g) at time t: opposite arms share a green, then cars turning
-    across get a short green of their own; the groups take turns, then all walkers cross.
+    across get a short green of their own; the groups take turns. People crossing an arm get their
+    green man with the cars driving alongside them.
     Returns (cars, walkers); far: for the cars turning across."""
     arrow = jp.arrow + AMBER + ALL_RED if jp.arrow > 0 else 0.0
     slot = jp.green + AMBER + ALL_RED + arrow
-    walk = jp.walk + PED_CLEAR if jp.walk > 0 else 0.0
+    own = n_groups < 2                     # walkers only get a phase of their own with one group
+    walk = jp.walk + PED_CLEAR if (jp.walk > 0 and own) else 0.0
     cyc = n_groups * slot + walk
     x = (t + jp.offset) % cyc
     x0 = g * slot
@@ -362,7 +364,17 @@ def arm_state(jp, n_groups, g, t, far=False):
     car = phase(x0, jp.green)
     if far and jp.arrow > 0 and car == "R":
         car = phase(x0 + jp.green + AMBER + ALL_RED, jp.arrow)
-    w = "G" if jp.walk > 0 and n_groups * slot <= x < n_groups * slot + jp.walk else "R"
+    w = "R"
+    if jp.walk > 0:
+        if own:
+            w = "G" if n_groups * slot <= x < n_groups * slot + jp.walk else "R"
+        else:
+            # walkers crossing this arm go with the traffic alongside them: while the other groups
+            # have green (cars turning in give way to them)
+            span = min(jp.walk, jp.green - 2.0)
+            for h in range(n_groups):
+                if h != g and h * slot <= x < h * slot + span:
+                    w = "G"
     return car, w
 
 
@@ -1227,6 +1239,10 @@ def simulate(scene, tracks, juncs, rng, peds=None):
                         c.want = c.next.turn
                 if c.next is None:
                     acc = min(acc, idm(c.v, v0, max(0.05, tr.length - 1.0 - (c.s + c.L / 2)), c.v))
+            if tr.kind == "turn" and zon.get(("j", id(tr.junction), tr.exit.start[2]["index"])):
+                gz = tr.length - (c.s + c.L / 2) - 0.4
+                if gz > -0.5:
+                    acc = min(acc, idm(c.v, v0, max(0.05, gz + GAP0 - 0.3), c.v))
             tracks_now = [tr] + ([c.lc["from"]] if c.lc is not None and c.lc["moving"] and c.lc["from"] is not tr else [])
             for tk in tracks_now:
                 o, g = leader(c, tk, c.s)
@@ -1444,7 +1460,17 @@ def _corner(J, arm_a, side_a, arm_b, side_b, u_a, u_b, p0, p1):
 
 class Ped:
     __slots__ = ("id", "typ", "walk", "s", "dir", "u", "v", "walked", "path", "acc", "ps", "wait", "key", "then",
-                 "standing", "t_stand", "frames", "on_road", "face", "gone")
+                 "standing", "t_stand", "frames", "on_road", "face", "gone", "ut", "vb", "slot")
+
+
+def keep_right(w, d, rng):
+    """Where on the pavement someone walking way d keeps: their right-hand half (the kerb side when
+    the kerb is on their right), so people coming the other way pass them."""
+    lo, hi = 0.35, max(0.4, w.pw - 0.45)
+    if hi - lo < 0.9:
+        return rng.uniform(lo, hi)
+    mid = (lo + hi) / 2
+    return rng.uniform(lo, mid - 0.1) if d * w.side > 0 else rng.uniform(mid + 0.1, hi)
 
 
 def _path(pts):
@@ -1522,13 +1548,14 @@ class PedSim:
         p.typ = self.rng.randrange(len(self.types))
         ty = self.types[p.typ]
         p.walk, p.s, p.dir = w, s, d
-        p.u = self.rng.uniform(0.35, max(0.4, w.pw - 0.45))
-        p.v = ty["speed"] * self.rng.uniform(0.92, 1.08)
+        p.u = p.ut = keep_right(w, d, self.rng)
+        p.v = p.vb = ty["speed"] * self.rng.uniform(0.92, 1.08)
         p.walked = self.rng.uniform(0.0, ty["prog"][-1])
         p.path = None
         p.standing, p.t_stand, p.frames, p.on_road, p.gone = False, 0.0, [], False, False
         p.key = None
         p.face = None
+        p.slot = None
         return p
 
     # -- signals and zebras
@@ -1565,6 +1592,19 @@ class PedSim:
             return True
         if self.walk_light(key, ref, arm, t) != "G":
             return False
+        if key[0] == "j":
+            J = ref
+            for c in cars:
+                tr = c.track
+                if tr.kind == "turn" and tr.junction is J and tr.exit.start[2] is arm and \
+                        tr.length - (c.s + c.L / 2) < 4.0:
+                    return False                         # a car about to turn in over the crossing
+                if tr.kind == "lane" and tr.start and tr.start[0] == "junction" and tr.start[1] is J and \
+                        tr.start[2] is arm and c.s - c.L / 2 < ZEBRA + 0.5:
+                    return False                         # one just driving out over it
+                if tr.kind == "lane" and tr.end and tr.end[0] == "junction" and tr.end[1] is J and \
+                        tr.end[2] is arm and c.s + c.L / 2 > tr.length - ZEBRA - 0.5:
+                    return False                         # one going in over it
         return self.time_left(key, ref, arm, t) + PED_CLEAR >= across / max(0.5, p.v)
 
     # -- moving
@@ -1573,22 +1613,29 @@ class PedSim:
         w, o = p.walk, p.walk.other
         rng = self.rng
         side = (key, w.side)
-        row = self.queue.get(side, 0)
-        self.queue[side] = row + 1
-        off = rng.uniform(-1.1, 1.1)
+        taken = self.queue.setdefault(side, set())
+        idx = next(i for i in range(64) if i not in taken)
+        taken.add(idx)
+        row, j = divmod(idx, 3)                          # three abreast, then rows behind
+        off = -w.side * (0.25 + 0.55 * j) + rng.uniform(-0.05, 0.05)   # keep right on the zebra
         sk = s_c + off
         cur = w.point(p.s, p.u)
-        kerb = w.point(sk, 0.3 + 0.55 * (row % 3))
+        kerb = w.point(sk, 0.3 + 0.55 * row)
+        p.slot = (side, idx, (sk, 0.3 + 0.55 * row))
         edge = w.point(sk, -0.15)
         edge2 = o.point(sk, -0.15)
         kerb2 = o.point(sk, 0.3)
         d2 = p.dir if rng.random() < 0.7 else -p.dir
-        u2 = rng.uniform(0.35, max(0.4, o.pw - 0.45))
+        u2 = keep_right(o, d2, rng)
         s2 = sk + d2 * 1.5
         exitp = o.point(s2, u2)
-        pts = [cur, kerb, edge, edge2, kerb2, exitp]
+        back = o.point(sk, min(max(u2, 1.5), max(0.4, o.pw - 0.45)))   # behind anyone waiting there
+        # come up behind the people already waiting, then step forward into the free place
+        u_app = min(max(1.4, 0.3 + 0.55 * row + 0.6), max(0.4, w.pw - 0.45))
+        app = [w.point(p.s, u_app), w.point(sk, u_app)] if u_app > 0.3 + 0.55 * row + 0.3 else []
+        pts = [cur] + app + [kerb, edge, edge2, kerb2, back, exitp]
         p.path, p.acc = _path(pts)
-        p.ps, p.wait = 0.0, 1
+        p.ps, p.wait = 0.0, 1 + len(app)
         p.key = (key, ref, arm)
         p.then = ("walk", o, s2, d2, u2)
         p.face = (edge2 - edge).normalized()
@@ -1613,6 +1660,48 @@ class PedSim:
         p.path, p.acc = _path(pts)
         p.ps, p.wait, p.key = 0.0, None, None
         p.then = ("walk", w2, s2, d2, u2)
+        p.ut = keep_right(w2, d2, self.rng)
+
+    def give_way(self, lst, obstacles, dt):
+        """People on one pavement: step aside for someone coming the other way, someone slower or a
+        group waiting at the kerb, or slow down behind them when there is no room; drift back to
+        their own side once past."""
+        ents = [(q.s, q.u, q.v, q.dir, q) for q in lst] + [(s_, u_, 0.0, 0, None) for s_, u_ in obstacles]
+        for p in lst:
+            w = p.walk
+            lo, hi = 0.35, max(0.4, w.pw - 0.45)
+            blocker, bd = None, 9.0
+            for e in ents:
+                if e[4] is p:
+                    continue
+                ds = (e[0] - p.s) * p.dir
+                look = 2.0 if e[3] == p.dir else 3.2
+                if 0.0 < ds < look and abs(e[1] - p.u) < 0.6 and ds < bd:
+                    if e[3] == p.dir and e[2] >= p.vb - 0.02:
+                        continue                         # going the same way, as fast: no matter
+                    blocker, bd = e, ds
+            p.v = p.vb
+            if blocker is not None:
+                qs, qu, qv, qd, q = blocker
+                right = -1.0 if p.dir * w.side > 0 else 1.0     # u goes down towards the kerb
+                moved = False
+                for side in (right, -right):
+                    u2 = qu + side * 0.7
+                    if lo <= u2 <= hi and not any(e[4] is not p and e[4] is not q and abs(e[0] - p.s) < 2.5
+                                                  and abs(e[1] - u2) < 0.5 for e in ents):
+                        p.ut, moved = u2, True
+                        break
+                if not moved:
+                    p.v = min(p.vb, qv) if qd == p.dir else 0.4       # behind them, or squeeze past
+            elif hi - lo >= 0.9:
+                mid = (lo + hi) / 2
+                band = (lo, mid - 0.1) if p.dir * w.side > 0 else (mid + 0.1, hi)
+                if not band[0] <= p.ut <= band[1]:
+                    u2 = min(max(p.ut, band[0]), band[1])
+                    if not any(e[4] is not p and abs(e[0] - p.s) < 2.5 and abs(e[1] - u2) < 0.5 for e in ents):
+                        p.ut = u2                        # back to their own side
+            step = 1.0 * dt
+            p.u += max(-step, min(step, p.ut - p.u))
 
     def step(self, t, dt, cars):
         rng = self.rng
@@ -1622,6 +1711,14 @@ class PedSim:
                 self.peds.append(self.new_ped(w, (w.a - 0.5) if end == "a" else (w.b + 0.5), 1 if end == "a" else -1, t))
                 dens = w.road.traffic_road.people / 100.0
                 self.arrive[(wid, end)] = t + max(0.8, rng.expovariate(dens * 1.3 / 2.0))
+        on_walk, waiting = {}, {}
+        for p in self.peds:
+            if p.path is None:
+                on_walk.setdefault(p.walk.id, []).append(p)
+            elif p.key is not None and not p.on_road and p.slot is not None:
+                waiting.setdefault(p.walk.id, []).append(p.slot[2])
+        for wid, lst in on_walk.items():
+            self.give_way(lst, waiting.get(wid, ()), dt)
         for p in self.peds:
             if p.path is None:
                 w = p.walk
@@ -1662,17 +1759,23 @@ class PedSim:
                 key = p.key[0]
                 self.want[key] = max(0, self.want.get(key, 0) - 1)
                 self.on_zebra[key] = self.on_zebra.get(key, 0) + 1
-                side = (key, p.walk.side)
-                self.queue[side] = max(0, self.queue.get(side, 0) - 1)
-            p.ps += p.v * dt
-            p.walked += p.v * dt
+                if p.slot is not None:
+                    self.queue.get(p.slot[0], set()).discard(p.slot[1])
+                    p.slot = None
+            v = 1.3 if p.key is not None else p.v             # everyone crosses at the same pace
+            p.ps += v * dt
+            p.walked += v * dt
             if p.on_road and p.wait is not None and p.ps >= p.acc[p.wait + 3]:
                 p.on_road = False
+                p.wait = None                            # across: no more waiting on this path
                 key = p.key[0]
                 self.on_zebra[key] = max(0, self.on_zebra.get(key, 0) - 1)
+                p.standing = False
             if p.ps >= p.acc[-1]:
                 _, w2, s2, d2, u2 = p.then
                 p.walk, p.s, p.dir, p.u = w2, s2, d2, u2
+                if p.key is not None:
+                    p.ut = u2
                 p.path, p.key, p.wait, p.face = None, None, None, None
         gone = [p for p in self.peds if p.gone]
         for p in gone:
@@ -1705,7 +1808,8 @@ class PedSim:
                 fi = min(ty["n"] - 1, max(0, bisect.bisect_right(prog, x) - 1))
                 mode = 0
             yaw = math.atan2(head.y, head.x) - math.pi / 2
-            p.frames.append((frame, pos.x, pos.y, pos.z, yaw, mode, fi))
+            state = 0 if p.path is None else (1 if p.key is not None else 2)
+            p.frames.append((frame, pos.x, pos.y, pos.z, yaw, mode, fi, state))
 
 
 _PED_GROUP = "Traffic Person"
