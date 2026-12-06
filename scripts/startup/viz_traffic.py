@@ -22,6 +22,7 @@ STEP = 0.5                      # road sampling, metres
 AMBER, ALL_RED, PED_CLEAR = 3.0, 2.0, 5.0
 ZEBRA = 3.0                     # zebra width along the road
 STOP_BACK = 1.5                 # stop line distance before the zebra
+APPROACH = 1.6                  # metres before the kerb where waiting people fall into step to stop
 LC_SIGNAL, LC_MOVE = 1.6, 3.0   # lane change: signal first, then move over
 BLINK = 1.5                     # indicator flashes a second
 
@@ -105,6 +106,7 @@ def signal_materials():
         _material("Traffic Signal Green", (0.0, 0.06, 0.03), 0.2, [("g", 3.0)], (0.05, 1.0, 0.45)),
         _material("Traffic Walk Red", (0.08, 0.0, 0.0), 0.2, [("pr", 3.0)], (1.0, 0.03, 0.01)),
         _material("Traffic Walk Green", (0.0, 0.06, 0.03), 0.2, [("pg", 3.0)], (0.05, 1.0, 0.45)),
+        _material("Traffic Signal Arrow", (0.0, 0.06, 0.03), 0.2, [("ar", 3.0)], (0.05, 1.0, 0.45)),
     ]
 
 
@@ -760,8 +762,9 @@ def build_junction(J):
     return _own_object(J.ob.name, "Junction", me, J.ob.name + " Surface")
 
 
-def _signal_head(bm, base, face, across, with_walk=True):
-    """A pole at base with a car signal looking along face and a walk signal looking across."""
+def _signal_head(bm, base, face, across, with_walk=True, arrow=0):
+    """A pole at base with a car signal looking along face and a walk signal looking across.
+    arrow: +1 / -1 adds a green arrow for turning across, pointing to the drivers' left / right."""
     Z = Vector((0, 0, 1))
     _box(bm, base + Z * 1.6, (face, face.cross(Z), Z), (0.1, 0.1, 3.2), 0)
     side = face.cross(Z)
@@ -769,6 +772,17 @@ def _signal_head(bm, base, face, across, with_walk=True):
     _box(bm, head, (face, side, Z), (0.22, 0.32, 0.92), 1)
     for i, mat in enumerate((2, 3, 4)):
         _quad(bm, head + face * 0.112 + Z * (0.28 - 0.28 * i), side, Z, 0.2, 0.2, mat)
+    if arrow:
+        # a small box beside the green lamp, on the side the turn goes, with an arrow on it
+        drv_left = -side                                  # seen by the driver facing the signal
+        a_c = head - Z * 0.28 + drv_left * (arrow * 0.3)
+        _box(bm, a_c, (face, side, Z), (0.2, 0.26, 0.26), 1)
+        c = a_c + face * 0.102
+        d = drv_left * arrow
+        tip, back = c + d * 0.09, c - d * 0.07
+        vs = [bm.verts.new(v) for v in (tip, c + Z * 0.07, c - Z * 0.07)]
+        bm.faces.new(vs).material_index = 7
+        _quad(bm, (c + back) / 2, d, Z, 0.08, 0.04, 7)
     if with_walk:
         ph = base + Z * 2.15 + across * 0.14
         _box(bm, ph, (across, across.cross(Z), Z), (0.16, 0.26, 0.5), 1)
@@ -787,15 +801,18 @@ def _signal_object(tag, kind, bm, state_fn, scene):
     if ob.animation_data:
         ob.animation_data_clear()
     fps = scene.render.fps / scene.render.fps_base
-    keys = {k: [] for k in ("r", "a", "g", "pr", "pg")}
+    keys = {k: [] for k in ("r", "a", "g", "pr", "pg", "ar")}
     prev = None
     for f in range(scene.frame_start - 1, scene.frame_end + 2):
-        car, walk = state_fn((f - scene.frame_start) / fps)
-        if (car, walk) != prev:
-            vals = {"r": car == "R", "a": car == "A", "g": car == "G", "pr": walk == "R", "pg": walk == "G"}
+        st = state_fn((f - scene.frame_start) / fps)
+        car, walk = st[0], st[1]
+        arw = len(st) > 2 and st[2]
+        if (car, walk, arw) != prev:
+            vals = {"r": car == "R", "a": car == "A", "g": car == "G", "pr": walk == "R", "pg": walk == "G",
+                    "ar": bool(arw)}
             for k, v in vals.items():
                 keys[k].append((float(f), 1.0 if v else 0.0))
-            prev = (car, walk)
+            prev = (car, walk, arw)
     for k in keys:
         ob[k] = 0.0
     _keys(ob, {('["%s"]' % k, 0): v for k, v in keys.items()}, constant=True)
@@ -834,10 +851,15 @@ def build_signals(scene, roads, juncs):
             p = a["p"] + u * (ZEBRA + STOP_BACK + 0.4)
             p.z = J.at.z
             bm = bmesh.new()
-            _signal_head(bm, p + right * (half_width(r) + 0.45) + Z * r.kerb, u, -right)
+            arrow = (1 if r.drive == 'RIGHT' else -1) if (J.jp.arrow > 0 and a.get("opposite") is not None) else 0
+            _signal_head(bm, p + right * (half_width(r) + 0.45) + Z * r.kerb, u, -right, arrow=arrow)
             tag = "%s arm %d" % (J.ob.name, a["index"])
             n, g = len(J.groups), J.group_of[a["index"]]
-            _signal_object(tag, "Signals", bm, lambda t, J=J, g=g, n=n: arm_state(J.jp, n, g, t), scene)
+            def state(t, J=J, g=g, n=n):
+                car, walk = arm_state(J.jp, n, g, t)
+                far = arm_state(J.jp, n, g, t, True)[0]
+                return car, walk, far == "G" and car != "G"
+            _signal_object(tag, "Signals", bm, state, scene)
             keep.add((tag, "Signals"))
     return keep
 
@@ -1509,7 +1531,7 @@ def _corner(J, arm_a, side_a, arm_b, side_b, u_a, u_b, p0, p1):
 
 class Ped:
     __slots__ = ("id", "typ", "walk", "s", "dir", "u", "v", "walked", "path", "acc", "ps", "wait", "key", "then",
-                 "standing", "t_stand", "frames", "on_road", "face", "gone", "ut", "vb", "slot")
+                 "standing", "t_stand", "frames", "on_road", "face", "gone", "ut", "vb", "slot", "goal")
 
 
 def keep_right(w, d, rng):
@@ -1559,9 +1581,61 @@ def ped_types():
                      and "wait" in a.get("people_motion", "").lower()), None) or \
             next((a for a in stands if a.get("people_person") == w.get("people_person")), None)
         out.append({"walk": w, "idle": idle, "prog": prog, "n": n, "speed": float(w.get("people_speed", 1.3)),
+                    "together": [prog[i] for i in together_frames(w, n)],
                     "idle_n": int(idle.get("people_frames", 0)) if idle else 0,
                     "idle_step": int(idle.get("people_step", 2)) if idle else 2})
     return out
+
+
+def together_frames(w, n):
+    """The frames of a walk cycle where the feet are closest together (every step has one): a walker
+    stops on one of them, so the switch to the standing motion doesn't jump."""
+    got = w.get("people_together2")
+    if got is not None and len(got) >= 1:
+        return [int(i) for i in got]
+    obs = sorted((o for o in w.all_objects if o.type == 'MESH'), key=lambda o: o.name)[:n]
+    spread = []
+    for o in obs:
+        me = o.data
+        co = [0.0] * (3 * len(me.vertices))
+        me.vertices.foreach_get("co", co)
+        zs = co[2::3]
+        if not zs:
+            spread.append(1e9)
+            continue
+        low = min(zs) + 0.06
+        xs = [co[3 * i] for i, z in enumerate(zs) if z < low]
+        ys = [co[3 * i + 1] for i, z in enumerate(zs) if z < low]
+        spread.append(max(max(xs) - min(xs), max(ys) - min(ys)))
+    m = len(spread)
+    if m < 3:
+        return [0]
+    lo, hi = min(spread), max(spread)
+    out = []
+    for i in range(m):                         # local minima well below the widest stride
+        win = [spread[(i + d) % m] for d in range(-3, 4)]
+        if spread[i] == min(win) and spread[i] < lo + 0.4 * (hi - lo):
+            if not out or i - out[-1] > 3:
+                out.append(i)
+    out = out or [min(range(m), key=lambda i: spread[i])]
+    try:
+        w["people_together2"] = out
+    except Exception:
+        pass
+    return out
+
+
+def _stop_goal(walked, rest, cycle, together):
+    """Where the walk cycle should be when someone `rest` metres from their stop gets there: the
+    nearest 'feet together' phase, so they reach it in step."""
+    end = walked + rest
+    best = None
+    for ph in together:
+        for c in (-1, 0, 1):
+            g = (end // cycle + c) * cycle + ph
+            if best is None or abs(g - end) < abs(best - end):
+                best = g
+    return best
 
 
 class PedSim:
@@ -1621,6 +1695,7 @@ class PedSim:
         p.key = None
         p.face = None
         p.slot = None
+        p.goal = None
         return p
 
     # -- signals and zebras
@@ -1851,8 +1926,19 @@ class PedSim:
                     self.queue.get(p.slot[0], set()).discard(p.slot[1])
                     p.slot = None
             v = 1.3 if p.key is not None else p.v             # everyone crosses at the same pace
+            k = 1.0
+            if p.wait is not None and not p.on_road and p.key is not None:
+                rest = p.acc[p.wait] - p.ps
+                if 0.0 < rest < APPROACH:
+                    ty = self.types[p.typ]
+                    goal = _stop_goal(p.walked, rest, ty["prog"][-1], ty["together"])
+                    k = min(1.3, max(0.7, (goal - p.walked) / rest))
+                    p.goal = True
             p.ps += v * dt
-            p.walked += v * dt
+            p.walked += v * dt * k
+            if p.goal and p.wait is not None and p.ps >= p.acc[p.wait] - 0.02:
+                ty = self.types[p.typ]                       # arrived: in step to stand from here
+                p.walked, p.goal = _stop_goal(p.walked, 0.0, ty["prog"][-1], ty["together"]), None
             if p.on_road and p.wait is not None and p.ps >= p.acc[p.wait + 3]:
                 p.on_road = False
                 p.wait = None                            # across: no more waiting on this path
@@ -2856,6 +2942,99 @@ def add_light(context, at):
     return ob
 
 
+def _line_curve(name, pts, at):
+    cd = bpy.data.curves.new(name, 'CURVE')
+    cd.dimensions = '3D'
+    sp = cd.splines.new('POLY')
+    sp.points.add(len(pts) - 1)
+    for q, (x, y) in zip(sp.points, pts):
+        q.co = (at.x + x, at.y + y, at.z, 1.0)
+    ob = bpy.data.objects.new(name, cd)
+    _root().objects.link(ob)
+    return ob
+
+
+def add_preset(context, kind, at):
+    """A ready street at `at`: STREET (a road with walk lines on both sides, one crossing with a light
+    and one zebra), CROSSROADS (two roads crossing, with lights) or TEE (one road ending on another)."""
+    global _BUSY
+    scene = context.scene
+    made = []
+    _BUSY = True
+    try:
+        if kind == 'STREET':
+            car = _line_curve("Street", [(-100, 0), (100, 0)], at)
+            car.traffic_road.enabled = True
+            car.traffic_road.pavement = 0.0
+            car.traffic_road.people = 0.0
+            e = half_width(car.traffic_road) + 2.0
+            made = [car]
+            # two walks, each along one pavement and across the road to the other (at the light, at the zebra)
+            for name, pts in (("Walk Light", [(-100, e), (-20, e), (-20, -e), (100, -e)]),
+                              ("Walk Zebra", [(-100, -e - 1.5), (30, -e - 1.5), (30, e + 1.5), (100, e + 1.5)])):
+                ob = _line_curve(name, pts, at)
+                ob.traffic_walk.enabled = True
+                made.append(ob)
+        else:
+            a = _line_curve("Road A", [(-100, 0), (100, 0)], at)
+            b = _line_curve("Road B", [(0, -100), (0, 100 if kind == 'CROSSROADS' else 0)], at)
+            for ob in (a, b):
+                r = ob.traffic_road
+                r.enabled = True
+                r.pavement = 0.0
+                r.people = 0.0
+            made = [a, b]
+    finally:
+        _BUSY = False
+    if kind == 'STREET':
+        rebuild_all(scene)
+        add_light(context, at + Vector((-20.0, 0.0, 0.0)))
+        return made
+    if not scene.traffic_auto_junctions:
+        add_junction(context, at.copy())
+    else:
+        rebuild_all(scene)
+    J = min(LAST.get("juncs") or (), key=lambda J: (J.at.to_2d() - at.to_2d()).length, default=None)
+    d = (J.R if J is not None else 6.25) + 1.5             # on the junction's zebras
+    lines = [("Walk N", [(-60, d), (60, d)]), ("Walk S", [(-60, -d), (60, -d)])]
+    if kind == 'CROSSROADS':
+        lines += [("Walk E", [(d, -60), (d, 60)]), ("Walk W", [(-d, -60), (-d, 60)])]
+    else:
+        lines += [("Walk E", [(d, -60), (d, d)]), ("Walk W", [(-d, -60), (-d, d)])]
+    _BUSY = True
+    try:
+        for name, pts in lines:
+            ob = _line_curve(name, pts, at)
+            ob.traffic_walk.enabled = True
+            made.append(ob)
+    finally:
+        _BUSY = False
+    rebuild_all(scene)
+    return made
+
+
+class TRAFFIC_OT_add_preset(bpy.types.Operator):
+    """Add a ready-made street at the 3D cursor, drawn as car lines and walk lines you can then edit"""
+    bl_idname = "traffic.add_preset"
+    bl_label = "Add Street Preset"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    kind: EnumProperty(name="Preset", items=(
+        ('STREET', "Street", "A road with walk lines on both sides, a crossing with lights and a zebra"),
+        ('CROSSROADS', "Crossroads", "Two roads crossing, with traffic lights and zebras on every arm"),
+        ('TEE', "T-Junction", "A road ending on another, with lights and zebras")))
+
+    def execute(self, context):
+        made = add_preset(context, self.kind, context.scene.cursor.location.copy())
+        for o in context.selected_objects:
+            o.select_set(False)
+        for o in made:
+            o.select_set(True)
+        if made:
+            context.view_layer.objects.active = made[0]
+        return {'FINISHED'}
+
+
 class TRAFFIC_OT_add_light(bpy.types.Operator):
     """Put a traffic light on a walk line where it crosses a car line, near the 3D cursor: people wait
     at it for the green man, cars stop when it is red for them"""
@@ -2922,6 +3101,7 @@ class TRAFFIC_PT_road(bpy.types.Panel):
         row.operator("traffic.add_light", icon='LIGHT')
         row.operator("traffic.add_junction", text="Junction", icon='ADD')
         lay.prop(context.scene, "traffic_auto_junctions")
+        lay.operator_menu_enum("traffic.add_preset", "kind", text="Add Preset", icon='PRESET')
         lay.operator("traffic.update", icon='FILE_REFRESH')
 
     def draw(self, context):
@@ -3010,7 +3190,7 @@ class TRAFFIC_PT_road(bpy.types.Panel):
 CLASSES = (TrafficCrossing, TrafficRoad, TrafficJunction, TrafficWalk, TrafficLight, TRAFFIC_OT_new_road,
            TRAFFIC_OT_update, TRAFFIC_OT_remove_road, TRAFFIC_OT_add_crossing, TRAFFIC_OT_remove_crossing,
            TRAFFIC_OT_add_junction, TRAFFIC_OT_remove_junction, TRAFFIC_OT_add_people, TRAFFIC_OT_car_line,
-           TRAFFIC_OT_walk_line, TRAFFIC_OT_remove_line, TRAFFIC_OT_add_light, TRAFFIC_OT_remove_light,
+           TRAFFIC_OT_walk_line, TRAFFIC_OT_remove_line, TRAFFIC_OT_add_light, TRAFFIC_OT_remove_light, TRAFFIC_OT_add_preset,
            TRAFFIC_PT_road)
 
 
