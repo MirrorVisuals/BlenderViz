@@ -214,6 +214,13 @@ class JunctionTest(unittest.TestCase):
         self.assertIsNotNone(bpy.data.objects.get("Junction Surface"))
         sig = [o for o in bpy.data.objects if o.get("traffic_kind") == "Signals"]
         self.assertEqual(len(sig), 4)
+        for o in sig:     # every arm shows the turn arrow at some point of the cycle, never with its own green
+            act = o.animation_data.action
+            ar, g = (act.fcurve_ensure_for_datablock(o, '["%s"]' % k) for k in ("ar", "g"))
+            on = [k.co.x for k in ar.keyframe_points if k.co.y > 0.5]
+            self.assertTrue(on, "%s has no arrow phase" % o.name)
+            for x in on:
+                self.assertLess(g.evaluate(x + 0.5), 0.5)
         turns = self.check(TR.LAST["cars"], TR.LAST["tracks"], "crossroads")
         for k in "LRS":
             self.assertGreater(turns.get(k, 0), 1)
@@ -531,6 +538,62 @@ class JunctionLinesTest(unittest.TestCase):
             self.assertGreater(turns.get(k, 0), 1)
         self.assertGreater(crossed, 8)
         self.assertEqual(hits, 0)
+
+
+class PresetTest(unittest.TestCase):
+    def build(self, kind):
+        have = make_test_people(frames=2400)
+        if not have:
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            sc = bpy.context.scene
+            sc.render.fps = 30
+            sc.frame_start, sc.frame_end = 1, 2400
+        from mathutils import Vector
+        made = TR.add_preset(bpy.context, kind, Vector((0, 0, 0)))
+        self.assertTrue(made)
+        return have
+
+    def test_street(self):
+        have = self.build('STREET')
+        lights = [o for o in bpy.data.objects if o.traffic_light.enabled]
+        self.assertEqual(len(lights), 1)
+        self.assertEqual(len(TR.LAST["juncs"]), 0)
+        self.assertGreaterEqual(len(TR.LAST["wcross"]), 2)
+        self.assertGreater(len(TR.LAST["cars"]), 5)
+        if have:
+            self.stops(TR.LAST["peds"])
+
+    def test_crossroads(self):
+        have = self.build('CROSSROADS')
+        self.assertEqual(len(TR.LAST["juncs"]), 1)
+        self.assertEqual(len(TR.LAST["juncs"][0].arms), 4)
+        self.assertTrue(TR.LAST["wcross"] and all(cx["junction"] is not None for cx in TR.LAST["wcross"]))
+        if have:
+            self.stops(TR.LAST["peds"])
+
+    def test_tee(self):
+        self.build('TEE')
+        self.assertEqual(len(TR.LAST["juncs"]), 1)
+        self.assertEqual(len(TR.LAST["juncs"][0].arms), 3)
+        self.assertTrue(TR.LAST["wcross"] and all(cx["junction"] is not None for cx in TR.LAST["wcross"]))
+
+    def stops(self, peds):
+        """People stop to wait on a step with their feet together, and set off from it."""
+        ty = TR.ped_types()[0]
+        n = ty["n"]
+        tog = [ty["prog"].index(x) for x in ty["together"]]
+        stops = off = 0
+        for p in peds:
+            for a, b in zip(p.frames, p.frames[1:]):
+                if a[5] == 0 and b[5] == 1:
+                    stops += 1
+                    gap = min(min((a[6] - i) % n, (i - a[6]) % n) for i in tog)
+                    if gap > 2:
+                        off += 1
+                        print("TRAFFIC out of step: person %d frame %d walk frame %d state %d" % (p.id, a[0], a[6], a[7]))
+        print("TRAFFIC stops %d, out of step %d, together frames %s of %d" % (stops, off, tog, n))
+        self.assertGreater(stops, 3)
+        self.assertLessEqual(off, stops // 10)
 
 
 if __name__ == "__main__":
