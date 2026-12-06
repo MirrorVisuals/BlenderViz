@@ -6,6 +6,7 @@ footing and nobody walks through the person ahead. People stay on a ground objec
 when one is set. Walkers are baked once (person + walking motion) and shared by all paths.
 """
 import json
+import os
 import math
 import random
 from contextlib import contextmanager
@@ -47,6 +48,62 @@ def walker_types():
     return [c for c in root.children if c.get("people_frames") and c.get("people_walker")] if root else []
 
 
+BAKE_VERSION = 6
+_CACHE_PROPS = ("people_progress", "people_table", "people_P")
+
+
+def _cache_path(key):
+    import hashlib
+    import viz_people
+    h = hashlib.md5(("%s|v%d" % (key, BAKE_VERSION)).encode("utf-8")).hexdigest()
+    return os.path.join(viz_people._cache_dir("baked"), h + ".blend")
+
+
+def cache_load(key, tag):
+    """A baked walker, actor or stair walk made before (in any file), appended from the bake cache."""
+    path = _cache_path(key)
+    if not os.path.exists(path):
+        return None
+    try:
+        with bpy.data.libraries.load(path, link=False) as (src, dst):
+            dst.collections = list(src.collections)
+            dst.objects = list(src.objects)
+    except Exception as e:
+        print("people: bake cache:", e)
+        return None
+    col = next((c for c in dst.collections if c is not None and c.get(tag) == key), None)
+    if col is None:
+        return None
+    root = walkers_root()
+    root.children.link(col)
+    own = set(col.all_objects)
+    by_name = {}
+    for o in dst.objects:
+        if o is None or o in own:
+            continue
+        if not o.users_collection:
+            root.objects.link(o)
+        by_name[o.get("people_cache_name", o.name)] = o
+    for prop in _CACHE_PROPS:
+        if prop in col and col[prop] in by_name:
+            col[prop] = by_name[col[prop]].name
+    return col
+
+
+def cache_save(key, col):
+    """Keep a baked walker, actor or stair walk for every later file."""
+    extras = []
+    for prop in _CACHE_PROPS:
+        o = bpy.data.objects.get(col.get(prop, ""))
+        if o is not None:
+            o["people_cache_name"] = o.name
+            extras.append(o)
+    try:
+        bpy.data.libraries.write(_cache_path(key), {col, *extras}, path_remap='ABSOLUTE', compress=True)
+    except Exception as e:
+        print("people: bake cache:", e)
+
+
 def progress_of(col):
     """The walker's progress table object; walkers baked before foot locking get an even one."""
     ob = bpy.data.objects.get(col.get("people_progress", ""))
@@ -57,6 +114,37 @@ def progress_of(col):
     n = int(col["people_frames"])
     stride = col["people_speed"] * n / (sc.render.fps / sc.render.fps_base)
     return viz_people.progress_object(col, [stride * i / n for i in range(n + 1)], walkers_root())
+
+
+@contextmanager
+def bake_scene(context):
+    """Bake in an empty scene of its own: each frame change then evaluates only the person being
+    baked, not everything else in the file (traffic, crowds), which made baking very slow. Needs a
+    window to show that scene in; without one (background) it bakes where it is."""
+    win = getattr(context, "window", None)
+    if win is None:
+        yield context
+        return
+    sc = context.scene
+    walkers_root()
+    tmp = bpy.data.scenes.new("_people_bake")
+    tmp.render.fps, tmp.render.fps_base = sc.render.fps, sc.render.fps_base
+    motions = bpy.data.collections.get("People Motions")
+    if motions is not None:                              # the motion rigs the people copy must be there too
+        tmp.collection.children.link(motions)
+    keep = win.scene
+    win.scene = tmp
+    try:
+        if motions is not None:
+            for lc in bpy.context.view_layer.layer_collection.children:
+                if lc.collection == motions:
+                    lc.exclude = False
+                    lc.hide_viewport = True
+        yield bpy.context
+    finally:
+        win.scene = keep
+        bpy.data.scenes.remove(tmp)
+        walkers_root()
 
 
 @contextmanager
@@ -97,6 +185,15 @@ def make_walker(context, entry, motion):
     for c in walker_types():
         if c.get("people_walker") == key:
             return c
+    col = cache_load(key, "people_walker")
+    if col is not None:
+        return col
+    with bake_scene(context) as ctx:
+        return _bake_walker(ctx, entry, motion, key)
+
+
+def _bake_walker(context, entry, motion, key):
+    import viz_people
     with posed_person(context, entry, motion) as (objs, arm, act, body):
         col, n, speed = viz_people.bake_cycle(body, arm, act, "%s %s" % (entry["key"][:24], motion["name"][:16]),
                                               frames_parent=walkers_root())
@@ -107,6 +204,8 @@ def make_walker(context, entry, motion):
         col["people_motion"] = motion["name"]
         col["people_entry"] = json.dumps(entry)          # kept so stairs walks can be made later
         col["people_motion_def"] = json.dumps(motion)
+        progress_of(col)
+        cache_save(key, col)
         return col
 
 
@@ -377,6 +476,10 @@ def rebuild(ob):
         for i, iv in enumerate(stairs):
             cycles[i] = ST.stair_cycles(bpy.context, [t for t, _ in types], iv["info"]["rise"], iv["info"]["going"],
                                         iv["info"]["risers"])
+        # people who cannot climb these stairs stay off this path (they would float over the steps)
+        able = [(t, w) for t, w in types if all((t.name, True) in c and (t.name, False) in c for c in cycles.values())]
+        if able:
+            types = able
     rnd = random.Random(p.seed)
     co, at = [], {k: [] for k in ("s0", "lat", "dir", "vel", "frames", "kind", "rate", "offset", "stride")}
     if types and L > 0.1:

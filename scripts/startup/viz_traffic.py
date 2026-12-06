@@ -250,12 +250,34 @@ class Line:
 
 # ---------------------------------------------------------------- settings
 
+_PENDING = {"scene": None}
+
+
+def _rebuild_later():
+    sc = _PENDING["scene"]
+    _PENDING["scene"] = None
+    try:
+        if sc is not None:
+            rebuild_all(sc)
+    except Exception as e:
+        print("traffic:", e)
+    return None
+
+
 def _upd(self, context):
-    if not _BUSY:
+    """A setting changed: build again. In the interface several changes made together (or a slider
+    being dragged) are built once, a moment later."""
+    if _BUSY:
+        return
+    if bpy.app.background:
         try:
             rebuild_all(context.scene)
         except Exception as e:
             print("traffic:", e)
+        return
+    if _PENDING["scene"] is None:
+        bpy.app.timers.register(_rebuild_later, first_interval=0.4)
+    _PENDING["scene"] = context.scene
 
 
 class TrafficCrossing(bpy.types.PropertyGroup):
@@ -2317,9 +2339,14 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
     fps = scene.render.fps / scene.render.fps_base
     pedsim = PedSim(scene, None, juncs, walks or [], ends or {}, types, random.Random(seed * 31 + 5), fps,
                     lines) if types else None
+    import time
+    t0 = time.time()
     cars = simulate(scene, tracks, juncs, rng, pedsim)
+    t1 = time.time()
     peds = [p for p in (pedsim.done + pedsim.peds) if p.frames] if pedsim else []
     build_peds(scene, peds, types)
+    t2 = time.time()
+    LAST["timing"] = {"simulate": round(t1 - t0, 2), "people objects": round(t2 - t1, 2)}
     LAST["peds"] = peds
     LAST["walks"] = walks
     for c in cars:
@@ -2364,6 +2391,7 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
         steps[("hide_viewport", 0)] = vis
         _keys(ob, steps, constant=True)
     col["traffic_cars"] = len(cars)
+    LAST.setdefault("timing", {})["car objects"] = round(time.time() - t2, 2)
     LAST["cars"] = cars
     LAST["tracks"] = tracks
     return col, cars

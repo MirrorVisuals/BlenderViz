@@ -402,6 +402,7 @@ def _motion_holder():
     col = bpy.data.collections.get("People Motions")
     if col is None:
         col = bpy.data.collections.new("People Motions")
+    if col.name not in bpy.context.scene.collection.children:     # also in a scene made for baking
         bpy.context.scene.collection.children.link(col)
     for lc in bpy.context.view_layer.layer_collection.children:
         if lc.collection == col:
