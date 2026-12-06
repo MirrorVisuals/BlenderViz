@@ -397,7 +397,9 @@ class StairsTest(unittest.TestCase):
             Ps = [v.co.x for v in bpy.data.objects[col["people_P"]].data.vertices]
             obs = sorted(col.objects, key=lambda o: o.name)
             self.assertEqual(len(Ps), len(obs))
-            self.assertTrue(all(b_ >= a_ - 1e-6 for a_, b_ in zip(Ps, Ps[1:])))      # never walks backwards
+            back = [(i, round(a_, 3), round(b_, 3)) for i, (a_, b_) in enumerate(zip(Ps, Ps[1:])) if b_ < a_ - 1e-6]
+            self.assertFalse(back, "walks backwards (%s): %s, P object %s, %d values" % (
+                "up" if up else "down", back[:6], col["people_P"], len(Ps)))
             sg = 1.0 if up else -1.0
             sunk, total, bad = 0, 0, []
             # the walk clip itself dips a little into flat ground at some frames: allow as much

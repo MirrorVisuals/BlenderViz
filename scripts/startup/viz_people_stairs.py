@@ -281,12 +281,23 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
     import viz_people
     import viz_people_paths as PP
     import viz_people_retarget as RT
-    key = "%s|stairs2|%s|%d|%d|%d" % (walker["people_walker"], "up" if up else "down",
+    key = "%s|stairs3|%s|%d|%d|%d" % (walker["people_walker"], "up" if up else "down",
                                       round(rise * 1000), round(going * 1000), risers)
     root = PP.walkers_root()
     for c in root.children:
         if c.get("people_stair_key") == key:
             return c
+    cached = PP.cache_load(key, "people_stair_key")
+    if cached is not None:
+        return cached
+    with PP.bake_scene(context) as ctx:
+        return _bake_stair(ctx, walker, rise, going, up, risers, key, root)
+
+
+def _bake_stair(context, walker, rise, going, up, risers, key, root):
+    import viz_people
+    import viz_people_paths as PP
+    import viz_people_retarget as RT
     try:
         entry = json.loads(walker["people_entry"])
         motion = json.loads(walker["people_motion_def"])
@@ -465,7 +476,8 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
                         straight = Vector((v.x, -0.03 * v.length, 0.0))
                         straight.z = math.sqrt(max(1e-6, v.length ** 2 - straight.x ** 2 - straight.y ** 2))
                         want_v = v.lerp(straight, ww)
-                    _turn_bone(spine[0], arm, base_w, base_w + v, base_w + want_v)
+                    if v.angle(want_v, 0.0) < math.radians(25):          # a small correction, never a fall
+                        _turn_bone(spine[0], arm, base_w, base_w + v, base_w + want_v)
                     vl.update()
                     if not up:
                         hb = mw() @ head_b.head
@@ -501,6 +513,16 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
                 me.name = "%s_%03d" % (name, len(meshes))
                 pts.append(p); meshes.append(me); Ps.append(pnow)
             seg_ranges[seg] = (first, len(meshes))
+        # a person that came out bent or tipped over is better left off the stairs than shown falling
+        tall = float(p0[:, 2].max() - p0[:, 2].min())
+        low = min(float(q[:, 2].max() - q[:, 2].min()) for q in pts) if pts else tall
+        if low < 0.85 * tall:
+            for me in meshes:
+                bpy.data.meshes.remove(me)
+            bpy.data.collections.remove(col)
+            top.matrix_world = base
+            sc.frame_set(keep_frame)
+            raise ValueError("%s: the stair walk comes out bent (%.2f of %.2f m tall)" % (entry["key"], low, tall))
         for i, me in enumerate(meshes):
             nxt = pts[min(i + 1, len(pts) - 1)]
             a = me.attributes.new("velocity", 'FLOAT_VECTOR', 'POINT'); a.data.foreach_set("vector", ((nxt - pts[i]) * fps).ravel())
@@ -551,6 +573,7 @@ def bake_stair_cycle(context, walker, rise, going, up, risers=8):
     col["people_speed"] = (Ps[-1] - Ps[0]) * fps / max(1.0, tau[js[-1]])
     col["people_time"] = tau[js[-1]]
     col["people_person"] = walker.get("people_person", "")
+    PP.cache_save(key, col)
     return col
 
 

@@ -53,6 +53,18 @@ def make_actor(context, entry, motion, role, frames=120, step=2):
     for c in PP.walker_types() + actor_types():
         if c.get("people_actor") == key:
             return c
+    col = PP.cache_load(key, "people_actor")
+    if col is not None:
+        return col
+    with PP.bake_scene(context) as ctx:
+        return _bake_actor(ctx, entry, motion, role, frames, step, key)
+
+
+def _bake_actor(context, entry, motion, role, frames, step, key):
+    import viz_people
+    import viz_people_browser as B
+    import viz_people_paths as PP
+    import viz_people_retarget as RT
     person = B.get_person(context, entry)
     sc = context.scene
     keep = sc.frame_current
@@ -79,6 +91,7 @@ def make_actor(context, entry, motion, role, frames=120, step=2):
         col["people_role"] = role
         col["people_person"] = entry["key"]
         col["people_motion"] = motion["name"]
+        PP.cache_save(key, col)
         return col
     finally:
         for o in objs:
