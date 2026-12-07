@@ -3741,7 +3741,7 @@ def km_3d_view_tool_bezier_line(params):
             "3D View Tool: Object, Bezier " + label,
             {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
             {"items": [
-                (idname, {"type": params.tool_mouse, "value": 'PRESS'},
+                (idname, {"type": params.tool_mouse, "value": 'PRESS', "ctrl": -1, "shift": -1},
                  {"properties": [("from_tool", True)]}),
             ]},
         )

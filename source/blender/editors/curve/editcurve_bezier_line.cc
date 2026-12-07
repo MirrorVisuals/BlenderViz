@@ -28,6 +28,7 @@
 #include "BKE_context.hh"
 #include "BKE_report.hh"
 #include "BKE_screen.hh"
+#include "BKE_wm_runtime.hh"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
@@ -80,13 +81,57 @@ struct BezierLineData {
   /** The mouse is over the first point: a click closes the spline. */
   bool hover_first;
   bool from_tool;
+  /** Shift is held: the next segment is straight along an axis. */
+  bool straight;
 };
+
+/** Shift: the segment from the last point goes straight along the nearer of the placement plane's
+ * two directions (not its normal: the cursor may be on another surface than the last point), as the
+ * line tools of other DCCs do. */
+static float3 bezier_line_straight(const float3 &from,
+                                   const float3 &to,
+                                   const float omat[3][3],
+                                   const int plane_axis)
+{
+  const float3 d = to - from;
+  int best = -1;
+  float best_len = 0.0f;
+  for (int i = 0; i < 3; i++) {
+    if (i == plane_axis) {
+      continue;
+    }
+    float3 axis = float3(omat[i]);
+    if (normalize_v3(axis) == 0.0f) {
+      continue;
+    }
+    const float len = dot_v3v3(d, axis);
+    if (best < 0 || fabsf(len) > fabsf(best_len)) {
+      best = i;
+      best_len = len;
+    }
+  }
+  if (best < 0) {
+    return to;
+  }
+  float3 axis = float3(omat[best]);
+  normalize_v3(axis);
+  return from + axis * best_len;
+}
 
 static void bezier_line_cursor_update(bContext *C, BezierLineData *mld, const int2 &mval)
 {
   ED_view3d_cursor_snap_data_update(mld->snap_state, C, mld->region, mval);
   const V3DSnapCursorData *snap_data = ED_view3d_cursor_snap_data_get();
   mld->cursor = float3(snap_data->loc);
+  const wmWindow *win = CTX_wm_window(C);
+  const wmEvent *eventstate = win ? win->runtime->eventstate : nullptr;
+  mld->straight = eventstate && (eventstate->modifier & KM_SHIFT) && !mld->points.is_empty();
+  if (mld->straight) {
+    mld->cursor = bezier_line_straight(mld->points.last().co,
+                                       mld->cursor,
+                                       snap_data->plane_omat,
+                                       CTX_data_scene(C)->toolsettings->plane_axis);
+  }
 
   mld->hover_first = false;
   if (mld->points.size() >= 3) {
@@ -162,7 +207,7 @@ static void bezier_line_draw(const bContext * /*C*/, ARegion *region, void *arg)
   for (const BezierLinePoint &point : mld->points) {
     line.append(point.co);
   }
-  line.append(mld->hover_first ? mld->points.first().co : mld->cursor);
+  line.append(mld->hover_first && !mld->straight ? mld->points.first().co : mld->cursor);
 
   GPU_blend(GPU_BLEND_ALPHA);
   GPU_depth_test(GPU_DEPTH_NONE);
@@ -222,6 +267,7 @@ static void bezier_line_status(bContext *C, const BezierLineData *mld)
   WorkspaceStatus status(C);
   status.item(IFACE_("Point"), ICON_MOUSE_LMB);
   status.item(IFACE_("Snap Toggle"), ICON_EVENT_CTRL);
+  status.item(IFACE_("Straight"), ICON_EVENT_SHIFT);
   if (!mld->points.is_empty()) {
     status.item(IFACE_("Remove Last Point"), ICON_EVENT_BACKSPACE);
   }
@@ -334,7 +380,9 @@ static wmOperatorStatus bezier_line_modal(bContext *C, wmOperator *op, const wmE
   const bool inside = mval.x >= 0 && mval.y >= 0 && mval.x < mld->region->winx &&
                       mval.y < mld->region->winy;
 
-  if (ISMOUSE_MOTION(event->type) || ELEM(event->type, EVT_LEFTCTRLKEY, EVT_RIGHTCTRLKEY)) {
+  if (ISMOUSE_MOTION(event->type) ||
+      ELEM(event->type, EVT_LEFTCTRLKEY, EVT_RIGHTCTRLKEY, EVT_LEFTSHIFTKEY, EVT_RIGHTSHIFTKEY))
+  {
     if (inside) {
       bezier_line_cursor_update(C, mld, mval);
       ED_region_tag_redraw(mld->region);
@@ -352,7 +400,7 @@ static wmOperatorStatus bezier_line_modal(bContext *C, wmOperator *op, const wmE
         break;
       }
       bezier_line_cursor_update(C, mld, mval);
-      if (mld->hover_first) {
+      if (mld->hover_first && !mld->straight) {
         return bezier_line_finish(C, op, true);
       }
       bezier_line_add_point(C, mld, mval);
@@ -460,7 +508,8 @@ void CURVE_OT_bezier_line_draw(wmOperatorType *ot)
   ot->idname = "CURVE_OT_bezier_line_draw";
   ot->description =
       "Draw a spline directly, as the line tools of other DCCs: click to place points (straight "
-      "segments) with the snapping cursor of the Add tools, Ctrl to toggle snapping, the first "
+      "segments) with the snapping cursor of the Add tools, Ctrl to toggle snapping, Shift for a "
+      "straight segment along an axis, the first "
       "point or C to close, right-click or Enter to finish";
 
   ot->invoke = bezier_line_invoke;

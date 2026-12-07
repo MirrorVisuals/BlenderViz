@@ -691,7 +691,8 @@ class _defs_view3d_add:
             icon="ops.gpencil.primitive_polyline",
             description=(
                 "Draw a spline directly, as the line tools of other DCCs: click to place points (straight "
-                "segments) on the surface or the placement plane, Ctrl to toggle snapping, the first "
+                "segments) on the surface or the placement plane, Ctrl to toggle snapping, Shift for "
+                "straight segments, the first "
                 "point to close, right-click or Enter to finish"
             ),
             widget="VIEW3D_GGT_placement",

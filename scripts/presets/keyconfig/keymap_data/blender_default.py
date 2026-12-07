@@ -7756,13 +7756,14 @@ def km_3d_view_tool_edit_armature_extrude_to_cursor(params):
 
 def km_3d_view_tool_bezier_line(params):
     # BlenderViz: Bezier Line tools (`editcurve_bezier_line.cc`, `viz_bezier_line.py`): a click starts the
-    # operator there.
+    # operator there. With Ctrl or Shift held too: Ctrl toggles snapping and Shift makes straight segments,
+    # so the first click works with them too.
     return [
         (
             "3D View Tool: Object, Bezier " + label,
             {"space_type": 'VIEW_3D', "region_type": 'WINDOW'},
             {"items": [
-                (idname, {"type": params.tool_mouse, "value": 'PRESS'},
+                (idname, {"type": params.tool_mouse, "value": 'PRESS', **any_except("alt")},
                  {"properties": [("from_tool", True)]}),
             ]},
         )
