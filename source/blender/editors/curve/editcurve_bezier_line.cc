@@ -20,6 +20,7 @@
 
 #include "BLI_kdopbvh.hh"
 #include "BLI_math_vector.h"
+#include "BLI_math_vector.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_vector.hh"
 
@@ -61,6 +62,8 @@ namespace blender {
 
 /** Clicking within this many pixels of the first point closes the spline. */
 #define BEZIER_LINE_CLOSE_RADIUS_PX 12.0f
+/** Points closer than this (in world units) are the same point. */
+#define BEZIER_LINE_SAME_POINT 1e-5f
 
 struct BezierLinePoint {
   float3 co;
@@ -78,7 +81,9 @@ struct BezierLineData {
   Vector<BezierLinePoint> points;
   /** Where the next point goes (the snapping cursor). */
   float3 cursor;
-  /** The mouse is over the first point: a click closes the spline. */
+  /** The next point would land on the first point. */
+  bool near_first;
+  /** ... and there are enough points: a click closes the spline. */
   bool hover_first;
   bool from_tool;
   /** Shift is held: the next segment is straight along an axis. */
@@ -133,16 +138,25 @@ static void bezier_line_cursor_update(bContext *C, BezierLineData *mld, const in
                                        CTX_data_scene(C)->toolsettings->plane_axis);
   }
 
-  mld->hover_first = false;
-  if (mld->points.size() >= 3) {
-    float2 first_px;
+  /* Over the first point: the mouse, or with Shift the point the straight segment ends at (it may
+   * line up exactly with the first point), or a snap that lands on it. */
+  mld->near_first = false;
+  if (!mld->points.is_empty()) {
+    float2 first_px, at_px = float2(mval);
+    if (mld->straight) {
+      ED_view3d_project_float_global(mld->region, mld->cursor, at_px, V3D_PROJ_TEST_NOP);
+    }
     if (ED_view3d_project_float_global(
             mld->region, mld->points.first().co, first_px, V3D_PROJ_TEST_NOP) == V3D_PROJ_RET_OK)
     {
       const float radius = BEZIER_LINE_CLOSE_RADIUS_PX * UI_SCALE_FAC;
-      mld->hover_first = len_squared_v2v2(first_px, float2(mval)) <= radius * radius;
+      mld->near_first = len_squared_v2v2(first_px, at_px) <= radius * radius;
+    }
+    if (math::distance(mld->cursor, mld->points.first().co) < BEZIER_LINE_SAME_POINT) {
+      mld->near_first = true;
     }
   }
+  mld->hover_first = mld->near_first && mld->points.size() >= 3;
 }
 
 /** The object under the mouse and its surface normal, to place the spline in its space. */
@@ -207,7 +221,7 @@ static void bezier_line_draw(const bContext * /*C*/, ARegion *region, void *arg)
   for (const BezierLinePoint &point : mld->points) {
     line.append(point.co);
   }
-  line.append(mld->hover_first && !mld->straight ? mld->points.first().co : mld->cursor);
+  line.append(mld->hover_first ? mld->points.first().co : mld->cursor);
 
   GPU_blend(GPU_BLEND_ALPHA);
   GPU_depth_test(GPU_DEPTH_NONE);
@@ -331,9 +345,19 @@ static bool bezier_line_continuous(bContext *C)
   return settings.data && RNA_boolean_get(&settings, "continuous");
 }
 
-static wmOperatorStatus bezier_line_finish(bContext *C, wmOperator *op, const bool cyclic)
+static wmOperatorStatus bezier_line_finish(bContext *C, wmOperator *op, bool cyclic)
 {
   BezierLineData *mld = static_cast<BezierLineData *>(op->customdata);
+  /* Points that ended on the first point (placed there, then finished with Enter): closed. */
+  while (mld->points.size() >= 2 &&
+         math::distance(mld->points.last().co, mld->points.first().co) < BEZIER_LINE_SAME_POINT)
+  {
+    mld->points.remove_last();
+    cyclic = true;
+  }
+  if (mld->points.size() < 3) {
+    cyclic = false;
+  }
   const bool created = bezier_line_commit(C, op, mld, cyclic);
   mld->points.clear();
   mld->hover_first = false;
@@ -400,8 +424,12 @@ static wmOperatorStatus bezier_line_modal(bContext *C, wmOperator *op, const wmE
         break;
       }
       bezier_line_cursor_update(C, mld, mval);
-      if (mld->hover_first && !mld->straight) {
+      if (mld->hover_first) {
         return bezier_line_finish(C, op, true);
+      }
+      if (mld->near_first) {
+        /* One or two points so far: a point on the first one would only double it. */
+        break;
       }
       bezier_line_add_point(C, mld, mval);
       bezier_line_status(C, mld);
