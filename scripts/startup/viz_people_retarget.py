@@ -191,6 +191,10 @@ def _frame(direction, ref):
     return m.to_quaternion()
 
 
+# Feet keep the target's own rest angle (heels): see retarget().
+FEET_OWN_REST = True
+
+
 def retarget(src, dst, frames=None, name=None):
     """Bake the source armature's current motion onto dst as a new action. Returns the action."""
     sc = bpy.context.scene
@@ -225,6 +229,12 @@ def retarget(src, dst, frames=None, name=None):
         if c is None or c[0] in ("hips", "spine", "neck", "head"):
             # the torso turns as the source body turns: which way a rig points these bones is
             # its own convention (a hip bone may point up or down), and their children hang off-axis
+            align[t] = Quaternion()
+            continue
+        if c[0] in ("foot", "toe") and FEET_OWN_REST:
+            # both rigs stand on their feet in their rest poses, so a foot keeps its own rest angle
+            # and only takes the source's movement: a heeled shoe stays on its heel and its toe stays
+            # down, instead of being turned to the slope of the source's (flat) foot
             align[t] = Quaternion()
             continue
         if _joint_child(dst, dst.data.bones[t]) is None or _joint_child(src, src.data.bones[s]) is None:
@@ -331,6 +341,8 @@ def direction_error(src, dst, frame):
         c = canon(t[len(_prefix(dst)):])
         if c is None or c[0] in ("hips", "spine", "neck", "head"):
             continue
+        if FEET_OWN_REST and c[0] in ("foot", "toe"):
+            continue        # feet keep their own rest angle, so they need not point as the source's do
         if _joint_child(dst, dst.data.bones[t]) is None or _joint_child(src, src.data.bones[s]) is None:
             continue
         dt = _dir_pose(dst, t)

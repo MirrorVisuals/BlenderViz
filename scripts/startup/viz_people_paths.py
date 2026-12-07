@@ -48,7 +48,7 @@ def walker_types():
     return [c for c in root.children if c.get("people_frames") and c.get("people_walker")] if root else []
 
 
-BAKE_VERSION = 6
+BAKE_VERSION = 7
 _CACHE_PROPS = ("people_progress", "people_table", "people_P")
 
 

@@ -92,6 +92,51 @@ class RetargetTest(unittest.TestCase):
         RT.retarget(src, arm)
         self.assertLess(RT.direction_error(src, arm, 40), 0.5)
 
+    @unittest.skipUnless(HAVE, "Anima files not installed")
+    def test_heels_keep_their_angle(self):
+        """A person whose feet stand steeper than the clip's (heels) keeps that angle while walking:
+        the foot is not turned flat, which pointed the shoe's toe up."""
+        import math
+        from mathutils import Matrix, Vector
+        import viz_people_retarget as RT
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc = bpy.context.scene
+        k = anima_y.YFile(os.path.join(CLIPS, "Walk_Default.y")).skeleton()
+        src = viz_people._build_armature("src", k, sc.collection)
+        viz_people.apply_clip(src, k, "walk", k)
+        heel = src.copy(); heel.data = src.data.copy(); heel.animation_data_clear(); sc.collection.objects.link(heel)
+        m = RT.rig_map(heel)
+        # tip the feet 30 degrees toe-down around the ankle in the rest pose, as a heeled shoe stands
+        bpy.context.view_layer.objects.active = heel
+        bpy.ops.object.mode_set(mode='EDIT')
+        eb = heel.data.edit_bones
+        for side in ("L", "R"):
+            foot, toe = eb[m[("foot", side)]], eb[m[("toe", side)]]
+            pivot = foot.head.copy()
+            fwd = (toe.head - foot.head); fwd.z = 0; fwd.normalize()
+            axis = Vector((0, 0, 1)).cross(fwd)
+            rot = Matrix.Translation(pivot) @ Matrix.Rotation(math.radians(30), 4, axis) @ Matrix.Translation(-pivot)
+            bones = [foot] + [b for b in foot.children_recursive]
+            for b in bones:
+                b.head, b.tail = rot @ b.head, rot @ b.tail
+            if (toe.head.z - pivot.z) > -1e-4:
+                raise AssertionError("the toe should have gone down")
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        def foot_dir(arm, side):
+            mm = RT.rig_map(arm)
+            a = arm.matrix_world @ arm.pose.bones[mm[("foot", side)]].head
+            b = arm.matrix_world @ arm.pose.bones[mm[("toe", side)]].head
+            return b - a
+        RT.retarget(src, heel)
+        # the foot moves exactly as the clip's foot, from its own steeper rest angle: the two stay
+        # 30 degrees apart all through the walk (before, the heeled foot was turned to the clip's)
+        for f in (5, 20, 35, 50):
+            sc.frame_set(f)
+            for side in ("L", "R"):
+                ang = math.degrees(foot_dir(heel, side).angle(foot_dir(src, side)))
+                self.assertAlmostEqual(ang, 30.0, delta=2.0, msg="frame %d %s: %.1f" % (f, side, ang))
+
 
 class PathTest(unittest.TestCase):
     @unittest.skipUnless(HAVE, "Anima files not installed")
