@@ -1598,87 +1598,6 @@ def apply_corners(obj, amount, chamfer=False, use_radius=True):
 
 
 # ---------------------------------------------------------------------------
-# Refine
-# ---------------------------------------------------------------------------
-
-def refine_knots(knots, cyclic, seg_index, t):
-    """Insert a point at parameter t of a segment without changing the shape."""
-    segs = {i: p for i, _j, p in knot_segments(knots, cyclic)}
-    if seg_index not in segs:
-        return None
-    t = max(1e-4, min(1.0 - 1e-4, t))
-    left, right = bezier_split(segs[seg_index], t)
-    straight = is_linear(segs[seg_index])
-
-    out = []
-    n = len(knots)
-    j = (seg_index + 1) % n
-    for i, k in enumerate(knots):
-        new = k.copy()
-        if i == seg_index:
-            new.hr = left[1]
-            if not straight:
-                new.hrt = 'FREE'
-        if i == j:
-            new.hl = right[2]
-            if not straight:
-                new.hlt = 'FREE'
-        out.append(new)
-
-    htype = 'VECTOR' if straight else 'ALIGNED'
-    inserted = Knot(left[3], left[2], right[1], htype, htype, True)
-    out.insert(seg_index + 1, inserted)
-    return out
-
-
-def nearest_on_knots(knots, cyclic, matrix, region, rv3d, mouse, coarse=24,
-                     refine_steps=20):
-    """Closest point on the curve to the mouse, in screen space."""
-    best = None
-    for i, _j, p in knot_segments(knots, cyclic):
-        world = [matrix @ v for v in p]
-
-        def screen(t):
-            return view3d_utils.location_3d_to_region_2d(
-                region, rv3d, bezier_at(world, t))
-
-        lo, hi = 0.0, 1.0
-        best_t, best_d = 0.0, None
-        for s in range(coarse + 1):
-            t = s / coarse
-            pos = screen(t)
-            if pos is None:
-                continue
-            d = (pos.x - mouse[0]) ** 2 + (pos.y - mouse[1]) ** 2
-            if best_d is None or d < best_d:
-                best_d, best_t = d, t
-        if best_d is None:
-            continue
-        # Golden-section style tightening around the best coarse sample.
-        span = 1.0 / coarse
-        lo, hi = max(0.0, best_t - span), min(1.0, best_t + span)
-        for _ in range(refine_steps):
-            mid = (lo + hi) * 0.5
-            a, b = (lo + mid) * 0.5, (mid + hi) * 0.5
-            pa, pb = screen(a), screen(b)
-            if pa is None or pb is None:
-                break
-            da = (pa.x - mouse[0]) ** 2 + (pa.y - mouse[1]) ** 2
-            db = (pb.x - mouse[0]) ** 2 + (pb.y - mouse[1]) ** 2
-            if da < db:
-                hi = mid
-                if da < best_d:
-                    best_d, best_t = da, a
-            else:
-                lo = mid
-                if db < best_d:
-                    best_d, best_t = db, b
-        if best is None or best_d < best[0]:
-            best = (best_d, i, best_t, matrix @ bezier_at(p, best_t))
-    return best
-
-
-# ---------------------------------------------------------------------------
 # Outline / offset
 # ---------------------------------------------------------------------------
 
@@ -2014,131 +1933,7 @@ def draw_edit_preview(op, context):
 # (editcurve_bezier_tools.cc).
 
 
-# ---------------------------------------------------------------------------
-# Refine
-# ---------------------------------------------------------------------------
-
-class CURVE_OT_bezier_line_refine(bpy.types.Operator):
-    """Click on a segment to insert a point without changing the shape"""
-
-    bl_idname = "curve.bezier_line_refine"
-    bl_label = "Refine"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return edit_curve_poll(cls, context)
-
-    def invoke(self, context, event):
-        self.area, self.region, self.rv3d = find_view3d(context)
-        if self.area is None:
-            self.report({'WARNING'}, "Refine needs a 3D viewport open")
-            return {'CANCELLED'}
-
-        self.obj = context.object
-        self.matrix = self.obj.matrix_world.copy()
-        self.hit = None
-        self.inserted = 0
-        self._reload()
-
-        self._handle = bpy.types.SpaceView3D.draw_handler_add(
-            draw_refine_preview, (self, context), 'WINDOW', 'POST_PIXEL')
-        context.window.cursor_modal_set('CROSSHAIR')
-        context.workspace.status_text_set(
-            "Click a segment to insert a point   |   RMB/Enter: finish   |   Esc: cancel")
-        context.window_manager.modal_handler_add(self)
-        return {'RUNNING_MODAL'}
-
-    def _reload(self):
-        self.splines = [s for s in self.obj.data.splines if s.type == 'BEZIER']
-        self.data = [read_spline(s) for s in self.splines]
-
-    def _teardown(self, context):
-        if getattr(self, "_handle", None) is not None:
-            bpy.types.SpaceView3D.draw_handler_remove(self._handle, 'WINDOW')
-            self._handle = None
-        for action in (lambda: self.area.header_text_set(None),
-                       lambda: context.workspace.status_text_set(None),
-                       lambda: self.region.tag_redraw()):
-            try:
-                action()
-            except (AttributeError, ReferenceError, TypeError):
-                pass
-
-    def _in_region(self, event):
-        x = event.mouse_x - self.region.x
-        y = event.mouse_y - self.region.y
-        return 0 <= x < self.region.width and 0 <= y < self.region.height
-
-    def _update_hit(self, event):
-        if not self._in_region(event):
-            self.hit = None
-            return
-        mouse = (event.mouse_x - self.region.x, event.mouse_y - self.region.y)
-        best = None
-        for index, (knots, cyclic) in enumerate(self.data):
-            found = nearest_on_knots(knots, cyclic, self.matrix,
-                                     self.region, self.rv3d, mouse)
-            if found is None:
-                continue
-            if best is None or found[0] < best[0][0]:
-                best = (found, index)
-        threshold = 30.0 ** 2
-        self.hit = best if (best is not None and best[0][0] <= threshold) else None
-
-    def modal(self, context, event):
-        self.area.tag_redraw()
-
-        if event.type in NAV_EVENTS:
-            return {'PASS_THROUGH'}
-
-        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
-            self._update_hit(event)
-            return {'RUNNING_MODAL'}
-
-        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
-            if self.hit is not None:
-                (_dist, seg_index, t, _pos), spline_index = self.hit
-                knots, cyclic = self.data[spline_index]
-                result = refine_knots(knots, cyclic, seg_index, t)
-                if result is not None:
-                    old = self.splines[spline_index]
-                    write_spline(self.obj, result, cyclic, old.resolution_u,
-                                 select=True, replace=old)
-                    self.obj.data.update_tag()
-                    self.inserted += 1
-                    self._reload()
-                    self.hit = None
-            return {'RUNNING_MODAL'}
-
-        if event.type in {'RET', 'NUMPAD_ENTER', 'RIGHTMOUSE', 'SPACE'} \
-                and event.value == 'PRESS':
-            self._teardown(context)
-            return {'FINISHED'} if self.inserted else {'CANCELLED'}
-
-        if event.type == 'ESC' and event.value == 'PRESS':
-            self._teardown(context)
-            return {'FINISHED'} if self.inserted else {'CANCELLED'}
-
-        return {'RUNNING_MODAL'}
-
-    def cancel(self, context):
-        self._teardown(context)
-
-
-def draw_refine_preview(op, context):
-    if context.area != op.area or op.hit is None:
-        return
-    (_dist, _seg, _t, pos), _index = op.hit
-    screen = view3d_utils.location_3d_to_region_2d(op.region, op.rv3d, pos)
-    if screen is None:
-        return
-    scale = context.preferences.system.ui_scale
-    gpu.state.blend_set('ALPHA')
-    draw_quad_2d(screen.x, screen.y, 4.5 * scale, COL_KNOT_BEZ)
-    draw_frame_2d(screen.x, screen.y, 8.0 * scale, COL_SNAP, 2.0)
-    gpu.state.blend_set('NONE')
-
+# Refine is a C++ operator too: curve.bezier_line_refine.
 
 # ---------------------------------------------------------------------------
 # Outline
@@ -3860,7 +3655,7 @@ class VIEW3D_PT_bezier_line_tool_settings(bpy.types.Panel):
 def draw_corner_tools(layout, context, compact=False):
     """Refine, live Fillet and Chamfer, Outline. Shared by the sidebar and the typing popup."""
     cfg = settings(context)
-    layout.operator(CURVE_OT_bezier_line_refine.bl_idname, text="Refine", icon='ADD')
+    layout.operator("curve.bezier_line_refine", text="Refine", icon='ADD')
 
     col = layout.column(align=True)
     col.prop(cfg, "corner_fillet", text="Fillet")
@@ -3904,7 +3699,7 @@ def edit_menu_func(self, context):
     layout = self.layout
     layout.separator()
     layout.operator_context = 'INVOKE_REGION_WIN'
-    layout.operator(CURVE_OT_bezier_line_refine.bl_idname, text="Refine")
+    layout.operator("curve.bezier_line_refine", text="Refine")
     layout.operator("curve.bezier_line_fillet", text="Fillet")
     layout.operator("curve.bezier_line_chamfer", text="Chamfer")
     layout.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline")
@@ -3918,7 +3713,7 @@ def context_menu_func(self, context):
     layout.separator()
     # The context menu calls its items without invoking them; these tools are interactive.
     layout.operator_context = 'INVOKE_REGION_WIN'
-    layout.operator(CURVE_OT_bezier_line_refine.bl_idname, text="Refine", icon='ADD')
+    layout.operator("curve.bezier_line_refine", text="Refine", icon='ADD')
     layout.operator("curve.bezier_line_fillet", text="Fillet", icon='SPHERECURVE')
     layout.operator("curve.bezier_line_chamfer", text="Chamfer", icon='LINCURVE')
     layout.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline", icon='MOD_OFFSET')
@@ -3954,7 +3749,6 @@ classes = (
     CURVE_OT_bezier_line_arc,
     CURVE_OT_bezier_line_rectangle,
     CURVE_OT_bezier_line_ngon,
-    CURVE_OT_bezier_line_refine,
     CURVE_OT_bezier_line_outline,
     VIEW3D_PT_bezier_line,
     VIEW3D_PT_bezier_line_edit,
