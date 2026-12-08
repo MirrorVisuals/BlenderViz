@@ -10,8 +10,8 @@
  * Points are placed with the same snapping cursor as the Add tools (the grid on the surface or
  * the placement plane, the scene's snap settings, Ctrl to toggle snapping), so placing a point
  * costs no more than moving the Add tool. Segments are straight. The finished spline is turned
- * into a curve object by the Python operator `curve.bezier_line_commit` (`viz_bezier_line.py`), which
- * applies the Bezier Line settings (origin, alignment to the surface object, parenting...).
+ * into a curve object with the Bezier Line settings (origin, alignment to the surface object,
+ * parenting...) by `bezier_line_make_object` (`editcurve_bezier_object.cc`).
  */
 
 #include <string>
@@ -27,6 +27,7 @@
 #include "BLT_translation.hh"
 
 #include "BKE_context.hh"
+#include "BKE_lib_id.hh"
 #include "BKE_report.hh"
 #include "BKE_screen.hh"
 #include "BKE_wm_runtime.hh"
@@ -43,6 +44,7 @@
 #include "WM_types.hh"
 
 #include "ED_screen.hh"
+#include "ED_undo.hh"
 #include "ED_space_api.hh"
 #include "ED_transform_snap_object_context.hh"
 #include "ED_view3d.hh"
@@ -57,6 +59,7 @@
 #include "UI_resources.hh"
 
 #include "curve_intern.hh"
+#include "editcurve_bezier.hh"
 
 namespace blender {
 
@@ -312,25 +315,62 @@ static bool bezier_line_commit(bContext *C, wmOperator *op, BezierLineData *mld,
   if (mld->points.size() < 2) {
     return false;
   }
-  wmOperatorType *ot = WM_operatortype_find("CURVE_OT_bezier_line_commit", true);
-  if (ot == nullptr) {
-    BKE_report(op->reports, RPT_ERROR, "Bezier Line is not available (viz_bezier_line.py not loaded)");
-    return false;
-  }
-  PointerRNA ptr = WM_operator_properties_create_ptr(ot);
+  BezierLineSpline spline;
+  spline.knots.cyclic = cyclic;
   for (const BezierLinePoint &point : mld->points) {
-    PointerRNA item;
-    RNA_collection_add(&ptr, "points", &item);
-    RNA_float_set_array(&item, "co", point.co);
-    RNA_string_set(&item, "object", point.object.c_str());
-    RNA_float_set_array(&item, "normal", point.normal);
-    RNA_boolean_set(&item, "has_normal", point.has_normal);
+    Knot k;
+    k.co = k.hl = k.hr = point.co;
+    k.hlt = k.hrt = HD_VECT;
+    k.sel = true;
+    spline.knots.knots.append(k);
   }
-  RNA_boolean_set(&ptr, "cyclic", cyclic);
-  const wmOperatorStatus status = WM_operator_name_call_ptr(
-      C, ot, wm::OpCallContext::ExecDefault, &ptr, nullptr);
-  WM_operator_properties_free(&ptr);
-  return status & OPERATOR_FINISHED;
+
+  /* The object it belongs to: whichever one most of it was drawn on (ties: the first). */
+  Main *bmain = CTX_data_main(C);
+  Vector<std::string> names;
+  Vector<int> counts;
+  for (const BezierLinePoint &point : mld->points) {
+    if (point.object.empty()) {
+      continue;
+    }
+    const int64_t i = names.first_index_of_try(point.object);
+    if (i < 0) {
+      names.append(point.object);
+      counts.append(1);
+    }
+    else {
+      counts[i]++;
+    }
+  }
+  std::string anchor_name;
+  int best = 0;
+  for (const int i : names.index_range()) {
+    if (counts[i] > best) {
+      best = counts[i];
+      anchor_name = names[i];
+    }
+  }
+  if (!anchor_name.empty()) {
+    spline.anchor = id_cast<Object *>(BKE_libblock_find_name(bmain, ID_OB, anchor_name.c_str()));
+  }
+  /* The average surface normal of the points on that object. */
+  float3 normal(0.0f);
+  bool has_normal = false;
+  for (const BezierLinePoint &point : mld->points) {
+    if (point.has_normal && (anchor_name.empty() || point.object == anchor_name)) {
+      normal += point.normal;
+      has_normal = true;
+    }
+  }
+  if (has_normal && math::length_squared(normal) > 1e-12f) {
+    spline.normal = math::normalize(normal);
+  }
+
+  Object *ob = bezier_line_make_object(C, spline, op->reports);
+  if (ob) {
+    ED_undo_push(C, "Bezier Line");
+  }
+  return ob != nullptr;
 }
 
 static bool bezier_line_continuous(bContext *C)

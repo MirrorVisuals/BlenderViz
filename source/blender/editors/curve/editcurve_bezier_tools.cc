@@ -76,6 +76,7 @@
 #include "UI_resources.hh"
 
 #include "curve_intern.hh"
+#include "editcurve_bezier.hh"
 
 namespace blender {
 
@@ -88,21 +89,7 @@ namespace blender {
 /** Samples for arc length along one segment. */
 #define BEZIER_TOOLS_LENGTH_SAMPLES 64
 
-struct Knot {
-  float3 co, hl, hr;
-  char hlt = HD_FREE, hrt = HD_FREE;
-  bool sel = false;
-  float radius = 1.0f, tilt = 0.0f, weight = 1.0f;
-};
-
-using Cubic = std::array<float3, 4>;
-
-struct SplineKnots {
-  Vector<Knot> knots;
-  bool cyclic = false;
-};
-
-static float3 cubic_at(const Cubic &p, const float t)
+float3 cubic_at(const Cubic &p, const float t)
 {
   const float s = 1.0f - t;
   return p[0] * (s * s * s) + p[1] * (3.0f * s * s * t) + p[2] * (3.0f * s * t * t) +
@@ -215,13 +202,7 @@ static SplineKnots read_nurb(const Nurb &nu)
   return spline;
 }
 
-/** The control points of every segment; vector handles resolved the way Blender computes them. */
-struct Segment {
-  int i, j;
-  Cubic p;
-};
-
-static Vector<Segment> knot_segments(const Span<Knot> knots, const bool cyclic)
+Vector<Segment> knot_segments(const Span<Knot> knots, const bool cyclic)
 {
   const int n = knots.size();
   Vector<Segment> segs;
@@ -251,7 +232,7 @@ static Vector<Segment> knot_segments(const Span<Knot> knots, const bool cyclic)
   return segs;
 }
 
-static void tessellate_knots(const Span<Knot> knots,
+void tessellate_knots(const Span<Knot> knots,
                              const bool cyclic,
                              const int resolution,
                              Vector<Vector<float3>> &r_lines)
@@ -311,21 +292,16 @@ static bool nurb_has_selection(const Nurb &nu)
 /** \name Fillet and chamfer
  * \{ */
 
-struct FilletInfo {
-  int selected = 0, endpoints = 0, straight = 0, tiny = 0, filleted = 0, clamped = 0;
-  bool zero_amount = false;
-
-  void add(const FilletInfo &o)
-  {
-    selected += o.selected;
-    endpoints += o.endpoints;
-    straight += o.straight;
-    tiny += o.tiny;
-    filleted += o.filleted;
-    clamped += o.clamped;
-    zero_amount = zero_amount || o.zero_amount;
-  }
-};
+void FilletInfo::add(const FilletInfo &o)
+{
+  selected += o.selected;
+  endpoints += o.endpoints;
+  straight += o.straight;
+  tiny += o.tiny;
+  filleted += o.filleted;
+  clamped += o.clamped;
+  zero_amount = zero_amount || o.zero_amount;
+}
 
 /** A circular arc from `p_a` to `p_b`, tangent to `t_a` and `t_b`, as positions and tangents split
  * so no piece exceeds 90 degrees, and the handle length of the pieces. */
@@ -368,13 +344,13 @@ static bool arc_samples(const float3 &p_a,
 }
 
 /** Round or cut every selected corner. Returns false when nothing changed. */
-static bool fillet_knots(const SplineKnots &in,
+bool fillet_knots(const SplineKnots &in,
                          const float amount,
                          const bool chamfer,
                          const bool use_radius,
                          SplineKnots &r_out,
                          FilletInfo &r_info,
-                         const int samples = BEZIER_TOOLS_LENGTH_SAMPLES)
+                         const int samples)
 {
   const float limit = 0.999f;
   const Span<Knot> knots = in.knots;

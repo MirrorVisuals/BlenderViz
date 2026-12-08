@@ -17,6 +17,7 @@ set(SRC
   editcurve.cc
   editcurve_add.cc
   editcurve_bezier_line.cc
+  editcurve_bezier_object.cc
   editcurve_bezier_tools.cc
   editcurve_paint.cc
   editcurve_pen.cc
@@ -27,6 +28,7 @@ set(SRC
   editfont_undo.cc
 
   curve_intern.hh
+  editcurve_bezier.hh
 )
 
 set(LIB
