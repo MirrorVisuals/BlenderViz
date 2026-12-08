@@ -13,6 +13,7 @@
 
 #include "BLI_kdopbvh.hh"
 #include "BLI_listbase.h"
+#include "BLI_math_geom.h"
 #include "BLI_math_matrix.h"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.h"
@@ -101,6 +102,7 @@ BezierLineSettings bezier_line_settings_get(bContext *C)
   get_int("curve_resolution", s.curve_resolution);
   get_int("ngon_sides", s.ngon_sides);
   get_float("shape_corner_radius", s.shape_corner_radius);
+  get_float("surface_offset", s.surface_offset);
   return s;
 }
 
@@ -144,8 +146,12 @@ void bezier_line_settings_set_enum(bContext *C, const char *name, const char *id
   }
 }
 
-bool bezier_line_surface_at(
-    bContext *C, ARegion *region, const float2 &mval, Object **r_object, float3 *r_normal)
+bool bezier_line_surface_at(bContext *C,
+                            ARegion *region,
+                            const float2 &mval,
+                            Object **r_object,
+                            float3 *r_normal,
+                            float3 *r_location)
 {
   *r_object = nullptr;
   Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
@@ -183,11 +189,61 @@ bool bezier_line_surface_at(
     return false;
   }
   *r_object = const_cast<Object *>(DEG_get_original(ob_eval));
+  if (r_location) {
+    *r_location = float3(loc);
+  }
   if (normalize_v3(nor) > 0.0f) {
     *r_normal = float3(nor);
     return true;
   }
   return false;
+}
+
+float3 bezier_line_point_at(bContext *C,
+                            ARegion *region,
+                            const float2 &mval,
+                            Object **r_object,
+                            std::optional<float3> *r_normal)
+{
+  const BezierLineSettings cfg = bezier_line_settings_get(C);
+  Object *ob = nullptr;
+  float3 normal, loc;
+  const bool has_normal = bezier_line_surface_at(C, region, mval, &ob, &normal, &loc);
+  *r_object = ob;
+  r_normal->reset();
+  if (ob) {
+    if (has_normal) {
+      *r_normal = normal;
+      if (cfg.surface_offset > 0.0f) {
+        loc += normal * cfg.surface_offset;
+      }
+    }
+    return loc;
+  }
+  /* Empty space: the plane of the settings. */
+  const RegionView3D *rv3d = static_cast<const RegionView3D *>(region->regiondata);
+  const float3 cursor(CTX_data_scene(C)->cursor.location);
+  const float3 view_normal = math::normalize(float3(rv3d->viewinv[2]));
+  float3 plane_co(0.0f), plane_no(0.0f, 0.0f, 1.0f);
+  if (cfg.fallback_plane == "CURSOR_Z") {
+    plane_co = cursor;
+  }
+  else if (cfg.fallback_plane == "VIEW") {
+    plane_co = cursor;
+    plane_no = view_normal;
+  }
+  float3 origin, dir;
+  ED_view3d_win_to_origin(region, mval, origin);
+  ED_view3d_win_to_vector(region, mval, dir);
+  float lambda;
+  if (isect_ray_plane_v3_factor(origin, dir, plane_co, plane_no, &lambda) && lambda > 0.0f) {
+    return origin + dir * lambda;
+  }
+  /* The plane is edge-on or behind the viewer: a view-facing plane through the cursor. */
+  if (isect_ray_plane_v3_factor(origin, dir, cursor, view_normal, &lambda)) {
+    return origin + dir * lambda;
+  }
+  return cursor;
 }
 
 /** Two in-plane axes for a normal, keeping world X and Y when the plane is flat. */
