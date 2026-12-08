@@ -545,7 +545,7 @@ static void version_solid_color_width_height_defaults(Main &bmain)
   }
 }
 
-void blo_do_versions_502(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+void blo_do_versions_502(FileData *fd, Library * /*lib*/, Main *bmain)
 {
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 1)) {
     for (Scene &scene : bmain->scenes) {
@@ -911,6 +911,16 @@ void blo_do_versions_502(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
           }
           umd.flag &= ~MOD_UVWPROJECTION_REAL_WORLD;
         }
+      }
+    }
+  }
+
+  /* BlenderViz: the Bezier Line settings moved into the tool settings. Files of Blender itself do
+   * not have them, whatever their version (they would be read as zero). */
+  if (!DNA_struct_exists(fd->filesdna, "BezierLineToolSettings")) {
+    for (Scene &scene : bmain->scenes) {
+      if (scene.toolsettings) {
+        scene.toolsettings->bezier_line = BezierLineToolSettings();
       }
     }
   }

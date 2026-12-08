@@ -675,17 +675,16 @@ static wmOperatorStatus shape_exec(bContext *C, wmOperator *op)
   /* The shape settings remember what was used last. */
   switch (kind) {
     case ShapeKind::Rectangle:
-      bezier_line_settings_set_float(C, "shape_corner_radius", RNA_float_get(op->ptr, "corner_radius"));
+      bezier_line_settings_set_corner_radius(C, RNA_float_get(op->ptr, "corner_radius"));
       break;
     case ShapeKind::NGon:
-      bezier_line_settings_set_int(C, "ngon_sides", RNA_int_get(op->ptr, "sides"));
-      bezier_line_settings_set_bool(C, "ngon_inscribed", RNA_boolean_get(op->ptr, "inscribed"));
-      bezier_line_settings_set_float(C, "shape_corner_radius", RNA_float_get(op->ptr, "corner_radius"));
+      bezier_line_settings_set_ngon(
+          C, RNA_int_get(op->ptr, "sides"), RNA_boolean_get(op->ptr, "inscribed"));
+      bezier_line_settings_set_corner_radius(C, RNA_float_get(op->ptr, "corner_radius"));
       break;
     case ShapeKind::Arc:
-      bezier_line_settings_set_enum(
-          C, "arc_method", RNA_enum_get(op->ptr, "method") == 0 ? "ENDS" : "CENTER");
-      bezier_line_settings_set_bool(C, "arc_pie", RNA_boolean_get(op->ptr, "pie_slice"));
+      bezier_line_settings_set_arc(
+          C, RNA_enum_get(op->ptr, "method") == 1, RNA_boolean_get(op->ptr, "pie_slice"));
       break;
     case ShapeKind::Circle:
       break;
