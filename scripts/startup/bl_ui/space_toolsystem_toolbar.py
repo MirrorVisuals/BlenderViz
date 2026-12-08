@@ -514,7 +514,7 @@ def _bezier_line_settings_popover(context, layout):
         layout.popover("VIEW3D_PT_bezier_line_tool_settings", text="Bezier Line")
 
 
-def _bezier_line_shape_tool(idname, label, icon, description, settings=()):
+def _bezier_line_shape_tool(idname, label, icon, description, settings=(), keymap_label=None):
     # Like the Line: the placement grid on the surface under the cursor, and the same Depth,
     # Orientation and Snap To settings as the Add tools.
     def draw_settings(context, layout, tool, *, extra=False):
@@ -533,7 +533,7 @@ def _bezier_line_shape_tool(idname, label, icon, description, settings=()):
         icon=icon,
         description=description,
         widget="VIEW3D_GGT_placement",
-        keymap="3D View Tool: Object, Bezier " + label,
+        keymap="3D View Tool: Object, Bezier " + (keymap_label or label),
         draw_settings=draw_settings,
     )
 
@@ -702,8 +702,8 @@ class _defs_view3d_add:
         )
 
     bezier_line_curve = ToolDef.from_dict(_bezier_line_shape_tool(
-        "curve", "Curve", "ops.gpencil.primitive_curve",
-        "Draw a freehand stroke, fitted to a smooth curve"))
+        "curve", "Curve (Freehand)", "ops.gpencil.primitive_curve",
+        "Draw a freehand stroke, fitted to a smooth curve", keymap_label="Curve"))
     bezier_line_circle = ToolDef.from_dict(_bezier_line_shape_tool(
         "circle", "Circle", "ops.gpencil.primitive_circle",
         "Drag out a circle from its center"))
