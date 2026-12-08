@@ -118,6 +118,7 @@ void ED_operatortypes_curve()
   WM_operatortype_append(CURVE_OT_bezier_line_fillet);
   WM_operatortype_append(CURVE_OT_bezier_line_chamfer);
   WM_operatortype_append(CURVE_OT_bezier_line_refine);
+  WM_operatortype_append(CURVE_OT_bezier_line_outline);
   WM_operatortype_append(CURVE_OT_pen);
   WM_operatortype_append(CURVE_OT_extrude);
   WM_operatortype_append(CURVE_OT_cyclic_toggle);

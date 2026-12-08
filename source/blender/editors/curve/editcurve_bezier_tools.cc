@@ -7,6 +7,7 @@
  *
  * BlenderViz: edit tools for Bezier splines in curve Edit Mode, used with the Bezier Line tool.
  *
+ * - Outline: a parallel copy of the selected splines (C: centred, E: close the ends).
  * - Refine: click a segment to insert a point without changing the shape.
  * - Fillet / Chamfer (Ctrl+B): round or cut the selected corner points, dragged like Bevel
  *   (cursor wraps, Shift for precision, type a value, C switches fillet and chamfer, M switches
@@ -24,7 +25,10 @@
 #include "MEM_guardedalloc.h"
 
 #include "BLI_array.hh"
+#include "BLI_listbase.h"
 #include "BLI_listbase_iterator.hh"
+#include "BLI_math_axis_angle.hh"
+#include "BLI_math_rotation.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_rotation.h"
 #include "BLI_math_vector.h"
@@ -1365,6 +1369,493 @@ void CURVE_OT_bezier_line_refine(wmOperatorType *ot)
   ot->cancel = refine_cancel;
   ot->poll = bezier_edit_poll;
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_BLOCKING;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Outline
+ * \{ */
+
+static float3 perp_xy(const float3 &v)
+{
+  return float3(v.y, -v.x, 0.0f);
+}
+
+/** Offset in the XY plane. Exact for straight segments. */
+static bool offset_knots(const SplineKnots &in,
+                         const float distance,
+                         SplineKnots &r_out,
+                         const float miter_limit = 8.0f)
+{
+  const Span<Knot> knots = in.knots;
+  const bool cyclic = in.cyclic;
+  const int n = knots.size();
+  if (n < 2 || std::abs(distance) < 1e-12f) {
+    return false;
+  }
+  /* Resolved handles, as Blender computes vector handles. */
+  Array<float3> hl(n), hr(n);
+  for (const int i : IndexRange(n)) {
+    hl[i] = knots[i].hl;
+    hr[i] = knots[i].hr;
+    if (knots[i].hlt == HD_VECT) {
+      hl[i] = (cyclic || i > 0) ? knots[i].co + (knots[(i - 1 + n) % n].co - knots[i].co) / 3.0f :
+                                  knots[i].co;
+    }
+    if (knots[i].hrt == HD_VECT) {
+      hr[i] = (cyclic || i < n - 1) ? knots[i].co + (knots[(i + 1) % n].co - knots[i].co) / 3.0f :
+                                      knots[i].co;
+    }
+  }
+
+  Array<float3> moved(n);
+  for (const int i : IndexRange(n)) {
+    const bool has_prev = cyclic || i > 0;
+    const bool has_next = cyclic || i < n - 1;
+    float3 t_in = knots[i].co - hl[i];
+    if (math::length_squared(t_in) < 1e-16f && has_prev) {
+      t_in = knots[i].co - knots[(i - 1 + n) % n].co;
+    }
+    float3 t_out = hr[i] - knots[i].co;
+    if (math::length_squared(t_out) < 1e-16f && has_next) {
+      t_out = knots[(i + 1) % n].co - knots[i].co;
+    }
+    t_in.z = 0.0f;
+    t_out.z = 0.0f;
+    if (!has_prev) {
+      t_in = t_out;
+    }
+    if (!has_next) {
+      t_out = t_in;
+    }
+    if (math::length_squared(t_in) < 1e-16f) {
+      t_in = float3(1.0f, 0.0f, 0.0f);
+    }
+    if (math::length_squared(t_out) < 1e-16f) {
+      t_out = t_in;
+    }
+    const float3 n_in = perp_xy(math::normalize(t_in));
+    const float3 n_out = perp_xy(math::normalize(t_out));
+    float3 miter = n_in + n_out;
+    float scale;
+    if (math::length_squared(miter) < 1e-12f) {
+      /* Doubling back on itself: nothing sensible to miter to. */
+      miter = n_out;
+      scale = distance;
+    }
+    else {
+      miter = math::normalize(miter);
+      float denom = math::dot(miter, n_in);
+      if (std::abs(denom) < 1.0f / miter_limit) {
+        denom = std::copysign(1.0f / miter_limit, denom != 0.0f ? denom : 1.0f);
+      }
+      scale = distance / denom;
+    }
+    moved[i] = knots[i].co + miter * scale;
+  }
+
+  r_out.cyclic = cyclic;
+  r_out.knots.clear();
+  for (const int i : IndexRange(n)) {
+    Knot k = knots[i];
+    k.co = k.hl = k.hr = moved[i];
+    k.sel = true;
+    r_out.knots.append(k);
+  }
+  for (const int i : IndexRange(cyclic ? n : n - 1)) {
+    const int j = (i + 1) % n;
+    const float old_chord = math::distance(knots[j].co, knots[i].co);
+    const float new_chord = math::distance(moved[j], moved[i]);
+    const float s = old_chord > 1e-9f ? new_chord / old_chord : 1.0f;
+    r_out.knots[i].hr = moved[i] + (hr[i] - knots[i].co) * s;
+    r_out.knots[j].hl = moved[j] + (hl[j] - knots[j].co) * s;
+  }
+  if (!cyclic) {
+    r_out.knots[0].hl = moved[0] + (hl[0] - knots[0].co);
+    r_out.knots[n - 1].hr = moved[n - 1] + (hr[n - 1] - knots[n - 1].co);
+  }
+  return true;
+}
+
+/** Rotation that turns the plane the knots lie in into the XY plane; false when already flat.
+ * A spline drawn on a wall lies in a vertical plane even when its object is not rotated, so the
+ * offset is made in the spline's own plane. */
+static bool spline_plane_rotation(const Span<Knot> knots, float3x3 &r_rot)
+{
+  const int n = knots.size();
+  if (n < 3) {
+    return false;
+  }
+  float3 normal(0.0f);
+  for (const int i : IndexRange(n)) {
+    const float3 &a = knots[i].co, &b = knots[(i + 1) % n].co;
+    normal.x += (a.y - b.y) * (a.z + b.z);
+    normal.y += (a.z - b.z) * (a.x + b.x);
+    normal.z += (a.x - b.x) * (a.y + b.y);
+  }
+  if (math::length(normal) < 1e-12f) {
+    /* Open, nearly straight runs: the plane through three spread points. */
+    for (const int i : IndexRange(1, n - 2)) {
+      normal = math::cross(knots[i].co - knots[0].co, knots[n - 1].co - knots[0].co);
+      if (math::length(normal) > 1e-12f) {
+        break;
+      }
+    }
+  }
+  if (math::length(normal) < 1e-12f) {
+    return false;
+  }
+  normal = math::normalize(normal);
+  if (std::abs(normal.z) > 0.9999f) {
+    if (normal.z > 0.0f) {
+      return false;
+    }
+    r_rot = math::from_rotation<float3x3>(math::AxisAngle(math::AxisSigned::X_POS, float(M_PI)));
+    return true;
+  }
+  const float3 z(0.0f, 0.0f, 1.0f);
+  rotation_between_vecs_to_mat3(r_rot.ptr(), normal, z);
+  return true;
+}
+
+static SplineKnots transform_knots(const SplineKnots &in, const float3x3 &m)
+{
+  SplineKnots out = in;
+  for (Knot &k : out.knots) {
+    k.co = m * k.co;
+    k.hl = m * k.hl;
+    k.hr = m * k.hr;
+  }
+  return out;
+}
+
+static SplineKnots reversed_ring(const SplineKnots &first, const SplineKnots &second)
+{
+  /* `first` forwards, then `second` backwards, as one closed spline. */
+  SplineKnots ring;
+  ring.cyclic = true;
+  ring.knots = first.knots;
+  for (int i = second.knots.size() - 1; i >= 0; i--) {
+    Knot k = second.knots[i];
+    std::swap(k.hl, k.hr);
+    std::swap(k.hlt, k.hrt);
+    ring.knots.append(k);
+  }
+  return ring;
+}
+
+struct OutlineResult {
+  bool has_replacement = false;
+  SplineKnots replacement;
+  Vector<SplineKnots> extras;
+};
+
+static void outline_flat(const SplineKnots &in,
+                         const float distance,
+                         const bool center,
+                         const bool close_ends,
+                         OutlineResult &r)
+{
+  if (center) {
+    SplineKnots inner, outer;
+    if (!offset_knots(in, -distance * 0.5f, inner) || !offset_knots(in, distance * 0.5f, outer)) {
+      return;
+    }
+    if (in.cyclic || !close_ends) {
+      r.has_replacement = true;
+      r.replacement = inner;
+      r.extras.append(outer);
+      return;
+    }
+    r.extras.append(reversed_ring(inner, outer));
+    return;
+  }
+  SplineKnots offset;
+  if (!offset_knots(in, distance, offset)) {
+    return;
+  }
+  if (in.cyclic || !close_ends) {
+    r.extras.append(offset);
+    return;
+  }
+  SplineKnots original = in;
+  for (Knot &k : original.knots) {
+    k.sel = true;
+  }
+  r.extras.append(reversed_ring(original, offset));
+}
+
+static OutlineResult outline_result(const SplineKnots &in,
+                                    const float distance,
+                                    const bool center,
+                                    const bool close_ends)
+{
+  OutlineResult r;
+  float3x3 rot;
+  if (!spline_plane_rotation(in.knots, rot)) {
+    outline_flat(in, distance, center, close_ends, r);
+    return r;
+  }
+  const float3x3 inv = math::transpose(rot);
+  outline_flat(transform_knots(in, rot), distance, center, close_ends, r);
+  if (r.has_replacement) {
+    r.replacement = transform_knots(r.replacement, inv);
+  }
+  for (SplineKnots &extra : r.extras) {
+    extra = transform_knots(extra, inv);
+  }
+  return r;
+}
+
+static wmOperatorStatus outline_exec(bContext *C, wmOperator *op)
+{
+  const float distance = RNA_float_get(op->ptr, "distance");
+  const bool center = RNA_boolean_get(op->ptr, "center");
+  const bool close_ends = RNA_boolean_get(op->ptr, "close_ends");
+
+  Vector<EditSource> sources = edit_sources(C);
+  if (sources.is_empty()) {
+    BKE_report(op->reports, RPT_WARNING, "Select a spline first");
+    return OPERATOR_CANCELLED;
+  }
+  int created = 0;
+  for (EditSource &source : sources) {
+    Curve *cu = id_cast<Curve *>(source.ob->data);
+    ListBaseT<Nurb> *nurbs = object_editcurve_get(source.ob);
+    bool changed = false;
+    for (const int s : source.nurbs.index_range()) {
+      Nurb *nu = source.nurbs[s];
+      const SplineKnots &spline = source.splines[s];
+      OutlineResult r = outline_result(spline, distance, center, close_ends);
+      if (!r.has_replacement && r.extras.is_empty()) {
+        continue;
+      }
+      for (const SplineKnots &extra : r.extras) {
+        Nurb *new_nu = BKE_nurb_duplicate(nu);
+        write_nurb(cu, new_nu, extra);
+        BLI_addtail(nurbs, new_nu);
+        created++;
+      }
+      if (r.has_replacement) {
+        SplineKnots replacement = r.replacement;
+        for (Knot &k : replacement.knots) {
+          k.sel = false;
+        }
+        write_nurb(cu, nu, replacement);
+      }
+      else if (!spline.cyclic && close_ends && !center) {
+        /* The ring includes the original: it replaces it. */
+        if (cu->actnu == BLI_findindex(nurbs, nu)) {
+          cu->actnu = CU_ACT_NONE;
+        }
+        BLI_remlink(nurbs, nu);
+        BKE_nurb_free(nu);
+      }
+      else {
+        /* The original stays, unselected, next to its outline. */
+        SplineKnots kept = spline;
+        for (Knot &k : kept.knots) {
+          k.sel = false;
+        }
+        write_nurb(cu, nu, kept);
+      }
+      changed = true;
+    }
+    if (changed) {
+      if (cu->editnurb && cu->editnurb->keyindex) {
+        BKE_curve_editNurb_keyIndex_free(&cu->editnurb->keyindex);
+      }
+      BKE_curve_nurb_vert_active_validate(cu);
+      DEG_id_tag_update(&cu->id, 0);
+      WM_event_add_notifier(C, NC_GEOM | ND_DATA, cu);
+    }
+  }
+  if (!created) {
+    BKE_report(op->reports,
+               RPT_WARNING,
+               std::abs(distance) < 1e-9f ? "Distance is 0" : "Outline produced nothing");
+    return OPERATOR_CANCELLED;
+  }
+  const std::string message = "Outlined " + std::to_string(created) +
+                              (created == 1 ? " spline" : " splines");
+  BKE_report(op->reports, RPT_INFO, message.c_str());
+  return OPERATOR_FINISHED;
+}
+
+static void outline_preview(DragData *dd, wmOperator *op)
+{
+  RNA_float_set(op->ptr, "distance", dd->amount);
+  const bool center = RNA_boolean_get(op->ptr, "center");
+  const bool close_ends = RNA_boolean_get(op->ptr, "close_ends");
+  dd->preview.clear();
+  for (const int o : dd->sources.index_range()) {
+    for (const SplineKnots &spline : dd->sources[o].splines) {
+      const OutlineResult r = outline_result(spline, dd->amount, center, close_ends);
+      const int64_t first = dd->preview.size();
+      if (r.has_replacement) {
+        tessellate_knots(r.replacement.knots, r.replacement.cyclic, 12, dd->preview);
+      }
+      for (const SplineKnots &extra : r.extras) {
+        tessellate_knots(extra.knots, extra.cyclic, 12, dd->preview);
+      }
+      for (Vector<float3> &line : dd->preview.as_mutable_span().drop_front(first)) {
+        for (float3 &co : line) {
+          co = math::transform_point(dd->matrices[o], co);
+        }
+      }
+    }
+  }
+  ED_region_tag_redraw(dd->region);
+}
+
+static void outline_status(bContext *C, wmOperator *op, DragData *dd)
+{
+  Scene *scene = CTX_data_scene(C);
+  char value[NUM_STR_REP_LEN];
+  if (hasNumInput(&dd->num)) {
+    outputNumInput(&dd->num, value, scene->unit);
+  }
+  else {
+    BKE_unit_value_as_string(value,
+                             sizeof(value),
+                             double(dd->amount) * scene->unit.scale_length,
+                             4,
+                             B_UNIT_LENGTH,
+                             scene->unit,
+                             false,
+                             true);
+  }
+  char header[256];
+  SNPRINTF(header, "%s: %s", IFACE_("Outline Distance"), value);
+  ED_area_status_text(dd->area, header);
+
+  WorkspaceStatus status(C);
+  status.item(IFACE_("Confirm"), ICON_MOUSE_LMB, ICON_EVENT_RETURN);
+  status.item(IFACE_("Cancel"), ICON_MOUSE_RMB, ICON_EVENT_ESC);
+  status.item(IFACE_("Precision"), ICON_EVENT_SHIFT);
+  status.item_bool(IFACE_("Center"), RNA_boolean_get(op->ptr, "center"), ICON_EVENT_C);
+  status.item_bool(IFACE_("Close Ends"), RNA_boolean_get(op->ptr, "close_ends"), ICON_EVENT_E);
+}
+
+static wmOperatorStatus outline_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  if (!RNA_boolean_get(op->ptr, "interactive")) {
+    return outline_exec(C, op);
+  }
+  DragData *dd = drag_begin(C, op, event, true);
+  if (dd == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+  if (dd->sources.is_empty()) {
+    drag_exit(C, op);
+    BKE_report(op->reports, RPT_WARNING, "Select a spline first");
+    return OPERATOR_CANCELLED;
+  }
+  dd->amount = RNA_float_get(op->ptr, "distance");
+  outline_preview(dd, op);
+  outline_status(C, op, dd);
+  WM_event_add_modal_handler(C, op);
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus outline_modal(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  DragData *dd = static_cast<DragData *>(op->customdata);
+  if (is_navigation(event)) {
+    return OPERATOR_PASS_THROUGH;
+  }
+  if (event->val == KM_PRESS && handleNumInput(C, &dd->num, event)) {
+    float value = dd->amount;
+    applyNumInput(&dd->num, &value);
+    dd->amount = value;
+    outline_preview(dd, op);
+    outline_status(C, op, dd);
+    return OPERATOR_RUNNING_MODAL;
+  }
+  switch (event->type) {
+    case MOUSEMOVE:
+    case INBETWEEN_MOUSEMOVE: {
+      const int dx = event->xy[0] - dd->last_x;
+      dd->last_x = event->xy[0];
+      if (!hasNumInput(&dd->num)) {
+        const float step = (event->modifier & KM_SHIFT) ? 0.1f : 1.0f;
+        dd->amount += dx * dd->scale * step;
+        outline_preview(dd, op);
+        outline_status(C, op, dd);
+      }
+      break;
+    }
+    case EVT_CKEY:
+    case EVT_EKEY:
+      if (event->val == KM_PRESS) {
+        const char *prop = event->type == EVT_CKEY ? "center" : "close_ends";
+        RNA_boolean_set(op->ptr, prop, !RNA_boolean_get(op->ptr, prop));
+        outline_preview(dd, op);
+        outline_status(C, op, dd);
+      }
+      break;
+    case LEFTMOUSE:
+    case EVT_RETKEY:
+    case EVT_PADENTER:
+    case EVT_SPACEKEY:
+      if (event->val == KM_PRESS) {
+        RNA_float_set(op->ptr, "distance", dd->amount);
+        drag_exit(C, op);
+        return outline_exec(C, op);
+      }
+      break;
+    case RIGHTMOUSE:
+    case EVT_ESCKEY:
+      if (event->val == KM_PRESS) {
+        drag_exit(C, op);
+        return OPERATOR_CANCELLED;
+      }
+      break;
+    default:
+      break;
+  }
+  return OPERATOR_RUNNING_MODAL;
+}
+
+void CURVE_OT_bezier_line_outline(wmOperatorType *ot)
+{
+  ot->name = "Outline";
+  ot->idname = "CURVE_OT_bezier_line_outline";
+  ot->description = "Create a parallel copy of the selected splines, in their own plane";
+  ot->invoke = outline_invoke;
+  ot->modal = outline_modal;
+  ot->exec = outline_exec;
+  ot->cancel = fillet_cancel;
+  ot->poll = bezier_edit_poll;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_GRAB_CURSOR_X | OPTYPE_BLOCKING;
+
+  PropertyRNA *prop = RNA_def_float_distance(ot->srna,
+                                             "distance",
+                                             0.1f,
+                                             -FLT_MAX,
+                                             FLT_MAX,
+                                             "Distance",
+                                             "Offset distance in the spline's plane",
+                                             -10.0f,
+                                             10.0f);
+  RNA_def_property_ui_range(prop, -10.0f, 10.0f, 1, 4);
+  RNA_def_boolean(ot->srna,
+                  "center",
+                  false,
+                  "Center",
+                  "Offset both ways by half, keeping the original centred");
+  RNA_def_boolean(ot->srna,
+                  "close_ends",
+                  true,
+                  "Close Ends",
+                  "On open splines, join the two ends into one closed shape");
+  prop = RNA_def_boolean(ot->srna,
+                         "interactive",
+                         true,
+                         "Interactive",
+                         "Drag in the viewport instead of applying the distance at once");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
 }
 
 /** \} */
