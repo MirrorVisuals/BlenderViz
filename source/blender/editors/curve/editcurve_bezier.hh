@@ -92,6 +92,7 @@ struct BezierLineSettings {
   std::string origin_mode = "SURFACE";
   std::string align_mode = "OBJECT";
   std::string fallback_plane = "GROUND";
+  float surface_offset = 0.0f;
   bool parent_to_surface = false;
   bool attach_to_active = false;
   bool continuous = false;
@@ -117,6 +118,15 @@ bool bezier_line_surface_at(bContext *C,
                             ARegion *region,
                             const float2 &mval,
                             Object **r_object,
-                            float3 *r_normal);
+                            float3 *r_normal,
+                            float3 *r_location = nullptr);
+
+/** A point under the mouse: on the surface there (lifted by Surface Offset), else on the Empty
+ * Space plane of the settings. */
+float3 bezier_line_point_at(bContext *C,
+                            ARegion *region,
+                            const float2 &mval,
+                            Object **r_object,
+                            std::optional<float3> *r_normal);
 
 }  // namespace blender

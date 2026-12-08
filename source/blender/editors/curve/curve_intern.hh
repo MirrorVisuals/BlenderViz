@@ -264,6 +264,10 @@ void CURVE_OT_bezier_line_rectangle(wmOperatorType *ot);
 void CURVE_OT_bezier_line_ngon(wmOperatorType *ot);
 void CURVE_OT_bezier_line_arc(wmOperatorType *ot);
 
+/* `editcurve_bezier_freehand.cc` */
+
+void CURVE_OT_bezier_line_freehand(wmOperatorType *ot);
+
 /* `editcurve_pen.cc` */
 
 void CURVE_OT_pen(wmOperatorType *ot);

@@ -16,6 +16,7 @@ set(SRC
   curve_ops.cc
   editcurve.cc
   editcurve_add.cc
+  editcurve_bezier_freehand.cc
   editcurve_bezier_line.cc
   editcurve_bezier_object.cc
   editcurve_bezier_shapes.cc
