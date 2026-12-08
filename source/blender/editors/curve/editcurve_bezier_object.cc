@@ -6,8 +6,10 @@
  * \ingroup edcurve
  *
  * BlenderViz Bezier Line: turn a finished spline into a curve object, with the Bezier Line
- * settings for its origin, axes and parent (Scene.bezier_line_settings).
+ * settings for its origin, axes and parent (`ToolSettings.bezier_line`).
  */
+
+#include <algorithm>
 
 #include "MEM_guardedalloc.h"
 
@@ -53,96 +55,56 @@ BezierLineSettings bezier_line_settings_get(bContext *C)
 {
   BezierLineSettings s;
   Scene *scene = CTX_data_scene(C);
-  if (scene == nullptr) {
+  if (scene == nullptr || scene->toolsettings == nullptr) {
     return s;
   }
-  PointerRNA scene_ptr = RNA_id_pointer_create(&scene->id);
-  PropertyRNA *group = RNA_struct_find_property(&scene_ptr, "bezier_line_settings");
-  if (group == nullptr) {
-    return s;
-  }
-  PointerRNA ptr = RNA_property_pointer_get(&scene_ptr, group);
-  if (ptr.data == nullptr) {
-    return s;
-  }
-  auto enum_id = [&](const char *name, std::string &r_value) {
-    PropertyRNA *prop = RNA_struct_find_property(&ptr, name);
-    const char *id = nullptr;
-    if (prop &&
-        RNA_property_enum_identifier(C, &ptr, prop, RNA_property_enum_get(&ptr, prop), &id) && id)
-    {
-      r_value = id;
-    }
-  };
-  auto get_bool = [&](const char *name, bool &r_value) {
-    if (PropertyRNA *prop = RNA_struct_find_property(&ptr, name)) {
-      r_value = RNA_property_boolean_get(&ptr, prop);
-    }
-  };
-  auto get_int = [&](const char *name, int &r_value) {
-    if (PropertyRNA *prop = RNA_struct_find_property(&ptr, name)) {
-      r_value = RNA_property_int_get(&ptr, prop);
-    }
-  };
-  auto get_float = [&](const char *name, float &r_value) {
-    if (PropertyRNA *prop = RNA_struct_find_property(&ptr, name)) {
-      r_value = RNA_property_float_get(&ptr, prop);
-    }
-  };
-  enum_id("origin_mode", s.origin_mode);
-  enum_id("align_mode", s.align_mode);
-  enum_id("fallback_plane", s.fallback_plane);
-  enum_id("arc_method", s.arc_method);
-  get_bool("parent_to_surface", s.parent_to_surface);
-  get_bool("attach_to_active", s.attach_to_active);
-  get_bool("continuous", s.continuous);
-  get_bool("ngon_inscribed", s.ngon_inscribed);
-  get_bool("arc_pie", s.arc_pie);
-  get_bool("rect_from_center", s.rect_from_center);
-  get_int("curve_resolution", s.curve_resolution);
-  get_int("ngon_sides", s.ngon_sides);
-  get_float("shape_corner_radius", s.shape_corner_radius);
-  get_float("surface_offset", s.surface_offset);
+  const BezierLineToolSettings &t = scene->toolsettings->bezier_line;
+  static const char *origin_ids[] = {"SURFACE", "FIRST", "BBOX", "MEDIAN", "CURSOR", "WORLD"};
+  static const char *align_ids[] = {"WORLD", "OBJECT", "NORMAL"};
+  static const char *plane_ids[] = {"GROUND", "CURSOR_Z", "VIEW"};
+  s.origin_mode = origin_ids[std::clamp<int>(t.origin_mode, 0, 5)];
+  s.align_mode = align_ids[std::clamp<int>(t.align_mode, 0, 2)];
+  s.fallback_plane = plane_ids[std::clamp<int>(t.fallback_plane, 0, 2)];
+  s.arc_method = t.arc_method == BEZIER_LINE_ARC_CENTER ? "CENTER" : "ENDS";
+  s.parent_to_surface = t.flag & BEZIER_LINE_PARENT_TO_SURFACE;
+  s.attach_to_active = t.flag & BEZIER_LINE_ATTACH_TO_ACTIVE;
+  s.continuous = t.flag & BEZIER_LINE_CONTINUOUS;
+  s.ngon_inscribed = t.flag & BEZIER_LINE_NGON_INSCRIBED;
+  s.arc_pie = t.flag & BEZIER_LINE_ARC_PIE;
+  s.rect_from_center = t.flag & BEZIER_LINE_RECT_FROM_CENTER;
+  s.curve_resolution = std::max(1, t.curve_resolution);
+  s.ngon_sides = std::clamp(t.ngon_sides, 3, 64);
+  s.surface_offset = t.surface_offset;
+  s.shape_corner_radius = t.shape_corner_radius;
   return s;
 }
 
-static PointerRNA settings_ptr(bContext *C)
+static BezierLineToolSettings *tool_settings(bContext *C)
 {
   Scene *scene = CTX_data_scene(C);
-  PointerRNA scene_ptr = RNA_id_pointer_create(&scene->id);
-  PropertyRNA *group = RNA_struct_find_property(&scene_ptr, "bezier_line_settings");
-  return group ? RNA_property_pointer_get(&scene_ptr, group) : PointerRNA();
+  return (scene && scene->toolsettings) ? &scene->toolsettings->bezier_line : nullptr;
 }
 
-void bezier_line_settings_set_int(bContext *C, const char *name, const int value)
+void bezier_line_settings_set_ngon(bContext *C, const int sides, const bool inscribed)
 {
-  PointerRNA ptr = settings_ptr(C);
-  if (ptr.data && RNA_struct_find_property(&ptr, name)) {
-    RNA_int_set(&ptr, name, value);
+  if (BezierLineToolSettings *t = tool_settings(C)) {
+    t->ngon_sides = sides;
+    SET_FLAG_FROM_TEST(t->flag, inscribed, BEZIER_LINE_NGON_INSCRIBED);
   }
 }
 
-void bezier_line_settings_set_bool(bContext *C, const char *name, const bool value)
+void bezier_line_settings_set_corner_radius(bContext *C, const float radius)
 {
-  PointerRNA ptr = settings_ptr(C);
-  if (ptr.data && RNA_struct_find_property(&ptr, name)) {
-    RNA_boolean_set(&ptr, name, value);
+  if (BezierLineToolSettings *t = tool_settings(C)) {
+    t->shape_corner_radius = radius;
   }
 }
 
-void bezier_line_settings_set_float(bContext *C, const char *name, const float value)
+void bezier_line_settings_set_arc(bContext *C, const bool center, const bool pie)
 {
-  PointerRNA ptr = settings_ptr(C);
-  if (ptr.data && RNA_struct_find_property(&ptr, name)) {
-    RNA_float_set(&ptr, name, value);
-  }
-}
-
-void bezier_line_settings_set_enum(bContext *C, const char *name, const char *identifier)
-{
-  PointerRNA ptr = settings_ptr(C);
-  if (ptr.data && RNA_struct_find_property(&ptr, name)) {
-    RNA_enum_set_identifier(C, &ptr, name, identifier);
+  if (BezierLineToolSettings *t = tool_settings(C)) {
+    t->arc_method = center ? BEZIER_LINE_ARC_CENTER : BEZIER_LINE_ARC_ENDS;
+    SET_FLAG_FROM_TEST(t->flag, pie, BEZIER_LINE_ARC_PIE);
   }
 }
 

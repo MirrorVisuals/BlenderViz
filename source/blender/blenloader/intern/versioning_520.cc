@@ -932,6 +932,15 @@ void blo_do_versions_520(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
     }
   }
 
+  /* BlenderViz: the Bezier Line settings moved into the tool settings. */
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 502, 47)) {
+    for (Scene &scene : bmain->scenes) {
+      if (scene.toolsettings) {
+        scene.toolsettings->bezier_line = BezierLineToolSettings();
+      }
+    }
+  }
+
   /**
    * Always bump subversion in BKE_blender_version.h when adding versioning
    * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.

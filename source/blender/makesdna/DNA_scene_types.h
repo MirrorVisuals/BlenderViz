@@ -1757,6 +1757,66 @@ struct CurvePaintSettings {
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name Bezier Line Tool Settings (BlenderViz)
+ * \{ */
+
+/** #BezierLineToolSettings.flag */
+enum {
+  BEZIER_LINE_CONTINUOUS = (1 << 0),
+  BEZIER_LINE_ATTACH_TO_ACTIVE = (1 << 1),
+  BEZIER_LINE_PARENT_TO_SURFACE = (1 << 2),
+  BEZIER_LINE_NGON_INSCRIBED = (1 << 3),
+  BEZIER_LINE_ARC_PIE = (1 << 4),
+  BEZIER_LINE_RECT_FROM_CENTER = (1 << 5),
+};
+
+/** #BezierLineToolSettings.origin_mode */
+enum {
+  BEZIER_LINE_ORIGIN_SURFACE = 0,
+  BEZIER_LINE_ORIGIN_FIRST = 1,
+  BEZIER_LINE_ORIGIN_BBOX = 2,
+  BEZIER_LINE_ORIGIN_MEDIAN = 3,
+  BEZIER_LINE_ORIGIN_CURSOR = 4,
+  BEZIER_LINE_ORIGIN_WORLD = 5,
+};
+
+/** #BezierLineToolSettings.align_mode */
+enum {
+  BEZIER_LINE_ALIGN_WORLD = 0,
+  BEZIER_LINE_ALIGN_OBJECT = 1,
+  BEZIER_LINE_ALIGN_NORMAL = 2,
+};
+
+/** #BezierLineToolSettings.fallback_plane */
+enum {
+  BEZIER_LINE_PLANE_GROUND = 0,
+  BEZIER_LINE_PLANE_CURSOR_Z = 1,
+  BEZIER_LINE_PLANE_VIEW = 2,
+};
+
+/** #BezierLineToolSettings.arc_method */
+enum {
+  BEZIER_LINE_ARC_ENDS = 0,
+  BEZIER_LINE_ARC_CENTER = 1,
+};
+
+/** The Bezier Line drawing tools: the curve object they make, and the shape tools. */
+struct BezierLineToolSettings {
+  char origin_mode = BEZIER_LINE_ORIGIN_SURFACE;
+  char align_mode = BEZIER_LINE_ALIGN_OBJECT;
+  char fallback_plane = BEZIER_LINE_PLANE_GROUND;
+  char arc_method = BEZIER_LINE_ARC_ENDS;
+  char flag = BEZIER_LINE_NGON_INSCRIBED;
+  char _pad[3] = {};
+  int curve_resolution = 12;
+  int ngon_sides = 6;
+  float surface_offset = 0.0f;
+  float shape_corner_radius = 0.0f;
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name Mesh Visualization
  * \{ */
 
@@ -2440,6 +2500,9 @@ struct ToolSettings {
   uint8_t fix_to_cam_flag = FIX_TO_CAM_FLAG_USE_LOC | FIX_TO_CAM_FLAG_USE_ROT |
                             FIX_TO_CAM_FLAG_USE_SCALE; /* eFixToCam_Flags */
   char _pad8[7] = {};
+
+  /** BlenderViz: the Bezier Line tools. */
+  struct BezierLineToolSettings bezier_line;
 };
 
 /** \} */

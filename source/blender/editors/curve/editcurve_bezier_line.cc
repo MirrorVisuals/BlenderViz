@@ -375,14 +375,7 @@ static bool bezier_line_commit(bContext *C, wmOperator *op, BezierLineData *mld,
 
 static bool bezier_line_continuous(bContext *C)
 {
-  Scene *scene = CTX_data_scene(C);
-  PointerRNA scene_ptr = RNA_id_pointer_create(&scene->id);
-  PropertyRNA *prop = RNA_struct_find_property(&scene_ptr, "bezier_line_settings");
-  if (prop == nullptr) {
-    return false;
-  }
-  PointerRNA settings = RNA_property_pointer_get(&scene_ptr, prop);
-  return settings.data && RNA_boolean_get(&settings, "continuous");
+  return bezier_line_settings_get(C).continuous;
 }
 
 static wmOperatorStatus bezier_line_finish(bContext *C, wmOperator *op, bool cyclic)

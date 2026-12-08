@@ -87,7 +87,7 @@ struct BezierLineSpline {
 /** Make (or, with "Add to Active Curve", extend) a curve object. Returns the object. */
 Object *bezier_line_make_object(bContext *C, const BezierLineSpline &spline, ReportList *reports);
 
-/** The Bezier Line settings (Scene.bezier_line_settings), with their defaults when missing. */
+/** The Bezier Line settings (`ToolSettings.bezier_line`). */
 struct BezierLineSettings {
   std::string origin_mode = "SURFACE";
   std::string align_mode = "OBJECT";
@@ -107,11 +107,10 @@ struct BezierLineSettings {
 };
 
 BezierLineSettings bezier_line_settings_get(bContext *C);
-/** Store a value back into Scene.bezier_line_settings (shapes remember what was last used). */
-void bezier_line_settings_set_int(bContext *C, const char *name, int value);
-void bezier_line_settings_set_bool(bContext *C, const char *name, bool value);
-void bezier_line_settings_set_float(bContext *C, const char *name, float value);
-void bezier_line_settings_set_enum(bContext *C, const char *name, const char *identifier);
+/** The shape tools remember what was used last. */
+void bezier_line_settings_set_ngon(bContext *C, int sides, bool inscribed);
+void bezier_line_settings_set_corner_radius(bContext *C, float radius);
+void bezier_line_settings_set_arc(bContext *C, bool center, bool pie);
 
 /** The object under the mouse (original, not evaluated) and its surface normal there. */
 bool bezier_line_surface_at(bContext *C,

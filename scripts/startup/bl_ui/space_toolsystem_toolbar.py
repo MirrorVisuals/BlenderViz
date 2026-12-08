@@ -506,10 +506,11 @@ class _defs_view3d_select:
 ToolDefaults = namedtuple("ToolDefaults", ["origin_base", "aspect_base", "origin_depth", "aspect_depth"])
 
 
-# BlenderViz: Bezier Line tools. The Line is `curve.bezier_line_draw` (`editcurve_bezier_line.cc`), the
-# others and the settings are in `viz_bezier_line.py`. Each tool starts its operator with a click.
+# BlenderViz: Bezier Line tools (C++ operators in `editors/curve/editcurve_bezier_*.cc`), their settings
+# in `ToolSettings.bezier_line`, the options popover in `viz_bezier_line.py`. Each tool starts its
+# operator with a click.
 def _bezier_line_settings_popover(context, layout):
-    if getattr(context.scene, "bezier_line_settings", None) is not None:
+    if hasattr(bpy.types, "VIEW3D_PT_bezier_line_tool_settings"):
         layout.popover("VIEW3D_PT_bezier_line_tool_settings", text="Bezier Line")
 
 
@@ -518,8 +519,8 @@ def _bezier_line_shape_tool(idname, label, icon, description, settings=()):
     # Orientation and Snap To settings as the Add tools.
     def draw_settings(context, layout, tool, *, extra=False):
         show_extra = _defs_view3d_add.draw_settings_interactive_add(layout, context.tool_settings, tool, extra)
-        cfg = getattr(context.scene, "bezier_line_settings", None)
-        if cfg is not None and not extra:
+        cfg = context.tool_settings.bezier_line
+        if not extra:
             for prop in settings:
                 layout.prop(cfg, prop)
             _bezier_line_settings_popover(context, layout)

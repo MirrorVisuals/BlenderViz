@@ -2568,6 +2568,11 @@ static std::optional<std::string> rna_CurvePaintSettings_path(const PointerRNA *
   return "tool_settings.curve_paint_settings";
 }
 
+static std::optional<std::string> rna_BezierLineToolSettings_path(const PointerRNA * /*ptr*/)
+{
+  return "tool_settings.bezier_line";
+}
+
 static std::optional<std::string> rna_SequencerToolSettings_path(const PointerRNA * /*ptr*/)
 {
   return "tool_settings.sequencer_tool_settings";
@@ -4564,6 +4569,12 @@ static void rna_def_tool_settings(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Normal Vector", "Normal vector used to copy, add or multiply");
   RNA_def_property_ui_range(prop, -10000.0, 10000.0, 1, 3);
 
+  /* BlenderViz: Bezier Line tools. */
+  prop = RNA_def_property(srna, "bezier_line", PROP_POINTER, PROP_NONE);
+  RNA_def_property_flag(prop, PROP_NEVER_NULL);
+  RNA_def_property_struct_type(prop, "BezierLineToolSettings");
+  RNA_def_property_ui_text(prop, "Bezier Line", "Settings of the Bezier Line drawing tools");
+
   /* Curve Paint Settings */
   prop = RNA_def_property(srna, "curve_paint_settings", PROP_POINTER, PROP_NONE);
   RNA_def_property_flag(prop, PROP_NEVER_NULL);
@@ -4711,6 +4722,145 @@ static void rna_def_sequencer_tool_settings(BlenderRNA *brna)
   RNA_def_property_enum_items(prop, pivot_points);
   RNA_def_property_ui_text(prop, "Pivot Point", "Rotation or scaling pivot point");
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_SEQUENCER, nullptr);
+}
+
+static void rna_def_bezier_line_tool_settings(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+
+  srna = RNA_def_struct(brna, "BezierLineToolSettings", nullptr);
+  RNA_def_struct_sdna(srna, "BezierLineToolSettings");
+  RNA_def_struct_path_func(srna, "rna_BezierLineToolSettings_path");
+  RNA_def_struct_ui_text(
+      srna, "Bezier Line Tool Settings", "Settings of the Bezier Line drawing tools");
+
+  static const EnumPropertyItem origin_items[] = {
+      {BEZIER_LINE_ORIGIN_SURFACE,
+       "SURFACE",
+       0,
+       "Surface Object",
+       "At the origin of the object drawn on. With Align to Surface Object this gives the spline "
+       "that object's exact local coordinates. Falls back to First Point when the spline touches "
+       "no geometry"},
+      {BEZIER_LINE_ORIGIN_FIRST, "FIRST", 0, "First Point", "At the first point clicked"},
+      {BEZIER_LINE_ORIGIN_BBOX, "BBOX", 0, "Bounding Box Center", "Center of the spline's bounding box"},
+      {BEZIER_LINE_ORIGIN_MEDIAN, "MEDIAN", 0, "Median Point", "Average of all the points"},
+      {BEZIER_LINE_ORIGIN_CURSOR, "CURSOR", 0, "3D Cursor", "At the 3D cursor"},
+      {BEZIER_LINE_ORIGIN_WORLD, "WORLD", 0, "World Origin", "At (0, 0, 0)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem align_items[] = {
+      {BEZIER_LINE_ALIGN_WORLD, "WORLD", 0, "World", "Keep the world axes, whatever was drawn on"},
+      {BEZIER_LINE_ALIGN_OBJECT,
+       "OBJECT",
+       0,
+       "Surface Object",
+       "Match the axes and scale of the object drawn on. With an Origin of Surface Object this "
+       "gives local coordinates identical to that object's"},
+      {BEZIER_LINE_ALIGN_NORMAL,
+       "NORMAL",
+       0,
+       "Surface Normal",
+       "Point Z along the surface normal where it was drawn, so the curve lies flat on that face. "
+       "Rotation only, no inherited scale"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem plane_items[] = {
+      {BEZIER_LINE_PLANE_GROUND, "GROUND", 0, "Ground Plane", "World XY plane through the origin (Z = 0)"},
+      {BEZIER_LINE_PLANE_CURSOR_Z, "CURSOR_Z", 0, "Cursor Height", "World XY plane through the 3D cursor"},
+      {BEZIER_LINE_PLANE_VIEW, "VIEW", 0, "View Plane", "Plane facing the viewer, through the 3D cursor"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  static const EnumPropertyItem arc_items[] = {
+      {BEZIER_LINE_ARC_ENDS, "ENDS", 0, "End-End-Middle", "Drag the two ends, then move to set the bulge"},
+      {BEZIER_LINE_ARC_CENTER,
+       "CENTER",
+       0,
+       "Center-End-End",
+       "Click the centre, drag the radius, then sweep the angle"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "origin_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "origin_mode");
+  RNA_def_property_enum_items(prop, origin_items);
+  RNA_def_property_ui_text(prop,
+                           "Origin",
+                           "Where a drawn line's origin is placed. Circle, Rectangle, NGon and Arc "
+                           "always use their own centre");
+
+  prop = RNA_def_property(srna, "align_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "align_mode");
+  RNA_def_property_enum_items(prop, align_items);
+  RNA_def_property_ui_text(prop, "Align", "Which axes the new object gets");
+
+  prop = RNA_def_property(srna, "fallback_plane", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "fallback_plane");
+  RNA_def_property_enum_items(prop, plane_items);
+  RNA_def_property_ui_text(
+      prop, "Empty Space", "Where points land when there is no geometry under the mouse");
+
+  prop = RNA_def_property(srna, "arc_method", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "arc_method");
+  RNA_def_property_enum_items(prop, arc_items);
+  RNA_def_property_ui_text(prop, "Arc", "How the Arc tool is dragged out");
+
+  prop = RNA_def_property(srna, "continuous", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BEZIER_LINE_CONTINUOUS);
+  RNA_def_property_ui_text(
+      prop, "Keep Tool Active", "After finishing a spline, start a new one at once. Esc exits");
+
+  prop = RNA_def_property(srna, "attach_to_active", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BEZIER_LINE_ATTACH_TO_ACTIVE);
+  RNA_def_property_ui_text(prop,
+                           "Add to Active Curve",
+                           "Add the spline to the active curve object instead of making a new one");
+
+  prop = RNA_def_property(srna, "parent_to_surface", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BEZIER_LINE_PARENT_TO_SURFACE);
+  RNA_def_property_ui_text(prop,
+                           "Parent to Surface Object",
+                           "Parent the spline to the object it was drawn on, so it follows when "
+                           "that object is moved");
+
+  prop = RNA_def_property(srna, "ngon_inscribed", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BEZIER_LINE_NGON_INSCRIBED);
+  RNA_def_property_ui_text(
+      prop, "Inscribed", "NGon corners sit on the radius. Off puts the edges there instead");
+
+  prop = RNA_def_property(srna, "arc_pie", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BEZIER_LINE_ARC_PIE);
+  RNA_def_property_ui_text(prop, "Pie Slice", "Close an arc back through its centre");
+
+  prop = RNA_def_property(srna, "rect_from_center", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", BEZIER_LINE_RECT_FROM_CENTER);
+  RNA_def_property_ui_text(
+      prop, "From Center", "Drag a rectangle out from its middle instead of from a corner");
+
+  prop = RNA_def_property(srna, "curve_resolution", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "curve_resolution");
+  RNA_def_property_range(prop, 1, 64);
+  RNA_def_property_ui_text(prop, "Resolution", "Resolution of the new curve objects");
+
+  prop = RNA_def_property(srna, "ngon_sides", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "ngon_sides");
+  RNA_def_property_range(prop, 3, 64);
+  RNA_def_property_ui_text(prop, "Sides", "Sides of the NGon tool");
+
+  prop = RNA_def_property(srna, "surface_offset", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "surface_offset");
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 0.5f, 1, 4);
+  RNA_def_property_ui_text(
+      prop, "Surface Offset", "Lift points off the surface along its normal, against z-fighting");
+
+  prop = RNA_def_property(srna, "shape_corner_radius", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "shape_corner_radius");
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 100.0f, 1, 4);
+  RNA_def_property_ui_text(
+      prop, "Corner Radius", "Round the corners of new rectangles and NGons by this radius");
 }
 
 static void rna_def_curve_paint_settings(BlenderRNA *brna)
@@ -9740,6 +9890,7 @@ void RNA_def_scene(BlenderRNA *brna)
   RNA_define_animate_sdna(false);
   rna_def_tool_settings(brna);
   rna_def_gpencil_interpolate(brna);
+  rna_def_bezier_line_tool_settings(brna);
   rna_def_curve_paint_settings(brna);
   rna_def_sequencer_tool_settings(brna);
   rna_def_statvis(brna);
