@@ -257,6 +257,13 @@ void CURVE_OT_bezier_line_chamfer(wmOperatorType *ot);
 void CURVE_OT_bezier_line_refine(wmOperatorType *ot);
 void CURVE_OT_bezier_line_outline(wmOperatorType *ot);
 
+/* `editcurve_bezier_shapes.cc` */
+
+void CURVE_OT_bezier_line_circle(wmOperatorType *ot);
+void CURVE_OT_bezier_line_rectangle(wmOperatorType *ot);
+void CURVE_OT_bezier_line_ngon(wmOperatorType *ot);
+void CURVE_OT_bezier_line_arc(wmOperatorType *ot);
+
 /* `editcurve_pen.cc` */
 
 void CURVE_OT_pen(wmOperatorType *ot);

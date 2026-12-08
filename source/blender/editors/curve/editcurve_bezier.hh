@@ -21,6 +21,7 @@
 
 #include "DNA_curve_types.h"
 
+struct ARegion;
 struct bContext;
 struct Object;
 struct ReportList;
@@ -105,5 +106,17 @@ struct BezierLineSettings {
 };
 
 BezierLineSettings bezier_line_settings_get(bContext *C);
+/** Store a value back into Scene.bezier_line_settings (shapes remember what was last used). */
+void bezier_line_settings_set_int(bContext *C, const char *name, int value);
+void bezier_line_settings_set_bool(bContext *C, const char *name, bool value);
+void bezier_line_settings_set_float(bContext *C, const char *name, float value);
+void bezier_line_settings_set_enum(bContext *C, const char *name, const char *identifier);
+
+/** The object under the mouse (original, not evaluated) and its surface normal there. */
+bool bezier_line_surface_at(bContext *C,
+                            ARegion *region,
+                            const float2 &mval,
+                            Object **r_object,
+                            float3 *r_normal);
 
 }  // namespace blender
