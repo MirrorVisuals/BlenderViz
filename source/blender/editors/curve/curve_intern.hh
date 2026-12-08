@@ -250,6 +250,11 @@ void CURVE_OT_draw(wmOperatorType *ot);
 
 void CURVE_OT_bezier_line_draw(wmOperatorType *ot);
 
+/* `editcurve_bezier_tools.cc` */
+
+void CURVE_OT_bezier_line_fillet(wmOperatorType *ot);
+void CURVE_OT_bezier_line_chamfer(wmOperatorType *ot);
+
 /* `editcurve_pen.cc` */
 
 void CURVE_OT_pen(wmOperatorType *ot);
