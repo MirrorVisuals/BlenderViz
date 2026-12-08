@@ -2010,167 +2010,8 @@ def draw_edit_preview(op, context):
 # Fillet / Chamfer
 # ---------------------------------------------------------------------------
 
-class _BezierLineFilletShared(BezierLinePreviewMixin):
-    """Implementation shared by Fillet and Chamfer."""
-
-    bl_options = {'REGISTER', 'UNDO'}
-
-    amount: bpy.props.FloatProperty(
-        name="Amount", description="Fillet radius, or trim distance in Distance mode",
-        default=0.1, min=0.0, soft_max=10.0, subtype='DISTANCE',
-    )
-    measure: bpy.props.EnumProperty(
-        name="Measure",
-        description="How the amount is interpreted",
-        items=MEASURE_ITEMS,
-        default='RADIUS',
-    )
-    interactive: bpy.props.BoolProperty(
-        name="Interactive",
-        description="Drag in the viewport instead of applying the amount at once",
-        default=True, options={'SKIP_SAVE', 'HIDDEN'},
-    )
-
-    @classmethod
-    def poll(cls, context):
-        return edit_curve_poll(cls, context)
-
-    def _clamp_amount(self, value):
-        return max(0.0, value)
-
-    def _rebuild_preview(self, context):
-        self.preview = []
-        for knots, cyclic in self.source:
-            result, _info = fillet_knots(knots, cyclic, self.amount,
-                                         self.chamfer,
-                                         self.measure == 'RADIUS')
-            if result is not None:
-                self.preview.extend(tessellate_knots(result, cyclic, 12))
-
-    def invoke(self, context, event):
-        obj = context.object
-        splines = selected_bezier_splines(obj)
-        if not splines:
-            self.report({'WARNING'}, "Select some corner points first")
-            return {'CANCELLED'}
-        if not self.interactive:
-            return self.execute(context)
-
-        self.source = [read_spline(s) for s in splines]
-        if not self._preview_setup(context, event):
-            self.report({'WARNING'}, "%s needs a 3D viewport open" % self.bl_label)
-            return {'CANCELLED'}
-        # Start from something visible. Confirming without dragging then gives
-        # a sensible result rather than a silent no-op.
-        self.base_amount = self._suggest_amount()
-        self.amount = self.base_amount
-        self._rebuild_preview(context)
-        self._show_state(context)
-        context.window_manager.modal_handler_add(self)
-        return {'RUNNING_MODAL'}
-
-    def _suggest_amount(self):
-        """A tenth of the shortest segment next to any selected corner."""
-        shortest = None
-        for knots, cyclic in self.source:
-            n = len(knots)
-            lengths = {i: bezier_length(p, 16)
-                       for i, _j, p in knot_segments(knots, cyclic)}
-            for i, k in enumerate(knots):
-                if not k.sel:
-                    continue
-                if not cyclic and (i == 0 or i == n - 1):
-                    continue
-                prev_i = (i - 1) % n
-                if prev_i not in lengths or i not in lengths:
-                    continue
-                local = min(lengths[prev_i], lengths[i])
-                shortest = local if shortest is None else min(shortest, local)
-        return 0.0 if shortest is None else shortest * 0.1
-
-    def execute(self, context):
-        obj = context.object
-        splines = selected_bezier_splines(obj)
-        if not splines:
-            self.report({'WARNING'}, "Select some corner points first")
-            return {'CANCELLED'}
-
-        end_edit_session()
-        totals = apply_corners(obj, self.amount, self.chamfer, self.measure == 'RADIUS')
-        if CORNER_KEY in obj.data:
-            del obj.data[CORNER_KEY]
-
-        cfg = settings(context)
-        cfg.fillet_measure = self.measure
-        cfg.preview_mode = 'CHAMFER' if self.chamfer else 'FILLET'
-
-        if totals['filleted']:
-            # Value returns to zero so the next drag starts fresh instead of
-            # compounding onto what was just applied.
-            cfg.fillet_amount = 0.0
-            remember_applied(obj, context)
-            message = "%s %d corner%s" % (
-                "Chamfered" if self.chamfer else "Filleted",
-                totals['filleted'], "" if totals['filleted'] == 1 else "s")
-            if totals['clamped']:
-                message += " - %d limited by the adjacent segment length" % \
-                    totals['clamped']
-            self.report({'INFO'}, message)
-            return {'FINISHED'}
-
-        if totals['zero_amount']:
-            self.report({'WARNING'},
-                        "Amount is 0 - set it in the panel first, then click "
-                        "again. It resets to 0 after each use")
-        elif totals['selected'] == 0:
-            self.report({'WARNING'}, "No control points are selected")
-        elif totals['endpoints'] and not totals['straight']:
-            self.report({'WARNING'},
-                        "Only endpoints selected - an open spline's first and "
-                        "last points have no corner to round")
-        elif totals['straight']:
-            self.report({'WARNING'},
-                        "Selected points lie on a straight line, so there is "
-                        "no corner to round")
-        elif totals['tiny']:
-            self.report({'WARNING'},
-                        "Amount is too small for these segments")
-        else:
-            self.report({'WARNING'}, "Nothing to fillet")
-        return {'CANCELLED'}
-
-    def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.prop(self, "chamfer")
-        layout.prop(self, "amount", text="Radius" if self.measure == 'RADIUS' else "Distance")
-        layout.prop(self, "measure", expand=True)
-
-
-class CURVE_OT_bezier_line_fillet(_BezierLineFilletShared, bpy.types.Operator):
-    """Round the selected corner points with an arc"""
-
-    bl_idname = "curve.bezier_line_fillet"
-    bl_label = "Fillet"
-    bl_options = {'REGISTER', 'UNDO', 'GRAB_CURSOR_X', 'BLOCKING'}
-
-    chamfer: bpy.props.BoolProperty(
-        name="Chamfer", description="Cut the corner straight instead of rounding it",
-        default=False,
-    )
-
-
-class CURVE_OT_bezier_line_chamfer(_BezierLineFilletShared, bpy.types.Operator):
-    """Cut the selected corner points straight"""
-
-    bl_idname = "curve.bezier_line_chamfer"
-    bl_label = "Chamfer"
-    bl_options = {'REGISTER', 'UNDO', 'GRAB_CURSOR_X', 'BLOCKING'}
-
-    chamfer: bpy.props.BoolProperty(
-        name="Chamfer", description="Cut the corner straight instead of rounding it",
-        default=True,
-    )
+# Fillet and Chamfer are C++ operators: curve.bezier_line_fillet / curve.bezier_line_chamfer
+# (editcurve_bezier_tools.cc).
 
 
 # ---------------------------------------------------------------------------
@@ -4064,8 +3905,8 @@ def edit_menu_func(self, context):
     layout.separator()
     layout.operator_context = 'INVOKE_REGION_WIN'
     layout.operator(CURVE_OT_bezier_line_refine.bl_idname, text="Refine")
-    layout.operator(CURVE_OT_bezier_line_fillet.bl_idname, text="Fillet")
-    layout.operator(CURVE_OT_bezier_line_chamfer.bl_idname, text="Chamfer")
+    layout.operator("curve.bezier_line_fillet", text="Fillet")
+    layout.operator("curve.bezier_line_chamfer", text="Chamfer")
     layout.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline")
 
 
@@ -4078,8 +3919,8 @@ def context_menu_func(self, context):
     # The context menu calls its items without invoking them; these tools are interactive.
     layout.operator_context = 'INVOKE_REGION_WIN'
     layout.operator(CURVE_OT_bezier_line_refine.bl_idname, text="Refine", icon='ADD')
-    layout.operator(CURVE_OT_bezier_line_fillet.bl_idname, text="Fillet", icon='SPHERECURVE')
-    layout.operator(CURVE_OT_bezier_line_chamfer.bl_idname, text="Chamfer", icon='LINCURVE')
+    layout.operator("curve.bezier_line_fillet", text="Fillet", icon='SPHERECURVE')
+    layout.operator("curve.bezier_line_chamfer", text="Chamfer", icon='LINCURVE')
     layout.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline", icon='MOD_OFFSET')
 
 
@@ -4113,8 +3954,6 @@ classes = (
     CURVE_OT_bezier_line_arc,
     CURVE_OT_bezier_line_rectangle,
     CURVE_OT_bezier_line_ngon,
-    CURVE_OT_bezier_line_fillet,
-    CURVE_OT_bezier_line_chamfer,
     CURVE_OT_bezier_line_refine,
     CURVE_OT_bezier_line_outline,
     VIEW3D_PT_bezier_line,

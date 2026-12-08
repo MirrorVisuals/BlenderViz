@@ -30,7 +30,8 @@ check(bpy.ops.curve.bezier_line_draw.get_rna_type().identifier == "CURVE_OT_bezi
       "curve.bezier_line_draw (C)")
 for idname in ("commit", "freehand", "circle", "arc", "rectangle", "ngon",
                "fillet", "chamfer", "refine", "outline"):
-    check(hasattr(bpy.types, "CURVE_OT_bezier_line_" + idname), "operator curve.bezier_line_" + idname)
+    check(hasattr(bpy.types, "CURVE_OT_bezier_line_" + idname) or ("bezier_line_" + idname) in dir(bpy.ops.curve),
+          "operator curve.bezier_line_" + idname)
 check(hasattr(bpy.types, "VIEW3D_PT_bezier_line") and hasattr(bpy.types, "VIEW3D_PT_bezier_line_edit"),
       "sidebar panels")
 check(scene.bezier_line_settings is not None, "scene settings")
