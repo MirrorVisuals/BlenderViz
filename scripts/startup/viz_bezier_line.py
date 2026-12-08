@@ -385,12 +385,6 @@ class BEZIER_LINE_PG_settings(bpy.types.PropertyGroup):
         set=lambda self, value: _set_corner(self, value, True),
         options={'SKIP_SAVE'},
     )
-    show_corner_panel: bpy.props.BoolProperty(
-        name="Floating Panel",
-        description="Show the Bezier Line tools in the corner of the 3D Viewport when editing "
-                    "a curve",
-        default=True, update=_touch_preview,
-    )
     outline_distance: bpy.props.FloatProperty(
         name="Distance",
         description="Offset distance in the object's local XY plane. Returns to "
@@ -1876,7 +1870,7 @@ class BezierLinePreviewMixin:
         self._handle = bpy.types.SpaceView3D.draw_handler_add(
             draw_edit_preview, (self, context), 'WINDOW', 'POST_VIEW')
         PREVIEW_STATE['modal'] = True
-        context.window.cursor_modal_set('MOVE_X')
+        self.typed = ""
         return True
 
     def _preview_teardown(self, context):
@@ -1884,7 +1878,7 @@ class BezierLinePreviewMixin:
         if getattr(self, "_handle", None) is not None:
             bpy.types.SpaceView3D.draw_handler_remove(self._handle, 'WINDOW')
             self._handle = None
-        for action in (lambda: context.window.cursor_modal_restore(),
+        for action in (lambda: self.area.header_text_set(None),
                        lambda: context.workspace.status_text_set(None),
                        lambda: self.region.tag_redraw()):
             try:
@@ -1906,21 +1900,81 @@ class BezierLinePreviewMixin:
             travel *= 0.1
         return self.base_amount + travel
 
+    # Keys while dragging, like Bevel: type a value, C switches Fillet/Chamfer, M the measure.
+    TYPE_KEYS = {'ZERO': "0", 'ONE': "1", 'TWO': "2", 'THREE': "3", 'FOUR': "4", 'FIVE': "5",
+                 'SIX': "6", 'SEVEN': "7", 'EIGHT': "8", 'NINE': "9", 'PERIOD': ".", 'MINUS': "-",
+                 'NUMPAD_0': "0", 'NUMPAD_1': "1", 'NUMPAD_2': "2", 'NUMPAD_3': "3", 'NUMPAD_4': "4",
+                 'NUMPAD_5': "5", 'NUMPAD_6': "6", 'NUMPAD_7': "7", 'NUMPAD_8': "8", 'NUMPAD_9': "9",
+                 'NUMPAD_PERIOD': ".", 'NUMPAD_MINUS': "-"}
+
+    def _value_name(self):
+        if hasattr(self, "chamfer"):
+            return ("Chamfer" if self.chamfer else "Fillet") + \
+                (" Radius" if self.measure == 'RADIUS' else " Distance")
+        return "Distance"
+
+    def _show_state(self, context):
+        unit = context.scene.unit_settings
+        try:
+            text = bpy.utils.units.to_string(unit.system, 'LENGTH', self.amount * unit.scale_length,
+                                             precision=4, split_unit=False, compatible_unit=False)
+        except (AttributeError, TypeError, ValueError):
+            text = "%.4f" % self.amount
+        if self.typed:
+            text = "[%s|]" % self.typed
+        self.area.header_text_set("%s: %s" % (self._value_name(), text))
+        keys = "LMB/Enter: confirm   Esc/RMB: cancel   Shift: fine   Type: exact value"
+        if hasattr(self, "chamfer"):
+            keys += "   C: fillet/chamfer   M: radius/distance"
+        context.workspace.status_text_set(keys)
+
+    def _typed_value(self):
+        try:
+            return float(bpy.utils.units.to_value(bpy.context.scene.unit_settings.system, 'LENGTH',
+                                                  self.typed) / bpy.context.scene.unit_settings.scale_length)
+        except (ValueError, TypeError, AttributeError):
+            try:
+                return float(self.typed)
+            except ValueError:
+                return None
+
     def modal(self, context, event):
         self.area.tag_redraw()
 
         if event.type in NAV_EVENTS:
             return {'PASS_THROUGH'}
 
+        if event.value == 'PRESS' and (event.type in self.TYPE_KEYS or
+                                       (event.type == 'BACK_SPACE' and self.typed)):
+            if event.type == 'BACK_SPACE':
+                self.typed = self.typed[:-1]
+            else:
+                self.typed += self.TYPE_KEYS[event.type]
+            value = self._typed_value()
+            if value is not None:
+                self.amount = self._clamp_amount(value)
+                self._rebuild_preview(context)
+            self._show_state(context)
+            return {'RUNNING_MODAL'}
+
+        if event.value == 'PRESS' and hasattr(self, "chamfer") and event.type in {'C', 'M'}:
+            if event.type == 'C':
+                self.chamfer = not self.chamfer
+            else:
+                self.measure = 'DISTANCE' if self.measure == 'RADIUS' else 'RADIUS'
+            self._rebuild_preview(context)
+            self._show_state(context)
+            return {'RUNNING_MODAL'}
+
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+            if self.typed:
+                return {'RUNNING_MODAL'}
             if self.start_x is None and not self._in_region(event):
                 # Waiting for the pointer to arrive in the viewport.
                 return {'RUNNING_MODAL'}
             self.amount = self._clamp_amount(self._drag_amount(event))
             self._rebuild_preview(context)
-            context.workspace.status_text_set(
-                "%s: %.4f   |   Shift: fine   |   LMB/Enter: confirm   |   Esc: cancel"
-                % (self.bl_label, self.amount))
+            self._show_state(context)
             return {'RUNNING_MODAL'}
 
         if event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER', 'SPACE'} \
@@ -2010,9 +2064,7 @@ class _BezierLineFilletShared(BezierLinePreviewMixin):
         self.base_amount = self._suggest_amount()
         self.amount = self.base_amount
         self._rebuild_preview(context)
-        context.workspace.status_text_set(
-            "%s: %.4f   |   Drag to adjust   |   Shift: fine   |   "
-            "LMB/Enter: confirm   |   Esc: cancel" % (self.bl_label, self.amount))
+        self._show_state(context)
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
@@ -2089,8 +2141,9 @@ class _BezierLineFilletShared(BezierLinePreviewMixin):
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
-        layout.prop(self, "amount")
-        layout.prop(self, "measure")
+        layout.prop(self, "chamfer")
+        layout.prop(self, "amount", text="Radius" if self.measure == 'RADIUS' else "Distance")
+        layout.prop(self, "measure", expand=True)
 
 
 class CURVE_OT_bezier_line_fillet(_BezierLineFilletShared, bpy.types.Operator):
@@ -2098,7 +2151,7 @@ class CURVE_OT_bezier_line_fillet(_BezierLineFilletShared, bpy.types.Operator):
 
     bl_idname = "curve.bezier_line_fillet"
     bl_label = "Fillet"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'REGISTER', 'UNDO', 'GRAB_CURSOR_X', 'BLOCKING'}
 
     chamfer: bpy.props.BoolProperty(
         name="Chamfer", description="Cut the corner straight instead of rounding it",
@@ -2111,7 +2164,7 @@ class CURVE_OT_bezier_line_chamfer(_BezierLineFilletShared, bpy.types.Operator):
 
     bl_idname = "curve.bezier_line_chamfer"
     bl_label = "Chamfer"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'REGISTER', 'UNDO', 'GRAB_CURSOR_X', 'BLOCKING'}
 
     chamfer: bpy.props.BoolProperty(
         name="Chamfer", description="Cut the corner straight instead of rounding it",
@@ -2162,7 +2215,7 @@ class CURVE_OT_bezier_line_refine(bpy.types.Operator):
         if getattr(self, "_handle", None) is not None:
             bpy.types.SpaceView3D.draw_handler_remove(self._handle, 'WINDOW')
             self._handle = None
-        for action in (lambda: context.window.cursor_modal_restore(),
+        for action in (lambda: self.area.header_text_set(None),
                        lambda: context.workspace.status_text_set(None),
                        lambda: self.region.tag_redraw()):
             try:
@@ -2254,7 +2307,7 @@ class CURVE_OT_bezier_line_outline(BezierLinePreviewMixin, bpy.types.Operator):
 
     bl_idname = "curve.bezier_line_outline"
     bl_label = "Outline"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'REGISTER', 'UNDO', 'GRAB_CURSOR_X', 'BLOCKING'}
 
     distance: bpy.props.FloatProperty(
         name="Distance", description="Offset distance in the object's local XY plane",
@@ -2312,6 +2365,8 @@ class CURVE_OT_bezier_line_outline(BezierLinePreviewMixin, bpy.types.Operator):
             return {'CANCELLED'}
         self.base_amount = self.distance
         self.amount = self.distance
+        self._rebuild_preview(context)
+        self._show_state(context)
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
@@ -2677,7 +2732,7 @@ class _BezierLineShapeShared:
             if handle is not None:
                 bpy.types.SpaceView3D.draw_handler_remove(handle, 'WINDOW')
                 setattr(self, name, None)
-        for action in (lambda: context.window.cursor_modal_restore(),
+        for action in (lambda: self.area.header_text_set(None),
                        lambda: context.workspace.status_text_set(None),
                        lambda: self.area.tag_redraw()):
             try:
@@ -3568,7 +3623,7 @@ class CURVE_OT_bezier_line_freehand(bpy.types.Operator):
         if getattr(self, "_handle", None) is not None:
             bpy.types.SpaceView3D.draw_handler_remove(self._handle, 'WINDOW')
             self._handle = None
-        for action in (lambda: context.window.cursor_modal_restore(),
+        for action in (lambda: self.area.header_text_set(None),
                        lambda: context.workspace.status_text_set(None),
                        lambda: self.area.tag_redraw()):
             try:
@@ -4001,307 +4056,6 @@ class VIEW3D_PT_bezier_line_edit(bpy.types.Panel):
         row = layout.row(align=True)
         row.prop(cfg, "show_preview", toggle=True,
                  icon='HIDE_OFF' if cfg.show_preview else 'HIDE_ON')
-        layout.prop(cfg, "show_corner_panel")
-
-
-class VIEW3D_PT_bezier_line_corners_popup(bpy.types.Panel):
-    """Opened by a click (without dragging) on a value in the floating panel, to type it."""
-    bl_label = "Bezier Line"
-    bl_idname = "VIEW3D_PT_bezier_line_corners_popup"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'HEADER'
-    bl_ui_units_x = 11
-
-    def draw(self, context):
-        draw_corner_tools(self.layout, context, compact=True)
-
-
-# ---------------------------------------------------------------------------
-# Floating panel: the edit tools in the corner of the 3D Viewport while a curve is in Edit Mode.
-# Built from gizmos, so it shows without the sidebar: buttons run their tool, values are
-# dragged left and right (Shift for fine steps), a click without dragging opens a box to type.
-# ---------------------------------------------------------------------------
-
-PANEL_BG = (0.11, 0.11, 0.11, 0.86)
-PANEL_ROW = (0.20, 0.20, 0.20, 1.0)
-PANEL_ROW_HI = (0.30, 0.30, 0.30, 1.0)
-PANEL_FIELD = (0.08, 0.08, 0.08, 1.0)
-PANEL_ACCENT = (0.10, 0.75, 0.66, 1.0)
-PANEL_TEXT = (0.90, 0.90, 0.90, 1.0)
-PANEL_DIM = (0.62, 0.62, 0.62, 1.0)
-
-
-def _rect(x0, y0, x1, y1, color):
-    shader = gpu.shader.from_builtin('UNIFORM_COLOR')
-    batch = batch_for_shader(shader, 'TRIS', {"pos": [(x0, y0), (x1, y0), (x1, y1),
-                                                      (x0, y0), (x1, y1), (x0, y1)]})
-    shader.bind()
-    shader.uniform_float("color", color)
-    batch.draw(shader)
-
-
-def _text(x, y, text, size, color, align='LEFT', width=0.0):
-    blf.size(0, size)
-    blf.color(0, *color)
-    w, h = blf.dimensions(0, text)
-    if align == 'CENTER':
-        x += (width - w) * 0.5
-    elif align == 'RIGHT':
-        x += width - w
-    blf.position(0, x, y, 0)
-    blf.draw(0, text)
-
-
-def _length_text(context, value):
-    try:
-        return bpy.utils.units.to_string(context.scene.unit_settings.system, 'LENGTH',
-                                         value * context.scene.unit_settings.scale_length,
-                                         precision=3, split_unit=False, compatible_unit=False)
-    except (AttributeError, TypeError, ValueError):
-        return "%.3f" % value
-
-
-class BEZIER_LINE_GT_panel_row(bpy.types.Gizmo):
-    bl_idname = "BEZIER_LINE_GT_panel_row"
-    __slots__ = ("kind", "label", "prop", "rect", "start_x", "start_value", "moved", "wpp",
-                 "area", "region", "window")
-
-    def setup(self):
-        self.kind = 'BUTTON'
-        self.label = ""
-        self.prop = ""
-        self.rect = (0.0, 0.0, 0.0, 0.0)
-        self.moved = False
-
-    def draw(self, context):
-        pass    # drawn by draw_corner_panel(), full strength
-
-    def draw_row(self, context):
-        x0, y0, x1, y1 = self.rect
-        if x1 <= x0:
-            return
-        ui = context.preferences.system.ui_scale
-        size = 11.0 * ui
-        ty = y0 + (y1 - y0 - size * 0.72) * 0.5
-        gpu.state.blend_set('ALPHA')
-        if self.kind == 'BG':
-            _rect(x0, y0, x1, y1, PANEL_BG)
-            _rect(x0, y1 - 2.0 * ui, x1, y1, PANEL_ACCENT)
-        elif self.kind == 'TITLE':
-            _text(x0 + 2 * ui, ty, self.label, size, PANEL_DIM)
-        elif self.kind == 'BUTTON':
-            _rect(x0, y0, x1, y1, PANEL_ROW_HI if self.is_highlight else PANEL_ROW)
-            _text(x0, ty, self.label, size, PANEL_TEXT, 'CENTER', x1 - x0)
-        elif self.kind == 'MEASURE':
-            cfg = settings(context)
-            mid = (x0 + x1) * 0.5
-            for i, (key, name) in enumerate((('RADIUS', "Radius"), ('DISTANCE', "Distance"))):
-                a, b = (x0, mid - 1) if i == 0 else (mid + 1, x1)
-                on = cfg.fillet_measure == key
-                _rect(a, y0, b, y1, PANEL_ACCENT if on else (PANEL_ROW_HI if self.is_highlight else PANEL_ROW))
-                _text(a, ty, name, size, (0.05, 0.05, 0.05, 1.0) if on else PANEL_TEXT, 'CENTER', b - a)
-        elif self.kind == 'FIELD':
-            cfg = settings(context)
-            value = getattr(cfg, self.prop)
-            _rect(x0, y0, x1, y1, PANEL_ROW_HI if self.is_highlight else PANEL_ROW)
-            split = x0 + (x1 - x0) * 0.42
-            _rect(split, y0 + 2 * ui, x1 - 2 * ui, y1 - 2 * ui, PANEL_FIELD)
-            _text(x0 + 6 * ui, ty, self.label, size, PANEL_TEXT)
-            _text(split, ty, _length_text(context, value), size,
-                  PANEL_ACCENT if abs(value) > 0.0 else PANEL_DIM, 'CENTER', x1 - 2 * ui - split)
-        elif self.kind == 'TOGGLES':
-            cfg = settings(context)
-            mid = (x0 + x1) * 0.5
-            for i, (key, name) in enumerate((('outline_center', "Center"), ('outline_close_ends', "Close Ends"))):
-                a, b = (x0, mid - 1) if i == 0 else (mid + 1, x1)
-                on = getattr(cfg, key)
-                _rect(a, y0, b, y1, PANEL_ACCENT if on else (PANEL_ROW_HI if self.is_highlight else PANEL_ROW))
-                _text(a, ty, name, size, (0.05, 0.05, 0.05, 1.0) if on else PANEL_TEXT, 'CENTER', b - a)
-        gpu.state.blend_set('NONE')
-
-    def test_select(self, context, location):
-        if self.kind in {'BG', 'TITLE'}:
-            return -1
-        x0, y0, x1, y1 = self.rect
-        return 0 if (x0 <= location[0] <= x1 and y0 <= location[1] <= y1) else -1
-
-    def invoke(self, context, event):
-        if self.kind == 'MEASURE':
-            cfg = settings(context)
-            x0, _y0, x1, _y1 = self.rect
-            cfg.fillet_measure = 'RADIUS' if event.mouse_region_x < (x0 + x1) * 0.5 else 'DISTANCE'
-            return {'FINISHED'}
-        if self.kind == 'TOGGLES':
-            cfg = settings(context)
-            x0, _y0, x1, _y1 = self.rect
-            key = 'outline_center' if event.mouse_region_x < (x0 + x1) * 0.5 else 'outline_close_ends'
-            setattr(cfg, key, not getattr(cfg, key))
-            bpy.ops.ed.undo_push(message="Outline option")
-            return {'FINISHED'}
-        if self.kind == 'BUTTON':
-            # Started after the click is done, so the tool gets the next clicks in the viewport.
-            window, area, region = context.window, context.area, context.region
-            module, name = self.prop.split(".")
-
-            def start_tool():
-                try:
-                    with bpy.context.temp_override(window=window, area=area, region=region):
-                        getattr(getattr(bpy.ops, module), name)('INVOKE_DEFAULT')
-                except (RuntimeError, ReferenceError, TypeError, AttributeError) as ex:
-                    print("Bezier Line:", ex)
-                return None
-            bpy.app.timers.register(start_tool, first_interval=0.0)
-            return {'FINISHED'}
-        if self.kind != 'FIELD':
-            return {'FINISHED'}
-        cfg = settings(context)
-        end_edit_session()
-        EDIT_SESSION["held"] = True
-        self.start_x = event.mouse_region_x
-        self.start_value = getattr(cfg, self.prop)
-        self.moved = False
-        ob = context.edit_object
-        rv3d = context.region_data
-        self.wpp = 0.01
-        if ob is not None and rv3d is not None:
-            self.wpp = world_per_pixel(context.region, rv3d, ob.matrix_world.translation)
-            scale = max(ob.matrix_world.to_scale())
-            if scale > 1e-9:
-                self.wpp /= scale
-        self.window, self.area, self.region = context.window, context.area, context.region
-        return {'RUNNING_MODAL'}
-
-    def modal(self, context, event, tweak):
-        if self.kind != 'FIELD':
-            return {'RUNNING_MODAL'}
-        dx = event.mouse_region_x - self.start_x
-        if not self.moved and abs(dx) < 4:
-            return {'RUNNING_MODAL'}
-        self.moved = True
-        delta = dx * self.wpp * (0.1 if 'PRECISE' in tweak else 1.0)
-        value = self.start_value + delta
-        if self.prop != "outline_live":
-            value = max(0.0, value)
-        if 'SNAP' in tweak:
-            step = 10.0 ** math.floor(math.log10(max(self.wpp * 10.0, 1e-6)))
-            value = round(value / step) * step
-        setattr(settings(context), self.prop, value)
-        context.area.header_text_set("%s: %s   |   Shift: fine   Ctrl: round values"
-                                     % (self.label, _length_text(context, value)))
-        return {'RUNNING_MODAL'}
-
-    def exit(self, context, cancel):
-        if self.kind != 'FIELD':
-            return
-        try:
-            context.area.header_text_set(None)
-        except (AttributeError, ReferenceError):
-            pass
-        cfg = settings(context)
-        EDIT_SESSION["held"] = False
-        if self.moved:
-            if cancel:
-                setattr(cfg, self.prop, self.start_value)
-            end_edit_session()
-            if not cancel:
-                bpy.ops.ed.undo_push(message=self.label)
-            return
-        end_edit_session()
-        if cancel:
-            return
-        window, area, region = self.window, self.area, self.region
-
-        def open_popup():
-            try:
-                with bpy.context.temp_override(window=window, area=area, region=region):
-                    bpy.ops.wm.call_panel(name=VIEW3D_PT_bezier_line_corners_popup.bl_idname,
-                                          keep_open=False)
-            except (RuntimeError, ReferenceError, TypeError):
-                pass
-            return None
-        bpy.app.timers.register(open_popup, first_interval=0.0)
-
-
-PANEL_GIZMOS = {}
-PANEL_STATE = {'handle': None}     # region pointer -> the panel's gizmos, filled by draw_prepare
-
-
-def draw_corner_panel():
-    context = bpy.context
-    region = context.region
-    if region is None or not BEZIER_LINE_GGT_corner_panel.poll(context):
-        return
-    rows = PANEL_GIZMOS.get(region.as_pointer())
-    if not rows:
-        return
-    try:
-        for gz in rows:
-            gz.draw_row(context)
-    except ReferenceError:
-        PANEL_GIZMOS.pop(region.as_pointer(), None)
-
-
-class BEZIER_LINE_GGT_corner_panel(bpy.types.GizmoGroup):
-    bl_idname = "BEZIER_LINE_GGT_corner_panel"
-    bl_label = "Bezier Line Tools"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'WINDOW'
-    bl_options = {'PERSISTENT', 'SHOW_MODAL_ALL'}
-
-    ROWS = (
-        ('BG', "", ""),
-        ('TITLE', "Bezier Line", ""),
-        ('BUTTON', "Refine", "curve.bezier_line_refine"),
-        ('FIELD', "Fillet", "corner_fillet"),
-        ('FIELD', "Chamfer", "corner_chamfer"),
-        ('MEASURE', "", ""),
-        ('FIELD', "Outline", "outline_live"),
-        ('TOGGLES', "", ""),
-    )
-
-    @classmethod
-    def poll(cls, context):
-        ob = context.object
-        if ob is None or ob.type != 'CURVE' or ob.mode != 'EDIT':
-            return False
-        scene = context.scene
-        cfg = getattr(scene, "bezier_line_settings", None)
-        if cfg is None or not cfg.show_corner_panel:
-            return False
-        return any(s.type == 'BEZIER' for s in ob.data.splines)
-
-    def setup(self, context):
-        for kind, label, target in self.ROWS:
-            gz = self.gizmos.new(BEZIER_LINE_GT_panel_row.bl_idname)
-            gz.kind = kind
-            gz.label = label
-            if kind in {'BUTTON', 'FIELD'}:
-                gz.prop = target
-            gz.use_draw_modal = True
-
-    def draw_prepare(self, context):
-        region = context.region
-        ui = context.preferences.system.ui_scale
-        right = region.width
-        if context.preferences.system.use_region_overlap:
-            for r in context.area.regions:
-                if r.type == 'UI' and r.width > 1 and r.x > region.x + region.width * 0.5:
-                    right -= r.width
-        margin = 12 * ui
-        width = 176 * ui
-        row_h = 22 * ui
-        gap = 4 * ui
-        pad = 6 * ui
-        x0 = right - margin - width
-        heights = [row_h * 0.8 if kind == 'TITLE' else row_h for kind, _l, _t in self.ROWS[1:]]
-        total = sum(heights) + gap * (len(heights) - 1) + pad * 2
-        y = margin + 28 * ui + total - pad      # above the bottom edge (and the status text)
-        rows = list(self.gizmos)
-        PANEL_GIZMOS[region.as_pointer()] = rows
-        rows[0].rect = (x0, y - total + pad, x0 + width, y + pad)
-        for gz, h in zip(rows[1:], heights):
-            gz.rect = (x0 + pad, y - h, x0 + width - pad, y)
-            y -= h + gap
 
 
 def edit_menu_func(self, context):
@@ -4362,9 +4116,6 @@ classes = (
     VIEW3D_PT_bezier_line,
     VIEW3D_PT_bezier_line_edit,
     VIEW3D_PT_bezier_line_tool_settings,
-    VIEW3D_PT_bezier_line_corners_popup,
-    BEZIER_LINE_GT_panel_row,
-    BEZIER_LINE_GGT_corner_panel,
 )
 
 
@@ -4381,9 +4132,6 @@ def register():
     ctx_menu = getattr(bpy.types, 'VIEW3D_MT_edit_curve_context_menu', None)
     if ctx_menu is not None:
         ctx_menu.append(context_menu_func)
-    if PANEL_STATE['handle'] is None:
-        PANEL_STATE['handle'] = bpy.types.SpaceView3D.draw_handler_add(
-            draw_corner_panel, (), 'WINDOW', 'POST_PIXEL')
 
     for handlers in (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.load_post):
         if _snap_cache_invalidate not in handlers:
@@ -4412,10 +4160,6 @@ def unregister():
     ctx_menu = getattr(bpy.types, 'VIEW3D_MT_edit_curve_context_menu', None)
     if ctx_menu is not None:
         ctx_menu.remove(context_menu_func)
-    if PANEL_STATE['handle'] is not None:
-        bpy.types.SpaceView3D.draw_handler_remove(PANEL_STATE['handle'], 'WINDOW')
-        PANEL_STATE['handle'] = None
-    PANEL_GIZMOS.clear()
     if hasattr(bpy.types.Scene, "bezier_line_settings"):
         del bpy.types.Scene.bezier_line_settings
 

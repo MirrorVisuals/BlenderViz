@@ -161,7 +161,13 @@ if rect:
 
 print("Live corners that reset after each drag")
 import viz_bezier_line as _bl
-check(getattr(_bl.BEZIER_LINE_GGT_corner_panel, "bl_rna", None) is not None, "floating panel in the 3D Viewport")
+check(not hasattr(_bl, "BEZIER_LINE_GGT_corner_panel"), "no floating panel: Fillet uses Blender's own redo panel")
+import os as _os
+for _name in ("blender_default.py", "industry_compatible_data.py"):
+    _path = _os.path.join(bpy.utils.system_resource('SCRIPTS'), "presets", "keyconfig", "keymap_data", _name)
+    _text = open(_path, encoding="utf-8").read()
+    check("(\"curve.bezier_line_fillet\", {\"type\": 'B', \"value\": 'PRESS', \"ctrl\": True}" in _text,
+          "Ctrl+B fillets in curve Edit Mode (%s)" % _name)
 result, box = new_curve(bpy.ops.curve.bezier_line_rectangle, width=4.0, height=2.0, from_center=True)
 if box:
     import viz_bezier_line as bl
