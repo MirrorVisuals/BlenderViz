@@ -11,6 +11,7 @@
 
 #include "MEM_guardedalloc.h"
 
+#include "BLI_kdopbvh.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_matrix.h"
 #include "BLI_math_matrix.hh"
@@ -21,10 +22,12 @@
 #include "BKE_curve.hh"
 #include "BKE_layer.hh"
 #include "BKE_object.hh"
+#include "BKE_object_types.hh"
 #include "BKE_report.hh"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
+#include "DEG_depsgraph_query.hh"
 
 #include "DNA_curve_types.h"
 #include "DNA_object_types.h"
@@ -32,6 +35,8 @@
 #include "DNA_view3d_types.h"
 
 #include "ED_object.hh"
+#include "ED_transform_snap_object_context.hh"
+#include "ED_view3d.hh"
 
 #include "RNA_access.hh"
 #include "RNA_prototypes.hh"
@@ -97,6 +102,92 @@ BezierLineSettings bezier_line_settings_get(bContext *C)
   get_int("ngon_sides", s.ngon_sides);
   get_float("shape_corner_radius", s.shape_corner_radius);
   return s;
+}
+
+static PointerRNA settings_ptr(bContext *C)
+{
+  Scene *scene = CTX_data_scene(C);
+  PointerRNA scene_ptr = RNA_id_pointer_create(&scene->id);
+  PropertyRNA *group = RNA_struct_find_property(&scene_ptr, "bezier_line_settings");
+  return group ? RNA_property_pointer_get(&scene_ptr, group) : PointerRNA();
+}
+
+void bezier_line_settings_set_int(bContext *C, const char *name, const int value)
+{
+  PointerRNA ptr = settings_ptr(C);
+  if (ptr.data && RNA_struct_find_property(&ptr, name)) {
+    RNA_int_set(&ptr, name, value);
+  }
+}
+
+void bezier_line_settings_set_bool(bContext *C, const char *name, const bool value)
+{
+  PointerRNA ptr = settings_ptr(C);
+  if (ptr.data && RNA_struct_find_property(&ptr, name)) {
+    RNA_boolean_set(&ptr, name, value);
+  }
+}
+
+void bezier_line_settings_set_float(bContext *C, const char *name, const float value)
+{
+  PointerRNA ptr = settings_ptr(C);
+  if (ptr.data && RNA_struct_find_property(&ptr, name)) {
+    RNA_float_set(&ptr, name, value);
+  }
+}
+
+void bezier_line_settings_set_enum(bContext *C, const char *name, const char *identifier)
+{
+  PointerRNA ptr = settings_ptr(C);
+  if (ptr.data && RNA_struct_find_property(&ptr, name)) {
+    RNA_enum_set_identifier(C, &ptr, name, identifier);
+  }
+}
+
+bool bezier_line_surface_at(
+    bContext *C, ARegion *region, const float2 &mval, Object **r_object, float3 *r_normal)
+{
+  *r_object = nullptr;
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+  View3D *v3d = CTX_wm_view3d(C);
+  Scene *scene = CTX_data_scene(C);
+  float ray_start[3], ray_normal[3];
+  if (v3d == nullptr ||
+      !ED_view3d_win_to_ray_clipped(depsgraph, region, v3d, mval, ray_start, ray_normal, true))
+  {
+    return false;
+  }
+  ed::transform::SnapObjectContext *sctx = ED_view3d_cursor_snap_context_ensure(scene);
+  ed::transform::SnapObjectParams params{};
+  params.snap_target_select = SCE_SNAP_TARGET_ALL;
+  params.edit_mode_type = ed::transform::SNAP_GEOM_FINAL;
+  params.occlusion_test = ed::transform::SNAP_OCCLUSION_AS_SEEM;
+  float ray_depth = BVH_RAYCAST_DIST_MAX;
+  float loc[3], nor[3], obmat[4][4];
+  int index;
+  const Object *ob_eval = nullptr;
+  if (!ed::transform::snap_object_project_ray_ex(sctx,
+                                                 depsgraph,
+                                                 v3d,
+                                                 &params,
+                                                 ray_start,
+                                                 ray_normal,
+                                                 &ray_depth,
+                                                 loc,
+                                                 nor,
+                                                 &index,
+                                                 &ob_eval,
+                                                 obmat) ||
+      ob_eval == nullptr)
+  {
+    return false;
+  }
+  *r_object = const_cast<Object *>(DEG_get_original(ob_eval));
+  if (normalize_v3(nor) > 0.0f) {
+    *r_normal = float3(nor);
+    return true;
+  }
+  return false;
 }
 
 /** Two in-plane axes for a normal, keeping world X and Y when the plane is flat. */
@@ -254,6 +345,9 @@ Object *bezier_line_make_object(bContext *C, const BezierLineSpline &spline, Rep
       invert_m4_m4(target->parentinv, spline.anchor->object_to_world().ptr());
       DEG_relations_tag_update(bmain);
     }
+    /* As setting `matrix_world` from Python: the world matrix is right at once, before the
+     * depsgraph evaluates. */
+    target->runtime->object_to_world = matrix_world;
     BKE_object_apply_mat4(target, matrix_world.ptr(), false, true);
     matrix_inv = math::invert(matrix_world);
   }
