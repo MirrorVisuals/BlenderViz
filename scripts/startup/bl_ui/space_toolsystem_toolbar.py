@@ -690,11 +690,13 @@ class _defs_view3d_add:
             idname="builtin.bezier_line",
             label="Bezier Line",
             icon="ops.gpencil.primitive_polyline",
-            description=(
-                "Draw a spline directly, as the line tools of other DCCs: click to place points (straight "
-                "segments) on the surface or the placement plane, Ctrl to toggle snapping, Shift for "
-                "straight segments, the first "
-                "point to close, right-click or Enter to finish"
+            description=tip_(
+                "Add Bezier lines interactively\n"
+                " \u2022 Click to place points, straight segments\n"
+                " \u2022 Ctrl toggles snapping\n"
+                " \u2022 Shift draws straight along an axis\n"
+                " \u2022 Click the first point or press C to close\n"
+                " \u2022 Right-click or Enter to finish"
             ),
             widget="VIEW3D_GGT_placement",
             keymap="3D View Tool: Object, Bezier Line",
@@ -703,19 +705,36 @@ class _defs_view3d_add:
 
     bezier_line_curve = ToolDef.from_dict(_bezier_line_shape_tool(
         "curve", "Curve (Freehand)", "ops.gpencil.primitive_curve",
-        "Draw a freehand stroke, fitted to a smooth curve", keymap_label="Curve"))
+        tip_(
+            "Add a freehand curve interactively\n"
+            " \u2022 Hold and drag to draw, it is smoothed when released\n"
+            " \u2022 End near the start to close it"), keymap_label="Curve"))
     bezier_line_circle = ToolDef.from_dict(_bezier_line_shape_tool(
         "circle", "Circle", "ops.gpencil.primitive_circle",
-        "Drag out a circle from its center"))
+        tip_(
+            "Add a circle interactively\n"
+            " \u2022 Drag from the center\n"
+            " \u2022 Ctrl toggles snapping")))
     bezier_line_arc = ToolDef.from_dict(_bezier_line_shape_tool(
         "arc", "Arc", "ops.gpencil.primitive_arc",
-        "Drag out an arc", ("arc_method", "arc_pie")))
+        tip_(
+            "Add an arc interactively\n"
+            " \u2022 Click the two ends, then a third click sets the bulge\n"
+            " \u2022 Ctrl toggles snapping"), ("arc_method", "arc_pie")))
     bezier_line_rectangle = ToolDef.from_dict(_bezier_line_shape_tool(
         "rectangle", "Rectangle", "ops.gpencil.primitive_box",
-        "Drag out a rectangle", ("shape_corner_radius", "rect_from_center")))
+        tip_(
+            "Add a rectangle interactively\n"
+            " \u2022 Drag from a corner\n"
+            " \u2022 Shift makes a square\n"
+            " \u2022 Ctrl toggles snapping"), ("shape_corner_radius", "rect_from_center")))
     bezier_line_ngon = ToolDef.from_dict(_bezier_line_shape_tool(
         "ngon", "NGon", "ops.gpencil.draw.poly",
-        "Drag out a regular polygon from its center", ("ngon_sides", "shape_corner_radius", "ngon_inscribed")))
+        tip_(
+            "Add a regular polygon interactively\n"
+            " \u2022 Drag from the center\n"
+            " \u2022 Up and Down arrows change the sides\n"
+            " \u2022 Ctrl toggles snapping"), ("ngon_sides", "shape_corner_radius", "ngon_inscribed")))
 
     @ToolDef.from_fn
     def slice_plane_add():
