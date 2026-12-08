@@ -7,6 +7,7 @@
  *
  * BlenderViz: edit tools for Bezier splines in curve Edit Mode, used with the Bezier Line tool.
  *
+ * - Refine: click a segment to insert a point without changing the shape.
  * - Fillet / Chamfer (Ctrl+B): round or cut the selected corner points, dragged like Bevel
  *   (cursor wraps, Shift for precision, type a value, C switches fillet and chamfer, M switches
  *   radius and distance), adjusted afterwards in the Adjust Last Operation panel.
@@ -61,6 +62,7 @@
 #include "ED_view3d.hh"
 
 #include "GPU_immediate.hh"
+#include "GPU_immediate_util.hh"
 #include "GPU_state.hh"
 
 #include "RNA_access.hh"
@@ -1056,6 +1058,313 @@ void CURVE_OT_bezier_line_chamfer(wmOperatorType *ot)
   ot->idname = "CURVE_OT_bezier_line_chamfer";
   ot->description = "Cut the selected corner points straight";
   fillet_props(ot, true);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Refine
+ * \{ */
+
+/** Insert a point at parameter `t` of segment `seg_index` without changing the shape. */
+static bool refine_knots(const SplineKnots &in, const int seg_index, float t, SplineKnots &r_out)
+{
+  const Vector<Segment> segs = knot_segments(in.knots, in.cyclic);
+  const Segment *seg = nullptr;
+  for (const Segment &s : segs) {
+    if (s.i == seg_index) {
+      seg = &s;
+    }
+  }
+  if (seg == nullptr) {
+    return false;
+  }
+  t = std::clamp(t, 1e-4f, 1.0f - 1e-4f);
+  Cubic left, right;
+  cubic_split(seg->p, t, left, right);
+  const bool straight = cubic_is_linear(seg->p);
+
+  const int n = in.knots.size();
+  r_out.cyclic = in.cyclic;
+  r_out.knots = in.knots;
+  Knot &a = r_out.knots[seg_index];
+  Knot &b = r_out.knots[seg->j];
+  a.hr = left[1];
+  b.hl = right[2];
+  if (!straight) {
+    a.hrt = HD_FREE;
+    b.hlt = HD_FREE;
+  }
+  Knot inserted = in.knots[seg_index];
+  inserted.co = left[3];
+  inserted.hl = left[2];
+  inserted.hr = right[1];
+  inserted.hlt = inserted.hrt = straight ? HD_VECT : HD_ALIGN;
+  inserted.sel = true;
+  /* Radius, tilt and weight halfway between the two ends. */
+  const Knot &next = in.knots[(seg_index + 1) % n];
+  inserted.radius = math::interpolate(in.knots[seg_index].radius, next.radius, t);
+  inserted.tilt = math::interpolate(in.knots[seg_index].tilt, next.tilt, t);
+  inserted.weight = math::interpolate(in.knots[seg_index].weight, next.weight, t);
+  r_out.knots.insert(seg_index + 1, inserted);
+  return true;
+}
+
+struct RefineHit {
+  int object = -1, nurb = -1, seg = -1;
+  float t = 0.0f;
+  float dist_sq = FLT_MAX;
+  float2 screen;
+};
+
+struct RefineData {
+  ARegion *region;
+  void *draw_handle;
+  /** Every bezier spline of the curves in Edit Mode (selected or not). */
+  Vector<Object *> objects;
+  Vector<Vector<Nurb *>> nurbs;
+  RefineHit hit;
+  int inserted = 0;
+};
+
+static void refine_draw(const bContext * /*C*/, ARegion *region, void *arg)
+{
+  RefineData *rd = static_cast<RefineData *>(arg);
+  if (region != rd->region || rd->hit.seg < 0) {
+    return;
+  }
+  const float2 p = rd->hit.screen;
+  const float inner = 4.5f * UI_SCALE_FAC, outer = 8.0f * UI_SCALE_FAC;
+  GPU_blend(GPU_BLEND_ALPHA);
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  immUniformColor4f(0.35f, 1.0f, 0.45f, 1.0f);
+  immRectf(pos, p.x - inner, p.y - inner, p.x + inner, p.y + inner);
+  immUniformColor4f(1.0f, 0.9f, 0.2f, 1.0f);
+  const float w = 2.0f * UI_SCALE_FAC;
+  immRectf(pos, p.x - outer, p.y + outer - w, p.x + outer, p.y + outer);
+  immRectf(pos, p.x - outer, p.y - outer, p.x + outer, p.y - outer + w);
+  immRectf(pos, p.x - outer, p.y - outer, p.x - outer + w, p.y + outer);
+  immRectf(pos, p.x + outer - w, p.y - outer, p.x + outer, p.y + outer);
+  immUnbindProgram();
+  GPU_blend(GPU_BLEND_NONE);
+}
+
+static bool project(const ARegion *region, const float3 &co, float2 &r_screen)
+{
+  return ED_view3d_project_float_global(region, co, r_screen, V3D_PROJ_TEST_NOP) ==
+         V3D_PROJ_RET_OK;
+}
+
+/** Closest point on the splines to the mouse, in screen space. */
+static void refine_find(RefineData *rd, const float2 &mouse)
+{
+  RefineHit best;
+  for (const int o : rd->objects.index_range()) {
+    const float4x4 &m = rd->objects[o]->object_to_world();
+    for (const int ni : rd->nurbs[o].index_range()) {
+      const SplineKnots spline = read_nurb(*rd->nurbs[o][ni]);
+      for (const Segment &seg : knot_segments(spline.knots, spline.cyclic)) {
+        Cubic world;
+        for (const int c : IndexRange(4)) {
+          world[c] = math::transform_point(m, seg.p[c]);
+        }
+        auto dist_sq = [&](const float t, float2 &r_screen) {
+          if (!project(rd->region, cubic_at(world, t), r_screen)) {
+            return FLT_MAX;
+          }
+          return math::distance_squared(r_screen, mouse);
+        };
+        const int coarse = 24;
+        float best_t = 0.0f, best_d = FLT_MAX;
+        float2 best_screen, screen;
+        for (const int s : IndexRange(coarse + 1)) {
+          const float t = float(s) / coarse;
+          const float d = dist_sq(t, screen);
+          if (d < best_d) {
+            best_d = d;
+            best_t = t;
+            best_screen = screen;
+          }
+        }
+        if (best_d == FLT_MAX) {
+          continue;
+        }
+        float lo = std::max(0.0f, best_t - 1.0f / coarse), hi = std::min(1.0f, best_t + 1.0f / coarse);
+        for (int step = 0; step < 20; step++) {
+          const float mid = (lo + hi) * 0.5f;
+          const float a = (lo + mid) * 0.5f, b = (mid + hi) * 0.5f;
+          float2 sa, sb;
+          const float da = dist_sq(a, sa), db = dist_sq(b, sb);
+          if (da < db) {
+            hi = mid;
+            if (da < best_d) {
+              best_d = da;
+              best_t = a;
+              best_screen = sa;
+            }
+          }
+          else {
+            lo = mid;
+            if (db < best_d) {
+              best_d = db;
+              best_t = b;
+              best_screen = sb;
+            }
+          }
+        }
+        if (best_d < best.dist_sq) {
+          best = {o, ni, seg.i, best_t, best_d, best_screen};
+        }
+      }
+    }
+  }
+  const float threshold = 30.0f * UI_SCALE_FAC;
+  rd->hit = best.dist_sq <= threshold * threshold ? best : RefineHit();
+}
+
+static void refine_collect(bContext *C, RefineData *rd)
+{
+  rd->objects.clear();
+  rd->nurbs.clear();
+  Vector<Object *> objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data(
+      *CTX_data_main(C), CTX_data_scene(C), CTX_data_view_layer(C), CTX_wm_view3d(C));
+  for (Object *ob : objects) {
+    if (ob->type != OB_CURVES_LEGACY) {
+      continue;
+    }
+    Vector<Nurb *> nurbs;
+    for (Nurb &nu : *object_editcurve_get(ob)) {
+      if (nu.type == CU_BEZIER) {
+        nurbs.append(&nu);
+      }
+    }
+    if (!nurbs.is_empty()) {
+      rd->objects.append(ob);
+      rd->nurbs.append(std::move(nurbs));
+    }
+  }
+}
+
+static void refine_status(bContext *C)
+{
+  WorkspaceStatus status(C);
+  status.item(IFACE_("Insert Point"), ICON_MOUSE_LMB);
+  status.item(IFACE_("Finish"), ICON_MOUSE_RMB, ICON_EVENT_RETURN);
+  status.item(IFACE_("Finish"), ICON_EVENT_ESC);
+}
+
+static void refine_exit(bContext *C, wmOperator *op)
+{
+  RefineData *rd = static_cast<RefineData *>(op->customdata);
+  if (rd == nullptr) {
+    return;
+  }
+  ED_region_draw_cb_exit(rd->region->runtime->type, rd->draw_handle);
+  ED_region_tag_redraw(rd->region);
+  WM_cursor_modal_restore(CTX_wm_window(C));
+  ED_workspace_status_text(C, nullptr);
+  MEM_delete(rd);
+  op->customdata = nullptr;
+}
+
+static wmOperatorStatus refine_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  ARegion *region = CTX_wm_region(C);
+  ScrArea *area = CTX_wm_area(C);
+  if (region == nullptr || region->regiontype != RGN_TYPE_WINDOW) {
+    region = area ? BKE_area_find_region_type(area, RGN_TYPE_WINDOW) : nullptr;
+  }
+  if (area == nullptr || region == nullptr || area->spacetype != SPACE_VIEW3D) {
+    BKE_report(op->reports, RPT_WARNING, "Refine needs a 3D viewport");
+    return OPERATOR_CANCELLED;
+  }
+  RefineData *rd = MEM_new<RefineData>(__func__);
+  rd->region = region;
+  refine_collect(C, rd);
+  rd->draw_handle = ED_region_draw_cb_activate(
+      region->runtime->type, refine_draw, rd, REGION_DRAW_POST_PIXEL);
+  op->customdata = rd;
+  refine_find(rd, float2(int2(event->xy) - int2(region->winrct.xmin, region->winrct.ymin)));
+  WM_cursor_modal_set(CTX_wm_window(C), WM_CURSOR_CROSS);
+  refine_status(C);
+  WM_event_add_modal_handler(C, op);
+  ED_region_tag_redraw(region);
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus refine_modal(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  RefineData *rd = static_cast<RefineData *>(op->customdata);
+  const float2 mouse = float2(int2(event->xy) -
+                              int2(rd->region->winrct.xmin, rd->region->winrct.ymin));
+  const int type = event->type;
+  if (ISMOUSE_WHEEL(type) || ISMOUSE_GESTURE(type) || ISNDOF(type) || type == MIDDLEMOUSE ||
+      (type >= EVT_PAD0 && type <= EVT_PAD9) ||
+      ELEM(type, EVT_PADPERIOD, EVT_PADSLASHKEY, EVT_PADMINUS, EVT_PADPLUSKEY, EVT_HOMEKEY))
+  {
+    return OPERATOR_PASS_THROUGH;
+  }
+  switch (type) {
+    case MOUSEMOVE:
+    case INBETWEEN_MOUSEMOVE:
+      refine_find(rd, mouse);
+      ED_region_tag_redraw(rd->region);
+      break;
+    case LEFTMOUSE:
+      if (event->val == KM_PRESS) {
+        refine_find(rd, mouse);
+        const RefineHit hit = rd->hit;
+        if (hit.seg >= 0) {
+          Object *ob = rd->objects[hit.object];
+          Curve *cu = id_cast<Curve *>(ob->data);
+          Nurb *nu = rd->nurbs[hit.object][hit.nurb];
+          SplineKnots result;
+          if (refine_knots(read_nurb(*nu), hit.seg, hit.t, result)) {
+            write_nurb(cu, nu, result);
+            BKE_curve_nurb_vert_active_validate(cu);
+            DEG_id_tag_update(&cu->id, 0);
+            WM_event_add_notifier(C, NC_GEOM | ND_DATA, cu);
+            rd->inserted++;
+          }
+          rd->hit = RefineHit();
+          ED_region_tag_redraw(rd->region);
+        }
+      }
+      break;
+    case RIGHTMOUSE:
+    case EVT_RETKEY:
+    case EVT_PADENTER:
+    case EVT_SPACEKEY:
+    case EVT_ESCKEY:
+      if (event->val == KM_PRESS) {
+        const int inserted = rd->inserted;
+        refine_exit(C, op);
+        return inserted ? OPERATOR_FINISHED : OPERATOR_CANCELLED;
+      }
+      break;
+    default:
+      break;
+  }
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static void refine_cancel(bContext *C, wmOperator *op)
+{
+  refine_exit(C, op);
+}
+
+void CURVE_OT_bezier_line_refine(wmOperatorType *ot)
+{
+  ot->name = "Refine";
+  ot->idname = "CURVE_OT_bezier_line_refine";
+  ot->description = "Click on a segment to insert a point without changing the shape";
+  ot->invoke = refine_invoke;
+  ot->modal = refine_modal;
+  ot->cancel = refine_cancel;
+  ot->poll = bezier_edit_poll;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_BLOCKING;
 }
 
 /** \} */
