@@ -1772,159 +1772,6 @@ def edit_curve_poll(cls, context):
     return True
 
 
-class BezierLinePreviewMixin:
-    """Draws a GPU preview of the pending result and drags a scalar amount."""
-
-    def _preview_setup(self, context, event):
-        self.area, self.region, self.rv3d = find_view3d(context)
-        if self.area is None:
-            return False
-        self.matrix = context.object.matrix_world.copy()
-        self.preview = []
-        # Left unset until the pointer reaches the viewport, so launching from
-        # another editor does not make the value jump on the first move.
-        self.start_x = None
-        self.base_amount = 0.0
-        self.scale = world_per_pixel(self.region, self.rv3d, self.matrix.translation)
-        self._handle = bpy.types.SpaceView3D.draw_handler_add(
-            draw_edit_preview, (self, context), 'WINDOW', 'POST_VIEW')
-        PREVIEW_STATE['modal'] = True
-        self.typed = ""
-        return True
-
-    def _preview_teardown(self, context):
-        PREVIEW_STATE['modal'] = False
-        if getattr(self, "_handle", None) is not None:
-            bpy.types.SpaceView3D.draw_handler_remove(self._handle, 'WINDOW')
-            self._handle = None
-        for action in (lambda: context.window.cursor_modal_restore(),
-                       lambda: self.area.header_text_set(None),
-                       lambda: context.workspace.status_text_set(None),
-                       lambda: self.region.tag_redraw()):
-            try:
-                action()
-            except (AttributeError, ReferenceError, TypeError):
-                pass
-
-    def _in_region(self, event):
-        x = event.mouse_x - self.region.x
-        y = event.mouse_y - self.region.y
-        return 0 <= x < self.region.width and 0 <= y < self.region.height
-
-    def _drag_amount(self, event):
-        x = event.mouse_x - self.region.x
-        if self.start_x is None:
-            self.start_x = x
-        travel = (x - self.start_x) * self.scale
-        if event.shift:
-            travel *= 0.1
-        return self.base_amount + travel
-
-    # Keys while dragging, like Bevel: type a value, C switches Fillet/Chamfer, M the measure.
-    TYPE_KEYS = {'ZERO': "0", 'ONE': "1", 'TWO': "2", 'THREE': "3", 'FOUR': "4", 'FIVE': "5",
-                 'SIX': "6", 'SEVEN': "7", 'EIGHT': "8", 'NINE': "9", 'PERIOD': ".", 'MINUS': "-",
-                 'NUMPAD_0': "0", 'NUMPAD_1': "1", 'NUMPAD_2': "2", 'NUMPAD_3': "3", 'NUMPAD_4': "4",
-                 'NUMPAD_5': "5", 'NUMPAD_6': "6", 'NUMPAD_7': "7", 'NUMPAD_8': "8", 'NUMPAD_9': "9",
-                 'NUMPAD_PERIOD': ".", 'NUMPAD_MINUS': "-"}
-
-    def _value_name(self):
-        if hasattr(self, "chamfer"):
-            return ("Chamfer" if self.chamfer else "Fillet") + \
-                (" Radius" if self.measure == 'RADIUS' else " Distance")
-        return "Distance"
-
-    def _show_state(self, context):
-        unit = context.scene.unit_settings
-        try:
-            text = bpy.utils.units.to_string(unit.system, 'LENGTH', self.amount * unit.scale_length,
-                                             precision=4, split_unit=False, compatible_unit=False)
-        except (AttributeError, TypeError, ValueError):
-            text = "%.4f" % self.amount
-        if self.typed:
-            text = "[%s|]" % self.typed
-        self.area.header_text_set("%s: %s" % (self._value_name(), text))
-        keys = "LMB/Enter: confirm   Esc/RMB: cancel   Shift: fine   Type: exact value"
-        if hasattr(self, "chamfer"):
-            keys += "   C: fillet/chamfer   M: radius/distance"
-        context.workspace.status_text_set(keys)
-
-    def _typed_value(self):
-        try:
-            return float(bpy.utils.units.to_value(bpy.context.scene.unit_settings.system, 'LENGTH',
-                                                  self.typed) / bpy.context.scene.unit_settings.scale_length)
-        except (ValueError, TypeError, AttributeError):
-            try:
-                return float(self.typed)
-            except ValueError:
-                return None
-
-    def modal(self, context, event):
-        self.area.tag_redraw()
-
-        if event.type in NAV_EVENTS:
-            return {'PASS_THROUGH'}
-
-        if event.value == 'PRESS' and (event.type in self.TYPE_KEYS or
-                                       (event.type == 'BACK_SPACE' and self.typed)):
-            if event.type == 'BACK_SPACE':
-                self.typed = self.typed[:-1]
-            else:
-                self.typed += self.TYPE_KEYS[event.type]
-            value = self._typed_value()
-            if value is not None:
-                self.amount = self._clamp_amount(value)
-                self._rebuild_preview(context)
-            self._show_state(context)
-            return {'RUNNING_MODAL'}
-
-        if event.value == 'PRESS' and hasattr(self, "chamfer") and event.type in {'C', 'M'}:
-            if event.type == 'C':
-                self.chamfer = not self.chamfer
-            else:
-                self.measure = 'DISTANCE' if self.measure == 'RADIUS' else 'RADIUS'
-            self._rebuild_preview(context)
-            self._show_state(context)
-            return {'RUNNING_MODAL'}
-
-        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
-            if self.typed:
-                return {'RUNNING_MODAL'}
-            if self.start_x is None and not self._in_region(event):
-                # Waiting for the pointer to arrive in the viewport.
-                return {'RUNNING_MODAL'}
-            self.amount = self._clamp_amount(self._drag_amount(event))
-            self._rebuild_preview(context)
-            self._show_state(context)
-            return {'RUNNING_MODAL'}
-
-        if event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER', 'SPACE'} \
-                and event.value == 'PRESS':
-            self._preview_teardown(context)
-            return self.execute(context)
-
-        if event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
-            self._preview_teardown(context)
-            return {'CANCELLED'}
-
-        return {'RUNNING_MODAL'}
-
-    def cancel(self, context):
-        self._preview_teardown(context)
-
-
-def draw_edit_preview(op, context):
-    if context.area != op.area:
-        return
-    if not getattr(op, "preview", None):
-        return
-    gpu.state.blend_set('ALPHA')
-    gpu.state.depth_test_set('NONE')
-    for polyline in op.preview:
-        draw_polyline([op.matrix @ v for v in polyline], COL_PREVIEW, 3.0)
-    gpu.state.blend_set('NONE')
-    gpu.state.depth_test_set('LESS_EQUAL')
-
-
 # ---------------------------------------------------------------------------
 # Fillet / Chamfer
 # ---------------------------------------------------------------------------
@@ -1939,129 +1786,8 @@ def draw_edit_preview(op, context):
 # Outline
 # ---------------------------------------------------------------------------
 
-class CURVE_OT_bezier_line_outline(BezierLinePreviewMixin, bpy.types.Operator):
-    """Create a parallel copy of the selected splines"""
-
-    bl_idname = "curve.bezier_line_outline"
-    bl_label = "Outline"
-    bl_options = {'REGISTER', 'UNDO', 'GRAB_CURSOR_X', 'BLOCKING'}
-
-    distance: bpy.props.FloatProperty(
-        name="Distance", description="Offset distance in the object's local XY plane",
-        default=0.1, soft_min=-10.0, soft_max=10.0, subtype='DISTANCE',
-    )
-    center: bpy.props.BoolProperty(
-        name="Center",
-        description="Offset both ways by half, keeping the original centred",
-        default=False,
-    )
-    close_ends: bpy.props.BoolProperty(
-        name="Close Ends",
-        description="On open splines, join the two ends into one closed shape",
-        default=True,
-    )
-    interactive: bpy.props.BoolProperty(
-        name="Interactive",
-        description="Drag in the viewport instead of applying the distance at once",
-        default=True, options={'SKIP_SAVE', 'HIDDEN'},
-    )
-
-    @classmethod
-    def poll(cls, context):
-        return edit_curve_poll(cls, context)
-
-    def _clamp_amount(self, value):
-        return value
-
-    def _rebuild_preview(self, context):
-        self.preview = []
-        for knots, cyclic in self.source:
-            replacement, extras = outline_result(
-                knots, cyclic, self.distance, self.center, self.close_ends)
-            if replacement is not None:
-                self.preview.extend(tessellate_knots(
-                    replacement[0], replacement[1], 12))
-            for new_knots, new_cyclic in extras:
-                self.preview.extend(tessellate_knots(new_knots, new_cyclic, 12))
-
-    def _drag_amount(self, event):
-        return BezierLinePreviewMixin._drag_amount(self, event)
-
-    def invoke(self, context, event):
-        obj = context.object
-        splines = selected_bezier_splines(obj)
-        if not splines:
-            self.report({'WARNING'}, "Select a spline first")
-            return {'CANCELLED'}
-        if not self.interactive:
-            return self.execute(context)
-
-        self.source = [read_spline(s) for s in splines]
-        if not self._preview_setup(context, event):
-            self.report({'WARNING'}, "Outline needs a 3D viewport open")
-            return {'CANCELLED'}
-        self.base_amount = self.distance
-        self.amount = self.distance
-        self._rebuild_preview(context)
-        self._show_state(context)
-        context.window_manager.modal_handler_add(self)
-        return {'RUNNING_MODAL'}
-
-    def modal(self, context, event):
-        result = BezierLinePreviewMixin.modal(self, context, event)
-        self.distance = self.amount
-        return result
-
-    def execute(self, context):
-        obj = context.object
-        splines = selected_bezier_splines(obj)
-        if not splines:
-            self.report({'WARNING'}, "Select a spline first")
-            return {'CANCELLED'}
-
-        created = 0
-        for spline in list(splines):
-            knots, cyclic = read_spline(spline)
-            resolution = spline.resolution_u
-            replacement, extras = outline_result(
-                knots, cyclic, self.distance, self.center, self.close_ends)
-            if replacement is None and not extras:
-                continue
-            for new_knots, new_cyclic in extras:
-                write_spline(obj, new_knots, new_cyclic, resolution, select=True)
-                created += 1
-            if replacement is not None:
-                write_spline(obj, replacement[0], replacement[1], resolution,
-                             select=False, replace=spline)
-            elif extras and not cyclic and self.close_ends and not self.center:
-                obj.data.splines.remove(spline)
-
-        cfg = settings(context)
-        cfg.outline_center = self.center
-        cfg.outline_close_ends = self.close_ends
-        cfg.preview_mode = 'OUTLINE'
-
-        if not created:
-            if abs(self.distance) < 1e-9:
-                self.report({'WARNING'},
-                            "Distance is 0 - set it in the panel first, then "
-                            "click again. It resets to 0 after each use")
-            else:
-                self.report({'WARNING'}, "Outline produced nothing")
-            return {'CANCELLED'}
-
-        cfg.outline_distance = 0.0
-        remember_applied(obj, context)
-        self.report({'INFO'}, "Outlined %d spline%s"
-                    % (created, "" if created == 1 else "s"))
-        return {'FINISHED'}
-
-    def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.prop(self, "distance")
-        layout.prop(self, "center")
-        layout.prop(self, "close_ends")
+# Outline is a C++ operator: curve.bezier_line_outline (editcurve_bezier_tools.cc). The functions
+# above stay for the sidebar's live Outline value.
 
 
 # ---------------------------------------------------------------------------
@@ -3702,7 +3428,7 @@ def edit_menu_func(self, context):
     layout.operator("curve.bezier_line_refine", text="Refine")
     layout.operator("curve.bezier_line_fillet", text="Fillet")
     layout.operator("curve.bezier_line_chamfer", text="Chamfer")
-    layout.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline")
+    layout.operator("curve.bezier_line_outline", text="Outline")
 
 
 def context_menu_func(self, context):
@@ -3716,7 +3442,7 @@ def context_menu_func(self, context):
     layout.operator("curve.bezier_line_refine", text="Refine", icon='ADD')
     layout.operator("curve.bezier_line_fillet", text="Fillet", icon='SPHERECURVE')
     layout.operator("curve.bezier_line_chamfer", text="Chamfer", icon='LINCURVE')
-    layout.operator(CURVE_OT_bezier_line_outline.bl_idname, text="Outline", icon='MOD_OFFSET')
+    layout.operator("curve.bezier_line_outline", text="Outline", icon='MOD_OFFSET')
 
 
 def menu_func(self, context):
@@ -3749,7 +3475,6 @@ classes = (
     CURVE_OT_bezier_line_arc,
     CURVE_OT_bezier_line_rectangle,
     CURVE_OT_bezier_line_ngon,
-    CURVE_OT_bezier_line_outline,
     VIEW3D_PT_bezier_line,
     VIEW3D_PT_bezier_line_edit,
     VIEW3D_PT_bezier_line_tool_settings,
