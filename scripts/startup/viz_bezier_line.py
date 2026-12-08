@@ -1878,7 +1878,8 @@ class BezierLinePreviewMixin:
         if getattr(self, "_handle", None) is not None:
             bpy.types.SpaceView3D.draw_handler_remove(self._handle, 'WINDOW')
             self._handle = None
-        for action in (lambda: self.area.header_text_set(None),
+        for action in (lambda: context.window.cursor_modal_restore(),
+                       lambda: self.area.header_text_set(None),
                        lambda: context.workspace.status_text_set(None),
                        lambda: self.region.tag_redraw()):
             try:
@@ -4061,6 +4062,7 @@ class VIEW3D_PT_bezier_line_edit(bpy.types.Panel):
 def edit_menu_func(self, context):
     layout = self.layout
     layout.separator()
+    layout.operator_context = 'INVOKE_REGION_WIN'
     layout.operator(CURVE_OT_bezier_line_refine.bl_idname, text="Refine")
     layout.operator(CURVE_OT_bezier_line_fillet.bl_idname, text="Fillet")
     layout.operator(CURVE_OT_bezier_line_chamfer.bl_idname, text="Chamfer")
@@ -4073,6 +4075,8 @@ def context_menu_func(self, context):
         return
     layout = self.layout
     layout.separator()
+    # The context menu calls its items without invoking them; these tools are interactive.
+    layout.operator_context = 'INVOKE_REGION_WIN'
     layout.operator(CURVE_OT_bezier_line_refine.bl_idname, text="Refine", icon='ADD')
     layout.operator(CURVE_OT_bezier_line_fillet.bl_idname, text="Fillet", icon='SPHERECURVE')
     layout.operator(CURVE_OT_bezier_line_chamfer.bl_idname, text="Chamfer", icon='LINCURVE')
