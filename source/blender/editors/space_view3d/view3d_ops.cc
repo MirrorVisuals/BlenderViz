@@ -12,6 +12,7 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_path_utils.hh"
+#include "BLI_vector.hh"
 
 #include "BKE_appdir.hh"
 #include "BKE_blender_copybuffer.hh"
@@ -28,6 +29,7 @@
 #include "WM_api.hh"
 #include "WM_types.hh"
 
+#include "ED_object.hh"
 #include "ED_outliner.hh"
 #include "ED_screen.hh"
 #include "ED_transform.hh"
@@ -67,7 +69,15 @@ static wmOperatorStatus view3d_copybuffer_exec(bContext *C, wmOperator *op)
   Object *obact_copy = nullptr;
 
   /* context, selection, could be generalized */
+  Vector<Object *> objects_to_copy;
   CTX_DATA_BEGIN (C, Object *, ob, selected_objects) {
+    objects_to_copy.append(ob);
+  }
+  CTX_DATA_END;
+  /* BlenderViz group boxes: a group is copied with its objects. */
+  ed::object::group_box_members_add(bmain, objects_to_copy);
+
+  for (Object *ob : objects_to_copy) {
     if (ID_IS_LINKED(&ob->id)) {
       /* Direct link/append of linked IDs is not supported currently, so neither is their
        * copy/pasting. */
@@ -100,7 +110,6 @@ static wmOperatorStatus view3d_copybuffer_exec(bContext *C, wmOperator *op)
       obact_copy = reinterpret_cast<Object *>(ob_id_copy);
     }
   }
-  CTX_DATA_END;
 
   /* Explicitly adding an object to the copy/paste buffer _may_ add others as dependencies (e.g. a
    * parent object). So count to total amount of objects added, to get a matching number with the

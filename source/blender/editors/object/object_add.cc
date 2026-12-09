@@ -2603,7 +2603,15 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
                "Light probe baking canceled because a volume light probe was deleted");
   }
 
+  /* BlenderViz group boxes: deleting a group deletes its objects too. */
+  Vector<Object *> objects_to_delete;
   CTX_DATA_BEGIN (C, Object *, ob, selected_objects) {
+    objects_to_delete.append(ob);
+  }
+  CTX_DATA_END;
+  group_box_members_add(bmain, objects_to_delete);
+
+  for (Object *ob : objects_to_delete) {
     if (ob->id.tag & ID_TAG_INDIRECT) {
       /* Can this case ever happen? */
       BKE_reportf(op->reports,
@@ -2644,7 +2652,6 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
       changed_count += 1;
     }
   }
-  CTX_DATA_END;
 
   if ((changed_count + tagged_count) == 0) {
     return OPERATOR_CANCELLED;
