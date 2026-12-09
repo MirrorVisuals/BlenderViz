@@ -5712,4 +5712,16 @@ bool BKE_object_group_box_bounds(const Object *ob, float3 &r_min, float3 &r_max)
   return true;
 }
 
+void BKE_object_group_box_bounds_set(Object *ob, const float3 &min, const float3 &max)
+{
+  IDProperty *props = IDP_ID_system_properties_ensure(&ob->id);
+  if (IDProperty *old = IDP_GetPropertyFromGroup_null(props, "viz_group_box")) {
+    IDP_FreeFromGroup(props, old);
+  }
+  const float values[6] = {min.x, min.y, min.z, max.x, max.y, max.z};
+  IDP_AddToGroup(props,
+                 bke::idprop::create("viz_group_box", Span<float>(values, 6)).release());
+  DEG_id_tag_update(&ob->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_TRANSFORM);
+}
+
 }  // namespace blender

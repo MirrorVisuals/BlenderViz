@@ -63,18 +63,10 @@ bool group_box_is(const Object *ob)
   return BKE_object_is_group_box(ob);
 }
 
-static constexpr const char *GROUP_BOX_PROP = "viz_group_box";
-
 /** Store the box, in the group's local space. */
 static void group_box_bounds_set(Object *group, const float3 &min, const float3 &max)
 {
-  IDProperty *props = IDP_ID_system_properties_ensure(&group->id);
-  if (IDProperty *old = IDP_GetPropertyFromGroup_null(props, GROUP_BOX_PROP)) {
-    IDP_FreeFromGroup(props, old);
-  }
-  const float values[6] = {min.x, min.y, min.z, max.x, max.y, max.z};
-  IDP_AddToGroup(props, bke::idprop::create(GROUP_BOX_PROP, Span<float>(values, 6)).release());
-  DEG_id_tag_update(&group->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_TRANSFORM);
+  BKE_object_group_box_bounds_set(group, min, max);
 }
 
 bool group_box_is_open(const Object *ob)

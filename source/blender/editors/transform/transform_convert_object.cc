@@ -11,7 +11,10 @@
 #include "BLI_listbase.h"
 #include "BLI_math_matrix.h"
 #include "BLI_math_rotation.h"
+#include "BLI_math_matrix.hh"
 #include "BLI_math_vector.h"
+#include "BLI_set.hh"
+#include "BLI_vector.hh"
 
 #include "BKE_context.hh"
 #include "BKE_duplilist.hh"
@@ -60,6 +63,14 @@ struct TransDataObject {
    * - The value is #XFormObjectSkipChild.
    */
   object::XFormObjectSkipChild_Container *xcs;
+
+  /** BlenderViz group boxes moved without their objects: their boxes stay in place too. */
+  struct GroupBox {
+    Object *ob;
+    float4x4 world_orig;
+    float3 min, max;
+  };
+  Vector<GroupBox> *group_boxes;
 };
 
 static void freeTransObjectCustomData(TransInfo *t,
@@ -73,9 +84,10 @@ static void freeTransObjectCustomData(TransInfo *t,
     object::data_xform_container_destroy(tdo->xds);
   }
 
-  if (t->options & CTX_OBMODE_XFORM_SKIP_CHILDREN) {
+  if (tdo->xcs) {
     object::object_xform_skip_child_container_destroy(tdo->xcs);
   }
+  MEM_delete(tdo->group_boxes);
   MEM_delete(tdo);
 }
 
@@ -574,7 +586,10 @@ static void createTransObject(bContext *C, TransInfo *t)
 
     if (t->options & CTX_OBMODE_XFORM_OBDATA) {
       ID *id = ob->data;
-      if (!id || id->lib) {
+      if (BKE_object_is_group_box(ob)) {
+        /* Moving a group's origin: the group moves, its objects and box stay. */
+      }
+      else if (!id || id->lib) {
         td->flag |= TD_SKIP;
       }
       else if (BKE_object_is_in_editmode(ob)) {
@@ -585,7 +600,7 @@ static void createTransObject(bContext *C, TransInfo *t)
     }
 
     if (t->options & CTX_OBMODE_XFORM_OBDATA) {
-      if ((td->flag & TD_SKIP) == 0) {
+      if ((td->flag & TD_SKIP) == 0 && !BKE_object_is_group_box(ob)) {
         object::data_xform_container_item_ensure(tdo->xds, ob);
       }
     }
@@ -657,7 +672,8 @@ static void createTransObject(bContext *C, TransInfo *t)
               }
               ob_parent = ob_parent->parent;
             }
-            if (parent_in_transdata) {
+            /* Objects of a group whose origin moves stay in place as a whole instead. */
+            if (parent_in_transdata && !BKE_object_is_group_box(ob_parent)) {
               object::data_xform_container_item_ensure(tdo->xds, ob);
             }
           }
@@ -750,6 +766,76 @@ static void createTransObject(bContext *C, TransInfo *t)
     }
 
 #undef BASE_XFORM_INDIRECT
+  }
+
+  /* BlenderViz group boxes: with "Affect Only Origins" or "Affect Only Parents" a group moves
+   * alone, so keep its objects (and its box) where they are. */
+  if (t->options & (CTX_OBMODE_XFORM_OBDATA | CTX_OBMODE_XFORM_SKIP_CHILDREN)) {
+    Set<Object *> groups;
+    td = tc->data;
+    for (int i = 0; i < tc->data_len; i++, td++) {
+      Object *ob = static_cast<Object *>(td->extra);
+      float3 min, max;
+      if ((td->flag & TD_SKIP) == 0 && BKE_object_group_box_bounds(ob, min, max)) {
+        if (tdo->group_boxes == nullptr) {
+          tdo->group_boxes = MEM_new<Vector<TransDataObject::GroupBox>>(__func__);
+        }
+        tdo->group_boxes->append({ob, ob->object_to_world(), min, max});
+        groups.add(ob);
+      }
+    }
+    if ((t->options & CTX_OBMODE_XFORM_OBDATA) && !groups.is_empty()) {
+      if (tdo->xcs == nullptr) {
+        tdo->xcs = object::xform_skip_child_container_create();
+      }
+      BKE_view_layer_synced_ensure(*t->bmain, t->scene, t->view_layer);
+      for (Base &base : *BKE_view_layer_object_bases_get(t->view_layer)) {
+        Object *ob = base.object;
+        if (ob->parent && groups.contains(ob->parent) && !groups.contains(ob)) {
+          object::object_xform_skip_child_container_item_ensure(
+              tdo->xcs, ob, nullptr, object::XFORM_OB_SKIP_CHILD_PARENT_IS_XFORM);
+          base.flag_legacy |= BA_TRANSFORM_LOCKED_IN_PLACE;
+        }
+      }
+    }
+  }
+}
+
+/** World matrix of `ob` from its current (not yet evaluated) transform values. */
+static float4x4 group_box_world_now(TransInfo *t, Object *ob)
+{
+  float4x4 local;
+  BKE_object_to_mat4(ob, local.ptr());
+  if (ob->parent == nullptr) {
+    return local;
+  }
+  const Object *parent_eval = DEG_get_evaluated(t->depsgraph, ob->parent);
+  return parent_eval->object_to_world() * float4x4(ob->parentinv) * local;
+}
+
+/** Keep the boxes of groups moved alone where they were. */
+static void group_boxes_update(TransInfo *t, const bool restore)
+{
+  TransDataObject *tdo = static_cast<TransDataObject *>(t->custom.type.data);
+  if (tdo == nullptr || tdo->group_boxes == nullptr) {
+    return;
+  }
+  for (const TransDataObject::GroupBox &box : *tdo->group_boxes) {
+    if (restore) {
+      BKE_object_group_box_bounds_set(box.ob, box.min, box.max);
+      continue;
+    }
+    const float4x4 delta = math::invert(group_box_world_now(t, box.ob)) * box.world_orig;
+    float3 lo(FLT_MAX), hi(-FLT_MAX);
+    for (int i = 0; i < 8; i++) {
+      const float3 c((i & 1) ? box.max.x : box.min.x,
+                     (i & 2) ? box.max.y : box.min.y,
+                     (i & 4) ? box.max.z : box.min.z);
+      const float3 p = math::transform_point(delta, c);
+      lo = math::min(lo, p);
+      hi = math::max(hi, p);
+    }
+    BKE_object_group_box_bounds_set(box.ob, lo, hi);
   }
 }
 
@@ -894,13 +980,13 @@ static void recalcData_objects(TransInfo *t)
     }
   }
 
-  if (t->options & CTX_OBMODE_XFORM_SKIP_CHILDREN) {
-    trans_obchild_in_obmode_update_all(t);
-  }
+  trans_obchild_in_obmode_update_all(t);
 
   if (t->options & CTX_OBMODE_XFORM_OBDATA) {
     trans_obdata_in_obmode_update_all(t);
   }
+
+  group_boxes_update(t, t->state == TRANS_CANCEL);
 }
 
 /** \} */
@@ -922,6 +1008,8 @@ static void special_aftertrans_update__object(bContext *C, TransInfo *t)
   if (animrig::is_autokey_on(t->scene) && !canceled) {
     ANIM_deselect_keys_in_animation_editors(C);
   }
+
+  group_boxes_update(t, canceled);
 
   for (int i = 0; i < tc->data_len; i++) {
     TransData *td = tc->data + i;
