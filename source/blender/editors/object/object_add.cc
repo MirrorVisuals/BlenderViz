@@ -41,6 +41,7 @@
 #include "BLI_math_rotation.h"
 #include "BLI_math_vector_types.hh"
 #include "BLI_rand.hh"
+#include "BLI_set.hh"
 #include "BLI_string.h"
 #include "BLI_string_utf8.h"
 #include "BLI_utildefines.h"
@@ -5081,15 +5082,42 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
   struct DuplicateObjectLink {
     Base *base_src = nullptr;
     Object *object_new = nullptr;
+    /** Duplicated because it is in a selected group box: stays unselected. */
+    bool group_member = false;
 
     DuplicateObjectLink(Base *base_src) : base_src(base_src) {}
   };
 
   Vector<DuplicateObjectLink> object_base_links;
+  Set<Object *> objects_to_duplicate;
+  Vector<Object *> group_boxes;
   CTX_DATA_BEGIN (C, Base *, base, selected_bases) {
     object_base_links.append(DuplicateObjectLink(base));
+    objects_to_duplicate.add(base->object);
+    if (group_box_is(base->object)) {
+      group_boxes.append(base->object);
+    }
   }
   CTX_DATA_END;
+
+  /* BlenderViz group boxes: a group is duplicated with its objects. */
+  if (!group_boxes.is_empty()) {
+    BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+    for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+      if (objects_to_duplicate.contains(base.object)) {
+        continue;
+      }
+      for (Object *group : group_boxes) {
+        if (BKE_object_is_child_recursive(group, base.object)) {
+          DuplicateObjectLink link(&base);
+          link.group_member = true;
+          object_base_links.append(link);
+          objects_to_duplicate.add(base.object);
+          break;
+        }
+      }
+    }
+  }
 
   bool new_objects_created = false;
   for (DuplicateObjectLink &link : object_base_links) {
@@ -5128,7 +5156,9 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
 
     Base *base_new = BKE_view_layer_base_find(view_layer, link.object_new);
     BLI_assert(base_new);
-    base_select(base_new, BA_SELECT);
+    if (!link.group_member) {
+      base_select(base_new, BA_SELECT);
+    }
     if (active_base == link.base_src) {
       base_activate(C, base_new);
     }
@@ -5138,6 +5168,13 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
     }
 
     object_add_sync_local_view(link.base_src, base_new);
+  }
+
+  /* Unselected group members point to the new group (and each other) too. */
+  for (DuplicateObjectLink &link : object_base_links) {
+    if (link.group_member && link.object_new) {
+      BKE_libblock_relink_to_newid(bmain, &link.object_new->id, ID_REMAP_SKIP_USER_CLEAR);
+    }
   }
 
   /* Note that this will also clear newid pointers and tags. */
