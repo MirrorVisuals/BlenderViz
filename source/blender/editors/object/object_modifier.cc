@@ -2487,6 +2487,106 @@ void OBJECT_OT_modifier_copy_to_selected(wmOperatorType *ot)
   edit_modifier_properties(ot);
 }
 
+/* -------------------------------------------------------------------- */
+/** \name Copy to Instances Operator
+ *
+ * BlenderViz: copy a modifier to every object sharing the active object's data (linked
+ * duplicates), selected or not, e.g. inside closed group boxes.
+ * \{ */
+
+static Vector<Object *> modifier_instances_get(Main *bmain, Object *obact)
+{
+  Vector<Object *> result;
+  if (obact == nullptr || obact->data == nullptr) {
+    return result;
+  }
+  for (Object &ob : bmain->objects) {
+    if (&ob != obact && ob.data == obact->data && ID_IS_EDITABLE(&ob)) {
+      result.append(&ob);
+    }
+  }
+  return result;
+}
+
+static wmOperatorStatus modifier_copy_to_instances_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+  const Scene *scene = CTX_data_scene(C);
+  Object *obact = context_active_object(C);
+  ModifierData *md = edit_modifier_property_get(op, obact, 0);
+  if (!md) {
+    return OPERATOR_CANCELLED;
+  }
+
+  int num_copied = 0;
+  for (Object *ob : modifier_instances_get(bmain, obact)) {
+    /* Don't add it twice when used again. */
+    const ModifierData *existing = BKE_modifiers_findby_name(ob, md->name);
+    if (existing && existing->type == md->type) {
+      continue;
+    }
+    ModifierData *md_dst = modifier_copy_to_object(bmain, scene, obact, md, ob, op->reports);
+    if (md_dst) {
+      BKE_object_modifier_set_active(ob, md_dst);
+      WM_event_add_notifier(C, NC_OBJECT | ND_MODIFIER | NA_ADDED, ob);
+      num_copied++;
+    }
+  }
+
+  if (num_copied == 0) {
+    BKE_reportf(op->reports, RPT_WARNING, "All instances already have '%s'", md->name);
+    return OPERATOR_CANCELLED;
+  }
+  DEG_relations_tag_update(bmain);
+  BKE_reportf(op->reports, RPT_INFO, "Copied '%s' to %d instances", md->name, num_copied);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus modifier_copy_to_instances_invoke(bContext *C,
+                                                          wmOperator *op,
+                                                          const wmEvent *event)
+{
+  wmOperatorStatus retval;
+  if (edit_modifier_invoke_properties_with_hover(C, op, event, &retval)) {
+    return modifier_copy_to_instances_exec(C, op);
+  }
+  return retval;
+}
+
+static bool modifier_copy_to_instances_poll(bContext *C)
+{
+  PointerRNA ptr = edit_modifier_ptr_get(C, RNA_Modifier);
+  Object *obact = edit_modifier_object_get(C, ptr);
+  ModifierData *md = static_cast<ModifierData *>(ptr.data);
+  if (md && ELEM(md->type, eModifierType_Hook, eModifierType_Collision)) {
+    CTX_wm_operator_poll_msg_set(C, R"(Not supported for "Collision" or "Hook" modifiers)");
+    return false;
+  }
+  if (!obact || !obact->data || ID_REAL_USERS(static_cast<ID *>(obact->data)) < 2) {
+    CTX_wm_operator_poll_msg_set(C, "No other object shares this object's data (Alt+D copies)");
+    return false;
+  }
+  return true;
+}
+
+void OBJECT_OT_modifier_copy_to_instances(wmOperatorType *ot)
+{
+  ot->name = "Copy Modifier to Instances";
+  ot->description =
+      "Copy the modifier to all objects that share this object's data (linked duplicates), "
+      "also unselected ones and ones inside groups";
+  ot->idname = "OBJECT_OT_modifier_copy_to_instances";
+
+  ot->invoke = modifier_copy_to_instances_invoke;
+  ot->exec = modifier_copy_to_instances_exec;
+  ot->poll = modifier_copy_to_instances_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_INTERNAL;
+  edit_modifier_properties(ot);
+}
+
+/** \} */
+
 static wmOperatorStatus object_modifiers_copy_exec(bContext *C, wmOperator *op)
 {
   Main *bmain = CTX_data_main(C);

@@ -313,6 +313,9 @@ static void modifier_ops_extra_draw(bContext *C, ui::Layout *layout, void *md_v)
   layout->op("OBJECT_OT_modifier_copy_to_selected",
              CTX_IFACE_(BLT_I18NCONTEXT_OPERATOR_DEFAULT, "Copy to Selected"),
              0);
+  layout->op("OBJECT_OT_modifier_copy_to_instances",
+             CTX_IFACE_(BLT_I18NCONTEXT_OPERATOR_DEFAULT, "Copy to Instances"),
+             0);
 
   layout->separator();
 
