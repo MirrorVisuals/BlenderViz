@@ -14,6 +14,7 @@
 #include "BLI_listbase_iterator.hh"
 #include "BLI_math_matrix.h"
 #include "BLI_math_matrix.hh"
+#include "BLI_set.hh"
 #include "BLI_vector.hh"
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include "BKE_context.hh"
 #include "BKE_idprop.hh"
 #include "BKE_layer.hh"
+#include "BKE_main.hh"
 #include "BKE_object.hh"
 #include "BKE_object_types.hh"
 #include "BKE_report.hh"
@@ -99,6 +101,32 @@ Object *group_box_pick_redirect(Object *ob)
     }
   }
   return ob;
+}
+
+void group_box_members_add(Main *bmain, Vector<Object *> &objects)
+{
+  Set<Object *> groups;
+  for (Object *ob : objects) {
+    if (group_box_is(ob)) {
+      groups.add(ob);
+    }
+  }
+  if (groups.is_empty()) {
+    return;
+  }
+  Set<Object *> present(objects.as_span());
+  for (Object &ob : bmain->objects) {
+    if (present.contains(&ob)) {
+      continue;
+    }
+    for (Object *p = ob.parent; p; p = p->parent) {
+      if (groups.contains(p)) {
+        objects.append(&ob);
+        present.add(&ob);
+        break;
+      }
+    }
+  }
 }
 
 /* -------------------------------------------------------------------- */

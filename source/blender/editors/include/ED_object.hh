@@ -240,6 +240,8 @@ bool group_box_is(const Object *ob);
 bool group_box_is_open(const Object *ob);
 /** The object a click on `ob` selects: the outermost closed group around it, or `ob`. */
 Object *group_box_pick_redirect(Object *ob);
+/** Append the objects inside the group boxes in `objects` (all levels) that are not in it yet. */
+void group_box_members_add(Main *bmain, Vector<Object *> &objects);
 
 /**
  * Simple API for object selection, rather than just using the flag
