@@ -9,6 +9,7 @@
 #pragma once
 
 #include "BKE_image_gpu.hh"
+#include "BKE_object.hh"
 
 #include "DRW_render.hh"
 #include "overlay_base.hh"
@@ -137,6 +138,21 @@ class Empties : Overlay {
     const bool empty_has_geometry = ob_ref.object->runtime->geometry_set_eval &&
                                     !ob_ref.object->runtime->geometry_set_eval->is_empty();
     if (empty_has_geometry && ob_ref.object->instance_collection == nullptr) {
+      return;
+    }
+    /* BlenderViz group box: the box around the members, and the origin as axes. */
+    float3 box_min, box_max;
+    if (BKE_object_group_box_bounds(ob_ref.object, box_min, box_max)) {
+      const float4x4 box = ob_ref.object->object_to_world() *
+                           math::from_loc_scale<float4x4>((box_min + box_max) * 0.5f,
+                                                          (box_max - box_min) * 0.5f);
+      object_sync(select_id, box, 1.0f, OB_CUBE, color, call_buffers_);
+      object_sync(select_id,
+                  ob_ref.object->object_to_world(),
+                  ob_ref.object->empty_drawsize,
+                  OB_PLAINAXES,
+                  color,
+                  call_buffers_);
       return;
     }
     object_sync(select_id,
