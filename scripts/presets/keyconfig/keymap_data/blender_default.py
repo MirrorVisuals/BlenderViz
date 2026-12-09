@@ -4536,6 +4536,10 @@ def km_object_mode(params):
         # BlenderViz: Bezier Line, draw a spline directly (`viz_bezier_line.py`).
         ("curve.bezier_line_draw", {"type": 'L', "value": 'PRESS', "shift": True, "alt": True}, None),
         ("object.select_grouped", {"type": 'G', "value": 'PRESS', "shift": True}, None),
+        # BlenderViz: Group boxes, double-click opens, Escape closes (`object_group_box.cc`).
+        ("object.group_box_open", {"type": 'LEFTMOUSE', "value": 'DOUBLE_CLICK'},
+         {"properties": [("select", True)]}),
+        ("object.group_box_close", {"type": 'ESC', "value": 'PRESS'}, None),
         ("object.select_hierarchy", {"type": 'LEFT_BRACKET', "value": 'PRESS', "repeat": True},
          {"properties": [("direction", 'PARENT'), ("extend", False)]}),
         ("object.select_hierarchy", {"type": 'LEFT_BRACKET', "value": 'PRESS', "shift": True, "repeat": True},

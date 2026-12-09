@@ -57,6 +57,10 @@ void operatortypes_object()
   WM_operatortype_append(OBJECT_OT_parent_set);
   WM_operatortype_append(OBJECT_OT_parent_no_inverse_set);
   WM_operatortype_append(OBJECT_OT_parent_clear);
+  WM_operatortype_append(OBJECT_OT_group_box_make);
+  WM_operatortype_append(OBJECT_OT_group_box_open);
+  WM_operatortype_append(OBJECT_OT_group_box_close);
+  WM_operatortype_append(OBJECT_OT_group_box_explode);
   WM_operatortype_append(OBJECT_OT_vertex_parent_set);
   WM_operatortype_append(OBJECT_OT_track_set);
   WM_operatortype_append(OBJECT_OT_track_clear);

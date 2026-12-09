@@ -235,6 +235,12 @@ bool parent_set(ReportList *reports,
                 const int vert_par[3]);
 void parent_clear(Object *ob, int type);
 
+/** Group boxes (`object_group_box.cc`). */
+bool group_box_is(const Object *ob);
+bool group_box_is_open(const Object *ob);
+/** The object a click on `ob` selects: the outermost closed group around it, or `ob`. */
+Object *group_box_pick_redirect(Object *ob);
+
 /**
  * Simple API for object selection, rather than just using the flag
  * this takes into account the 'restrict selection in 3d view' flag.

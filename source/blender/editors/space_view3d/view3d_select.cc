@@ -2889,6 +2889,18 @@ static bool ed_object_select_pick(bContext *C,
     }
   }
 
+  /* A click on a member of a closed group selects the group. */
+  if (!handled && basact && !vc.obedit && object_mode == OB_MODE_OBJECT) {
+    Object *group = ed::object::group_box_pick_redirect(basact->object);
+    if (group != basact->object) {
+      if (Base *group_base = BKE_view_layer_base_find(view_layer, group)) {
+        if (group_base->flag & BASE_SELECTABLE) {
+          basact = group_base;
+        }
+      }
+    }
+  }
+
   bool changed_object_mode = false;
 
   if (handled == false) {
