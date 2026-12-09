@@ -32,6 +32,7 @@ def draw_group_items(layout, context):
     if any(_is_group(ob) for ob in selected):
         layout.operator("object.group_box_explode", icon='MOD_EXPLODE')
         layout.operator("object.group_box_open")
+        layout.operator_menu_enum("object.group_box_origin_set", "type", text="Set Group Origin")
     if any(_group_state(ob) for ob in context.view_layer.objects):
         layout.operator("object.group_box_close")
 
@@ -44,6 +45,7 @@ class VIEW3D_MT_group_box(bpy.types.Menu):
         layout.operator_context = 'INVOKE_REGION_WIN'
         layout.operator("object.group_box_make", icon='GROUP')
         layout.operator("object.group_box_explode", icon='MOD_EXPLODE')
+        layout.operator_menu_enum("object.group_box_origin_set", "type", text="Set Origin")
         layout.separator()
         layout.operator("object.group_box_open")
         layout.operator("object.group_box_close")

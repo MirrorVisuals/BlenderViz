@@ -1465,6 +1465,37 @@ bool BKE_layer_collection_sync(const Main &bmain, const Scene *scene, ViewLayer 
 
   view_layer_objects_base_cache_validate(view_layer, nullptr);
 
+  /* BlenderViz group boxes: a hidden group hides its members, whatever their collections. */
+  for (Base &base : view_layer->object_bases) {
+    for (const Object *group = base.object ? base.object->parent : nullptr; group;
+         group = group->parent)
+    {
+      if (!BKE_object_is_group_box(group)) {
+        continue;
+      }
+      const eBase_Flag viewport_visible = BASE_ENABLED_AND_MAYBE_VISIBLE_IN_VIEWPORT |
+                                          BASE_ENABLED_AND_VISIBLE_IN_DEFAULT_VIEWPORT;
+      const Base *group_base = view_layer->runtime->object_bases_hash->lookup_default(
+          const_cast<Object *>(group), nullptr);
+      if (group_base == nullptr) {
+        base.flag_from_collection &= ~(viewport_visible | BASE_ENABLED_VIEWPORT |
+                                       BASE_ENABLED_RENDER | BASE_SELECTABLE);
+        continue;
+      }
+      const eBase_Flag inherited = viewport_visible | BASE_ENABLED_VIEWPORT | BASE_ENABLED_RENDER;
+      base.flag_from_collection &= ~(inherited & ~group_base->flag_from_collection);
+      if (group_base->flag & BASE_HIDDEN) {
+        base.flag_from_collection &= ~viewport_visible;
+      }
+      if (group->visibility_flag & OB_HIDE_VIEWPORT) {
+        base.flag_from_collection &= ~BASE_ENABLED_VIEWPORT;
+      }
+      if (group->visibility_flag & OB_HIDE_RENDER) {
+        base.flag_from_collection &= ~BASE_ENABLED_RENDER;
+      }
+    }
+  }
+
   for (Base &base : view_layer->object_bases) {
     BKE_base_eval_flags(&base);
   }

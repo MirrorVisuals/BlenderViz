@@ -16,6 +16,8 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_vector.hh"
 
+#include <algorithm>
+
 #include "BKE_context.hh"
 #include "BKE_idprop.hh"
 #include "BKE_layer.hh"
@@ -58,7 +60,21 @@ static IDProperty *group_prop_get(const Object *ob)
 
 bool group_box_is(const Object *ob)
 {
-  return ob && ob->type == OB_EMPTY && group_prop_get(ob) != nullptr;
+  return BKE_object_is_group_box(ob);
+}
+
+static constexpr const char *GROUP_BOX_PROP = "viz_group_box";
+
+/** Store the box, in the group's local space. */
+static void group_box_bounds_set(Object *group, const float3 &min, const float3 &max)
+{
+  IDProperty *props = IDP_ID_system_properties_ensure(&group->id);
+  if (IDProperty *old = IDP_GetPropertyFromGroup_null(props, GROUP_BOX_PROP)) {
+    IDP_FreeFromGroup(props, old);
+  }
+  const float values[6] = {min.x, min.y, min.z, max.x, max.y, max.z};
+  IDP_AddToGroup(props, bke::idprop::create(GROUP_BOX_PROP, Span<float>(values, 6)).release());
+  DEG_id_tag_update(&group->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_TRANSFORM);
 }
 
 bool group_box_is_open(const Object *ob)
@@ -118,13 +134,17 @@ static Vector<Object *> members_get(const Main &bmain,
   return result;
 }
 
-/** World matrix of a box around `members`, aligned with the orthonormal `axes`. */
-static float4x4 box_matrix(Depsgraph *depsgraph, Span<Object *> members, const float3x3 &axes)
+/** Bounds of `members` in the space of the matrix `frame`. */
+static void local_bounds(Depsgraph *depsgraph,
+                         Span<Object *> members,
+                         const float4x4 &frame,
+                         float3 &r_min,
+                         float3 &r_max)
 {
-  const float3x3 axes_inv = math::transpose(axes);
+  const float4x4 frame_inv = math::invert(frame);
   float3 lo(FLT_MAX), hi(-FLT_MAX);
   auto add = [&](const float3 &world) {
-    const float3 p = axes_inv * world;
+    const float3 p = math::transform_point(frame_inv, world);
     lo = math::min(lo, p);
     hi = math::max(hi, p);
   };
@@ -146,13 +166,10 @@ static float4x4 box_matrix(Depsgraph *depsgraph, Span<Object *> members, const f
   if (lo.x > hi.x) {
     lo = hi = float3(0.0f);
   }
-  const float3 half = math::max((hi - lo) * 0.5f, float3(0.01f));
-  float4x4 result = float4x4::identity();
-  result.x_axis() = axes.x_axis() * half.x;
-  result.y_axis() = axes.y_axis() * half.y;
-  result.z_axis() = axes.z_axis() * half.z;
-  result.location() = axes * ((lo + hi) * 0.5f);
-  return result;
+  /* Keep flat groups pickable. */
+  const float3 pad = math::max(float3(0.005f) - (hi - lo) * 0.5f, float3(0.0f));
+  r_min = lo - pad;
+  r_max = hi + pad;
 }
 
 /** Set an object's world matrix, keeping its current parent. */
@@ -180,10 +197,12 @@ static void parent_keep_world(Object *ob, Object *parent)
   DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
 }
 
-/** Fit the box to its members again, keeping where the members are. */
+/** Fit the box to its members again. The origin and the members stay where they are. */
 static void group_box_refit(const Main &bmain,
                             Depsgraph *depsgraph,
-                            const Scene *scene, ViewLayer *view_layer, Object *group)
+                            const Scene *scene,
+                            ViewLayer *view_layer,
+                            Object *group)
 {
   const Vector<Object *> roots = {group};
   Vector<Object *> members = members_get(bmain, scene, view_layer, roots);
@@ -191,19 +210,37 @@ static void group_box_refit(const Main &bmain,
   if (members.is_empty()) {
     return;
   }
+  float3 min, max;
+  local_bounds(depsgraph, members, group->object_to_world(), min, max);
+  group_box_bounds_set(group, min, max);
+}
+
+/** Move the group's origin to `origin` (world space), keeping the box and the members. */
+static void group_box_origin_move(const Main &bmain,
+                                  const Scene *scene,
+                                  ViewLayer *view_layer,
+                                  Object *group,
+                                  const float3 &origin)
+{
   const float4x4 old_world = group->object_to_world();
-  const float3x3 axes = math::normalize(float3x3(old_world));
-  const float4x4 new_world = box_matrix(depsgraph, members, axes);
+  float4x4 new_world = old_world;
+  new_world.location() = origin;
   const float4x4 delta = math::invert(new_world) * old_world;
 
   BKE_view_layer_synced_ensure(bmain, scene, view_layer);
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
     Object *child = base.object;
     if (child->parent == group) {
-      float4x4 parentinv(child->parentinv);
+      const float4x4 parentinv(child->parentinv);
       copy_m4_m4(child->parentinv, (delta * parentinv).ptr());
       DEG_id_tag_update(&child->id, ID_RECALC_TRANSFORM);
     }
+  }
+  float3 min, max;
+  if (BKE_object_group_box_bounds(group, min, max)) {
+    group_box_bounds_set(group,
+                         math::transform_point(delta, min),
+                         math::transform_point(delta, max));
   }
   world_matrix_set(group, new_world);
 }
@@ -260,19 +297,28 @@ static wmOperatorStatus group_box_make_exec(bContext *C, wmOperator *op)
     }
   }
 
-  const float3x3 axes = common_parent ?
-                            math::normalize(float3x3(common_parent->object_to_world())) :
-                            float3x3::identity();
+  /* The origin starts at the box center, aligned with the parent (or the world). */
+  float4x4 frame = float4x4::identity();
+  if (common_parent) {
+    const float3x3 axes = math::normalize(float3x3(common_parent->object_to_world()));
+    frame = float4x4(axes);
+  }
   const Vector<Object *> members = members_get(*bmain, scene, view_layer, roots);
-  const float4x4 world = box_matrix(depsgraph, members, axes);
+  float3 min, max;
+  local_bounds(depsgraph, members, frame, min, max);
+  const float3 center = (min + max) * 0.5f;
+  float4x4 world = frame;
+  world.location() = math::transform_point(frame, center);
 
   View3D *v3d = CTX_wm_view3d(C);
   const ushort local_view_bits = (v3d && v3d->localvd) ? v3d->local_view_uid : 0;
   const float zero[3] = {0.0f, 0.0f, 0.0f};
   Object *group = add_type(C, OB_EMPTY, "Group", zero, zero, false, local_view_bits);
+  /* Without this build the group shows as a plain cube Empty. */
   group->empty_drawtype = OB_CUBE;
-  group->empty_drawsize = 1.0f;
+  group->empty_drawsize = std::clamp(math::reduce_max(max - min) * 0.1f, 0.05f, 1.0f);
   group_box_set_open(group, false);
+  group_box_bounds_set(group, min - center, max - center);
 
   group->runtime->object_to_world = float4x4::identity();
   if (common_parent) {
@@ -546,6 +592,85 @@ void OBJECT_OT_group_box_explode(wmOperatorType *ot)
   ot->poll = group_box_explode_poll;
 
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Set Origin
+ * \{ */
+
+enum {
+  GROUP_ORIGIN_BOX_CENTER = 0,
+  GROUP_ORIGIN_BOTTOM_CENTER = 1,
+  GROUP_ORIGIN_CURSOR = 2,
+};
+
+static wmOperatorStatus group_box_origin_set_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+  const int type = RNA_enum_get(op->ptr, "type");
+
+  Vector<Object *> groups;
+  CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
+    if (group_box_is(ob)) {
+      groups.append(ob);
+    }
+  }
+  CTX_DATA_END;
+  if (groups.is_empty()) {
+    BKE_report(op->reports, RPT_WARNING, "Select a group");
+    return OPERATOR_CANCELLED;
+  }
+
+  for (Object *group : groups) {
+    group_box_refit(*bmain, depsgraph, scene, view_layer, group);
+    float3 min, max;
+    if (!BKE_object_group_box_bounds(group, min, max)) {
+      continue;
+    }
+    float3 local = (min + max) * 0.5f;
+    if (type == GROUP_ORIGIN_BOTTOM_CENTER) {
+      local.z = min.z;
+    }
+    float3 origin = math::transform_point(group->object_to_world(), local);
+    if (type == GROUP_ORIGIN_CURSOR) {
+      origin = float3(scene->cursor.location);
+    }
+    group_box_origin_move(*bmain, scene, view_layer, group, origin);
+  }
+
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
+  return OPERATOR_FINISHED;
+}
+
+void OBJECT_OT_group_box_origin_set(wmOperatorType *ot)
+{
+  static const EnumPropertyItem types[] = {
+      {GROUP_ORIGIN_BOX_CENTER, "BOX_CENTER", 0, "Box Center", "Origin in the middle of the box"},
+      {GROUP_ORIGIN_BOTTOM_CENTER,
+       "BOTTOM_CENTER",
+       0,
+       "Bottom Center",
+       "Origin in the middle of the bottom of the box"},
+      {GROUP_ORIGIN_CURSOR, "CURSOR", 0, "3D Cursor", "Origin at the 3D cursor"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  ot->name = "Set Group Origin";
+  ot->description = "Move the origin of the selected groups, keeping their objects in place";
+  ot->idname = "OBJECT_OT_group_box_origin_set";
+
+  ot->invoke = WM_menu_invoke;
+  ot->exec = group_box_origin_set_exec;
+  ot->poll = group_box_explode_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  ot->prop = RNA_def_enum(ot->srna, "type", types, GROUP_ORIGIN_BOX_CENTER, "Type", "");
 }
 
 /** \} */

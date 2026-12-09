@@ -5688,4 +5688,28 @@ const float4x4 &Object::world_to_object() const
   return this->runtime->world_to_object;
 }
 
+bool BKE_object_is_group_box(const Object *ob)
+{
+  if (ob == nullptr || ob->type != OB_EMPTY || ob->id.system_properties == nullptr) {
+    return false;
+  }
+  return IDP_GetPropertyTypeFromGroup(ob->id.system_properties, "viz_group", IDP_INT) != nullptr;
+}
+
+bool BKE_object_group_box_bounds(const Object *ob, float3 &r_min, float3 &r_max)
+{
+  if (!BKE_object_is_group_box(ob)) {
+    return false;
+  }
+  const IDProperty *prop = IDP_GetPropertyTypeFromGroup(
+      ob->id.system_properties, "viz_group_box", IDP_ARRAY);
+  if (prop == nullptr || prop->subtype != IDP_FLOAT || prop->len != 6) {
+    return false;
+  }
+  const float *values = IDP_array_float_get(prop);
+  r_min = float3(values[0], values[1], values[2]);
+  r_max = float3(values[3], values[4], values[5]);
+  return true;
+}
+
 }  // namespace blender

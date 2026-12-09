@@ -58,6 +58,7 @@ void OBJECT_OT_group_box_make(wmOperatorType *ot);
 void OBJECT_OT_group_box_open(wmOperatorType *ot);
 void OBJECT_OT_group_box_close(wmOperatorType *ot);
 void OBJECT_OT_group_box_explode(wmOperatorType *ot);
+void OBJECT_OT_group_box_origin_set(wmOperatorType *ot);
 void OBJECT_OT_vertex_parent_set(wmOperatorType *ot);
 void OBJECT_OT_track_set(wmOperatorType *ot);
 void OBJECT_OT_track_clear(wmOperatorType *ot);

@@ -560,6 +560,12 @@ bool BKE_object_flag_test_recursive(const Object *ob, short flag);
 
 bool BKE_object_is_child_recursive(const Object *ob_parent, const Object *ob_child);
 
+/* BlenderViz group boxes: Empties marked with the `viz_group` system property, see
+ * `object_group_box.cc`. A hidden group hides its members. */
+bool BKE_object_is_group_box(const Object *ob);
+/** The group's box in its local space, false when it has none stored. */
+bool BKE_object_group_box_bounds(const Object *ob, float3 &r_min, float3 &r_max);
+
 /**
  * Most important if this is modified it should _always_ return true, in certain
  * cases false positives are hard to avoid (shape keys for example).
