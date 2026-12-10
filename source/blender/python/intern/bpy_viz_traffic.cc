@@ -26,6 +26,8 @@ namespace blender {
 
 namespace {
 
+constexpr double M_PI_VIZ = 3.14159265358979323846;
+
 struct V3 {
   double x = 0, y = 0, z = 0;
   V3 operator+(const V3 &o) const { return {x + o.x, y + o.y, z + o.z}; }
@@ -2471,11 +2473,121 @@ static PyObject *viz_traffic_simulate(PyObject * /*self*/, PyObject *args)
   return Py_BuildValue("(NN)", result, walkers);
 }
 
+/** Keyframe channels of one car or person, as float32 (frame, value) pairs ready for
+ * `keyframe_points.foreach_set("co", ...)`. */
+static PyObject *viz_traffic_keys(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *frames, *steps;
+  int frame_start, frame_end;
+  if (!PyArg_ParseTuple(args, "OOii:keys", &frames, &steps, &frame_start, &frame_end)) {
+    return nullptr;
+  }
+  PyObject *fast = PySequence_Fast(frames, "frames must be a sequence");
+  if (fast == nullptr) {
+    return nullptr;
+  }
+  const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+  std::vector<int> step_idx;
+  {
+    PyObject *sf = PySequence_Fast(steps, "steps must be a sequence");
+    if (sf == nullptr) {
+      Py_DECREF(fast);
+      return nullptr;
+    }
+    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(sf); i++) {
+      step_idx.push_back(int(PyLong_AsLong(PySequence_Fast_GET_ITEM(sf, i))));
+    }
+    Py_DECREF(sf);
+  }
+  int width = 5;
+  for (int i : step_idx) {
+    width = std::max(width, i + 1);
+  }
+  std::vector<double> v(size_t(n) * width);
+  for (Py_ssize_t i = 0; i < n; i++) {
+    PyObject *row = PySequence_Fast_GET_ITEM(fast, i);
+    if (!PyTuple_Check(row) || PyTuple_GET_SIZE(row) < width) {
+      Py_DECREF(fast);
+      PyErr_SetString(PyExc_ValueError, "keys: frames must be tuples");
+      return nullptr;
+    }
+    for (int k = 0; k < width; k++) {
+      v[size_t(i) * width + k] = PyFloat_AsDouble(PyTuple_GET_ITEM(row, k));
+    }
+  }
+  Py_DECREF(fast);
+  if (PyErr_Occurred()) {
+    return nullptr;
+  }
+  auto at = [&](Py_ssize_t i, int k) { return v[size_t(i) * width + k]; };
+  auto channel = [](const std::vector<float> &co) {
+    return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(co.data()),
+                                     Py_ssize_t(co.size() * sizeof(float)));
+  };
+  PyObject *out = PyTuple_New(Py_ssize_t(5 + step_idx.size()));
+  /* Location and yaw (unwrapped, so it turns the short way). */
+  for (int k = 1; k <= 4; k++) {
+    std::vector<float> co;
+    co.reserve(size_t(n) * 2);
+    double prev = 0.0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+      double y = at(i, k);
+      if (k == 4) {
+        if (i > 0) {
+          while (y - prev > M_PI_VIZ) {
+            y -= 2 * M_PI_VIZ;
+          }
+          while (y - prev < -M_PI_VIZ) {
+            y += 2 * M_PI_VIZ;
+          }
+        }
+        prev = y;
+      }
+      co.push_back(float(at(i, 0)));
+      co.push_back(float(y));
+    }
+    PyTuple_SET_ITEM(out, k - 1, channel(co));
+  }
+  /* Step channels: a key where the value changes. */
+  for (size_t j = 0; j < step_idx.size(); j++) {
+    std::vector<float> co;
+    double pv = 0.0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+      const double x = at(i, step_idx[j]);
+      if (i == 0 || x != pv) {
+        co.push_back(float(at(i, 0)));
+        co.push_back(float(x));
+        pv = x;
+      }
+    }
+    PyTuple_SET_ITEM(out, Py_ssize_t(4 + j), channel(co));
+  }
+  /* Hidden before it comes and after it goes. */
+  std::vector<float> vis;
+  if (n > 0) {
+    const double first = at(0, 0), last = at(n - 1, 0);
+    if (first > frame_start) {
+      vis.insert(vis.end(), {float(first - 1), 1.0f});
+    }
+    vis.insert(vis.end(), {float(first), 0.0f});
+    if (last < frame_end) {
+      vis.insert(vis.end(), {float(last + 1), 1.0f});
+    }
+  }
+  PyTuple_SET_ITEM(out, Py_ssize_t(4 + step_idx.size()), channel(vis));
+  return out;
+}
+
 static PyMethodDef viz_traffic_methods[] = {
     {"simulate",
      viz_traffic_simulate,
      METH_VARARGS,
      "simulate(description, rng, ped_rng=None) -> (cars, walkers)\n\nThe traffic simulation of viz_traffic, in C++."},
+    {"keys",
+     viz_traffic_keys,
+     METH_VARARGS,
+     "keys(frames, steps, frame_start, frame_end) -> (x, y, z, yaw, *steps, visibility)\n\n"
+     "Keyframe channels as float32 (frame, value) pairs."},
     {nullptr, nullptr, 0, nullptr},
 };
 
