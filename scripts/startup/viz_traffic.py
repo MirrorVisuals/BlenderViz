@@ -882,6 +882,33 @@ def _keys(ob, curves, constant=False):
         fc.update()
 
 
+def _keys_flat(ob, chans):
+    """Key an object's channels from float32 (frame, value) buffers: [(data path, index, bytes, constant)]."""
+    if ob.animation_data is None:
+        ob.animation_data_create()
+    act = ob.animation_data.action
+    if act is None:
+        act = bpy.data.actions.new(ob.name)
+        ob.animation_data.action = act
+    for path, idx, buf, constant in chans:
+        n = len(buf) // 8
+        if not n:
+            continue
+        fc = act.fcurve_ensure_for_datablock(ob, path, index=idx)
+        fc.keyframe_points.add(n)
+        fc.keyframe_points.foreach_set("co", memoryview(buf).cast('f'))
+        fc.keyframe_points.foreach_set("interpolation", [0 if constant else 1] * n)
+        fc.update()
+
+
+def _native_keys(frames, steps, scene):
+    """The keyframe channels of one car or person from the C++ module, or None without it."""
+    native = _native()
+    if native is None or not hasattr(native, "keys"):
+        return None
+    return native.keys(frames, steps, scene.frame_start, scene.frame_end)
+
+
 # ---------------------------------------------------------------- tracks: lanes and turns
 
 class Track:
@@ -2559,6 +2586,15 @@ def build_peds(scene, peds, types):
         fr = p.frames
         ob.location = fr[0][1:4]
         ob.rotation_euler = (0, 0, fr[0][4])
+        ch = _native_keys(fr, (5, 6), scene)
+        if ch is not None:
+            x, y, z, yaw, standing, frame, vis = ch
+            _keys_flat(ob, [("location", 0, x, False), ("location", 1, y, False), ("location", 2, z, False),
+                            ("rotation_euler", 2, yaw, False),
+                            (_input_path("Person", ids["Standing"]), 0, standing, True),
+                            (_input_path("Person", ids["Frame"]), 0, frame, True),
+                            ("hide_render", 0, vis, True), ("hide_viewport", 0, vis, True)])
+            continue
         yaws, prev = [], None
         for f in fr:
             y = f[4]
@@ -2628,6 +2664,14 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
         fr = c.frames
         ob.location = fr[0][1:4]
         ob.rotation_euler = (0, 0, fr[0][4])
+        ch = _native_keys(fr, (5, 6, 7), scene)
+        if ch is not None:
+            x, y, z, yaw, brake, ind_l, ind_r, vis = ch
+            _keys_flat(ob, [("location", 0, x, False), ("location", 1, y, False), ("location", 2, z, False),
+                            ("rotation_euler", 2, yaw, False), ('["brake"]', 0, brake, True),
+                            ('["ind_l"]', 0, ind_l, True), ('["ind_r"]', 0, ind_r, True),
+                            ("hide_render", 0, vis, True), ("hide_viewport", 0, vis, True)])
+            continue
         yaws, prev = [], None
         for f in fr:
             y = f[4]
