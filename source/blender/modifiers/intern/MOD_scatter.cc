@@ -2141,7 +2141,8 @@ static void modify_geometry_set(ModifierData *md,
       frame = item_frame(up, position, std::nullopt);
     }
     else {
-      const float d = std::clamp(smd->direction, -1.0f, 1.0f);
+      const float d = std::clamp(
+          (src.flag & MOD_SCATTER_ITEM_OWN_DIRECTION) ? src.direction : smd->direction, -1.0f, 1.0f);
       const float3 target = d >= 0.0f ? float3(0, 0, 1) : float3(0, 0, -1);
       up = normal * (1.0f - std::abs(d)) + target * std::abs(d);
       if (math::length_squared(up) < 1e-10f) {

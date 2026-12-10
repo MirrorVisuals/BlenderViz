@@ -2435,6 +2435,8 @@ enum ScatterItemFlag {
   MOD_SCATTER_ITEM_DISABLED = (1 << 0),
   /** The item casts no shadows (Cycles, through the `scatter_shadow` instance attribute). */
   MOD_SCATTER_ITEM_NO_SHADOW = (1 << 1),
+  /** The item stands its own way (#ScatterItem.direction) instead of the scatter's. */
+  MOD_SCATTER_ITEM_OWN_DIRECTION = (1 << 2),
 };
 
 /** One kind of item to scatter: an object or a collection. */
@@ -2453,7 +2455,9 @@ struct ScatterItem {
   float collision_radius = 0.0f;
   /** #ScatterItemFlag. */
   int flag = 0;
-  char _pad[4] = {};
+  /** How this item stands with #MOD_SCATTER_ITEM_OWN_DIRECTION: 0 along the surface normal,
+   * 1 straight up, -1 straight down. */
+  float direction = 1.0f;
 };
 
 enum ScatterAreaMode {

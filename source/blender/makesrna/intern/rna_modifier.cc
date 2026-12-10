@@ -9148,6 +9148,22 @@ static void rna_def_modifier_scatter_entries(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop, "Cast Shadows", "This item casts shadows (Cycles); off for grass and ground cover");
   RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "use_direction", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_SCATTER_ITEM_OWN_DIRECTION);
+  RNA_def_property_ui_text(prop,
+                           "Own Direction",
+                           "This item stands its own way instead of the scatter's Direction "
+                           "(trees straight up, rocks along the ground)");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
+
+  prop = RNA_def_property(srna, "direction", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Direction",
+                           "How this item stands: 0 along the surface normal, 1 straight up, -1 "
+                           "straight down");
+  RNA_def_property_update(prop, 0, "rna_Modifier_update");
   RNA_define_lib_overridable(false);
 
   static const EnumPropertyItem area_mode_items[] = {
