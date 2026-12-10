@@ -33,8 +33,6 @@ CAR_TYPES = (
     ("sedan", 4.7, 1.84, 1.45, 0.20, 0.72, 0.56, 4),
     ("suv", 4.8, 1.95, 1.75, 0.10, 0.74, 0.70, 3),
     ("van", 5.3, 2.00, 2.15, 0.02, 0.84, 1.20, 1),
-    ("ev sedan", 4.72, 1.849, 1.443, 0.25, 0.76, 0.50, 3),
-    ("ev crossover", 4.75, 1.92, 1.624, 0.21, 0.76, 0.60, 3),
 )
 COLOURS = ((0.85, 0.85, 0.85), (0.03, 0.03, 0.035), (0.45, 0.46, 0.48), (0.22, 0.23, 0.25), (0.05, 0.09, 0.22),
            (0.45, 0.04, 0.03), (0.75, 0.75, 0.72), (0.10, 0.18, 0.12), (0.30, 0.22, 0.14), (0.55, 0.57, 0.60))
@@ -97,7 +95,6 @@ def car_materials():
         _material("Traffic Indicator Left", (0.35, 0.18, 0.02), 0.3, [("ind_l", 4.0)], (1.0, 0.45, 0.02)),
         _material("Traffic Indicator Right", (0.35, 0.18, 0.02), 0.3, [("ind_r", 4.0)], (1.0, 0.45, 0.02)),
         _material("Traffic Tyre", (0.02, 0.02, 0.02), 0.8),
-        _material("Traffic Wheel Rim", (0.55, 0.56, 0.58), 0.3, metal=0.9),
     ]
 
 
@@ -152,12 +149,6 @@ def car_mesh(kind):
     if me is not None:
         return me
     _, L, W, H, c0, c1, ch, _ = next(t for t in CAR_TYPES if t[0] == kind)
-    import viz_traffic_cars
-    if kind in viz_traffic_cars.MODELS:
-        me = viz_traffic_cars.fill_mesh(bpy.data.meshes.new(name), kind)
-        for m in car_materials():
-            me.materials.append(m)
-        return me
     bm = bmesh.new()
     X, Y, Z = Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))
     clear = 0.28
