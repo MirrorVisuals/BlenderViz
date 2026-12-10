@@ -163,6 +163,27 @@ class Skeleton:
 
     @classmethod
     def parse(cls, data):
+        try:
+            import _viz_people                   # the same reading, in C++ (Blender builds with it)
+        except ImportError:
+            _viz_people = None
+        if _viz_people is not None and hasattr(_viz_people, "parse_skeleton"):
+            bones, parents, anims = _viz_people.parse_skeleton(bytes(data))
+            k = cls()
+            for name, h, pos, rot, scale in bones:
+                k.bones[h] = Bone(name, h, pos, rot, scale)
+            for child, parent in parents:
+                if child in k.bones:
+                    k.bones[child].parent = parent
+            for name, length, tracks in anims:
+                a = Animation(name, length)
+                a.tracks = tracks
+                k.animations.append(a)
+            return k
+        return cls._parse_py(data)
+
+    @classmethod
+    def _parse_py(cls, data):
         k = cls(); r = Reader(data); r.header()
         anim = None; track = None
         while True:

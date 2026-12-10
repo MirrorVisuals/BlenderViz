@@ -7,6 +7,7 @@ source bone's movement away from its rest pose, after the two rest poses have be
 their footing on a taller or shorter person.
 """
 import math
+import os
 import re
 
 import bpy
@@ -195,6 +196,76 @@ def _frame(direction, ref):
 FEET_OWN_REST = True
 
 
+def _native():
+    """The C++ module (`_viz_people`), unless BLENDERVIZ_PEOPLE_PYTHON is set (to compare)."""
+    if os.environ.get("BLENDERVIZ_PEOPLE_PYTHON"):
+        return None
+    try:
+        import _viz_people
+    except ImportError:
+        return None
+    return _viz_people
+
+
+def _flat(m):
+    """A 4x4 matrix in Blender's memory order (column by column)."""
+    return [x for col in m.col for x in col]
+
+
+def _retarget_native(native, src, dst, frames, name, act_src, order, src_of, s_rest, t_rest, align,
+                     yaw, yaw_inv, sw, tw_inv, tw_rot_inv, hips_t, rest_hips_s, rest_hips_t, scale):
+    """The frame loop of retarget() with the bone math in C++: Blender evaluates the source at each
+    frame, its pose matrices are read in one go, and the keys come back as ready buffers."""
+    import array
+    sc = bpy.context.scene
+    src_index = {pb.name: i for i, pb in enumerate(src.pose.bones)}
+    index = {b.name: i for i, b in enumerate(order)}
+    bones = []
+    for b in order:
+        s = src_of.get(b.name)
+        bones.append({"parent": index[b.parent.name] if b.parent is not None else -1,
+                      "src": src_index[s] if s is not None else -1,
+                      "hips": b.name == hips_t, "rest": _flat(b.matrix_local),
+                      "s_rest_inv": tuple(s_rest[s].inverted()) if s is not None else (1.0, 0.0, 0.0, 0.0),
+                      "align": tuple(align.get(b.name, Quaternion())), "t_rest": tuple(t_rest[b.name])})
+    n_src = len(src.pose.bones)
+    nums = list(range(frames[0], frames[1] + 1))
+    poses = array.array('f', bytes(4 * 16 * n_src * len(nums)))
+    buf = array.array('f', bytes(4 * 16 * n_src))
+    for i, f in enumerate(nums):
+        sc.frame_set(f)
+        src.pose.bones.foreach_get("matrix", buf)
+        poses[i * 16 * n_src:(i + 1) * 16 * n_src] = buf
+    params = {"sw": _flat(sw), "sw_rot": tuple(_rot(sw)), "yaw": tuple(yaw), "yaw_inv": tuple(yaw_inv),
+              "tw_inv": _flat(tw_inv), "tw_rot_inv": tuple(tw_rot_inv), "rest_hips_s": tuple(rest_hips_s),
+              "rest_hips_t": tuple(rest_hips_t), "scale": float(scale), "n_src": n_src}
+    keys = native.retarget_keys(bones, array.array('f', nums), poses, params)
+
+    act = bpy.data.actions.new(name or ((act_src.name if act_src else "motion") + " > " + dst.name))
+    if dst.animation_data is None:
+        dst.animation_data_create()
+    dst.animation_data.action = act
+    n = len(nums)
+    linear = [1] * n
+    for b, (write, has_loc, rots, locs) in zip(order, keys):
+        pb = dst.pose.bones[b.name]
+        pb.rotation_mode = 'QUATERNION'
+        if not write:
+            continue
+        base = 'pose.bones["%s"].' % b.name
+        series = [("rotation_quaternion", rots)]
+        if has_loc:
+            series.append(("location", locs))
+        for path, chans in series:
+            for c, data in enumerate(chans):
+                fc = act.fcurve_ensure_for_datablock(dst, base + path, index=c, group_name=b.name)
+                fc.keyframe_points.add(n)
+                fc.keyframe_points.foreach_set("co", memoryview(data).cast('f'))
+                fc.keyframe_points.foreach_set("interpolation", linear)
+                fc.update()
+    return act
+
+
 def retarget(src, dst, frames=None, name=None):
     """Bake the source armature's current motion onto dst as a new action. Returns the action."""
     sc = bpy.context.scene
@@ -261,6 +332,14 @@ def retarget(src, dst, frames=None, name=None):
     order = sorted(dst.data.bones, key=_depth)
     tw_inv = tw.inverted()
     tw_rot_inv = _rot(tw).inverted()
+    native = _native()
+    if native is not None:
+        act = _retarget_native(native, src, dst, frames, name, act_src, order, src_of, s_rest, t_rest, align,
+                               yaw, yaw_inv, sw, tw_inv, tw_rot_inv, hips_t, rest_hips_s, rest_hips_t, scale)
+        act.use_frame_range = True
+        act.frame_range = frames
+        act["retarget_source"] = src.name
+        return act
     keys = {b.name: [] for b in order}
     for f in range(frames[0], frames[1] + 1):
         sc.frame_set(f)

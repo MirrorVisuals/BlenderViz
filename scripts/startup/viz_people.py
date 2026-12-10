@@ -217,6 +217,17 @@ def _build_armature(name, skel, collection):
     return ob
 
 
+def _native_people():
+    """The C++ module (`_viz_people`), unless BLENDERVIZ_PEOPLE_PYTHON is set (to compare)."""
+    if os.environ.get("BLENDERVIZ_PEOPLE_PYTHON"):
+        return None
+    try:
+        import _viz_people
+    except ImportError:
+        return None
+    return _viz_people if hasattr(_viz_people, "clip_channels") else None
+
+
 def apply_clip(arm_ob, skel_clip, name=None, bind=None):
     """Turn the clip's animation into an action on arm_ob (bones matched by name)."""
     anim = skel_clip.animations[0]
@@ -231,6 +242,19 @@ def apply_clip(arm_ob, skel_clip, name=None, bind=None):
         if bname not in arm_ob.pose.bones or not keys:
             continue
         b = by_name.get(bname) or skel_clip.bones[h]
+        native = _native_people()
+        if native is not None:
+            (rq0, rq1, rq2, rq3), (l0, l1, l2) = native.clip_channels(keys, tuple(b.rot), FPS_CLIP)
+            base = 'pose.bones["%s"].' % bname
+            linear = [1] * len(keys)
+            for path, chans in (("rotation_quaternion", (rq0, rq1, rq2, rq3)), ("location", (l0, l1, l2))):
+                for c, data in enumerate(chans):
+                    fc = act.fcurve_ensure_for_datablock(arm_ob, base + path, index=c, group_name=bname)
+                    fc.keyframe_points.add(len(keys))
+                    fc.keyframe_points.foreach_set("co", memoryview(data).cast('f'))
+                    fc.keyframe_points.foreach_set("interpolation", linear)  # LINEAR
+                    fc.update()
+            continue
         inv = Quaternion(b.rot).inverted()
         frames = [1.0 + k[0] * FPS_CLIP for k in keys]
         rots = [Quaternion(k[1]) for k in keys]

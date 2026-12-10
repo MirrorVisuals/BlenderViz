@@ -18,7 +18,7 @@ from bpy.props import StringProperty, IntProperty
 from mathutils import Vector, Matrix
 
 LIBRARY_NAME = "My People"
-PEOPLE_EXT = (".y", ".obj", ".fbx")
+PEOPLE_EXT = (".y", ".obj", ".fbx", "_bvz.blend")   # *_bvz.blend: a ready person saved by BlenderViz (the free set)
 MAX_EXT = ".max"
 _SKIP_DIRS = ("max 20", "texture maps", "\\tex", "/tex", "thumbs", "__macosx")
 
@@ -65,26 +65,58 @@ def set_texture_size(v):
     s = load_settings(); s["texture_size"] = v; save_settings(s)
 
 
-def sized_texture(path, px):
-    """A copy of the image no larger than px pixels on its long side, made once and kept in
-    the library's texture cache. Returns the original path when it is already that small."""
+def _sized_plan(path, px):
+    """(key, copy path, format) of the sized copy of an image, or None when it is used as it is."""
     path = os.path.normpath(path)
     try:
         st = os.stat(path)
     except OSError:
-        return path
+        return None
     stem, ext = os.path.splitext(os.path.basename(path))
     ext = ext.lower()
     if ext in (".exr", ".hdr"):
-        return path
+        return None
     import hashlib
     tag = hashlib.md5(("%s|%d|%d" % (os.path.normcase(path), int(st.st_mtime), st.st_size)).encode()).hexdigest()[:8]
     key = (os.path.normcase(path), px)
     if key in _small:
-        return path
+        return None
     d = bpy.utils.user_resource('DATAFILES', path=os.path.join("blenderviz_people", "textures", str(px)), create=True)
     fmt = _IMG_SAVE.get(ext, 'JPEG')
-    out = os.path.join(d, "%s_%s%s" % (stem, tag, ".png" if fmt == 'PNG' else ".jpg"))
+    return key, os.path.join(d, "%s_%s%s" % (stem, tag, ".png" if fmt == 'PNG' else ".jpg")), fmt
+
+
+def _resize_parallel(paths, px):
+    """Make the missing sized copies of many images at once (in C++, in parallel)."""
+    try:
+        import _viz_people
+    except ImportError:
+        return
+    if not hasattr(_viz_people, "resize_images") or os.environ.get("BLENDERVIZ_PEOPLE_PYTHON"):
+        return
+    jobs, keys = [], []
+    for p in dict.fromkeys(os.path.normpath(p) for p in paths):
+        plan = _sized_plan(p, px)
+        if plan is None or os.path.exists(plan[1]):
+            continue
+        key, out, fmt = plan
+        jobs.append((p, out, px, fmt == 'PNG'))
+        keys.append(key)
+    if not jobs:
+        return
+    for key, status in zip(keys, _viz_people.resize_images(jobs)):
+        if status == 1:
+            _small.add(key)                     # already small: used as it is
+
+
+def sized_texture(path, px):
+    """A copy of the image no larger than px pixels on its long side, made once and kept in
+    the library's texture cache. Returns the original path when it is already that small."""
+    path = os.path.normpath(path)
+    plan = _sized_plan(path, px)
+    if plan is None:
+        return path
+    key, out, fmt = plan
     if os.path.exists(out):
         return out
     img = bpy.data.images.load(path, check_existing=False)
@@ -136,6 +168,15 @@ def fit_images(images, size=None):
     The original path stays on the image, so the size can be changed again later."""
     size = size or texture_size()
     changed = 0
+    if size != "FULL":
+        todo = []
+        for img in images:
+            if img is None or img.source != 'FILE' or img.packed_file or img.library:
+                continue
+            orig = img.get("people_original") or bpy.path.abspath(img.filepath)
+            if orig and os.path.exists(orig):
+                todo.append(orig)
+        _resize_parallel(todo, int(size))
     for img in images:
         if img is None or img.source != 'FILE' or img.packed_file or img.library:
             continue
@@ -163,6 +204,7 @@ def _person_key(path):
         base = re.sub(r"[_\-](\d+k|render|vray|v-ray|corona|native|std|octane|mr|arnold|redshift)$", "", base, flags=re.I)
         base = re.sub(r"-\d$", "", base)   # "-2": a copy saved for another version of the application
     base = re.sub(r"_(zup|yup)_[at]$", "", base, flags=re.I)
+    base = re.sub(r"_(rigged|posed|animated)_bvz$", "", base, flags=re.I)
     return base
 
 
@@ -478,6 +520,18 @@ def import_person(entry, which="render"):
         if size != "FULL":
             fit_images(people_images(objs), size)
         return objs, arm
+    if entry["format"] == "blend":
+        # a ready person (the BlenderViz free set): rigged, textured, in metres with Z up
+        with bpy.data.libraries.load(path) as (src, dst):
+            dst.objects = list(src.objects)
+        objs = [o for o in dst.objects if o is not None]
+        for o in objs:
+            bpy.context.scene.collection.objects.link(o)
+        root, scale, height = _fix_units_and_axes(objs, entry["key"])
+        root["people_scale"] = scale
+        for o in objs:
+            o["people_source"] = path
+        return [root] + objs, next((o for o in objs if o.type == 'ARMATURE'), None)
     before = set(bpy.data.objects)
     if path.lower().endswith(".obj"):
         bpy.ops.wm.obj_import(filepath=path)
