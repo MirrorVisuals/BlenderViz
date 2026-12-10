@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -389,6 +390,92 @@ struct Ped {
 /* -------------------------------------------------------------------- */
 /** \name The simulation
  * \{ */
+
+/** The height of the street surfaces (carriageway, pavements, dropped kerbs) on a grid, so people
+ * walk on them rather than at the height of the line they follow. Cells hold the highest walkable
+ * (not steep) surface; NaN where there is none. */
+struct Ground {
+  double x0 = 0, y0 = 0, cell = 0.1;
+  int nx = 0, ny = 0;
+  std::vector<float> h;
+
+  void build(const float *co, int nv, const int *tri, int nt)
+  {
+    if (nv == 0 || nt == 0) {
+      return;
+    }
+    double lo[2] = {1e30, 1e30}, hi[2] = {-1e30, -1e30};
+    for (int i = 0; i < nv; i++) {
+      for (int k = 0; k < 2; k++) {
+        lo[k] = std::min(lo[k], double(co[i * 3 + k]));
+        hi[k] = std::max(hi[k], double(co[i * 3 + k]));
+      }
+    }
+    /* Keep the grid at most ~4M cells. */
+    cell = std::max(0.1, std::sqrt((hi[0] - lo[0]) * (hi[1] - lo[1]) / 4.0e6));
+    x0 = lo[0];
+    y0 = lo[1];
+    nx = int((hi[0] - lo[0]) / cell) + 2;
+    ny = int((hi[1] - lo[1]) / cell) + 2;
+    h.assign(size_t(nx) * ny, std::numeric_limits<float>::quiet_NaN());
+    for (int t = 0; t < nt; t++) {
+      const float *a = co + tri[t * 3] * 3, *b = co + tri[t * 3 + 1] * 3, *c = co + tri[t * 3 + 2] * 3;
+      const double ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+      const double vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+      const double nx_ = uy * vz - uz * vy, ny_ = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const double len = std::sqrt(nx_ * nx_ + ny_ * ny_ + nz * nz);
+      if (len < 1e-12 || std::abs(nz) / len < 0.5) {
+        continue; /* Kerb sides and other steep faces: not walked on. */
+      }
+      const int i0 = std::max(0, int((std::min({a[0], b[0], c[0]}) - x0) / cell));
+      const int i1 = std::min(nx - 1, int((std::max({a[0], b[0], c[0]}) - x0) / cell) + 1);
+      const int j0 = std::max(0, int((std::min({a[1], b[1], c[1]}) - y0) / cell));
+      const int j1 = std::min(ny - 1, int((std::max({a[1], b[1], c[1]}) - y0) / cell) + 1);
+      const double det = ux * vy - uy * vx;
+      for (int j = j0; j <= j1; j++) {
+        for (int i = i0; i <= i1; i++) {
+          const double px = x0 + i * cell - a[0], py = y0 + j * cell - a[1];
+          const double s = (px * vy - py * vx) / det, r = (ux * py - uy * px) / det;
+          if (s < -1e-6 || r < -1e-6 || s + r > 1 + 1e-6) {
+            continue;
+          }
+          const float z = float(a[2] + uz * s + vz * r);
+          float &cellh = h[size_t(j) * nx + i];
+          if (std::isnan(cellh) || z > cellh) {
+            cellh = z;
+          }
+        }
+      }
+    }
+  }
+
+  /** The surface height at (x, y) (bilinear between grid points), or `fallback` off the surfaces. */
+  double at(double x, double y, double fallback) const
+  {
+    if (h.empty()) {
+      return fallback;
+    }
+    const double fx = (x - x0) / cell, fy = (y - y0) / cell;
+    const int i = int(std::floor(fx)), j = int(std::floor(fy));
+    if (i < 0 || j < 0 || i + 1 >= nx || j + 1 >= ny) {
+      return fallback;
+    }
+    const double tx = fx - i, ty = fy - j;
+    double sum = 0, wsum = 0;
+    for (int dj = 0; dj < 2; dj++) {
+      for (int di = 0; di < 2; di++) {
+        const float v = h[size_t(j + dj) * nx + (i + di)];
+        if (std::isnan(v)) {
+          continue;
+        }
+        const double w = (di ? tx : 1 - tx) * (dj ? ty : 1 - ty) + 1e-6;
+        sum += w * v;
+        wsum += w;
+      }
+    }
+    return wsum > 0 ? sum / wsum : fallback;
+  }
+};
 
 struct Sim {
   Consts K;
@@ -768,6 +855,7 @@ struct Sim {
   std::vector<int> ped_alive, ped_done;
   std::vector<std::array<double, 3>> arrive;      /* (pavement, end_b, time) */
   std::vector<std::array<double, 3>> line_arrive; /* (walk line, end_b, time) */
+  Ground ground;
   std::map<std::pair<int, int>, std::set<int>> queue;
   double ped_fps = 30;
 
@@ -1608,7 +1696,8 @@ struct Sim {
       }
       const double yaw = std::atan2(head.y, head.x) - 1.57079632679489661923;
       const int state = !p.has_path ? 0 : (p.xref >= 0 ? 1 : 2);
-      p.frames.push_back({frame, pos.x, pos.y, pos.z, yaw, double(mode), double(fi), double(state)});
+      const double gz = ground.at(pos.x, pos.y, pos.z);
+      p.frames.push_back({frame, pos.x, pos.y, gz, yaw, double(mode), double(fi), double(state)});
     }
   }
 
@@ -2302,6 +2391,19 @@ static bool read_sim(PyObject *desc, Sim &sim)
   PyObject *peds = PyDict_GetItemString(desc, "peds");
   if (peds != nullptr && peds != Py_None) {
     sim.peds_on = true;
+    /* The street surfaces people walk on: (float32 xyz, int32 triangles). */
+    PyObject *gr = PyDict_GetItemString(peds, "ground");
+    if (gr != nullptr && PyTuple_Check(gr) && PyTuple_Size(gr) == 2) {
+      Py_buffer bco, btri;
+      if (PyObject_GetBuffer(PyTuple_GetItem(gr, 0), &bco, PyBUF_SIMPLE) == 0) {
+        if (PyObject_GetBuffer(PyTuple_GetItem(gr, 1), &btri, PyBUF_SIMPLE) == 0) {
+          sim.ground.build(static_cast<const float *>(bco.buf), int(bco.len / (3 * sizeof(float))),
+                           static_cast<const int *>(btri.buf), int(btri.len / (3 * sizeof(int))));
+          PyBuffer_Release(&btri);
+        }
+        PyBuffer_Release(&bco);
+      }
+    }
     sim.ped_fps = R.num(peds, "fps", sim.fps);
     PyObject *types = R.item(peds, "types");
     for (Py_ssize_t i = 0; types && i < PyList_Size(types); i++) {
