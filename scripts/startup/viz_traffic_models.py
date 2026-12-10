@@ -325,7 +325,20 @@ def _corner(o):
     return None
 
 
-def _split(coll):
+def _off_axle(o, root, to_car):
+    """A part hung on a wheel that is not round about the axle (a brake caliper): it must not roll."""
+    if o.type != 'MESH' or not o.data.polygons:
+        return False
+    m = to_car @ o.matrix_world
+    pts = [m @ Vector(b) for b in o.bound_box]
+    c = sum(pts, Vector()) / 8
+    axle = to_car @ root.matrix_world.translation
+    sx = max(p.x for p in pts) - min(p.x for p in pts)
+    sz = max(p.z for p in pts) - min(p.z for p in pts)
+    return math.hypot(c.x - axle.x, c.z - axle.z) > 0.02 or abs(sx - sz) > 0.1 * max(sx, sz, 1e-6)
+
+
+def _split(coll, to_car=Matrix()):
     """Sort the car's objects into a body collection and one per wheel / brake, so the wheels can
     turn. Returns {part key: collection} with keys "body" and (kind, axle, side)."""
     parts = {c.get("viz_part"): c for c in coll.children if c.get("viz_part")}
@@ -334,6 +347,8 @@ def _split(coll):
     out = {}
     for o in list(coll.all_objects):
         k = _corner(o)
+        if k is not None and k[0] == "wheel" and _off_axle(o, k[3], to_car):
+            k = ("brake",) + tuple(k[1:])
         key = ("body" if k is None else (k[0], k[1], k[2]))
         sub = out.get(key)
         if sub is None:
@@ -349,27 +364,28 @@ def _split(coll):
 
 
 def _wheel_centres(coll, to_car):
-    """Centre (in the car's frame) and radius of each wheel corner: {(axle, side): (centre, radius)}."""
-    out = {}
+    """Centre (in the car's frame) and radius of each wheel corner, from its round parts:
+    {(axle, side): (centre, radius)}."""
+    boxes = {}
     for o in list(coll.all_objects):
         k = _corner(o)
-        if k is None or k[0] != "wheel":
+        if k is None or k[0] != "wheel" or o.type != 'MESH' or not o.data.polygons or _off_axle(o, k[3], to_car):
             continue
-        key = (k[1], k[2])
-        c = to_car @ k[3].matrix_world.translation
-        r = out.get(key, (c, 0.0))[1]
-        if o.type == 'MESH' and o.data.polygons:
-            m = to_car @ o.matrix_world
-            zs = [(m @ Vector(b)).z for b in o.bound_box]
-            r = max(r, (max(zs) - min(zs)) / 2)
-        out[key] = (c, r)
+        m = to_car @ o.matrix_world
+        for b in o.bound_box:
+            boxes.setdefault((k[1], k[2]), []).append(m @ Vector(b))
+    out = {}
+    for key, pts in boxes.items():
+        lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+        hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+        out[key] = ((lo + hi) / 2, (hi.z - lo.z) / 2)
     return out
 
 
 def _group(name, coll, to_car):
     """Viewport: the stand-in (the object's own mesh). Render: the full car, instanced, its wheels
     turned by Spin and the front ones steered by Steer (keyed per car by the traffic)."""
-    parts = _split(coll)
+    parts = _split(coll, to_car)
     centres = _wheel_centres(coll, to_car)
     ng = bpy.data.node_groups.new("Viz Car " + name, 'GeometryNodeTree')
     ng.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
@@ -432,6 +448,7 @@ def _group(name, coll, to_car):
     L.new(sw.outputs[0], go.inputs[0])
     gi.location, join.location, isv.location, sw.location, go.location = (-400, 0), (1400, 0), (1400, 200), (1600, 0), (1800, 0)
     ng["spin"], ng["steer"] = spin.identifier, steer.identifier
+    ng["viz_version"] = 2
     rs = [r for c, r in centres.values() if r > 0.05]
     ng["radius"] = sum(rs) / len(rs) if rs else 0.33
     ft = [c for (ax, sd), (c, r) in centres.items() if ax == "ft"]
@@ -467,6 +484,10 @@ def _exclude(scene, coll, state):
 def load(scene, entry):
     """Set up one car of the library in this scene (once)."""
     if entry.collection and entry.proxy and entry.group:
+        if entry.group.get("viz_version", 0) < 2:
+            # Set up by an older version (posed wheels, no turning): set the car up again.
+            unload(entry)
+            return load(scene, entry)
         if entry.group.get("spin") is None:
             # Set up before the wheels turned: split the car and rebuild its node group.
             fr = _frame(entry.collection)
@@ -492,6 +513,10 @@ def load(scene, entry):
     lib = _library(scene)
     _exclude(scene, lib, False)
     lib.children.link(coll)
+    # The car rigs are saved posed (front wheels steered): set them to the rest pose, wheels straight.
+    for o in list(coll.all_objects):
+        if o.type == 'ARMATURE':
+            o.data.pose_position = 'REST'
     bpy.context.view_layer.update()
     fr = _frame(coll)
     if fr is None:
@@ -535,13 +560,14 @@ def unload(entry):
     if coll is not None:
         for o in list(coll.all_objects):
             bpy.data.objects.remove(o)
+        for c in list(coll.children_recursive):
+            bpy.data.collections.remove(c)
         bpy.data.collections.remove(coll)
     if entry.proxy is not None:
         bpy.data.meshes.remove(entry.proxy)
     if entry.group is not None:
         bpy.data.node_groups.remove(entry.group)
     entry.collection = entry.proxy = entry.group = None
-    bpy.data.orphans_purge(do_recursive=True)
 
 
 # ---------------------------------------------------------------- UI
