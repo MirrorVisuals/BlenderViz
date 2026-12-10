@@ -88,12 +88,7 @@ def _sized_plan(path, px):
 
 def _resize_parallel(paths, px):
     """Make the missing sized copies of many images at once (in C++, in parallel)."""
-    try:
-        import _viz_people
-    except ImportError:
-        return
-    if not hasattr(_viz_people, "resize_images") or os.environ.get("BLENDERVIZ_PEOPLE_PYTHON"):
-        return
+    import _viz_people
     jobs, keys = [], []
     for p in dict.fromkeys(os.path.normpath(p) for p in paths):
         plan = _sized_plan(p, px)

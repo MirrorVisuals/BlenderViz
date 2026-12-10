@@ -1,7 +1,7 @@
 """Reader for Anima .y people files (a zip holding OGRE .mesh/.skeleton data and textures).
 
-Pure Python (struct only) so it can be tested outside Blender. Blender-side building lives in
-viz_people.py.
+Meshes are read here (struct); skeletons and motions are read in C++ (`_viz_people`, built into
+BlenderViz). Blender-side building lives in viz_people.py.
 """
 import struct
 import zipfile
@@ -163,57 +163,19 @@ class Skeleton:
 
     @classmethod
     def parse(cls, data):
-        try:
-            import _viz_people                   # the same reading, in C++ (Blender builds with it)
-        except ImportError:
-            _viz_people = None
-        if _viz_people is not None and hasattr(_viz_people, "parse_skeleton"):
-            bones, parents, anims = _viz_people.parse_skeleton(bytes(data))
-            k = cls()
-            for name, h, pos, rot, scale in bones:
-                k.bones[h] = Bone(name, h, pos, rot, scale)
-            for child, parent in parents:
-                if child in k.bones:
-                    k.bones[child].parent = parent
-            for name, length, tracks in anims:
-                a = Animation(name, length)
-                a.tracks = tracks
-                k.animations.append(a)
-            return k
-        return cls._parse_py(data)
-
-    @classmethod
-    def _parse_py(cls, data):
-        k = cls(); r = Reader(data); r.header()
-        anim = None; track = None
-        while True:
-            cid, ln = r.chunk()
-            if cid is None:
-                break
-            if cid == 0x1010:
-                r.u16()
-            elif cid == 0x2000:
-                name = r.string(); h = r.u16(); pos = r.f32(3); qx, qy, qz, qw = r.f32(4)
-                scale = r.f32(3) if ln >= 48 else (1.0, 1.0, 1.0)
-                k.bones[h] = Bone(name, h, pos, (qw, qx, qy, qz), scale)
-            elif cid == 0x3000:
-                child, parent = r.u16(), r.u16()
-                if child in k.bones:
-                    k.bones[child].parent = parent
-            elif cid == 0x4000:
-                anim = Animation(r.string(), r.f32()); k.animations.append(anim); track = None
-            elif cid == 0x4010:
-                r.string(); r.f32()
-            elif cid == 0x4100:
-                track = anim.tracks.setdefault(r.u16(), [])
-            elif cid == 0x4110:
-                t = r.f32(); qx, qy, qz, qw = r.f32(4); tr = r.f32(3)
-                sc = r.f32(3) if ln >= 50 else (1.0, 1.0, 1.0)
-                track.append((t, (qw, qx, qy, qz), tr, sc))
-            elif cid == 0x5000:
-                r.string(); r.f32()
-            else:
-                r.i += ln - 6
+        """Read a .skeleton (in C++: `_viz_people` is built into BlenderViz)."""
+        import _viz_people
+        bones, parents, anims = _viz_people.parse_skeleton(bytes(data))
+        k = cls()
+        for name, h, pos, rot, scale in bones:
+            k.bones[h] = Bone(name, h, pos, rot, scale)
+        for child, parent in parents:
+            if child in k.bones:
+                k.bones[child].parent = parent
+        for name, length, tracks in anims:
+            a = Animation(name, length)
+            a.tracks = tracks
+            k.animations.append(a)
         return k
 
 
