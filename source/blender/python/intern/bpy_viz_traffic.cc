@@ -2578,11 +2578,421 @@ static PyObject *viz_traffic_keys(PyObject * /*self*/, PyObject *args)
   return out;
 }
 
+/* -------------------------------------------------------------------- */
+/** \name Car bodies
+ *
+ * A car body lofted from its profiles: the side view (roof line and bottom line along the
+ * length), the plan view (half width along the length), the beltline and a cross-section
+ * template, with wheel arches cut into the sections, wheels, mirrors and material zones (glass,
+ * lights, indicators). Forward is +X, left +Y, standing on z = 0, centred in X and Y.
+ * \{ */
+
+struct Profile {
+  std::vector<double> x, v;
+  double at(double s) const
+  {
+    if (x.empty()) {
+      return 0.0;
+    }
+    if (s <= x.front()) {
+      return v.front();
+    }
+    if (s >= x.back()) {
+      return v.back();
+    }
+    const int i = std::max(0, int(std::upper_bound(x.begin(), x.end(), s) - x.begin()) - 1);
+    const double f = (s - x[i]) / std::max(1e-9, x[i + 1] - x[i]);
+    return v[i] + (v[i + 1] - v[i]) * f;
+  }
+};
+
+struct CarZone {
+  int mat = 0;
+  double x0 = 0, x1 = 0, z0 = 0, z1 = 0, r0 = 0, r1 = 0;
+};
+
+struct CarMesh {
+  std::vector<float> co;
+  std::vector<int> loop_start, corner, mat;
+  int vert(double x, double y, double z)
+  {
+    co.insert(co.end(), {float(x), float(y), float(z)});
+    return int(co.size() / 3) - 1;
+  }
+  void face(std::initializer_list<int> f, int m)
+  {
+    loop_start.push_back(int(corner.size()));
+    corner.insert(corner.end(), f);
+    mat.push_back(m);
+  }
+  void face(const std::vector<int> &f, int m)
+  {
+    loop_start.push_back(int(corner.size()));
+    corner.insert(corner.end(), f.begin(), f.end());
+    mat.push_back(m);
+  }
+};
+
+struct CarBody {
+  double L = 4.7, roof = 1.44, crown = 0.04, well = 0.30, x_ws = 1.2, x_rw = 4.1;
+  double r = 0.33, track = 1.58, tire_w = 0.235, arch_gap = 0.045;
+  std::vector<double> axles;
+  Profile top, bottom, half, belt, side_rel, green_rel;
+  std::vector<CarZone> zones;
+  int stations = 120;
+  double mirror_x = 1.3, mirror_z = 1.02;
+
+  /** z of the wheel arch at x (from the front), or -1 where there is none. */
+  double arch(double x) const
+  {
+    const double R = r + arch_gap;
+    for (double xa : axles) {
+      const double d = x - xa;
+      if (std::abs(d) < R) {
+        return r + std::sqrt(R * R - d * d);
+      }
+    }
+    return -1.0;
+  }
+
+  /** Material of a body face by where it is. */
+  int material(double x, double y, double z, double w, bool underside) const
+  {
+    if (underside) {
+      return 6;
+    }
+    const double rel = w > 1e-6 ? std::abs(y) / w : 0.0;
+    for (const CarZone &zn : zones) {
+      if (x >= zn.x0 && x <= zn.x1 && z >= zn.z0 && z <= zn.z1 && rel >= zn.r0 && rel <= zn.r1) {
+        if (zn.mat == 4) {
+          return y > 0 ? 4 : 5; /* Indicators: left and right. */
+        }
+        return zn.mat;
+      }
+    }
+    /* Glass above the beltline, where there is a glasshouse (not over the boot lid). */
+    if (z > belt.at(x) + 0.03 && x >= x_ws && x <= x_rw && top.at(x) > belt.at(x) + 0.08) {
+      return 1;
+    }
+    return 0;
+  }
+
+  /** One cross-section: the right half, from the bottom centre to the top centre. */
+  void section(double x, std::vector<std::pair<double, double>> &out, std::vector<char> &under) const
+  {
+    out.clear();
+    under.clear();
+    const double w = std::max(0.05, half.at(x));
+    const double zb = bottom.at(x), zt = std::max(zb + 0.05, top.at(x));
+    const double zbelt = std::min(belt.at(x), zt);
+    const double za = arch(x);
+    const double wi = std::max(w * 0.35, w - well);
+    const bool has_arch = za > zb;
+    const double zside0 = has_arch ? za : zb + 0.05;
+    /* Bottom and wheel well. */
+    out.push_back({0.0, zb});
+    under.push_back(1);
+    out.push_back({wi, zb});
+    under.push_back(1);
+    if (has_arch) {
+      out.push_back({wi, za});
+      under.push_back(1);
+      out.push_back({w * 0.97, za});
+      under.push_back(1);
+    }
+    else {
+      out.push_back({wi + (w * 0.97 - wi) * 0.5, zb});
+      under.push_back(1);
+      out.push_back({w * 0.97, zb});
+      under.push_back(1);
+    }
+    /* The side, up to the beltline, then the shoulder and the glasshouse. */
+    std::vector<std::pair<double, double>> tmpl;
+    for (size_t i = 0; i < side_rel.x.size(); i++) {
+      const double u = side_rel.x[i];
+      tmpl.push_back({w * side_rel.v[i], zside0 + (zbelt - zside0) * u});
+    }
+    for (size_t i = 0; i < green_rel.x.size(); i++) {
+      const double v = green_rel.x[i];
+      tmpl.push_back({w * green_rel.v[i], zbelt + (std::max(roof, zbelt + 0.01) - zbelt) * v});
+    }
+    /* Clip at the top line: what is above becomes the (crowned) top, towards the centre. */
+    double w_top = tmpl.back().first;
+    for (size_t i = 0; i + 1 < tmpl.size(); i++) {
+      const auto &a = tmpl[i], &b = tmpl[i + 1];
+      if (a.second <= zt && b.second >= zt) {
+        const double f = (zt - a.second) / std::max(1e-9, b.second - a.second);
+        w_top = a.first + (b.first - a.first) * f;
+        break;
+      }
+    }
+    if (tmpl.front().second >= zt) {
+      w_top = tmpl.front().first;
+    }
+    int above = 0;
+    for (const auto &p : tmpl) {
+      if (p.second > zt - crown) {
+        above++;
+      }
+    }
+    int k = 0;
+    for (const auto &p : tmpl) {
+      if (p.second <= zt - crown) {
+        out.push_back(p);
+      }
+      else {
+        k++;
+        const double y = w_top * (1.0 - double(k) / (above + 1));
+        const double t = w_top > 1e-6 ? y / w_top : 0.0;
+        out.push_back({y, zt - crown * t * t});
+      }
+      under.push_back(0);
+    }
+    out.push_back({0.0, zt});
+    under.push_back(0);
+  }
+
+  void build(CarMesh &m) const
+  {
+    std::vector<std::vector<int>> rings;
+    std::vector<std::vector<char>> unders;
+    std::vector<double> xs;
+    for (int i = 0; i <= stations; i++) {
+      const double t = double(i) / stations;
+      /* Denser at the ends, where the shape turns fastest. */
+      const double s = 0.5 - 0.5 * std::cos(M_PI_CAR * t);
+      xs.push_back(L * (0.15 * s + 0.85 * t));
+    }
+    std::vector<std::pair<double, double>> sec;
+    std::vector<char> und;
+    for (double x : xs) {
+      section(x, sec, und);
+      std::vector<int> ring;
+      /* Right half (-Y), then the left half (+Y) back down, sharing the centre points. */
+      for (const auto &p : sec) {
+        ring.push_back(m.vert(L / 2 - x, -p.first, p.second));
+      }
+      std::vector<char> u2(und.begin(), und.end());
+      for (int j = int(sec.size()) - 2; j >= 1; j--) {
+        ring.push_back(m.vert(L / 2 - x, sec[j].first, sec[j].second));
+        u2.push_back(und[j]);
+      }
+      rings.push_back(ring);
+      unders.push_back(u2);
+    }
+    const int n = int(rings[0].size());
+    auto pos = [&](int v) { return &m.co[size_t(v) * 3]; };
+    for (size_t i = 0; i + 1 < rings.size(); i++) {
+      for (int j = 0; j < n; j++) {
+        const int j2 = (j + 1) % n;
+        const int a = rings[i][j], b = rings[i][j2], c = rings[i + 1][j2], d = rings[i + 1][j];
+        double cx = 0, cy = 0, cz = 0;
+        for (int v : {a, b, c, d}) {
+          cx += pos(v)[0] / 4;
+          cy += pos(v)[1] / 4;
+          cz += pos(v)[2] / 4;
+        }
+        const double x = L / 2 - cx;
+        const bool underside = unders[i][j] && unders[i][j2];
+        m.face({a, d, c, b}, material(x, cy, cz, half.at(x), underside));
+      }
+    }
+    /* Ends: fans to the middle of the first and last sections. */
+    for (int e = 0; e < 2; e++) {
+      const std::vector<int> &ring = e == 0 ? rings.front() : rings.back();
+      double cx = 0, cy = 0, cz = 0;
+      for (int v : ring) {
+        cx += pos(v)[0] / n;
+        cy += pos(v)[1] / n;
+        cz += pos(v)[2] / n;
+      }
+      const int c = m.vert(cx, cy, cz);
+      for (int j = 0; j < n; j++) {
+        const int a = ring[j], b = ring[(j + 1) % n];
+        const double x = L / 2 - (pos(a)[0] + pos(b)[0] + cx) / 3;
+        const int mat = material(x, (pos(a)[1] + pos(b)[1]) / 2, (pos(a)[2] + pos(b)[2] + cz) / 3,
+                                 half.at(x), false);
+        if (e == 0) {
+          m.face({a, b, c}, mat);
+        }
+        else {
+          m.face({b, a, c}, mat);
+        }
+      }
+    }
+    /* Mirrors. */
+    for (int sy = -1; sy <= 1; sy += 2) {
+      const double w = half.at(mirror_x);
+      box(m, L / 2 - mirror_x, sy * (w + 0.06), mirror_z, 0.09, 0.08, 0.05, 0);
+    }
+    /* Wheels: tyre, with the rim on the outside. */
+    for (double xa : axles) {
+      for (int sy = -1; sy <= 1; sy += 2) {
+        wheel(m, L / 2 - xa, sy * track / 2, sy);
+      }
+    }
+  }
+
+  static void box(CarMesh &m, double x, double y, double z, double hx, double hy, double hz, int mat)
+  {
+    int v[8];
+    for (int i = 0; i < 8; i++) {
+      v[i] = m.vert(x + ((i & 1) ? hx : -hx), y + ((i & 2) ? hy : -hy), z + ((i & 4) ? hz : -hz));
+    }
+    m.face({v[0], v[2], v[3], v[1]}, mat);
+    m.face({v[4], v[5], v[7], v[6]}, mat);
+    m.face({v[0], v[1], v[5], v[4]}, mat);
+    m.face({v[2], v[6], v[7], v[3]}, mat);
+    m.face({v[0], v[4], v[6], v[2]}, mat);
+    m.face({v[1], v[3], v[7], v[5]}, mat);
+  }
+
+  void wheel(CarMesh &m, double x, double y, int side) const
+  {
+    const int seg = 20;
+    const double y_out = y + side * tire_w / 2, y_in = y - side * tire_w / 2;
+    const double rim = r * 0.64;
+    std::vector<int> out, in, rim_ring, rim_in;
+    for (int k = 0; k < seg; k++) {
+      const double a = 2 * M_PI_CAR * k / seg;
+      const double cx = std::cos(a), cz = std::sin(a);
+      out.push_back(m.vert(x + r * cx, y_out, r + r * cz));
+      in.push_back(m.vert(x + r * cx, y_in, r + r * cz));
+      rim_ring.push_back(m.vert(x + rim * cx, y_out, r + rim * cz));
+      rim_in.push_back(m.vert(x + rim * cx, y_out - side * 0.03, r + rim * cz));
+    }
+    for (int k = 0; k < seg; k++) {
+      const int k2 = (k + 1) % seg;
+      /* Tread, sidewall, rim face (set in a little). */
+      if (side > 0) {
+        m.face({in[k], in[k2], out[k2], out[k]}, 6);
+        m.face({out[k], out[k2], rim_ring[k2], rim_ring[k]}, 6);
+        m.face({rim_ring[k], rim_ring[k2], rim_in[k2], rim_in[k]}, 6);
+      }
+      else {
+        m.face({out[k], out[k2], in[k2], in[k]}, 6);
+        m.face({rim_ring[k], rim_ring[k2], out[k2], out[k]}, 6);
+        m.face({rim_in[k], rim_in[k2], rim_ring[k2], rim_ring[k]}, 6);
+      }
+    }
+    std::vector<int> disc(rim_in), back(in);
+    if (side < 0) {
+      std::reverse(disc.begin(), disc.end());
+    }
+    else {
+      std::reverse(back.begin(), back.end());
+    }
+    m.face(disc, 7);
+    m.face(back, 6);
+  }
+
+  static constexpr double M_PI_CAR = 3.14159265358979323846;
+};
+
+static bool read_profile(PyObject *d, const char *key, Profile &p)
+{
+  PyObject *seq = PyDict_GetItemString(d, key);
+  if (seq == nullptr) {
+    PyErr_Format(PyExc_KeyError, "car_body: missing '%s'", key);
+    return false;
+  }
+  PyObject *fast = PySequence_Fast(seq, "profile must be a sequence of (x, value)");
+  if (fast == nullptr) {
+    return false;
+  }
+  for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(fast); i++) {
+    double a, b;
+    if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(fast, i), "dd", &a, &b)) {
+      Py_DECREF(fast);
+      return false;
+    }
+    p.x.push_back(a);
+    p.v.push_back(b);
+  }
+  Py_DECREF(fast);
+  return true;
+}
+
+/**
+ * car_body(description) -> (co, loop_start, corner_verts, material_index) as float32 / int32
+ * buffers. Materials: 0 body, 1 glass, 2 headlight, 3 rear light, 4/5 indicators left/right,
+ * 6 tyre and underside, 7 wheel rim.
+ */
+static PyObject *viz_traffic_car_body(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *d;
+  if (!PyArg_ParseTuple(args, "O!:car_body", &PyDict_Type, &d)) {
+    return nullptr;
+  }
+  CarBody car;
+  auto num = [&](const char *k, double def) {
+    PyObject *v = PyDict_GetItemString(d, k);
+    return v ? PyFloat_AsDouble(v) : def;
+  };
+  car.L = num("length", 4.7);
+  car.roof = num("roof", 1.44);
+  car.crown = num("crown", 0.04);
+  car.well = num("well", 0.30);
+  car.x_ws = num("glass_from", 1.2);
+  car.x_rw = num("glass_to", 4.1);
+  car.r = num("wheel_radius", 0.33);
+  car.track = num("track", 1.58);
+  car.tire_w = num("tyre_width", 0.235);
+  car.arch_gap = num("arch_gap", 0.045);
+  car.mirror_x = num("mirror_x", 1.3);
+  car.mirror_z = num("mirror_z", 1.02);
+  car.stations = int(num("stations", 120));
+  if (!read_profile(d, "top", car.top) || !read_profile(d, "bottom", car.bottom) ||
+      !read_profile(d, "half_width", car.half) || !read_profile(d, "belt", car.belt) ||
+      !read_profile(d, "side_section", car.side_rel) || !read_profile(d, "glass_section", car.green_rel))
+  {
+    return nullptr;
+  }
+  if (PyObject *ax = PyDict_GetItemString(d, "axles")) {
+    PyObject *fast = PySequence_Fast(ax, "axles");
+    for (Py_ssize_t i = 0; fast && i < PySequence_Fast_GET_SIZE(fast); i++) {
+      car.axles.push_back(PyFloat_AsDouble(PySequence_Fast_GET_ITEM(fast, i)));
+    }
+    Py_XDECREF(fast);
+  }
+  if (PyObject *zs = PyDict_GetItemString(d, "zones")) {
+    PyObject *fast = PySequence_Fast(zs, "zones");
+    for (Py_ssize_t i = 0; fast && i < PySequence_Fast_GET_SIZE(fast); i++) {
+      CarZone z;
+      if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(fast, i), "idddddd", &z.mat, &z.x0, &z.x1, &z.z0,
+                            &z.z1, &z.r0, &z.r1))
+      {
+        Py_DECREF(fast);
+        return nullptr;
+      }
+      car.zones.push_back(z);
+    }
+    Py_XDECREF(fast);
+  }
+  if (PyErr_Occurred()) {
+    return nullptr;
+  }
+  CarMesh m;
+  car.build(m);
+  auto bytes = [](const auto &v) {
+    return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(v.data()),
+                                     Py_ssize_t(v.size() * sizeof(v[0])));
+  };
+  return Py_BuildValue("(NNNN)", bytes(m.co), bytes(m.loop_start), bytes(m.corner), bytes(m.mat));
+}
+
+/** \} */
+
 static PyMethodDef viz_traffic_methods[] = {
     {"simulate",
      viz_traffic_simulate,
      METH_VARARGS,
      "simulate(description, rng, ped_rng=None) -> (cars, walkers)\n\nThe traffic simulation of viz_traffic, in C++."},
+    {"car_body",
+     viz_traffic_car_body,
+     METH_VARARGS,
+     "car_body(description) -> (co, loop_start, corner_verts, material_index)\n\n"
+     "A car body lofted from its side, plan and section profiles, with arches, wheels and mirrors."},
     {"keys",
      viz_traffic_keys,
      METH_VARARGS,
