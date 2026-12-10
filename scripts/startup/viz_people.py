@@ -1,4 +1,5 @@
 """BlenderViz people: import people from libraries (Anima .y files for now) and their motion clips."""
+import array
 import math
 import os
 
@@ -244,7 +245,7 @@ def apply_clip(arm_ob, skel_clip, name=None, bind=None):
             for c, data in enumerate(chans):
                 fc = act.fcurve_ensure_for_datablock(arm_ob, base + path, index=c, group_name=bname)
                 fc.keyframe_points.add(len(keys))
-                fc.keyframe_points.foreach_set("co", memoryview(data).cast('f'))
+                fc.keyframe_points.foreach_set("co", array.array('f', data))
                 fc.keyframe_points.foreach_set("interpolation", linear)  # LINEAR
                 fc.update()
     act["clip_length"] = anim.length

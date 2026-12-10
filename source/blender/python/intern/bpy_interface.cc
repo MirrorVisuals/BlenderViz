@@ -68,6 +68,7 @@
 /* `inittab` initialization functions. */
 #include "../bmesh/bmesh_py_api.hh"
 #include "../generic/bl_math_py_api.hh"
+#include "bpy_viz_ivy.hh"
 #include "bpy_viz_people.hh"
 #include "bpy_viz_traffic.hh"
 #include "../generic/blf_py_api.hh"
@@ -334,6 +335,7 @@ static _inittab bpy_internal_modules[] = {
     {"bl_math", BPyInit_bl_math},
     {"_viz_traffic", BPyInit__viz_traffic},
     {"_viz_people", BPyInit__viz_people},
+    {"_viz_ivy", BPyInit__viz_ivy},
     {"imbuf", BPyInit_imbuf},
     {"bmesh", BPyInit_bmesh},
 #if 0

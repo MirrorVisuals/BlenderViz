@@ -8,6 +8,7 @@ without lights cars take turns. Add a crossing and a street gets a zebra and lig
 Cars follow each other, stop at red (brake lights on), and on streets with more than one lane
 each way overtake and move back, signalling first. Cars are simple boxes for now.
 """
+import array
 import bisect
 import math
 import random
@@ -896,7 +897,7 @@ def _keys_flat(ob, chans):
             continue
         fc = act.fcurve_ensure_for_datablock(ob, path, index=idx)
         fc.keyframe_points.add(n)
-        fc.keyframe_points.foreach_set("co", memoryview(buf).cast('f'))
+        fc.keyframe_points.foreach_set("co", array.array('f', buf))
         fc.keyframe_points.foreach_set("interpolation", [0 if constant else 1] * n)
         fc.update()
 

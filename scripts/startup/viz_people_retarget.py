@@ -6,6 +6,7 @@ source bone's movement away from its rest pose, after the two rest poses have be
 (an A-pose rig can play a T-pose clip). The hips' travel is scaled by leg length, so feet keep
 their footing on a taller or shorter person.
 """
+import array
 import math
 import os
 import re
@@ -255,7 +256,7 @@ def _retarget_native(native, src, dst, frames, name, act_src, order, src_of, s_r
             for c, data in enumerate(chans):
                 fc = act.fcurve_ensure_for_datablock(dst, base + path, index=c, group_name=b.name)
                 fc.keyframe_points.add(n)
-                fc.keyframe_points.foreach_set("co", memoryview(data).cast('f'))
+                fc.keyframe_points.foreach_set("co", array.array('f', data))
                 fc.keyframe_points.foreach_set("interpolation", linear)
                 fc.update()
     return act
