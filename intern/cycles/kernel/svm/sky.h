@@ -293,8 +293,18 @@ ccl_device_noinline int svm_node_tex_sky(KernelGlobals kg,
         /* The air near the horizon; the sunlit ground is added with the clouds' sun. */
         ambient.below = horizon * (1.0f / 6.0f);
         const float3 view = normalize(dir);
-        /* The haze in front of the cumulus is the clear sky, not the cirrus behind them. */
-        const float3 clear_sky = rgb;
+        /* The haze in front of the cumulus is the clear sky in that direction (not the cirrus
+         * behind them, nor the sun's disc): the light the air itself scatters, which at sunset is
+         * the bright glow along the horizon, so far clouds melt into it instead of going dark. */
+        float3 clear_sky;
+        {
+          const float2 sph = direction_to_spherical(view);
+          const float hx = fractf((-sph.y - M_PI_2_F + nishita.sun_rotation) * M_1_2PI_F);
+          const float de = M_PI_2_F - sph.x;
+          const float hy = copysignf(sqrtf(fabsf(de) * M_2_PI_F), de) * 0.5f + 0.5f;
+          clear_sky = xyz_to_rgb_clamped(
+              kg, make_float3(kernel_image_interp(kg, sd, nishita.texture_id, dual2(make_float2(hx, hy)))));
+        }
         if (clouds) {
           rgb = sky_cirrus(kg, sd, path_flag, *clouds, view, sun_dir, rgb, ambient);
         }

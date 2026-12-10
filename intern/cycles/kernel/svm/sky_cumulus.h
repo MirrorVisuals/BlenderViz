@@ -630,16 +630,15 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
                                    expf(-(c.rayleigh_g * column_r + c.mie * 2.5f * column_m)),
                                    expf(-(c.rayleigh_b * column_r + c.mie * 2.5f * column_m)));
   const float3 cloud_rgb = xyz_to_rgb_clamped(kg, light);
-  /* The haze glows like the sky there, but not like the sun's disc behind a cloud. */
-  const float3 haze = min(min(clear_sky, xyz_to_rgb_clamped(kg, ambient.above) * 1.5f),
-                          xyz_to_rgb_clamped(kg, ambient.below) * 4.0f);
-  /* Behind cloud the sun's disc is hidden; only thin edges let it glow through. */
-  const float3 no_disc = min(sky_rgb, xyz_to_rgb_clamped(kg, ambient.above) * 1.5f);
+  /* The haze glows like the clear sky there (the sun's disc is not in it). */
+  const float3 haze = clear_sky;
+  /* Behind cloud the sun's disc is hidden; only thin edges let it glow through. The cirrus
+   * behind stays (it is brighter than the clear sky only where lit). */
+  const float3 no_disc = min(sky_rgb, max(clear_sky, xyz_to_rgb_clamped(kg, ambient.above)) * 1.5f);
   const float3 behind = mix(no_disc, sky_rgb, cirrus_smoothstep(0.6f, 0.95f, transmittance));
-  /* Far clouds melt into the pale haze of the horizon. */
+  /* Far clouds lose their contrast into the haze of the horizon (at sunset its glow). */
   const float fade_far = 1.0f - expf(-dist / 70.0f);
-  const float grey = (cloud_rgb.x + cloud_rgb.y + cloud_rgb.z) * (1.0f / 3.0f);
-  const float3 cloud_far = mix(cloud_rgb, mix(haze, make_float3(grey, grey, grey), 0.55f), fade_far);
+  const float3 cloud_far = mix(cloud_rgb, haze, 0.75f * fade_far);
   return behind * transmittance + cloud_far * t_air +
          haze * (one_float3() - t_air) * (1.0f - transmittance);
 }
