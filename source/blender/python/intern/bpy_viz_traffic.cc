@@ -18,6 +18,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "bpy_viz_traffic.hh"
@@ -2578,11 +2579,175 @@ static PyObject *viz_traffic_keys(PyObject * /*self*/, PyObject *args)
   return out;
 }
 
+/* -------------------------------------------------------------------- */
+/** \name Mesh simplification (car model stand-ins)
+ *
+ * Vertex clustering: points are merged per cell of a grid, faces that collapse are dropped. Fast
+ * and robust on any mesh (also ones Decimate fails on); the cell grows until the mesh is under
+ * the wanted face count. Used for the viewport stand-ins of detailed car models.
+ * \{ */
+
+static PyObject *viz_traffic_simplify(PyObject * /*self*/, PyObject *args)
+{
+  Py_buffer bco, bls, bcv, bmat;
+  int target;
+  if (!PyArg_ParseTuple(args, "y*y*y*y*i:simplify", &bco, &bls, &bcv, &bmat, &target)) {
+    return nullptr;
+  }
+  const float *co = static_cast<const float *>(bco.buf);
+  const int *ls = static_cast<const int *>(bls.buf);
+  const int *cv = static_cast<const int *>(bcv.buf);
+  const int *mat = static_cast<const int *>(bmat.buf);
+  const int nv = int(bco.len / (3 * sizeof(float)));
+  const int nf = int(bls.len / sizeof(int));
+  const int nc = int(bcv.len / sizeof(int));
+  const bool has_mat = bmat.len / sizeof(int) == size_t(nf);
+
+  float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+  for (int i = 0; i < nv; i++) {
+    for (int k = 0; k < 3; k++) {
+      lo[k] = std::min(lo[k], co[i * 3 + k]);
+      hi[k] = std::max(hi[k], co[i * 3 + k]);
+    }
+  }
+  const double diag = std::sqrt(double(hi[0] - lo[0]) * (hi[0] - lo[0]) +
+                                double(hi[1] - lo[1]) * (hi[1] - lo[1]) +
+                                double(hi[2] - lo[2]) * (hi[2] - lo[2]));
+  std::vector<float> out_co;
+  std::vector<int> out_ls, out_cv, out_mat;
+  std::vector<int> remap(size_t(std::max(nv, 0)));
+  double cell = std::max(1e-5, diag * 0.002);
+  Py_BEGIN_ALLOW_THREADS;
+  for (int attempt = 0; attempt < 40; attempt++) {
+    std::unordered_map<uint64_t, int> cells;
+    cells.reserve(size_t(nv / 4 + 16));
+    std::vector<double> sum;
+    std::vector<int> count;
+    for (int i = 0; i < nv; i++) {
+      const uint64_t x = uint64_t(int64_t(std::floor((co[i * 3] - lo[0]) / cell))) & 0x1FFFFF;
+      const uint64_t y = uint64_t(int64_t(std::floor((co[i * 3 + 1] - lo[1]) / cell))) & 0x1FFFFF;
+      const uint64_t z = uint64_t(int64_t(std::floor((co[i * 3 + 2] - lo[2]) / cell))) & 0x1FFFFF;
+      const uint64_t key = (x << 42) | (y << 21) | z;
+      auto it = cells.find(key);
+      int c;
+      if (it == cells.end()) {
+        c = int(count.size());
+        cells.emplace(key, c);
+        sum.insert(sum.end(), {0.0, 0.0, 0.0});
+        count.push_back(0);
+      }
+      else {
+        c = it->second;
+      }
+      remap[i] = c;
+      sum[size_t(c) * 3] += co[i * 3];
+      sum[size_t(c) * 3 + 1] += co[i * 3 + 1];
+      sum[size_t(c) * 3 + 2] += co[i * 3 + 2];
+      count[c]++;
+    }
+    out_ls.clear();
+    out_cv.clear();
+    out_mat.clear();
+    std::unordered_map<uint64_t, char> seen_tris;
+    std::vector<int> f;
+    for (int fi = 0; fi < nf; fi++) {
+      const int a = ls[fi], b = fi + 1 < nf ? ls[fi + 1] : nc;
+      f.clear();
+      for (int k = a; k < b; k++) {
+        const int v = remap[cv[k]];
+        if (f.empty() || f.back() != v) {
+          f.push_back(v);
+        }
+      }
+      while (f.size() > 1 && f.front() == f.back()) {
+        f.pop_back();
+      }
+      if (f.size() < 3) {
+        continue;
+      }
+      /* Any repeated corner left makes a bad face: keep its triangles that are fine. */
+      std::vector<int> sorted_f = f;
+      std::sort(sorted_f.begin(), sorted_f.end());
+      const bool repeats = std::adjacent_find(sorted_f.begin(), sorted_f.end()) != sorted_f.end();
+      auto emit = [&](std::initializer_list<int> poly) {
+        out_ls.push_back(int(out_cv.size()));
+        out_cv.insert(out_cv.end(), poly);
+        out_mat.push_back(has_mat ? mat[fi] : 0);
+      };
+      if (!repeats && f.size() <= 4) {
+        if (f.size() == 3) {
+          int t[3] = {f[0], f[1], f[2]};
+          std::sort(t, t + 3);
+          const uint64_t key = (uint64_t(t[0]) << 42) | (uint64_t(t[1]) << 21) | uint64_t(t[2]);
+          if (!seen_tris.emplace(key, 1).second) {
+            continue;
+          }
+          emit({f[0], f[1], f[2]});
+        }
+        else {
+          emit({f[0], f[1], f[2], f[3]});
+        }
+        continue;
+      }
+      for (size_t k = 1; k + 1 < f.size(); k++) {
+        const int t0 = f[0], t1 = f[k], t2 = f[k + 1];
+        if (t0 == t1 || t1 == t2 || t0 == t2) {
+          continue;
+        }
+        int t[3] = {t0, t1, t2};
+        std::sort(t, t + 3);
+        const uint64_t key = (uint64_t(t[0]) << 42) | (uint64_t(t[1]) << 21) | uint64_t(t[2]);
+        if (seen_tris.emplace(key, 1).second) {
+          emit({t0, t1, t2});
+        }
+      }
+    }
+    out_co.resize(count.size() * 3);
+    for (size_t c = 0; c < count.size(); c++) {
+      for (int k = 0; k < 3; k++) {
+        out_co[c * 3 + k] = float(sum[c * 3 + k] / count[c]);
+      }
+    }
+    if (int(out_ls.size()) <= target || nf <= target) {
+      break;
+    }
+    cell *= 1.25;
+  }
+  /* Drop points no face uses. */
+  std::vector<int> used(out_co.size() / 3, -1);
+  std::vector<float> co2;
+  for (int &v : out_cv) {
+    if (used[v] < 0) {
+      used[v] = int(co2.size() / 3);
+      co2.insert(co2.end(), {out_co[v * 3], out_co[v * 3 + 1], out_co[v * 3 + 2]});
+    }
+    v = used[v];
+  }
+  out_co.swap(co2);
+  Py_END_ALLOW_THREADS;
+  PyBuffer_Release(&bco);
+  PyBuffer_Release(&bls);
+  PyBuffer_Release(&bcv);
+  PyBuffer_Release(&bmat);
+  auto bytes = [](const auto &v) {
+    return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(v.data()),
+                                     Py_ssize_t(v.size() * sizeof(v[0])));
+  };
+  return Py_BuildValue("(NNNNd)", bytes(out_co), bytes(out_ls), bytes(out_cv), bytes(out_mat), cell);
+}
+
+/** \} */
+
 static PyMethodDef viz_traffic_methods[] = {
     {"simulate",
      viz_traffic_simulate,
      METH_VARARGS,
      "simulate(description, rng, ped_rng=None) -> (cars, walkers)\n\nThe traffic simulation of viz_traffic, in C++."},
+    {"simplify",
+     viz_traffic_simplify,
+     METH_VARARGS,
+     "simplify(co, loop_start, corner_verts, material_index, faces) -> (co, loop_start, corner_verts, "
+     "material_index, cell)\n\nA mesh simplified (vertex clustering) to at most about `faces` faces."},
     {"keys",
      viz_traffic_keys,
      METH_VARARGS,
