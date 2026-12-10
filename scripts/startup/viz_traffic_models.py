@@ -121,37 +121,54 @@ def _add_glow(mat, colour, terms):
     return True
 
 
-PAINT_INPUTS = ("Base Coat - Color 1", "Base Coat - Color 2", "Color", "Base Color")
+PAINT_MAIN = ("Base Coat - Color 1", "Color", "Base Color")
+
+
+def _lum(c):
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 
 
 def _paint(mat):
-    """The paint takes the traffic colour (viz_paint) when the car asks for it (viz_paint_on)."""
+    """The paint takes the traffic colour (viz_paint) when the car asks for it (viz_paint_on).
+    Every colour of the paint (base coats, flakes, the colours used at glancing angles) is
+    replaced, except the clear coat; each keeps its brightness next to the main colour."""
     nt = mat.node_tree
     if nt is None:
         return False
-    on = col = None
-    done = False
+    targets = []
     for node in list(nt.nodes):
-        if node.type not in ('GROUP', 'BSDF_PRINCIPLED'):
-            continue
-        for name in PAINT_INPUTS:
-            inp = node.inputs.get(name)
-            if inp is None or inp.type != 'RGBA':
+        if node.type == 'GROUP':
+            if node.node_tree is not None and "dirt" in node.node_tree.name.lower():
                 continue
-            if on is None:
-                on, col = _attr(nt, "viz_paint_on"), _attr(nt, "viz_paint")
-            mix = nt.nodes.new("ShaderNodeMix")
-            mix.data_type = 'RGBA'
-            mix.location = (node.location.x - 250, node.location.y)
-            nt.links.new(on.outputs["Fac"], mix.inputs[0])
-            if inp.is_linked:
-                nt.links.new(inp.links[0].from_socket, mix.inputs[6])
-            else:
-                mix.inputs[6].default_value = inp.default_value
-            nt.links.new(col.outputs["Color"], mix.inputs[7])
-            nt.links.new(mix.outputs[2], inp)
-            done = True
-    return done
+            ins = [i for i in node.inputs if i.type == 'RGBA' and "clear coat" not in i.name.lower()]
+        elif node.type == 'BSDF_PRINCIPLED':
+            ins = [node.inputs["Base Color"]]
+        else:
+            continue
+        targets += [(node, i) for i in ins]
+    if not targets:
+        return False
+    main = [i for n, i in targets if i.name in PAINT_MAIN and not i.is_linked]
+    ref = _lum(main[0].default_value) if main else max(_lum(i.default_value) for n, i in targets)
+    ref = max(ref, 1e-3)
+    on, col = _attr(nt, "viz_paint_on"), _attr(nt, "viz_paint")
+    for node, inp in targets:
+        k = 1.0 if inp.is_linked else min(3.0, max(0.05, _lum(inp.default_value) / ref))
+        sc = nt.nodes.new("ShaderNodeVectorMath")
+        sc.operation = 'SCALE'
+        sc.inputs["Scale"].default_value = k
+        nt.links.new(col.outputs["Color"], sc.inputs[0])
+        mix = nt.nodes.new("ShaderNodeMix")
+        mix.data_type = 'RGBA'
+        mix.location = (node.location.x - 250, node.location.y)
+        nt.links.new(on.outputs["Fac"], mix.inputs[0])
+        if inp.is_linked:
+            nt.links.new(inp.links[0].from_socket, mix.inputs[6])
+        else:
+            mix.inputs[6].default_value = inp.default_value
+        nt.links.new(sc.outputs[0], mix.inputs[7])
+        nt.links.new(mix.outputs[2], inp)
+    return True
 
 
 def _role(name):
@@ -448,7 +465,7 @@ def _group(name, coll, to_car):
     L.new(sw.outputs[0], go.inputs[0])
     gi.location, join.location, isv.location, sw.location, go.location = (-400, 0), (1400, 0), (1400, 200), (1600, 0), (1800, 0)
     ng["spin"], ng["steer"] = spin.identifier, steer.identifier
-    ng["viz_version"] = 2
+    ng["viz_version"] = 4
     rs = [r for c, r in centres.values() if r > 0.05]
     ng["radius"] = sum(rs) / len(rs) if rs else 0.33
     ft = [c for (ax, sd), (c, r) in centres.items() if ax == "ft"]
@@ -484,8 +501,8 @@ def _exclude(scene, coll, state):
 def load(scene, entry):
     """Set up one car of the library in this scene (once)."""
     if entry.collection and entry.proxy and entry.group:
-        if entry.group.get("viz_version", 0) < 2:
-            # Set up by an older version (posed wheels, no turning): set the car up again.
+        if entry.group.get("viz_version", 0) < 4:
+            # Set up by an older version (posed wheels, paint flakes kept): set the car up again.
             unload(entry)
             return load(scene, entry)
         if entry.group.get("spin") is None:
