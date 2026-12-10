@@ -596,6 +596,51 @@ def _samples(line, a, b):
     return [a + (b - a) * i / k for i in range(k + 1)]
 
 
+def _kerb_ramps(r, pieces, extra):
+    """Dropped kerbs (ramps down to the road) where people cross: (s from, s to, flare) along the road.
+    At a junction the ramp keeps clear of the corner, which stays at kerb height."""
+    out = []
+    for s_x, zh, lit in extra:
+        core = max(0.5, zh - 0.3)
+        out.append((s_x - core, s_x + core, 0.9))
+    for cr in r.crossings:
+        core = ZEBRA / 2 - 0.3
+        out.append((cr.s - core, cr.s + core, 0.9))
+    for a, b, ea, eb in pieces:
+        for J, at_s, sgn in ((ea, a, 1), (eb, b, -1)):
+            if J is None or not J.jp.signals:
+                continue
+            p0, p1 = at_s + sgn * 1.0, at_s + sgn * ZEBRA
+            out.append((min(p0, p1), max(p0, p1), 0.9))
+    return out
+
+
+def ground_buffers(scene):
+    """The street surfaces (roads, junctions) as float32 xyz and int32 triangles, for people to walk on."""
+    import numpy as np
+    cos, tris, nv = [], [], 0
+    for o in scene.objects:
+        if o.type != 'MESH' or o.get("traffic_kind") not in ("Road", "Junction"):
+            continue
+        me = o.data
+        if not me.polygons:
+            continue
+        me.calc_loop_triangles()
+        n = len(me.vertices)
+        co = np.empty(n * 3, np.float32)
+        me.vertices.foreach_get("co", co)
+        mw = np.array(o.matrix_world, np.float32)
+        co = co.reshape(-1, 3) @ mw[:3, :3].T + mw[:3, 3]
+        tr = np.empty(len(me.loop_triangles) * 3, np.int32)
+        me.loop_triangles.foreach_get("vertices", tr)
+        cos.append(co.ravel())
+        tris.append(tr + nv)
+        nv += n
+    if not cos:
+        return None
+    return (np.concatenate(cos).astype(np.float32).tobytes(), np.concatenate(tris).astype(np.int32).tobytes())
+
+
 def build_road(curve, line, pieces, juncs, extra=()):
     """The street surface: carriageway, kerbs, pavements, markings. extra: walk-line crossings on it,
     (s, half length along the road, with lights)."""
@@ -605,18 +650,44 @@ def build_road(curve, line, pieces, juncs, extra=()):
         return _own_object(curve.name, "Road", me, curve.name + " Road")
     half = half_width(r)
     pw, kb = r.pavement, r.kerb
-    prof = [(-half - pw, 0.0, 2), (-half - pw, kb, 1), (-half, kb, 2), (-half, 0.0, 0), (half, 0.0, 2), (half, kb, 1),
-            (half + pw, kb, 2), (half + pw, 0.0, 0)]
-    if pw <= 0.0:
-        prof = [(-half, kb, 2), (-half, 0.0, 0), (half, 0.0, 2), (half, kb, 0)]
+    ramps = _kerb_ramps(r, pieces, extra) if pw > 0.6 and kb > 0.0 else []
+    rd = min(1.4, pw - 0.3)
+
+    def prof_at(d):
+        """The cross-section; d: how far the kerb is dropped (1 at a crossing, for a ramp)."""
+        if pw <= 0.0:
+            return [(-half, kb, 2), (-half, 0.0, 0), (half, 0.0, 2), (half, kb, 0)]
+        if pw <= 0.6 or kb <= 0.0:
+            return [(-half - pw, 0.0, 2), (-half - pw, kb, 1), (-half, kb, 2), (-half, 0.0, 0), (half, 0.0, 2),
+                    (half, kb, 1), (half + pw, kb, 2), (half + pw, 0.0, 0)]
+        ke = kb * (1.0 - d) + 0.01 * d
+        return [(-half - pw, 0.0, 2), (-half - pw, kb, 1), (-half - rd, kb, 1), (-half, ke, 2), (-half, 0.0, 0),
+                (half, 0.0, 2), (half, ke, 1), (half + rd, kb, 1), (half + pw, kb, 2), (half + pw, 0.0, 0)]
+
+    def drop(s):
+        d = 0.0
+        for c0, c1, fl in ramps:
+            if c0 <= s <= c1:
+                return 1.0
+            g = c0 - s if s < c0 else s - c1
+            if g < fl:
+                d = max(d, 1.0 - g / fl)
+        return d
+
     bm = bmesh.new()
     for a, b, ea, eb in pieces:
-        rows = []
-        for s in _samples(line, a, b):
+        rows, profs = [], []
+        ss = set(_samples(line, a, b))
+        for c0, c1, fl in ramps:
+            ss.update(x for x in (c0 - fl, c0, c1, c1 + fl) if a < x < b)
+        for s in sorted(ss):
             p, t, n = line.at(s)
+            prof = prof_at(drop(s))
+            profs.append(prof)
             rows.append([bm.verts.new(p + n * o + Vector((0, 0, z))) for o, z, _ in prof])
         for i in range(len(rows) - 1):
             ra, rb = rows[i], rows[i + 1]
+            prof = profs[i]
             for j in range(len(prof) - 1):
                 f = bm.faces.new((ra[j], rb[j], rb[j + 1], ra[j + 1]))
                 f.material_index = prof[j][2]
@@ -751,9 +822,20 @@ def build_junction(J):
         kerb = _bez(a["kerb_l"], c, b["kerb_r"])
         ring.extend(kerb[1:-1])
         co = _meet(a["out_l"], -a["u"], b["out_r"], -b["u"])
-        if co is None or (co - J.at).length > 3 * J.R:
-            co = (a["out_l"] + b["out_r"]) / 2
-        outer = _bez(a["out_l"], co, b["out_r"])
+        if co is not None and (co - a["out_l"]).dot(-a["u"]) < 0.0:
+            # Pavements wider than the corner is set back: the two arms' pavements already overlap
+            # beyond the corner, so the corner only fills up to where the arms' ends meet (its outer
+            # edge would otherwise run the other way round and fold the surface over itself).
+            ra = Vector((a["u"].y, -a["u"].x, 0.0))
+            rb = Vector((b["u"].y, -b["u"].x, 0.0))
+            x = _meet(a["kerb_l"], -ra, b["kerb_r"], rb)
+            if x is None:
+                x = (a["kerb_l"] + b["kerb_r"]) / 2
+            outer = [x.copy() for _ in kerb]
+        else:
+            if co is None or (co - J.at).length > 3 * J.R:
+                co = (a["out_l"] + b["out_r"]) / 2
+            outer = _bez(a["out_l"], co, b["out_r"])
         kh = max(a["kerb_h"], b["kerb_h"])
         lo = [bm.verts.new(v) for v in kerb]
         hi = [bm.verts.new(v + Z * kh) for v in kerb]
@@ -1209,6 +1291,7 @@ def _native_description(scene, tracks, juncs, peds=None):
         ends = [x for (jid, arm, side), (w, end) in peds.ends.items()
                 for x in (jidx[jid], arm, ord(side), w.id * 2 + (1 if end == "b" else 0))]
         pd = {"fps": peds.fps, "xrefs": xrefs, "pavs": pavs, "wlines": wls, "ends": ends,
+              "ground": ground_buffers(scene),
               "types": [{"speed": ty["speed"], "n": ty["n"], "idle": int(ty["idle"] is not None),
                          "idle_n": ty["idle_n"], "idle_step": ty["idle_step"], "prog": ty["prog"],
                          "together": ty["together"]} for ty in peds.types]}
