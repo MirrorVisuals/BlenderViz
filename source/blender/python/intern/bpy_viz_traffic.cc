@@ -2738,11 +2738,130 @@ static PyObject *viz_traffic_simplify(PyObject * /*self*/, PyObject *args)
 
 /** \} */
 
+/* -------------------------------------------------------------------- */
+/** \name Wheel channels (spin and steering of car models)
+ * \{ */
+
+/** Keys (frame, value) as float32 pairs, dropping the ones a straight line between their
+ * neighbours already gives (within tol). */
+static std::vector<float> thin_keys(const std::vector<double> &f, const std::vector<double> &v, double tol)
+{
+  std::vector<float> out;
+  const size_t n = f.size();
+  if (n == 0) {
+    return out;
+  }
+  size_t last = 0;
+  out.insert(out.end(), {float(f[0]), float(v[0])});
+  for (size_t i = 1; i + 1 < n; i++) {
+    /* Would a line from the last kept key to the next one still pass every key in between? */
+    bool ok = true;
+    const double df = f[i + 1] - f[last];
+    for (size_t k = last + 1; k <= i && ok; k++) {
+      const double t = df > 1e-9 ? (f[k] - f[last]) / df : 0.0;
+      ok = std::abs(v[last] + (v[i + 1] - v[last]) * t - v[k]) <= tol;
+    }
+    if (!ok) {
+      out.insert(out.end(), {float(f[i]), float(v[i])});
+      last = i;
+    }
+  }
+  if (n > 1) {
+    out.insert(out.end(), {float(f[n - 1]), float(v[n - 1])});
+  }
+  return out;
+}
+
+/**
+ * wheel_keys(frames, radius, wheelbase) -> (spin, steer): float32 (frame, value) buffers.
+ * frames: the car's frames (frame, x, y, z, yaw, ...). Spin: the wheels' roll (radians) from the
+ * distance driven; steer: the front wheels' angle from the turning rate (bicycle model).
+ */
+static PyObject *viz_traffic_wheel_keys(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *frames;
+  double radius, wheelbase;
+  if (!PyArg_ParseTuple(args, "Odd:wheel_keys", &frames, &radius, &wheelbase)) {
+    return nullptr;
+  }
+  PyObject *fast = PySequence_Fast(frames, "frames must be a sequence");
+  if (fast == nullptr) {
+    return nullptr;
+  }
+  const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+  std::vector<double> fr(n), x(n), y(n), yaw(n);
+  for (Py_ssize_t i = 0; i < n; i++) {
+    PyObject *t = PySequence_Fast_GET_ITEM(fast, i);
+    if (!PySequence_Check(t) || PySequence_Size(t) < 5) {
+      Py_DECREF(fast);
+      PyErr_SetString(PyExc_ValueError, "wheel_keys: frames need (frame, x, y, z, yaw)");
+      return nullptr;
+    }
+    double vals[5];
+    for (int k = 0; k < 5; k++) {
+      PyObject *it = PySequence_GetItem(t, k);
+      vals[k] = PyFloat_AsDouble(it);
+      Py_XDECREF(it);
+    }
+    fr[i] = vals[0];
+    x[i] = vals[1];
+    y[i] = vals[2];
+    yaw[i] = vals[4];
+  }
+  Py_DECREF(fast);
+  if (PyErr_Occurred()) {
+    return nullptr;
+  }
+  const double r = std::max(0.05, radius);
+  std::vector<double> spin(n, 0.0), steer(n, 0.0);
+  for (Py_ssize_t i = 1; i < n; i++) {
+    const double dx = x[i] - x[i - 1], dy = y[i] - y[i - 1];
+    /* Signed distance along the heading (backing up turns the wheels back). */
+    const double ds = dx * std::cos(yaw[i]) + dy * std::sin(yaw[i]);
+    spin[i] = spin[i - 1] + ds / r;
+    double dyaw = yaw[i] - yaw[i - 1];
+    while (dyaw > M_PI_VIZ) {
+      dyaw -= 2 * M_PI_VIZ;
+    }
+    while (dyaw < -M_PI_VIZ) {
+      dyaw += 2 * M_PI_VIZ;
+    }
+    steer[i] = std::abs(ds) > 1e-4 ? std::clamp(std::atan2(wheelbase * dyaw, ds), -0.6, 0.6) : steer[i - 1];
+  }
+  if (n > 1) {
+    steer[0] = steer[1];
+  }
+  /* Smooth the steering (it comes from small differences). */
+  std::vector<double> sm(n, 0.0);
+  for (Py_ssize_t i = 0; i < n; i++) {
+    double s = 0.0;
+    int c = 0;
+    for (Py_ssize_t k = std::max<Py_ssize_t>(0, i - 3); k <= std::min<Py_ssize_t>(n - 1, i + 3); k++) {
+      s += steer[k];
+      c++;
+    }
+    sm[i] = s / c;
+  }
+  const std::vector<float> a = thin_keys(fr, spin, 0.02), b = thin_keys(fr, sm, 0.005);
+  auto bytes = [](const std::vector<float> &v) {
+    return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(v.data()),
+                                     Py_ssize_t(v.size() * sizeof(float)));
+  };
+  return Py_BuildValue("(NN)", bytes(a), bytes(b));
+}
+
+/** \} */
+
 static PyMethodDef viz_traffic_methods[] = {
     {"simulate",
      viz_traffic_simulate,
      METH_VARARGS,
      "simulate(description, rng, ped_rng=None) -> (cars, walkers)\n\nThe traffic simulation of viz_traffic, in C++."},
+    {"wheel_keys",
+     viz_traffic_wheel_keys,
+     METH_VARARGS,
+     "wheel_keys(frames, radius, wheelbase) -> (spin, steer)\n\n"
+     "Wheel roll and front-wheel steering keys of a car, as float32 (frame, value) buffers."},
     {"simplify",
      viz_traffic_simplify,
      METH_VARARGS,
