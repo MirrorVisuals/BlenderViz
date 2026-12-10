@@ -68,6 +68,7 @@ set(SRC
   bpy_traceback.cc
   bpy_utils_previews.cc
   bpy_utils_units.cc
+  bpy_viz_traffic.cc
 
   bpy.hh
   bpy_app.hh
@@ -116,6 +117,7 @@ set(SRC
   bpy_traceback.hh
   bpy_utils_previews.hh
   bpy_utils_units.hh
+  bpy_viz_traffic.hh
   ../BPY_extern.hh
   ../BPY_extern_clog.hh
   ../BPY_extern_python.hh

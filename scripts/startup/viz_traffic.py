@@ -1046,8 +1046,104 @@ def _choose(rng, c):
     c.stuck = 0.0
 
 
+def _native_description(scene, tracks, juncs):
+    """The network as plain data for the C++ simulation (`_viz_traffic`)."""
+    jidx = {id(J): i for i, J in enumerate(juncs)}
+    lines, lidx = [], {}
+
+    def flat(vs):
+        return [x for v in vs for x in (v[0], v[1], v[2])]
+
+    def line_of(L):
+        if id(L) not in lidx:
+            lidx[id(L)] = len(lines)
+            lines.append({"cyclic": int(L.cyclic), "length": L.length, "S": L.S,
+                          "P": flat(L.P), "T": flat(L.T), "N": flat(L.N)})
+        return lidx[id(L)]
+
+    def end(e):
+        if e is None:
+            return 0, -1, -1
+        if e[0] == "open":
+            return 1, -1, -1
+        return 2, jidx[id(e[1])], e[2]["index"]
+
+    td = []
+    for t in tracks:
+        d = {"lane": int(t.kind == "lane"), "length": t.length, "vmax": t.vmax, "cyclic": int(t.cyclic),
+             "turns": [x.id for x in t.turns], "exit": t.exit.id if t.exit is not None else -1}
+        if t.kind == "lane":
+            d.update(line=line_of(t.line), a=t.a, b=t.b, d=t.d, k=t.k, off=t.off, flow=t.road.traffic_road.flow)
+            d["start_kind"], d["start_j"], d["start_arm"] = end(t.start)
+            d["end_kind"], d["end_j"], d["end_arm"] = end(t.end)
+            d["siblings"] = [x for k, tr in t.siblings.items() for x in (k, tr.id)]
+            stops = []
+            for ss, kind, what in t.stops:
+                if kind == "signal":
+                    cr = what[0].__defaults__[0]
+                    stops.append({"ss": ss, "kind": 0, "green": cr.green, "walk": cr.walk, "offset": cr.offset})
+                elif kind == "zebra":
+                    stops.append({"ss": ss, "kind": 1})
+                elif kind == "jsignal":
+                    _J, g, n = what[0].__defaults__
+                    stops.append({"ss": ss, "kind": 2, "junction": jidx[id(what[1])], "arm": what[2], "n": n, "g": g})
+                else:
+                    stops.append({"ss": ss, "kind": 3, "junction": jidx[id(what[0])], "arm": what[1]})
+            d["stops"] = stops
+        else:
+            d.update(turn=t.turn, junction=jidx[id(t.junction)], arm_in=t.arm_in,
+                     yield_to=t.yield_to if t.yield_to is not None else -1, pts=flat(t.pts), acc=t.acc)
+        td.append(d)
+    jd = []
+    for J in juncs:
+        jp = J.jp
+        n = len(J.arms)
+        jd.append({"signals": int(jp.signals), "left": jp.left, "right": jp.right, "green": jp.green,
+                   "arrow": jp.arrow, "walk": jp.walk, "offset": jp.offset,
+                   "group_of": [J.group_of.get(i, 0) for i in range(n)],
+                   "opposite": [a["opposite"] if a["opposite"] is not None else -1 for a in J.arms]})
+    return {"fps": scene.render.fps / scene.render.fps_base, "f0": scene.frame_start, "f1": scene.frame_end,
+            "consts": {"ACC": ACC, "DEC": DEC, "GAP0": GAP0, "HEADWAY": HEADWAY, "AMBER": AMBER,
+                       "ALL_RED": ALL_RED, "PED_CLEAR": PED_CLEAR, "LC_SIGNAL": LC_SIGNAL, "LC_MOVE": LC_MOVE,
+                       "BLINK": BLINK},
+            "car_weights": [ty[7] for ty in CAR_TYPES], "car_L": [ty[1] for ty in CAR_TYPES],
+            "car_W": [ty[2] for ty in CAR_TYPES], "n_colours": len(COLOURS),
+            "lines": lines, "tracks": td, "juncs": jd}
+
+
+def _native():
+    """The C++ simulation, unless BLENDERVIZ_TRAFFIC_PYTHON is set (to compare)."""
+    import os
+    if os.environ.get("BLENDERVIZ_TRAFFIC_PYTHON"):
+        return None
+    try:
+        import _viz_traffic
+    except ImportError:
+        return None
+    return _viz_traffic
+
+
 def simulate(scene, tracks, juncs, rng, peds=None):
-    """Drive the cars; returns every car with its frames: (frame, x, y, z, yaw, brake, ind_l, ind_r)."""
+    """Drive the cars; returns every car with its frames: (frame, x, y, z, yaw, brake, ind_l, ind_r).
+    Uses the C++ version when there are no walkers (same results, much faster)."""
+    native = _native()
+    if native is None or peds is not None:
+        return _simulate_py(scene, tracks, juncs, rng, peds)
+    out = []
+    for cid, ti, ci, frames in native.simulate(_native_description(scene, tracks, juncs), rng):
+        c = Car()
+        c.id = cid
+        typ = CAR_TYPES[ti]
+        c.kind, c.L, c.W = typ[0], typ[1], typ[2]
+        c.colour = COLOURS[ci]
+        c.frames = frames
+        c.track = tracks[frames[-1][8]]
+        out.append(c)
+    return out
+
+
+def _simulate_py(scene, tracks, juncs, rng, peds=None):
+    """Drive the cars (Python); returns every car with its frames: (frame, x, y, z, yaw, brake, ind_l, ind_r)."""
     fps = scene.render.fps / scene.render.fps_base
     f0, f1 = scene.frame_start, scene.frame_end
     sub = 2
