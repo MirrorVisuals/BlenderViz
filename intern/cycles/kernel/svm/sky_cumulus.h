@@ -535,7 +535,11 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     const float g = 1.0f / float(1 << k);
     phase[k] = 0.8f * cirrus_phase_hg(cos_t, 0.8f * g) + 0.2f * cirrus_phase_hg(cos_t, -0.3f * g);
   }
+  /* The sun at the base and the top of the layer; in between it changes as through air
+   * (exponentially), so the low parts of tall clouds are redder at sunset. */
   const float3 sun_xyz = make_float3(c.sun_x, c.sun_y, c.sun_z);
+  const float3 sun_top = make_float3(c.sun_top_x, c.sun_top_y, c.sun_top_z);
+  const float layer_h = fmaxf(c.thickness, 0.05f);
   /* Light from all around: the sky above at the tops, the horizon and the sunlit ground below. */
   const float3 amb_top = ambient.above * (M_PI_F * 0.38f);
   const float3 ground = sun_xyz * (fmaxf(sun_dir.z, 0.0f) * 0.25f);
@@ -604,7 +608,15 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     const float3 amb = amb_top * ((0.45f + 0.55f * hn) * occ_up) +
                        amb_bottom * ((1.0f - hn) * 0.5f * occ_down);
     /* Deep inside, light that has scattered many times: a soft grey, not a blue shade. */
-    const float3 source = sun_xyz * (scatter + 0.015f * expf(-od * 0.04f)) + amb * (1.0f / M_2PI_F);
+    const float fh = saturatef((p.z - c.base) / layer_h);
+    float3 sun_here;
+    sun_here.x = (sun_xyz.x > 1e-6f && sun_top.x > 1e-6f) ? sun_xyz.x * powf(sun_top.x / sun_xyz.x, fh) :
+                                                            sun_xyz.x + (sun_top.x - sun_xyz.x) * fh;
+    sun_here.y = (sun_xyz.y > 1e-6f && sun_top.y > 1e-6f) ? sun_xyz.y * powf(sun_top.y / sun_xyz.y, fh) :
+                                                            sun_xyz.y + (sun_top.y - sun_xyz.y) * fh;
+    sun_here.z = (sun_xyz.z > 1e-6f && sun_top.z > 1e-6f) ? sun_xyz.z * powf(sun_top.z / sun_xyz.z, fh) :
+                                                            sun_xyz.z + (sun_top.z - sun_xyz.z) * fh;
+    const float3 source = sun_here * (scatter + 0.015f * expf(-od * 0.04f)) + amb * (1.0f / M_2PI_F);
     const float step_t = expf(-rho * c.sigma * dt);
     const float absorbed = transmittance * (1.0f - step_t);
     light += source * absorbed;
