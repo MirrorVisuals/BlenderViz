@@ -197,13 +197,8 @@ FEET_OWN_REST = True
 
 
 def _native():
-    """The C++ module (`_viz_people`), unless BLENDERVIZ_PEOPLE_PYTHON is set (to compare)."""
-    if os.environ.get("BLENDERVIZ_PEOPLE_PYTHON"):
-        return None
-    try:
-        import _viz_people
-    except ImportError:
-        return None
+    """The people module in C++ (built into BlenderViz)."""
+    import _viz_people
     return _viz_people
 
 
@@ -332,77 +327,8 @@ def retarget(src, dst, frames=None, name=None):
     order = sorted(dst.data.bones, key=_depth)
     tw_inv = tw.inverted()
     tw_rot_inv = _rot(tw).inverted()
-    native = _native()
-    if native is not None:
-        act = _retarget_native(native, src, dst, frames, name, act_src, order, src_of, s_rest, t_rest, align,
-                               yaw, yaw_inv, sw, tw_inv, tw_rot_inv, hips_t, rest_hips_s, rest_hips_t, scale)
-        act.use_frame_range = True
-        act.frame_range = frames
-        act["retarget_source"] = src.name
-        return act
-    keys = {b.name: [] for b in order}
-    for f in range(frames[0], frames[1] + 1):
-        sc.frame_set(f)
-        pose_arm = {}
-        for b in order:
-            parent = b.parent
-            rest = b.matrix_local
-            if parent is not None:
-                local_rest = parent.matrix_local.inverted() @ rest
-                chain = pose_arm[parent.name] @ local_rest
-            else:
-                chain = rest.copy()
-            s = src_of.get(b.name)
-            if s is not None:
-                sw_pose = _rot(sw) @ _rot(src.pose.bones[s].matrix)
-                delta = yaw @ (sw_pose @ s_rest[s].inverted()) @ yaw_inv
-                world = delta @ align[b.name] @ t_rest[b.name]
-                rot_arm = tw_rot_inv @ world
-                head = chain.to_translation()
-                if b.name == hips_t:
-                    d = (sw @ src.pose.bones[s].head) - rest_hips_s
-                    pos_w = rest_hips_t + (yaw @ d) * scale
-                    head = tw_inv @ pos_w
-                pose = Matrix.Translation(head) @ rot_arm.to_matrix().to_4x4()
-            else:
-                pose = chain
-            pose_arm[b.name] = pose
-            base = (parent.matrix_local.inverted() @ rest) if parent is not None else rest
-            ref = (pose_arm[parent.name] @ base) if parent is not None else base
-            basis = ref.inverted() @ pose
-            keys[b.name].append((f, basis.to_quaternion(), basis.to_translation()))
-
-    act = bpy.data.actions.new(name or ((act_src.name if act_src else "motion") + " > " + dst.name))
-    if dst.animation_data is None:
-        dst.animation_data_create()
-    dst.animation_data.action = act
-    for b in order:
-        pb = dst.pose.bones[b.name]
-        pb.rotation_mode = 'QUATERNION'
-        ks = keys[b.name]
-        if all(abs(q.w - 1) < 1e-6 and l.length < 1e-6 for _, q, l in ks):
-            continue
-        prev = None
-        quats = []
-        for _, q, _ in ks:
-            q = q.copy()
-            if prev is not None and q.dot(prev) < 0:
-                q.negate()
-            quats.append(q); prev = q
-        base = 'pose.bones["%s"].' % b.name
-        series = [("rotation_quaternion", 4, quats)]
-        if b.name == hips_t or any(l.length > 1e-5 for _, _, l in ks):
-            series.append(("location", 3, [l for _, _, l in ks]))
-        for path, n, vals in series:
-            for c in range(n):
-                fc = act.fcurve_ensure_for_datablock(dst, base + path, index=c, group_name=b.name)
-                fc.keyframe_points.add(len(ks))
-                co = []
-                for (f, _, _), v in zip(ks, vals):
-                    co += (f, v[c])
-                fc.keyframe_points.foreach_set("co", co)
-                fc.keyframe_points.foreach_set("interpolation", [1] * len(ks))
-                fc.update()
+    act = _retarget_native(_native(), src, dst, frames, name, act_src, order, src_of, s_rest, t_rest, align,
+                           yaw, yaw_inv, sw, tw_inv, tw_rot_inv, hips_t, rest_hips_s, rest_hips_t, scale)
     act.use_frame_range = True
     act.frame_range = frames
     act["retarget_source"] = src.name
