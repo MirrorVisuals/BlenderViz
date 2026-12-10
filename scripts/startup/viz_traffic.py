@@ -40,6 +40,18 @@ COLOURS = ((0.85, 0.85, 0.85), (0.03, 0.03, 0.035), (0.45, 0.46, 0.48), (0.22, 0
 ACC, DEC, GAP0, HEADWAY = 1.5, 2.2, 2.0, 1.3
 
 
+def car_types(scene):
+    """The car types for this scene: the built-in ones and the loaded car models (Car Models)."""
+    try:
+        import viz_traffic_models as VM
+        models = VM.model_types(scene)
+    except Exception:
+        models = []
+    if models and scene.viz_car_models_only:
+        return list(models)
+    return list(CAR_TYPES) + models
+
+
 # ---------------------------------------------------------------- materials
 
 def _attr(nt, name):
@@ -1204,8 +1216,8 @@ def _native_description(scene, tracks, juncs, peds=None):
             "consts": {"ACC": ACC, "DEC": DEC, "GAP0": GAP0, "HEADWAY": HEADWAY, "AMBER": AMBER,
                        "ALL_RED": ALL_RED, "PED_CLEAR": PED_CLEAR, "LC_SIGNAL": LC_SIGNAL, "LC_MOVE": LC_MOVE,
                        "BLINK": BLINK, "ZEBRA": ZEBRA, "APPROACH": APPROACH},
-            "car_weights": [ty[7] for ty in CAR_TYPES], "car_L": [ty[1] for ty in CAR_TYPES],
-            "car_W": [ty[2] for ty in CAR_TYPES], "n_colours": len(COLOURS),
+            "car_weights": [ty[7] for ty in car_types(scene)], "car_L": [ty[1] for ty in car_types(scene)],
+            "car_W": [ty[2] for ty in car_types(scene)], "n_colours": len(COLOURS),
             "lines": lines, "tracks": td, "juncs": jd, "peds": pd, "n_keys": len(keys)}
 
 
@@ -1232,10 +1244,11 @@ def simulate(scene, tracks, juncs, rng, peds=None):
             p.id, p.typ, p.frames = pid, typ, frames
             peds.done.append(p)
     out = []
+    types = car_types(scene)
     for cid, ti, ci, frames in cars:
         c = Car()
         c.id = cid
-        typ = CAR_TYPES[ti]
+        typ = types[ti]
         c.kind, c.L, c.W = typ[0], typ[1], typ[2]
         c.colour = COLOURS[ci]
         c.frames = frames
@@ -1702,6 +1715,11 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
         if act is not None and act.users == 0:
             bpy.data.actions.remove(act)
     rng = random.Random(seed * 7919 + 17)
+    try:
+        import viz_traffic_models as VM
+        VM.ensure_loaded(scene)
+    except ImportError:
+        VM = None
     types = ped_types() if (walks or lines) else []
     fps = scene.render.fps / scene.render.fps_base
     pedsim = PedSim(scene, None, juncs, walks or [], ends or {}, types, random.Random(seed * 31 + 5), fps,
@@ -1717,7 +1735,12 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
     LAST["peds"] = peds
     LAST["walks"] = walks
     for c in cars:
-        ob = bpy.data.objects.new("car %03d" % c.id, car_mesh(c.kind))
+        if c.kind.startswith("model:"):
+            ob = VM.new_car(scene, "car %03d" % c.id, c.kind)
+            ob["viz_paint"] = (*c.colour, 1.0)
+            ob["viz_paint_on"] = 1.0 if scene.viz_car_models_paint else 0.0
+        else:
+            ob = bpy.data.objects.new("car %03d" % c.id, car_mesh(c.kind))
         col.objects.link(ob)
         ob.color = (*c.colour, 1.0)
         ob["traffic_kind"] = "Car"
@@ -2349,6 +2372,11 @@ class TRAFFIC_PT_road(bpy.types.Panel):
         row = box.row()
         row.label(text="%d people to pick from" % n_types, icon='COMMUNITY')
         row.operator("traffic.add_people", text="Add People", icon='ADD')
+        try:
+            import viz_traffic_models as VM
+            VM.draw(lay, context)
+        except ImportError:
+            pass
         cars = bpy.data.collections.get("Traffic Cars")
         peds = bpy.data.collections.get("Traffic People")
         box.label(text="%d cars, %d people in the scene" % (cars.get("traffic_cars", 0) if cars else 0,
