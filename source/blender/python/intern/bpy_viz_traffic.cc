@@ -382,6 +382,8 @@ struct Ped {
   bool has_slot = false;
   int slot_key = 0, slot_side = 0, slot_idx = 0;
   double slot_s = 0, slot_u = 0;
+  /* Sideways step (to the right of the way they walk) to get round other people, and its goal. */
+  double side = 0, side_t = 0;
   std::vector<std::array<double, 8>> frames;
 };
 
@@ -1151,6 +1153,14 @@ struct Sim {
     return idx;
   }
 
+  /** A stable small offset for a waiting place, so people don't stand in a strict grid. */
+  static double slot_jitter(int key, int idx, int axis)
+  {
+    double x = std::sin(double(key) * 12.9898 + double(idx) * 78.233 + double(axis) * 37.719) * 43758.5453;
+    x -= std::floor(x);
+    return (x - 0.5) * 0.3;
+  }
+
   void start_crossing(Ped &p, double s_c, int xi)
   {
     const Pavement &w = pavs[p.walk.index];
@@ -1159,16 +1169,18 @@ struct Sim {
     const int key = xrefs[xi].key;
     const int idx = take_slot(key, w.side, 64);
     const int row = idx / 3, j = idx % 3;
-    const double off = -w.side * (0.25 + 0.55 * j) + rp.uniform(-0.05, 0.05);
+    /* Room to stand: about 0.9 m apart, a little off a grid. */
+    const double off = -w.side * (0.3 + 0.9 * j + slot_jitter(key, idx, 0)) + rp.uniform(-0.05, 0.05);
     const double sk = s_c + off;
+    const double su = 0.35 + 0.85 * row + std::abs(slot_jitter(key, idx, 1));
     const V3 cur = pav_point(w, p.s, p.u);
-    const V3 kerb = pav_point(w, sk, 0.3 + 0.55 * row);
+    const V3 kerb = pav_point(w, sk, su);
     p.has_slot = true;
     p.slot_key = key;
     p.slot_side = w.side;
     p.slot_idx = idx;
     p.slot_s = sk;
-    p.slot_u = 0.3 + 0.55 * row;
+    p.slot_u = su;
     const V3 edge = pav_point(w, sk, -0.15);
     const V3 edge2 = pav_point(ow, sk, -0.15);
     const V3 kerb2 = pav_point(ow, sk, 0.3);
@@ -1177,10 +1189,10 @@ struct Sim {
     const double s2 = sk + d2 * 1.5;
     const V3 exitp = pav_point(ow, s2, u2);
     const V3 back = pav_point(ow, sk, std::min(std::max(u2, 1.5), std::max(0.4, ow.pw - 0.45)));
-    const double u_app = std::min(std::max(1.4, 0.3 + 0.55 * row + 0.6), std::max(0.4, w.pw - 0.45));
+    const double u_app = std::min(std::max(1.4, su + 0.6), std::max(0.4, w.pw - 0.45));
     std::vector<V3> pts{cur};
     int n_app = 0;
-    if (u_app > 0.3 + 0.55 * row + 0.3) {
+    if (u_app > su + 0.3) {
       pts.push_back(pav_point(w, p.s, u_app));
       pts.push_back(pav_point(w, sk, u_app));
       n_app = 2;
@@ -1375,7 +1387,7 @@ struct Sim {
     const int d = p.dir;
     const double entry = d > 0 ? cx.in : cx.out;
     const double leave = d > 0 ? cx.out : cx.in;
-    const double sp = cx.has_light ? cx.spacing : 0.8;
+    const double sp = std::max(0.95, cx.has_light ? cx.spacing : 0.8); /* Room to stand. */
     double lo, hi;
     u_range(p.walk, lo, hi);
     const int ncol = std::max(1, int((hi - lo) / sp) + 1);
@@ -1391,8 +1403,8 @@ struct Sim {
     std::stable_sort(cols.begin(), cols.end(), [d](double a, double b) { return a * d < b * d; });
     const int idx = take_slot(cx.key, d, 256);
     const int row = idx / int(cols.size()), j = idx % int(cols.size());
-    const double u = cols[j];
-    const double s_slot = entry - d * (0.4 + row * sp);
+    const double u = std::min(hi, std::max(lo, cols[j] + slot_jitter(cx.key, idx, 0)));
+    const double s_slot = entry - d * (0.4 + row * sp + std::abs(slot_jitter(cx.key, idx, 1)));
     p.has_slot = true;
     p.slot_key = cx.key;
     p.slot_side = d;
@@ -1646,6 +1658,7 @@ struct Sim {
         p.has_face = false;
       }
     }
+    separate(dt);
     std::vector<int> keep;
     for (int pi : ped_alive) {
       if (peds[pi].gone) {
@@ -1656,6 +1669,118 @@ struct Sim {
       }
     }
     ped_alive = keep;
+  }
+
+  /** Where someone is and which way they walk (before their sideways step). */
+  void ped_place(const Ped &p, V3 &pos, V3 &head) const
+  {
+    if (!p.has_path) {
+      pos = point(p.walk, p.s, p.u);
+      V3 pp, t_, nn;
+      line_of(p.walk).at(p.s, pp, t_, nn);
+      head = t_ * double(p.dir);
+    }
+    else {
+      along(p, p.ps, pos, head);
+    }
+  }
+
+  /** People step sideways round whoever is in their way (walking or standing): face to face both
+   * keep right, otherwise they move away from the other's side; then they ease back. Works on top
+   * of the lanes people keep on the pavements, also on crossings, corners and among waiting people. */
+  void separate(double dt)
+  {
+    const size_t n = ped_alive.size();
+    std::vector<double> px(n), py(n), hx(n), hy(n);
+    for (size_t i = 0; i < n; i++) {
+      const Ped &p = peds[ped_alive[i]];
+      V3 pos, head;
+      ped_place(p, pos, head);
+      double l = std::sqrt(head.x * head.x + head.y * head.y);
+      if (l < 1e-9) {
+        head = {1, 0, 0};
+        l = 1;
+      }
+      hx[i] = head.x / l;
+      hy[i] = head.y / l;
+      px[i] = pos.x + hy[i] * p.side; /* Right of the way they walk: (hy, -hx). */
+      py[i] = pos.y - hx[i] * p.side;
+    }
+    const double cell = 2.0;
+    auto key = [&](double x, double y) {
+      return (int64_t(std::floor(x / cell)) << 32) ^ (int64_t(std::floor(y / cell)) & 0xFFFFFFFF);
+    };
+    std::unordered_map<int64_t, std::vector<int>> grid;
+    for (size_t i = 0; i < n; i++) {
+      grid[key(px[i], py[i])].push_back(int(i));
+    }
+    const double reach = 1.8, room = 0.7, most = 0.75;
+    for (size_t i = 0; i < n; i++) {
+      Ped &p = peds[ped_alive[i]];
+      if (p.standing) {
+        p.side += std::clamp(-p.side, -0.3 * dt, 0.3 * dt); /* Settle onto their place. */
+        continue;
+      }
+      double push = 0.0;
+      bool hit = false;
+      const double rx = hy[i], ry = -hx[i];
+      for (int dx = -1; dx <= 1; dx++) {
+        for (int dy = -1; dy <= 1; dy++) {
+          auto it = grid.find(key(px[i] + dx * cell, py[i] + dy * cell));
+          if (it == grid.end()) {
+            continue;
+          }
+          for (int j : it->second) {
+            if (size_t(j) == i) {
+              continue;
+            }
+            const Ped &q = peds[ped_alive[j]];
+            const double ddx = px[j] - px[i], ddy = py[j] - py[i];
+            const double ahead = ddx * hx[i] + ddy * hy[i];
+            const double lat = ddx * rx + ddy * ry;
+            if (ahead < -0.15 || ahead > reach || std::abs(lat) > room) {
+              continue;
+            }
+            const double facing = hx[i] * hx[j] + hy[i] * hy[j];
+            if (!q.standing && facing > 0.7 && ahead > 0.5) {
+              continue; /* Walking the same way in front: just follow. */
+            }
+            double want;
+            if (!q.standing && facing < -0.3) {
+              want = room - lat; /* Face to face: keep right. */
+            }
+            else {
+              want = lat > 0.0 ? -(room - lat) : (room + lat); /* Away from their side. */
+            }
+            want *= 1.0 - 0.5 * std::max(0.0, ahead) / reach;
+            if (!hit || std::abs(want) > std::abs(push)) {
+              push = want;
+            }
+            hit = true;
+          }
+        }
+      }
+      double lo_s = -most, hi_s = most;
+      if (!p.has_path) {
+        /* On a pavement or walk line: stay within its width (not off the kerb). */
+        double lo, hi;
+        u_range(p.walk, lo, hi);
+        const double rs = right_sign(p.walk, p.dir);
+        const double a = (lo - p.u) * rs, b = (hi - p.u) * rs;
+        lo_s = std::max(lo_s, std::min(a, b));
+        hi_s = std::min(hi_s, std::max(a, b));
+      }
+      else if (p.xref < 0) {
+        lo_s = -0.35; /* Round a corner: little room towards the road. */
+        hi_s = 0.35;
+      }
+      if (lo_s > hi_s) {
+        lo_s = hi_s = 0.0;
+      }
+      p.side_t = hit ? std::clamp(p.side + push, lo_s, hi_s) : std::clamp(0.0, lo_s, hi_s);
+      const double rate = (hit ? 1.0 : 0.4) * dt;
+      p.side += std::clamp(p.side_t - p.side, -rate, rate);
+    }
   }
 
   void ped_record(double frame, double tt)
@@ -1672,6 +1797,13 @@ struct Sim {
       }
       else {
         along(p, p.ps, pos, head);
+      }
+      if (p.side != 0.0) {
+        const double l = std::sqrt(head.x * head.x + head.y * head.y);
+        if (l > 1e-9) {
+          pos.x += head.y / l * p.side;
+          pos.y -= head.x / l * p.side;
+        }
       }
       int fi, mode;
       if (p.standing) {

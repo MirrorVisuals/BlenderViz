@@ -34,8 +34,12 @@ CAR_TYPES = (
     ("suv", 4.8, 1.95, 1.75, 0.10, 0.74, 0.70, 3),
     ("van", 5.3, 2.00, 2.15, 0.02, 0.84, 1.20, 1),
 )
-COLOURS = ((0.85, 0.85, 0.85), (0.03, 0.03, 0.035), (0.45, 0.46, 0.48), (0.22, 0.23, 0.25), (0.05, 0.09, 0.22),
-           (0.45, 0.04, 0.03), (0.75, 0.75, 0.72), (0.10, 0.18, 0.12), (0.30, 0.22, 0.14), (0.55, 0.57, 0.60))
+# car paints, roughly as common as on the road (whites, greys, blacks and silvers most)
+COLOURS = ((0.85, 0.85, 0.85), (0.78, 0.78, 0.75), (0.92, 0.91, 0.88), (0.03, 0.03, 0.035), (0.015, 0.015, 0.02),
+           (0.45, 0.46, 0.48), (0.22, 0.23, 0.25), (0.12, 0.13, 0.14), (0.55, 0.57, 0.60), (0.65, 0.66, 0.68),
+           (0.05, 0.09, 0.22), (0.02, 0.05, 0.14), (0.10, 0.22, 0.45), (0.45, 0.04, 0.03), (0.25, 0.02, 0.02),
+           (0.10, 0.18, 0.12), (0.04, 0.09, 0.07), (0.30, 0.22, 0.14), (0.55, 0.47, 0.35), (0.06, 0.20, 0.24),
+           (0.60, 0.45, 0.02), (0.55, 0.20, 0.02), (0.18, 0.10, 0.22), (0.35, 0.38, 0.30))
 # IDM
 ACC, DEC, GAP0, HEADWAY = 1.5, 2.2, 2.0, 1.3
 
@@ -1820,7 +1824,10 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
     for c in cars:
         if c.kind.startswith("model:"):
             ob = VM.new_car(scene, "car %03d" % c.id, c.kind)
-            ob["viz_paint"] = (*c.colour, 1.0)
+            # Each car its own shade of its paint: a little lighter or darker, a little warmer or cooler.
+            jr = random.Random(seed * 131 + c.id)
+            k = jr.uniform(0.8, 1.2)
+            ob["viz_paint"] = tuple(min(1.0, v * k * jr.uniform(0.93, 1.07)) for v in c.colour) + (1.0,)
             ob["viz_paint_on"] = 1.0 if scene.viz_car_models_paint else 0.0
         else:
             ob = bpy.data.objects.new("car %03d" % c.id, car_mesh(c.kind))
