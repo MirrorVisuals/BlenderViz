@@ -1343,6 +1343,43 @@ try:
           "appending the scatter brings its terrain and items along")
     dg = bpy.context.evaluated_depsgraph_get()
     dg.update()
+
+    print("Own direction per item")
+    bpy.ops.mesh.primitive_plane_add(size=20.0, location=(0.0, 0.0, 0.0), rotation=(math.radians(30), 0.0, 0.0))
+    slope = bpy.context.object
+    slope.name = "Slope"
+    slope_normal = (slope.matrix_world.to_3x3() @ Vector((0, 0, 1))).normalized()
+    tree_d = make_tree("Dir Tree", height=2.0, radius=0.3)
+    rock_d = make_tree("Dir Rock", height=0.4, radius=0.4)
+    od = bpy.data.objects.new("Dir Scatter", bpy.data.meshes.new("Dir Scatter"))
+    bpy.context.scene.collection.objects.link(od)
+    dm = od.modifiers.new("Scatter", 'SCATTER')
+    dm.surface_add(object=slope)
+    dm.item_add(object=tree_d)
+    dm.item_add(object=rock_d)
+    dm.density = 1.0
+    dm.rotate_min = dm.rotate_max = (0.0, 0.0, 0.0)
+    dm.direction = 1.0
+    rock_item = next(it for it in dm.scatter_items if it.object == rock_d)
+    check(not rock_item.use_direction and abs(rock_item.direction - 1.0) < 1e-6,
+          "a new item follows the scatter's Direction (own direction off, 1 when turned on)")
+    rock_item.use_direction = True
+    rock_item.direction = 0.0
+
+    def ups(name):
+        return [m.to_3x3().normalized().col[2] for n, m in instances(od) if n == name]
+    t_up, r_up = ups("Dir Tree"), ups("Dir Rock")
+    check(t_up and all(u.dot(Vector((0, 0, 1))) > 0.999 for u in t_up),
+          "trees stand straight up on the slope (%d)" % len(t_up))
+    check(r_up and all(u.dot(slope_normal) > 0.999 for u in r_up),
+          "rocks with their own Direction 0 lie along the slope (%d)" % len(r_up))
+    rock_item.direction = 0.5
+    r_half = ups("Dir Rock")
+    want = (slope_normal * 0.5 + Vector((0, 0, 1)) * 0.5).normalized()
+    check(r_half and all(u.dot(want) > 0.999 for u in r_half), "Direction 0.5: half way")
+    rock_item.use_direction = False
+    check(all(u.dot(Vector((0, 0, 1))) > 0.999 for u in ups("Dir Rock")),
+          "turned off again: the scatter's Direction (straight up)")
 except Exception:
     check(False, "the test ran to the end:\n" + traceback.format_exc())
 

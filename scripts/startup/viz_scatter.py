@@ -1375,6 +1375,11 @@ class VIEW3D_PT_scatter_geometry(_ScatterPanel, Panel):
             box.prop(item, "probability")
             box.prop(item, "scale")
             box.prop(item, "z_offset")
+            row = box.row(heading="Own Direction")
+            row.prop(item, "use_direction", text="")
+            sub = row.row()
+            sub.active = item.use_direction
+            sub.prop(item, "direction", slider=True, text="")
             box.prop(item, "collision_radius")
             box.prop(item, "lod_object")
             box.prop(item, "cast_shadows")
@@ -1913,7 +1918,8 @@ class SCATTER_OT_anim_variants(_ScatterOperator, Operator):
         index = next(i for i, it in enumerate(mod.scatter_items) if it.object == src)
         item = mod.scatter_items[index]
         settings = {attr: getattr(item, attr) for attr in (
-            "scale", "z_offset", "collision_radius", "lod_object", "cast_shadows", "use_disabled")}
+            "scale", "z_offset", "collision_radius", "lod_object", "cast_shadows", "use_disabled",
+            "use_direction", "direction")}
         share = item.probability / self.count
         item.probability = share
         coll = _anim_variants_collection(ob)
