@@ -2813,12 +2813,14 @@ static PyObject *viz_traffic_wheel_keys(PyObject * /*self*/, PyObject *args)
     return nullptr;
   }
   const double r = std::max(0.05, radius);
-  std::vector<double> spin(n, 0.0), steer(n, 0.0);
+  std::vector<double> spin(n, 0.0), steer(n, 0.0), dist(n, 0.0), head(n, 0.0);
+  head[0] = n ? yaw[0] : 0.0;
   for (Py_ssize_t i = 1; i < n; i++) {
     const double dx = x[i] - x[i - 1], dy = y[i] - y[i - 1];
     /* Signed distance along the heading (backing up turns the wheels back). */
     const double ds = dx * std::cos(yaw[i]) + dy * std::sin(yaw[i]);
     spin[i] = spin[i - 1] + ds / r;
+    dist[i] = dist[i - 1] + std::abs(ds);
     double dyaw = yaw[i] - yaw[i - 1];
     while (dyaw > M_PI_VIZ) {
       dyaw -= 2 * M_PI_VIZ;
@@ -2826,12 +2828,32 @@ static PyObject *viz_traffic_wheel_keys(PyObject * /*self*/, PyObject *args)
     while (dyaw < -M_PI_VIZ) {
       dyaw += 2 * M_PI_VIZ;
     }
-    steer[i] = std::abs(ds) > 1e-4 ? std::clamp(std::atan2(wheelbase * dyaw, ds), -0.6, 0.6) : steer[i - 1];
+    head[i] = head[i - 1] + dyaw; /* Unwrapped heading. */
   }
-  if (n > 1) {
-    steer[0] = steer[1];
+  /* Steering from the curvature over about 1.5 m of road either side: the paths are made of
+   * short straight pieces, so frame to frame the heading changes in steps. */
+  const double span = 1.5;
+  Py_ssize_t a0 = 0, b0 = 0;
+  for (Py_ssize_t i = 0; i < n; i++) {
+    while (a0 + 1 < i && dist[i] - dist[a0 + 1] >= span) {
+      a0++;
+    }
+    if (b0 < i) {
+      b0 = i;
+    }
+    while (b0 + 1 < n && dist[b0] - dist[i] < span) {
+      b0++;
+    }
+    const double len = dist[b0] - dist[a0];
+    if (len > 0.5) {
+      const double curv = (head[b0] - head[a0]) / len;
+      steer[i] = std::clamp(std::atan(wheelbase * curv), -0.6, 0.6);
+    }
+    else {
+      steer[i] = i ? steer[i - 1] : 0.0; /* Standing: the wheels stay as they are. */
+    }
   }
-  /* Smooth the steering (it comes from small differences). */
+  /* Smooth a little more over time. */
   std::vector<double> sm(n, 0.0);
   for (Py_ssize_t i = 0; i < n; i++) {
     double s = 0.0;
