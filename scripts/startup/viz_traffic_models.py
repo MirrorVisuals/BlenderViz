@@ -306,31 +306,137 @@ def _proxy(scene, coll, to_car, faces, name):
     return out, total
 
 
+WHEEL = re.compile(r"wheel\.(Ft|Bk)\.([LR])", re.I)
+BRAKE = re.compile(r"brake\.(Ft|Bk)\.([LR])", re.I)
+
+
+def _corner(o):
+    """('wheel' or 'brake', 'ft' or 'bk', 'L' or 'R', the corner's root object) for a wheel part."""
+    p = o
+    while p is not None:
+        n = p.name.lower()
+        m = BRAKE.search(p.name)
+        if m:
+            return "brake", m.group(1).lower(), m.group(2).upper(), p
+        m = WHEEL.search(p.name)
+        if m and "brake" not in n:
+            return "wheel", m.group(1).lower(), m.group(2).upper(), p
+        p = p.parent
+    return None
+
+
+def _split(coll):
+    """Sort the car's objects into a body collection and one per wheel / brake, so the wheels can
+    turn. Returns {part key: collection} with keys "body" and (kind, axle, side)."""
+    parts = {c.get("viz_part"): c for c in coll.children if c.get("viz_part")}
+    if parts:
+        return {("body" if k == "body" else tuple(k.split(":"))): c for k, c in parts.items()}
+    out = {}
+    for o in list(coll.all_objects):
+        k = _corner(o)
+        key = ("body" if k is None else (k[0], k[1], k[2]))
+        sub = out.get(key)
+        if sub is None:
+            sub = bpy.data.collections.new("%s %s" % (coll.name, key if key == "body" else " ".join(key)))
+            sub["viz_part"] = "body" if key == "body" else ":".join(key)
+            coll.children.link(sub)
+            out[key] = sub
+        for c in list(o.users_collection):
+            if c is coll or c.name in [x.name for x in coll.children_recursive]:
+                c.objects.unlink(o)
+        sub.objects.link(o)
+    return out
+
+
+def _wheel_centres(coll, to_car):
+    """Centre (in the car's frame) and radius of each wheel corner: {(axle, side): (centre, radius)}."""
+    out = {}
+    for o in list(coll.all_objects):
+        k = _corner(o)
+        if k is None or k[0] != "wheel":
+            continue
+        key = (k[1], k[2])
+        c = to_car @ k[3].matrix_world.translation
+        r = out.get(key, (c, 0.0))[1]
+        if o.type == 'MESH' and o.data.polygons:
+            m = to_car @ o.matrix_world
+            zs = [(m @ Vector(b)).z for b in o.bound_box]
+            r = max(r, (max(zs) - min(zs)) / 2)
+        out[key] = (c, r)
+    return out
+
+
 def _group(name, coll, to_car):
-    """Viewport: the stand-in (the object's own mesh). Render: the full car, instanced."""
+    """Viewport: the stand-in (the object's own mesh). Render: the full car, instanced, its wheels
+    turned by Spin and the front ones steered by Steer (keyed per car by the traffic)."""
+    parts = _split(coll)
+    centres = _wheel_centres(coll, to_car)
     ng = bpy.data.node_groups.new("Viz Car " + name, 'GeometryNodeTree')
     ng.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    spin = ng.interface.new_socket("Spin", in_out='INPUT', socket_type='NodeSocketFloat')
+    steer = ng.interface.new_socket("Steer", in_out='INPUT', socket_type='NodeSocketFloat')
     ng.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
-    n = ng.nodes
+    n, L = ng.nodes, ng.links
     gi, go = n.new("NodeGroupInput"), n.new("NodeGroupOutput")
-    ci = n.new("GeometryNodeCollectionInfo")
-    ci.transform_space = 'ORIGINAL'
-    ci.inputs["Collection"].default_value = coll
-    # Collection instances are placed relative to the collection's offset.
-    m = to_car @ Matrix.Translation(coll.instance_offset)
-    tf = n.new("GeometryNodeTransform")
-    tf.inputs["Translation"].default_value = m.translation
-    tf.inputs["Rotation"].default_value = m.to_euler()
+    join = n.new("GeometryNodeJoinGeometry")
+    y = 0
+
+    def rot(sock, axis):
+        cx = n.new("ShaderNodeCombineXYZ")
+        L.new(sock, cx.inputs[axis])
+        e = n.new("FunctionNodeEulerToRotation")
+        L.new(cx.outputs[0], e.inputs[0])
+        return e.outputs[0]
+
+    for key, sub in sorted(parts.items(), key=lambda kv: str(kv[0])):
+        ci = n.new("GeometryNodeCollectionInfo")
+        ci.transform_space = 'ORIGINAL'
+        ci.inputs["Collection"].default_value = sub
+        ci.location = (0, y)
+        m = to_car @ Matrix.Translation(sub.instance_offset)
+        tf = n.new("GeometryNodeTransform")
+        tf.inputs["Translation"].default_value = m.translation
+        tf.inputs["Rotation"].default_value = m.to_euler()
+        tf.location = (200, y)
+        L.new(ci.outputs[0], tf.inputs["Geometry"])
+        last = tf
+        if key != "body" and (key[1], key[2]) in centres:
+            kind, axle, side = key
+            c = centres[(axle, side)][0]
+            to0 = n.new("GeometryNodeTransform")
+            to0.inputs["Translation"].default_value = -c
+            L.new(last.outputs[0], to0.inputs["Geometry"])
+            last = to0
+            if kind == "wheel":
+                sp = n.new("GeometryNodeTransform")
+                L.new(rot(gi.outputs[spin.identifier], 1), sp.inputs["Rotation"])
+                L.new(last.outputs[0], sp.inputs["Geometry"])
+                last = sp
+            if axle == "ft":
+                st = n.new("GeometryNodeTransform")
+                L.new(rot(gi.outputs[steer.identifier], 2), st.inputs["Rotation"])
+                L.new(last.outputs[0], st.inputs["Geometry"])
+                last = st
+            back = n.new("GeometryNodeTransform")
+            back.inputs["Translation"].default_value = c
+            L.new(last.outputs[0], back.inputs["Geometry"])
+            last = back
+        L.new(last.outputs[0], join.inputs[0])
+        y -= 300
     isv = n.new("GeometryNodeIsViewport")
     sw = n.new("GeometryNodeSwitch")
     sw.input_type = 'GEOMETRY'
-    ng.links.new(ci.outputs[0], tf.inputs["Geometry"])
-    ng.links.new(isv.outputs[0], sw.inputs[0])
-    ng.links.new(tf.outputs[0], sw.inputs[1])
-    ng.links.new(gi.outputs[0], sw.inputs[2])
-    ng.links.new(sw.outputs[0], go.inputs[0])
-    for i, node in enumerate((gi, ci, tf, isv, sw, go)):
-        node.location = (i * 200, 0)
+    L.new(isv.outputs[0], sw.inputs[0])
+    L.new(join.outputs[0], sw.inputs[1])
+    L.new(gi.outputs[0], sw.inputs[2])
+    L.new(sw.outputs[0], go.inputs[0])
+    gi.location, join.location, isv.location, sw.location, go.location = (-400, 0), (1400, 0), (1400, 200), (1600, 0), (1800, 0)
+    ng["spin"], ng["steer"] = spin.identifier, steer.identifier
+    rs = [r for c, r in centres.values() if r > 0.05]
+    ng["radius"] = sum(rs) / len(rs) if rs else 0.33
+    ft = [c for (ax, sd), (c, r) in centres.items() if ax == "ft"]
+    bk = [c for (ax, sd), (c, r) in centres.items() if ax == "bk"]
+    ng["wheelbase"] = (sum(ft, Vector()) / len(ft) - sum(bk, Vector()) / len(bk)).length if ft and bk else 2.8
     return ng
 
 
@@ -361,6 +467,17 @@ def _exclude(scene, coll, state):
 def load(scene, entry):
     """Set up one car of the library in this scene (once)."""
     if entry.collection and entry.proxy and entry.group:
+        if entry.group.get("spin") is None:
+            # Set up before the wheels turned: split the car and rebuild its node group.
+            fr = _frame(entry.collection)
+            if fr is not None:
+                old = entry.group
+                entry.group = _group(entry.name, entry.collection, fr[0])
+                for u in bpy.data.objects:
+                    for md in u.modifiers:
+                        if md.type == 'NODES' and md.node_group == old:
+                            md.node_group = entry.group
+                bpy.data.node_groups.remove(old)
         return True
     path = bpy.path.abspath(entry.filepath)
     if not os.path.isfile(path):
