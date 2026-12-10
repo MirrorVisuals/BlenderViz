@@ -949,10 +949,11 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
 {
   const float base = max(cumulus_altitude - altitude, 100.0f);
   const float thickness = max(cumulus_thickness, 100.0f);
-  /* The sun in the middle of the layer: at sunset the base is lit redder than the top, but one
-   * colour for the layer is close enough. */
-  float sun[3];
-  sun_irradiance_at(altitude + base + 0.5f * thickness, sun);
+  /* The sun at the base and at the top of the layer: low sunlight crosses more air to reach the
+   * base, so at sunset the bottoms of tall clouds glow redder than their tops. */
+  float sun[3], sun_top[3];
+  sun_irradiance_at(altitude + base, sun);
+  sun_irradiance_at(altitude + base + thickness, sun_top);
   const float size = max(cumulus_size, 0.05f);
   return SVMNodeTexSkyCumulusData{
       .sun_x = sun[0],
@@ -979,6 +980,9 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
       .stamp_id = cumulus_stamp_handle.empty() ? -1 : cumulus_stamp_handle.kernel_id(),
       .stamp_size = 3.8f * size,
       .clusters = clamp(cumulus_clusters, 0.0f, 1.0f),
+      .sun_top_x = sun_top[0],
+      .sun_top_y = sun_top[1],
+      .sun_top_z = sun_top[2],
   };
 }
 

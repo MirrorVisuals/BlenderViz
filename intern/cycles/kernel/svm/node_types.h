@@ -854,7 +854,7 @@ static_assert(sizeof(SVMNodeTexSkyCloudsData) % sizeof(uint) == 0);
 
 /* BlenderViz: Sky Texture cumulus clouds (kernel/svm/sky_cumulus.h), lengths in km. */
 struct SVMNodeTexSkyCumulusData {
-  /* Sun irradiance in the middle of the cloud layer (XYZ). */
+  /* Sun irradiance at the base of the cloud layer (XYZ); at its top in sun_top_*. */
   float sun_x;
   float sun_y;
   float sun_z;
@@ -888,6 +888,10 @@ struct SVMNodeTexSkyCumulusData {
   float stamp_size;
   /* Clouds gathered in groups, 0..1. */
   float clusters;
+  /* Sun irradiance at the top of the layer (XYZ): at sunset the base is lit redder. */
+  float sun_top_x;
+  float sun_top_y;
+  float sun_top_z;
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);
