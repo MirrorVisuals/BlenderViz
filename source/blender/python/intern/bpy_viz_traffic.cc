@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -53,8 +55,75 @@ static int bisect_right(const std::vector<double> &a, double x)
   return int(std::upper_bound(a.begin(), a.end(), x) - a.begin());
 }
 
+/** The add-on's Python random number generator: its own methods, in the add-on's order. */
+struct Rng {
+  PyObject *obj = nullptr;
+  bool *error = nullptr;
+
+  PyObject *call(const char *method, PyObject *args)
+  {
+    if (*error || args == nullptr) {
+      Py_XDECREF(args);
+      *error = true;
+      return nullptr;
+    }
+    PyObject *fn = PyObject_GetAttrString(obj, method);
+    PyObject *r = fn ? PyObject_CallObject(fn, args) : nullptr;
+    Py_XDECREF(fn);
+    Py_DECREF(args);
+    if (r == nullptr) {
+      *error = true;
+    }
+    return r;
+  }
+  double num(PyObject *r)
+  {
+    if (r == nullptr) {
+      return 0.0;
+    }
+    const double v = PyFloat_AsDouble(r);
+    Py_DECREF(r);
+    return v;
+  }
+  int whole(PyObject *r)
+  {
+    if (r == nullptr) {
+      return 0;
+    }
+    const int v = int(PyLong_AsLong(r));
+    Py_DECREF(r);
+    return v;
+  }
+  double random() { return num(call("random", PyTuple_New(0))); }
+  double uniform(double a, double b) { return num(call("uniform", Py_BuildValue("(dd)", a, b))); }
+  double expovariate(double l) { return num(call("expovariate", Py_BuildValue("(d)", l))); }
+  int randrange(int n) { return whole(call("randrange", Py_BuildValue("(i)", n))); }
+  /** `choice(seq)` for a sequence of length n: the index. */
+  int choice(int n)
+  {
+    PyObject *range = PyObject_CallFunction((PyObject *)&PyRange_Type, "n", Py_ssize_t(n));
+    return whole(call("choice", range ? Py_BuildValue("(N)", range) : nullptr));
+  }
+  /** `choices(population, weights)[0]`: the index. */
+  int choices(const std::vector<double> &weights)
+  {
+    PyObject *range = PyObject_CallFunction((PyObject *)&PyRange_Type, "n", Py_ssize_t(weights.size()));
+    PyObject *w = PyList_New(Py_ssize_t(weights.size()));
+    for (size_t i = 0; i < weights.size(); i++) {
+      PyList_SET_ITEM(w, i, PyFloat_FromDouble(weights[i]));
+    }
+    PyObject *r = call("choices", range ? Py_BuildValue("(NN)", range, w) : nullptr);
+    if (r == nullptr) {
+      return 0;
+    }
+    const int v = int(PyLong_AsLong(PyList_GetItem(r, 0)));
+    Py_DECREF(r);
+    return v;
+  }
+};
+
 struct Consts {
-  double ACC, DEC, GAP0, HEADWAY, AMBER, ALL_RED, PED_CLEAR, LC_SIGNAL, LC_MOVE, BLINK;
+  double ACC, DEC, GAP0, HEADWAY, AMBER, ALL_RED, PED_CLEAR, LC_SIGNAL, LC_MOVE, BLINK, ZEBRA, APPROACH;
 };
 
 struct Line {
@@ -86,13 +155,15 @@ struct Line {
 };
 
 enum { END_NONE = 0, END_OPEN = 1, END_JUNCTION = 2 };
-enum { STOP_SIGNAL = 0, STOP_ZEBRA = 1, STOP_JSIGNAL = 2, STOP_GIVEWAY = 3 };
+enum { STOP_SIGNAL = 0, STOP_ZEBRA = 1, STOP_JSIGNAL = 2, STOP_GIVEWAY = 3, STOP_LIGHT = 4 };
 
 struct Stop {
   double ss = 0;
   int kind = 0;
-  /* Signal: the crossing's lights. */
-  double green = 0, walk = 0, offset = 0;
+  /* Signal: the crossing's lights; light: a drawn traffic light (cycle). */
+  double green = 0, walk = 0, offset = 0, cycle = 0;
+  /* The crossing (index into the walkers' counts), -1: none. */
+  int key = -1;
   /* Junction stops. */
   int junction = -1, arm = -1, n = 0, g = 0;
 };
@@ -104,6 +175,7 @@ struct Track {
   /* Lane. */
   int line = -1, d = 1, k = 0;
   double a = 0, b = 0, off = 0, flow = 0;
+  int road = -1;
   int start_kind = END_NONE, start_j = -1, start_arm = -1;
   int end_kind = END_NONE, end_j = -1, end_arm = -1;
   std::vector<int> turns;
@@ -130,6 +202,13 @@ struct Junction {
   bool signals = false;
   double left = 0, right = 0, green = 0, arrow = 0, walk = 0, offset = 0;
   std::vector<int> group_of, opposite;
+  std::vector<int> keys; /* Crossing key of each arm. */
+  /* Geometry, for walkers going round corners. */
+  V3 at;
+  double R = 0;
+  std::vector<V3> arm_u, arm_p;
+  std::vector<double> arm_half;
+  std::vector<int> arm_side;
   int holder = -1, banned = -1;
   double since = 0.0, ban_until = -1e9;
 };
@@ -220,6 +299,91 @@ struct Reader {
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name Walkers
+ * \{ */
+
+enum { XREF_CROSSING = 0, XREF_JUNCTION = 1, XREF_LINE = 2 };
+
+/** What a crossing is: a mid-block crossing, a junction arm or a crossing of a drawn walk line. */
+struct Xref {
+  int kind = XREF_CROSSING;
+  int key = -1;
+  /* Crossing. */
+  bool signals = false;
+  double s = 0, green = 0, walk = 0, offset = 0;
+  int road = -1;
+  /* Junction. */
+  int junction = -1, arm = -1;
+  /* Walk line crossing. */
+  bool has_light = false;
+  double cycle = 0, lwalk = 0, loffset = 0, spacing = 0.8;
+  double in = 0, out = 0, s_road = 0, zh = 0;
+  int jx_junction = -1, jx_arm = -1;
+};
+
+/** One side of a road stretch: a pavement. */
+struct Pavement {
+  int road = -1, line = -1, other = -1, side = 1;
+  double a = 0, b = 0, half = 0, pw = 0, kerb = 0, dens = 0, cross = 0;
+  bool cyclic = false;
+  int end_a_j = -1, end_a_arm = -1, end_b_j = -1, end_b_arm = -1;
+  std::vector<std::pair<double, int>> crossings; /* (s, xref). */
+};
+
+struct WLink {
+  int other = 0;
+  double s = 0;
+  int dd = 1;
+};
+
+/** A walk line drawn by the user. */
+struct WLine {
+  int line = -1, direction = 0; /* 0: both ways, 1: forward, -1: backward. */
+  double width = 0, dens = 0;
+  bool cyclic = false;
+  std::vector<int> crossings; /* xrefs */
+  std::vector<WLink> links_a, links_b;
+};
+
+struct PedType {
+  double speed = 1.3;
+  int n = 1, idle_n = 0, idle_step = 2;
+  bool idle = false;
+  std::vector<double> prog, together;
+};
+
+/** Where someone walks: a pavement (0) or a walk line (1). */
+struct WalkRef {
+  int kind = 0, index = 0;
+  bool operator==(const WalkRef &o) const { return kind == o.kind && index == o.index; }
+};
+
+struct Ped {
+  int id = 0, typ = 0, dir = 1;
+  WalkRef walk;
+  double s = 0, u = 0, ut = 0, v = 0, vb = 0, walked = 0;
+  bool has_path = false;
+  std::vector<V3> pts;
+  std::vector<double> acc;
+  double ps = 0;
+  int wait = -1;
+  int xref = -1; /* The crossing, -1: none. */
+  WalkRef then_walk;
+  double then_s = 0, then_u = 0;
+  int then_d = 1;
+  bool standing = false, on_road = false, gone = false, goal = false;
+  double t_stand = 0;
+  bool has_face = false;
+  V3 face;
+  bool has_slot = false;
+  int slot_key = 0, slot_side = 0, slot_idx = 0;
+  double slot_s = 0, slot_u = 0;
+  std::vector<std::array<double, 8>> frames;
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name The simulation
  * \{ */
 
@@ -232,70 +396,31 @@ struct Sim {
   int n_colours = 0;
   double fps = 30, t = -30.0;
   int f0 = 1, f1 = 250;
-  PyObject *rng = nullptr;
   bool error = false;
+
+  /* Walkers on each crossing, and waiting at it (by crossing key). */
+  std::vector<int> on_zebra, wanting;
+  bool zon(int key) const
+  {
+    return key >= 0 && key < int(on_zebra.size()) && on_zebra[key] > 0;
+  }
+  bool zwant(int key) const
+  {
+    return key >= 0 && key < int(wanting.size()) && wanting[key] > 0;
+  }
 
   std::vector<Car> cars; /* Car storage; the lists below hold indices. */
   std::vector<int> alive, done;
   std::vector<std::vector<int>> on;
   std::vector<std::vector<int>> merging;
 
-  /* Random numbers: the Python generator's own methods, in the same order as the add-on. */
-  double rng_call(const char *method, const char *fmt, double a = 0, double b = 0)
-  {
-    if (error) {
-      return 0.0;
-    }
-    PyObject *r = fmt ? PyObject_CallMethod(rng, method, fmt, a, b) :
-                        PyObject_CallMethod(rng, method, nullptr);
-    if (r == nullptr) {
-      error = true;
-      return 0.0;
-    }
-    const double v = PyFloat_AsDouble(r);
-    Py_DECREF(r);
-    return v;
-  }
-  double random() { return rng_call("random", nullptr); }
-  double uniform(double a, double b) { return rng_call("uniform", "dd", a, b); }
-  double expovariate(double l) { return rng_call("expovariate", "d", l); }
-  int choice(int n)
-  {
-    if (error) {
-      return 0;
-    }
-    PyObject *range = PyObject_CallFunction((PyObject *)&PyRange_Type, "n", Py_ssize_t(n));
-    PyObject *r = range ? PyObject_CallMethod(rng, "choice", "O", range) : nullptr;
-    Py_XDECREF(range);
-    if (r == nullptr) {
-      error = true;
-      return 0;
-    }
-    const int v = int(PyLong_AsLong(r));
-    Py_DECREF(r);
-    return v;
-  }
-  int choices(const std::vector<double> &weights)
-  {
-    if (error) {
-      return 0;
-    }
-    PyObject *range = PyObject_CallFunction((PyObject *)&PyRange_Type, "n", Py_ssize_t(weights.size()));
-    PyObject *w = PyList_New(Py_ssize_t(weights.size()));
-    for (size_t i = 0; i < weights.size(); i++) {
-      PyList_SET_ITEM(w, i, PyFloat_FromDouble(weights[i]));
-    }
-    PyObject *r = range ? PyObject_CallMethod(rng, "choices", "OO", range, w) : nullptr;
-    Py_XDECREF(range);
-    Py_DECREF(w);
-    if (r == nullptr) {
-      error = true;
-      return 0;
-    }
-    const int v = int(PyLong_AsLong(PyList_GetItem(r, 0)));
-    Py_DECREF(r);
-    return v;
-  }
+  /* Random numbers: the cars' and the walkers' Python generators. */
+  Rng rc, rp;
+  double random() { return rc.random(); }
+  double uniform(double a, double b) { return rc.uniform(a, b); }
+  double expovariate(double l) { return rc.expovariate(l); }
+  int choice(int n) { return rc.choice(n); }
+  int choices(const std::vector<double> &weights) { return rc.choices(weights); }
 
   /* -- Signals. */
 
@@ -304,6 +429,61 @@ struct Sim {
     const double cyc = st.green + K.AMBER + K.ALL_RED + st.walk + K.PED_CLEAR;
     const double x = pymod(tt + st.offset, cyc);
     return x < st.green ? 'G' : (x < st.green + K.AMBER ? 'A' : 'R');
+  }
+
+  /** A mid-block crossing with lights: the walkers' light. */
+  char crossing_walk(double green, double walk, double offset, double tt) const
+  {
+    const double cyc = green + K.AMBER + K.ALL_RED + walk + K.PED_CLEAR;
+    const double x = pymod(tt + offset, cyc);
+    const double w0 = green + K.AMBER + K.ALL_RED;
+    return (w0 <= x && x < w0 + walk) ? 'G' : 'R';
+  }
+
+  /** A drawn traffic light: (cars, walkers). */
+  void light_state(double cycle, double walk, double offset, double tt, char &car, char &w) const
+  {
+    const double cyc = std::max(cycle, walk + K.PED_CLEAR + K.AMBER + K.ALL_RED + 4.0);
+    const double x = pymod(tt + offset, cyc);
+    w = x < walk ? 'G' : 'R';
+    if (x < walk + K.PED_CLEAR) {
+      car = 'R';
+    }
+    else if (x < cyc - K.AMBER - K.ALL_RED) {
+      car = 'G';
+    }
+    else if (x < cyc - K.ALL_RED) {
+      car = 'A';
+    }
+    else {
+      car = 'R';
+    }
+  }
+
+  /** A junction arm: the walkers' light. */
+  char arm_walk(const Junction &J, int n_groups, int g, double tt) const
+  {
+    const double arrow = J.arrow > 0 ? J.arrow + K.AMBER + K.ALL_RED : 0.0;
+    const double slot = J.green + K.AMBER + K.ALL_RED + arrow;
+    const bool own = n_groups < 2;
+    const double walk = (J.walk > 0 && own) ? J.walk + K.PED_CLEAR : 0.0;
+    const double cyc = n_groups * slot + walk;
+    const double x = pymod(tt + J.offset, cyc);
+    char w = 'R';
+    if (J.walk > 0) {
+      if (own) {
+        w = (n_groups * slot <= x && x < n_groups * slot + J.walk) ? 'G' : 'R';
+      }
+      else {
+        const double span = std::min(J.walk, J.green - 2.0);
+        for (int h = 0; h < n_groups; h++) {
+          if (h != g && h * slot <= x && x < h * slot + span) {
+            w = 'G';
+          }
+        }
+      }
+    }
+    return w;
   }
 
   char arm_state(const Junction &J, int n_groups, int g, double tt, bool far) const
@@ -573,6 +753,862 @@ struct Sim {
     return K.ACC * (1 - std::pow(v / std::max(0.1, v0), 4) - std::pow(ss / std::max(0.1, gap), 2));
   }
 
+  /* -- Walkers. */
+
+  bool peds_on = false;
+  std::vector<Pavement> pavs;
+  std::vector<WLine> wlines;
+  std::vector<Xref> xrefs;
+  std::vector<PedType> types;
+  std::vector<std::array<int, 4>> ends; /* (junction, arm, side 'L'/'R', pavement * 2 + end_b). */
+  std::vector<Ped> peds;
+  std::vector<int> ped_alive, ped_done;
+  std::vector<std::array<double, 3>> arrive;      /* (pavement, end_b, time) */
+  std::vector<std::array<double, 3>> line_arrive; /* (walk line, end_b, time) */
+  std::map<std::pair<int, int>, std::set<int>> queue;
+  double ped_fps = 30;
+
+  /* Pavement and walk line geometry. */
+  V3 pav_point(const Pavement &w, double s, double u) const
+  {
+    V3 p, t_, n;
+    lines[w.line].at(s, p, t_, n);
+    const double z = u >= 0.0 ? w.kerb : 0.0;
+    return p + n * (w.side * (w.half + u)) + V3{0, 0, z};
+  }
+  V3 line_point(const WLine &wl, double s, double u) const
+  {
+    V3 p, t_, n;
+    lines[wl.line].at(s, p, t_, n);
+    return p + n * u;
+  }
+  V3 point(WalkRef w, double s, double u) const
+  {
+    return w.kind == 0 ? pav_point(pavs[w.index], s, u) : line_point(wlines[w.index], s, u);
+  }
+  const Line &line_of(WalkRef w) const
+  {
+    return lines[w.kind == 0 ? pavs[w.index].line : wlines[w.index].line];
+  }
+  void u_range(WalkRef w, double &lo, double &hi) const
+  {
+    if (w.kind == 0) {
+      lo = 0.35;
+      hi = std::max(0.4, pavs[w.index].pw - 0.45);
+    }
+    else {
+      const double h = std::max(0.05, wlines[w.index].width / 2 - 0.3);
+      lo = -h;
+      hi = h;
+    }
+  }
+  void band(WalkRef w, int d, double &lo, double &hi) const
+  {
+    u_range(w, lo, hi);
+    if (hi - lo < 0.9) {
+      return;
+    }
+    if (w.kind == 0) {
+      const double mid = (lo + hi) / 2;
+      if (d * pavs[w.index].side > 0) {
+        hi = mid - 0.1;
+      }
+      else {
+        lo = mid + 0.1;
+      }
+    }
+    else {
+      if (d > 0) {
+        hi = -0.1;
+      }
+      else {
+        lo = 0.1;
+      }
+    }
+  }
+  double right_sign(WalkRef w, int d) const
+  {
+    if (w.kind == 0) {
+      return d * pavs[w.index].side > 0 ? -1.0 : 1.0;
+    }
+    return -double(d);
+  }
+  double keep_right(WalkRef w, int d)
+  {
+    double lo, hi;
+    band(w, d, lo, hi);
+    return rp.uniform(lo, hi);
+  }
+
+  static void set_path(Ped &p, std::vector<V3> pts)
+  {
+    p.acc.assign(1, 0.0);
+    for (size_t i = 1; i < pts.size(); i++) {
+      p.acc.push_back(p.acc.back() + (pts[i] - pts[i - 1]).length());
+    }
+    p.pts = std::move(pts);
+    p.has_path = true;
+  }
+
+  static void along(const Ped &p, double s, V3 &pos, V3 &d)
+  {
+    s = std::min(std::max(s, 0.0), p.acc.back());
+    const int i = std::min(int(p.acc.size()) - 2, std::max(0, bisect_right(p.acc, s) - 1));
+    const double seg = p.acc[i + 1] - p.acc[i];
+    const double f = seg > 1e-9 ? (s - p.acc[i]) / seg : 0.0;
+    d = p.pts[i + 1] - p.pts[i];
+    d.z = 0.0;
+    const double l = d.length();
+    pos = lerp(p.pts[i], p.pts[i + 1], f);
+    d = l > 1e-9 ? d * (1.0 / l) : V3{1, 0, 0};
+  }
+
+  static double stop_goal(double walked, double rest, double cycle, const std::vector<double> &together)
+  {
+    const double end = walked + rest;
+    double best = 0;
+    bool have = false;
+    for (double ph : together) {
+      for (int c = -1; c <= 1; c++) {
+        const double g = (std::floor(end / cycle) + c) * cycle + ph;
+        if (!have || std::abs(g - end) < std::abs(best - end)) {
+          best = g;
+          have = true;
+        }
+      }
+    }
+    return best;
+  }
+
+  int new_ped(WalkRef w, double s, int d, double /*t*/)
+  {
+    Ped p;
+    p.id = int(peds.size());
+    p.typ = rp.randrange(int(types.size()));
+    const PedType &ty = types[p.typ];
+    p.walk = w;
+    p.s = s;
+    p.dir = d;
+    p.u = p.ut = keep_right(w, d);
+    p.v = p.vb = ty.speed * rp.uniform(0.92, 1.08);
+    p.walked = rp.uniform(0.0, ty.prog.back());
+    peds.push_back(std::move(p));
+    return int(peds.size()) - 1;
+  }
+
+  int line_dir(const WLine &wl)
+  {
+    if (wl.direction == 1) {
+      return 1;
+    }
+    if (wl.direction == -1) {
+      return -1;
+    }
+    return rp.choice(2) == 0 ? 1 : -1;
+  }
+  static bool enters(const WLine &wl, bool end_b)
+  {
+    return wl.direction == 0 || (wl.direction == 1 && !end_b) || (wl.direction == -1 && end_b);
+  }
+
+  void peds_init()
+  {
+    on_zebra.assign(on_zebra.size(), 0);
+    if (types.empty()) {
+      return;
+    }
+    for (int wi = 0; wi < int(pavs.size()); wi++) {
+      const Pavement &w = pavs[wi];
+      if (w.dens <= 0) {
+        continue;
+      }
+      const int n = int(std::nearbyint((w.b - w.a) * w.dens));
+      for (int i = 0; i < n && !error; i++) {
+        const double s = rp.uniform(w.a, w.b);
+        const int d = rp.choice(2) == 0 ? 1 : -1;
+        ped_alive.push_back(new_ped({0, wi}, s, d, -30.0));
+      }
+      for (int e = 0; e < 2; e++) {
+        const int ej = e == 0 ? w.end_a_j : w.end_b_j;
+        if (ej < 0 && !w.cyclic) {
+          arrive.push_back({double(wi), double(e), rp.expovariate(w.dens * 1.3 / 2.0) - 30.0});
+        }
+      }
+    }
+    for (int li = 0; li < int(wlines.size()); li++) {
+      const WLine &wl = wlines[li];
+      if (wl.dens <= 0) {
+        continue;
+      }
+      const double L = lines[wl.line].length;
+      const int n = int(std::nearbyint(L * wl.dens));
+      for (int i = 0; i < n && !error; i++) {
+        const double s = rp.uniform(0.0, L);
+        const int d = line_dir(wl);
+        ped_alive.push_back(new_ped({1, li}, s, d, -30.0));
+      }
+      for (int e = 0; e < 2; e++) {
+        const auto &links = e == 0 ? wl.links_a : wl.links_b;
+        if (!wl.cyclic && links.empty() && enters(wl, e == 1)) {
+          line_arrive.push_back({double(li), double(e), rp.expovariate(wl.dens * 1.3 / 2.0) - 30.0});
+        }
+      }
+    }
+  }
+
+  /* -- Signals and zebras. */
+
+  char walk_light(const Xref &x, double tt) const
+  {
+    if (x.kind == XREF_LINE) {
+      if (!x.has_light) {
+        return 'G';
+      }
+      char car, w;
+      light_state(x.cycle, x.lwalk, x.loffset, tt, car, w);
+      return w;
+    }
+    if (x.kind == XREF_CROSSING) {
+      return x.signals ? crossing_walk(x.green, x.walk, x.offset, tt) : 'G';
+    }
+    const Junction &J = juncs[x.junction];
+    int n_groups = 0;
+    for (int g : J.group_of) {
+      n_groups = std::max(n_groups, g + 1);
+    }
+    return arm_walk(J, n_groups, J.group_of[x.arm], tt);
+  }
+
+  double time_left(const Xref &x, double tt) const
+  {
+    for (int k = 1; k < 120; k++) {
+      if (walk_light(x, tt + 0.5 * k) != 'G') {
+        return 0.5 * (k - 1);
+      }
+    }
+    return 60.0;
+  }
+
+  /** A zebra without lights: no car on it or too close to stop. */
+  bool zebra_clear(int road, double s_at, double half) const
+  {
+    for (int ci : alive) {
+      const Car &c = cars[ci];
+      const Track &tr = tracks[c.track];
+      if (!tr.lane || tr.road != road) {
+        continue;
+      }
+      const double sr = tr.d > 0 ? tr.a + c.s : tr.b - c.s;
+      const double d_ = (s_at - sr) * tr.d - c.L / 2 - half;
+      if (-(c.L + 2 * half + 0.5) < d_ && d_ <= 0.0) {
+        return false;
+      }
+      if (0.0 < d_ && d_ < c.v * c.v / (2 * 3.0) + 2.0 && c.v > 0.5) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool may_cross(const Ped &p, double tt) const
+  {
+    const Xref &x = xrefs[p.xref];
+    const double across = p.wait + 2 < int(p.acc.size()) ? p.acc[p.wait + 2] - p.acc[p.wait] : 8.0;
+    if (x.kind == XREF_LINE && !x.has_light) {
+      return zebra_clear(x.road, x.s_road, x.zh);
+    }
+    if (x.kind == XREF_CROSSING && !x.signals) {
+      return zebra_clear(x.road, x.s, K.ZEBRA / 2);
+    }
+    if (walk_light(x, tt) != 'G') {
+      return false;
+    }
+    if (x.kind == XREF_JUNCTION) {
+      for (int ci : alive) {
+        const Car &c = cars[ci];
+        const Track &tr = tracks[c.track];
+        if (!tr.lane && tr.junction == x.junction && tracks[tr.exit].start_arm == x.arm &&
+            tr.length - (c.s + c.L / 2) < 4.0)
+        {
+          return false; /* A car about to turn in over the crossing. */
+        }
+        if (tr.lane && tr.start_kind == END_JUNCTION && tr.start_j == x.junction &&
+            tr.start_arm == x.arm && c.s - c.L / 2 < K.ZEBRA + 0.5)
+        {
+          return false; /* One just driving out over it. */
+        }
+        if (tr.lane && tr.end_kind == END_JUNCTION && tr.end_j == x.junction && tr.end_arm == x.arm &&
+            c.s + c.L / 2 > tr.length - K.ZEBRA - 0.5)
+        {
+          return false; /* One going in over it. */
+        }
+      }
+    }
+    return time_left(x, tt) + K.PED_CLEAR >= across / std::max(0.5, p.v);
+  }
+
+  /* -- Moving. */
+
+  int take_slot(int key, int side, int limit)
+  {
+    std::set<int> &taken = queue[{key, side}];
+    int idx = 0;
+    while (idx < limit - 1 && taken.count(idx)) {
+      idx++;
+    }
+    taken.insert(idx);
+    return idx;
+  }
+
+  void start_crossing(Ped &p, double s_c, int xi)
+  {
+    const Pavement &w = pavs[p.walk.index];
+    const WalkRef o{0, w.other};
+    const Pavement &ow = pavs[w.other];
+    const int key = xrefs[xi].key;
+    const int idx = take_slot(key, w.side, 64);
+    const int row = idx / 3, j = idx % 3;
+    const double off = -w.side * (0.25 + 0.55 * j) + rp.uniform(-0.05, 0.05);
+    const double sk = s_c + off;
+    const V3 cur = pav_point(w, p.s, p.u);
+    const V3 kerb = pav_point(w, sk, 0.3 + 0.55 * row);
+    p.has_slot = true;
+    p.slot_key = key;
+    p.slot_side = w.side;
+    p.slot_idx = idx;
+    p.slot_s = sk;
+    p.slot_u = 0.3 + 0.55 * row;
+    const V3 edge = pav_point(w, sk, -0.15);
+    const V3 edge2 = pav_point(ow, sk, -0.15);
+    const V3 kerb2 = pav_point(ow, sk, 0.3);
+    const int d2 = rp.random() < 0.7 ? p.dir : -p.dir;
+    const double u2 = keep_right(o, d2);
+    const double s2 = sk + d2 * 1.5;
+    const V3 exitp = pav_point(ow, s2, u2);
+    const V3 back = pav_point(ow, sk, std::min(std::max(u2, 1.5), std::max(0.4, ow.pw - 0.45)));
+    const double u_app = std::min(std::max(1.4, 0.3 + 0.55 * row + 0.6), std::max(0.4, w.pw - 0.45));
+    std::vector<V3> pts{cur};
+    int n_app = 0;
+    if (u_app > 0.3 + 0.55 * row + 0.3) {
+      pts.push_back(pav_point(w, p.s, u_app));
+      pts.push_back(pav_point(w, sk, u_app));
+      n_app = 2;
+    }
+    for (const V3 &q : {kerb, edge, edge2, kerb2, back, exitp}) {
+      pts.push_back(q);
+    }
+    set_path(p, std::move(pts));
+    p.ps = 0.0;
+    p.wait = 1 + n_app;
+    p.xref = xi;
+    p.then_walk = o;
+    p.then_s = s2;
+    p.then_d = d2;
+    p.then_u = u2;
+    V3 f = edge2 - edge;
+    const double l = f.length();
+    p.face = l > 0 ? f * (1.0 / l) : f;
+    p.has_face = true;
+    wanting[key]++;
+  }
+
+  static bool meet(const V3 &p, const V3 &dp, const V3 &q, const V3 &dq, V3 &r)
+  {
+    const double den = dp.x * dq.y - dp.y * dq.x;
+    if (std::abs(den) < 1e-6) {
+      return false;
+    }
+    const V3 w = q - p;
+    const double a = (w.x * dq.y - w.y * dq.x) / den;
+    r = p + dp * a;
+    return true;
+  }
+
+  std::vector<V3> corner(
+      const Junction &J, int arm_a, char side_a, int arm_b, char side_b, double u_a, double u_b,
+      const V3 &p0, const V3 &p1) const
+  {
+    auto kerb_line = [&](int arm, char side, double u, V3 &p, V3 &d) {
+      const V3 ua = J.arm_u[arm];
+      const V3 right{ua.y, -ua.x, 0.0};
+      const double h = J.arm_half[arm] + u;
+      p = J.arm_p[arm] + (side == 'R' ? right * h : right * -h);
+      d = ua * -1.0;
+    };
+    V3 pa, da, pb, db, c;
+    kerb_line(arm_a, side_a, u_a, pa, da);
+    kerb_line(arm_b, side_b, u_b, pb, db);
+    if (!meet(pa, da, pb, db, c) || (c - J.at).length() > 3 * J.R) {
+      c = (p0 + p1) * 0.5;
+    }
+    c = {c.x, c.y, (p0.z + p1.z) / 2};
+    std::vector<V3> out;
+    for (int i = 0; i <= 10; i++) {
+      const double f = i / 10.0;
+      out.push_back(p0 * ((1 - f) * (1 - f)) + c * (2 * f * (1 - f)) + p1 * (f * f));
+    }
+    return out;
+  }
+
+  void start_corner(Ped &p, int j, int arm, char armside)
+  {
+    const Junction &J = juncs[j];
+    const int n = int(J.arm_u.size());
+    int nb;
+    char nside;
+    if (armside == 'L') {
+      nb = (arm + 1) % n;
+      nside = 'R';
+    }
+    else {
+      nb = ((arm - 1) % n + n) % n;
+      nside = 'L';
+    }
+    int target = -1;
+    for (const auto &e : ends) {
+      if (e[0] == j && e[1] == nb && e[2] == nside) {
+        target = e[3];
+      }
+    }
+    if (target < 0 || nb == arm) {
+      p.dir = -p.dir; /* Nowhere to go: turn back. */
+      return;
+    }
+    const int w2 = target / 2;
+    const bool end_b = target % 2 == 1;
+    const Pavement &W2 = pavs[w2];
+    const double u2 = std::min(std::max(0.35, p.u), std::max(0.4, W2.pw - 0.45));
+    const double s2 = end_b ? W2.b : W2.a;
+    const int d2 = end_b ? -1 : 1;
+    const V3 p0 = pav_point(pavs[p.walk.index], p.s, p.u);
+    const V3 p1 = pav_point(W2, s2, u2);
+    set_path(p, corner(J, arm, armside, nb, nside, p.u, u2, p0, p1));
+    p.ps = 0.0;
+    p.wait = -1;
+    p.xref = -1;
+    p.then_walk = {0, w2};
+    p.then_s = s2;
+    p.then_d = d2;
+    p.then_u = u2;
+    p.ut = keep_right({0, w2}, d2);
+  }
+
+  struct Ent {
+    double s, u, v;
+    int dir;
+    int ped; /* -1: someone waiting (obstacle). */
+  };
+
+  void give_way(const std::vector<int> &lst, const std::vector<std::pair<double, double>> &obstacles, double dt)
+  {
+    std::vector<Ent> ents;
+    for (int qi : lst) {
+      const Ped &q = peds[qi];
+      ents.push_back({q.s, q.u, q.v, q.dir, qi});
+    }
+    for (const auto &[s_, u_] : obstacles) {
+      ents.push_back({s_, u_, 0.0, 0, -1});
+    }
+    for (int pi : lst) {
+      Ped &p = peds[pi];
+      double lo, hi;
+      u_range(p.walk, lo, hi);
+      const Ent *blocker = nullptr;
+      double bd = 9.0;
+      for (const Ent &e : ents) {
+        if (e.ped == pi) {
+          continue;
+        }
+        const double ds = (e.s - p.s) * p.dir;
+        const double look = e.dir == p.dir ? 2.0 : 3.2;
+        if (0.0 < ds && ds < look && std::abs(e.u - p.u) < 0.6 && ds < bd) {
+          if (e.dir == p.dir && e.v >= p.vb - 0.02) {
+            continue; /* Going the same way, as fast: no matter. */
+          }
+          blocker = &e;
+          bd = ds;
+        }
+      }
+      p.v = p.vb;
+      if (blocker != nullptr) {
+        const Ent q = *blocker;
+        const double right = right_sign(p.walk, p.dir);
+        bool moved = false;
+        for (double side : {right, -right}) {
+          const double u2 = q.u + side * 0.7;
+          if (lo <= u2 && u2 <= hi) {
+            bool busy = false;
+            for (const Ent &e : ents) {
+              if (e.ped != pi && e.ped != q.ped && std::abs(e.s - p.s) < 2.5 && std::abs(e.u - u2) < 0.5) {
+                busy = true;
+                break;
+              }
+            }
+            if (!busy) {
+              p.ut = u2;
+              moved = true;
+              break;
+            }
+          }
+        }
+        if (!moved) {
+          p.v = q.dir == p.dir ? std::min(p.vb, q.v) : 0.4; /* Behind them, or squeeze past. */
+        }
+      }
+      else if (hi - lo >= 0.9) {
+        double b0, b1;
+        band(p.walk, p.dir, b0, b1);
+        if (!(b0 <= p.ut && p.ut <= b1)) {
+          const double u2 = std::min(std::max(p.ut, b0), b1);
+          bool busy = false;
+          for (const Ent &e : ents) {
+            if (e.ped != pi && std::abs(e.s - p.s) < 2.5 && std::abs(e.u - u2) < 0.5) {
+              busy = true;
+              break;
+            }
+          }
+          if (!busy) {
+            p.ut = u2; /* Back to their own side. */
+          }
+        }
+      }
+      const double step = 1.0 * dt;
+      p.u += std::max(-step, std::min(step, p.ut - p.u));
+    }
+  }
+
+  void start_line_crossing(Ped &p, int xi)
+  {
+    const Xref &cx = xrefs[xi];
+    const WLine &wl = wlines[p.walk.index];
+    const int d = p.dir;
+    const double entry = d > 0 ? cx.in : cx.out;
+    const double leave = d > 0 ? cx.out : cx.in;
+    const double sp = cx.has_light ? cx.spacing : 0.8;
+    double lo, hi;
+    u_range(p.walk, lo, hi);
+    const int ncol = std::max(1, int((hi - lo) / sp) + 1);
+    std::vector<double> cols;
+    if (ncol > 1) {
+      for (int i = 0; i < ncol; i++) {
+        cols.push_back(lo + (hi - lo) * (i + 0.5) / ncol);
+      }
+    }
+    else {
+      cols.push_back((lo + hi) / 2);
+    }
+    std::stable_sort(cols.begin(), cols.end(), [d](double a, double b) { return a * d < b * d; });
+    const int idx = take_slot(cx.key, d, 256);
+    const int row = idx / int(cols.size()), j = idx % int(cols.size());
+    const double u = cols[j];
+    const double s_slot = entry - d * (0.4 + row * sp);
+    p.has_slot = true;
+    p.slot_key = cx.key;
+    p.slot_side = d;
+    p.slot_idx = idx;
+    p.slot_s = s_slot;
+    p.slot_u = u;
+    std::vector<V3> pts{line_point(wl, p.s, p.u),
+                        line_point(wl, s_slot, u),
+                        line_point(wl, entry, u),
+                        line_point(wl, leave, u),
+                        line_point(wl, leave + d * 0.6, u),
+                        line_point(wl, leave + d * 1.6, u)};
+    set_path(p, std::move(pts));
+    p.ps = 0.0;
+    p.wait = 1;
+    /* On a junction's own zebra the junction's lights decide. */
+    p.xref = xi;
+    if (cx.jx_junction >= 0) {
+      p.xref = junction_xref(cx.jx_junction, cx.jx_arm, cx.key);
+    }
+    p.then_walk = p.walk;
+    p.then_s = leave + d * 1.6;
+    p.then_d = d;
+    p.then_u = u;
+    V3 pp, tt, nn;
+    lines[wl.line].at(entry, pp, tt, nn);
+    p.face = tt * double(d);
+    p.has_face = true;
+    wanting[cx.key]++;
+  }
+
+  std::map<std::pair<int, int>, int> jxrefs;
+  int junction_xref(int j, int arm, int key)
+  {
+    auto it = jxrefs.find({j, arm});
+    if (it != jxrefs.end()) {
+      return it->second;
+    }
+    Xref x;
+    x.kind = XREF_JUNCTION;
+    x.junction = j;
+    x.arm = arm;
+    x.key = key;
+    xrefs.push_back(x);
+    jxrefs[{j, arm}] = int(xrefs.size()) - 1;
+    return int(xrefs.size()) - 1;
+  }
+
+  void step_line(Ped &p, double dt)
+  {
+    const WLine &wl = wlines[p.walk.index];
+    const double L = lines[wl.line].length;
+    const double s_old = p.s;
+    p.s += p.dir * p.v * dt;
+    p.walked += p.v * dt;
+    for (int xi : wl.crossings) {
+      const Xref &cx = xrefs[xi];
+      const double entry = p.dir > 0 ? cx.in : cx.out;
+      const double ahead = (entry - s_old) * p.dir;
+      if (0.0 < ahead && ahead <= 4.0 + p.v * dt && p.xref < 0) {
+        p.s = s_old;
+        start_line_crossing(p, xi);
+        return;
+      }
+    }
+    if (wl.cyclic) {
+      p.s = pymod(p.s, L);
+      return;
+    }
+    if (0.0 <= p.s && p.s <= L) {
+      return;
+    }
+    const bool end_b = !(p.s < 0.0);
+    const auto &links = end_b ? wl.links_b : wl.links_a;
+    if (links.empty()) {
+      if (p.s < -1.0 || p.s > L + 1.0) {
+        p.gone = true;
+      }
+      return;
+    }
+    std::vector<WLink> ahead;
+    for (const WLink &k : links) {
+      if (k.other != p.walk.index) {
+        ahead.push_back(k);
+      }
+    }
+    const std::vector<WLink> &from = ahead.empty() ? links : ahead;
+    WLink k = from[rp.choice(int(from.size()))];
+    const WLine &o = wlines[k.other];
+    if (o.direction == 1) {
+      k.dd = 1;
+    }
+    else if (o.direction == -1) {
+      k.dd = -1;
+    }
+    double lo, hi;
+    u_range({1, k.other}, lo, hi);
+    const double u2 = std::min(std::max(p.u, lo), hi);
+    const V3 p0 = line_point(wl, std::min(std::max(p.s, 0.0), L), p.u);
+    const V3 p1 = line_point(o, k.s + k.dd * 0.8, u2);
+    set_path(p, {p0, p1});
+    p.ps = 0.0;
+    p.wait = -1;
+    p.xref = -1;
+    p.then_walk = {1, k.other};
+    p.then_s = k.s + k.dd * 0.8;
+    p.then_d = k.dd;
+    p.then_u = u2;
+    p.ut = keep_right({1, k.other}, k.dd);
+  }
+
+  void ped_step(double tt, double dt)
+  {
+    for (auto &ar : arrive) {
+      if (tt >= ar[2]) {
+        const int wi = int(ar[0]);
+        const bool end_b = ar[1] > 0.5;
+        const Pavement &w = pavs[wi];
+        ped_alive.push_back(new_ped({0, wi}, end_b ? w.b + 0.5 : w.a - 0.5, end_b ? -1 : 1, tt));
+        ar[2] = tt + std::max(0.8, rp.expovariate(w.dens * 1.3 / 2.0));
+      }
+    }
+    for (auto &ar : line_arrive) {
+      if (tt >= ar[2]) {
+        const int li = int(ar[0]);
+        const bool end_b = ar[1] > 0.5;
+        const WLine &wl = wlines[li];
+        const double L = lines[wl.line].length;
+        ped_alive.push_back(new_ped({1, li}, end_b ? L + 0.5 : -0.5, end_b ? -1 : 1, tt));
+        ar[2] = tt + std::max(0.8, rp.expovariate(wl.dens * 1.3 / 2.0));
+      }
+    }
+    /* Give way on each pavement, in the order the pavements first come up. */
+    std::vector<WalkRef> order;
+    std::map<std::pair<int, int>, std::vector<int>> on_walk;
+    std::map<std::pair<int, int>, std::vector<std::pair<double, double>>> waiting;
+    for (int pi : ped_alive) {
+      const Ped &p = peds[pi];
+      const std::pair<int, int> wk{p.walk.kind, p.walk.index};
+      if (!p.has_path) {
+        if (!on_walk.count(wk)) {
+          order.push_back(p.walk);
+        }
+        on_walk[wk].push_back(pi);
+      }
+      else if (p.xref >= 0 && !p.on_road && p.has_slot) {
+        waiting[wk].emplace_back(p.slot_s, p.slot_u);
+      }
+    }
+    for (const WalkRef &w : order) {
+      const std::pair<int, int> wk{w.kind, w.index};
+      give_way(on_walk[wk], waiting[wk], dt);
+    }
+    for (size_t n = 0; n < ped_alive.size() && !error; n++) {
+      Ped &p = peds[ped_alive[n]];
+      if (!p.has_path && p.walk.kind == 1) {
+        step_line(p, dt);
+        continue;
+      }
+      if (!p.has_path) {
+        const Pavement &w = pavs[p.walk.index];
+        const double s_old = p.s;
+        p.s += p.dir * p.v * dt;
+        p.walked += p.v * dt;
+        for (const auto &[s_c, xi] : w.crossings) {
+          if ((s_old - s_c) * (p.s - s_c) <= 0.0 && s_old != s_c) {
+            if (rp.random() < w.cross) {
+              p.s = s_old;
+              start_crossing(p, s_c, xi);
+              break;
+            }
+          }
+        }
+        if (p.has_path) {
+          continue;
+        }
+        if (w.cyclic) {
+          p.s = pymod(p.s, lines[w.line].length);
+        }
+        else if (p.s < w.a || p.s > w.b) {
+          const bool at_b = !(p.s < w.a);
+          const int j = at_b ? w.end_b_j : w.end_a_j;
+          const int arm = at_b ? w.end_b_arm : w.end_a_arm;
+          if (j < 0) {
+            if (p.s < w.a - 1.0 || p.s > w.b + 1.0) {
+              p.gone = true;
+            }
+            continue;
+          }
+          p.s = std::min(std::max(p.s, w.a), w.b);
+          const char armside = w.side == juncs[j].arm_side[arm] ? 'L' : 'R';
+          start_corner(p, j, arm, armside);
+        }
+        continue;
+      }
+      /* On a path (crossing or corner). */
+      if (p.wait >= 0 && p.ps >= p.acc[p.wait] - 0.02 && p.xref >= 0 && !p.on_road) {
+        if (!may_cross(p, tt)) {
+          if (!p.standing) {
+            p.standing = true;
+            p.t_stand = tt;
+          }
+          continue;
+        }
+        p.standing = false;
+        p.on_road = true;
+        const int key = xrefs[p.xref].key;
+        wanting[key] = std::max(0, wanting[key] - 1);
+        on_zebra[key]++;
+        if (p.has_slot) {
+          queue[{p.slot_key, p.slot_side}].erase(p.slot_idx);
+          p.has_slot = false;
+        }
+      }
+      const double v = p.xref >= 0 ? 1.3 : p.v; /* Everyone crosses at the same pace. */
+      double k = 1.0;
+      if (p.wait >= 0 && !p.on_road && p.xref >= 0) {
+        const double rest = p.acc[p.wait] - p.ps;
+        if (0.0 < rest && rest < K.APPROACH) {
+          const PedType &ty = types[p.typ];
+          const double goal = stop_goal(p.walked, rest, ty.prog.back(), ty.together);
+          k = std::min(1.3, std::max(0.7, (goal - p.walked) / rest));
+          p.goal = true;
+        }
+      }
+      p.ps += v * dt;
+      p.walked += v * dt * k;
+      if (p.goal && p.wait >= 0 && p.ps >= p.acc[p.wait] - 0.02) {
+        const PedType &ty = types[p.typ]; /* Arrived: in step to stand from here. */
+        p.walked = stop_goal(p.walked, 0.0, ty.prog.back(), ty.together);
+        p.goal = false;
+      }
+      if (p.on_road && p.wait >= 0 && p.ps >= p.acc[p.wait + 3]) {
+        p.on_road = false;
+        p.wait = -1; /* Across: no more waiting on this path. */
+        const int key = xrefs[p.xref].key;
+        on_zebra[key] = std::max(0, on_zebra[key] - 1);
+        p.standing = false;
+      }
+      if (p.ps >= p.acc.back()) {
+        p.walk = p.then_walk;
+        p.s = p.then_s;
+        p.dir = p.then_d;
+        p.u = p.then_u;
+        if (p.xref >= 0) {
+          p.ut = p.then_u;
+        }
+        p.has_path = false;
+        p.xref = -1;
+        p.wait = -1;
+        p.has_face = false;
+      }
+    }
+    std::vector<int> keep;
+    for (int pi : ped_alive) {
+      if (peds[pi].gone) {
+        ped_done.push_back(pi);
+      }
+      else {
+        keep.push_back(pi);
+      }
+    }
+    ped_alive = keep;
+  }
+
+  void ped_record(double frame, double tt)
+  {
+    for (int pi : ped_alive) {
+      Ped &p = peds[pi];
+      const PedType &ty = types[p.typ];
+      V3 pos, head;
+      if (!p.has_path) {
+        pos = point(p.walk, p.s, p.u);
+        V3 pp, t_, nn;
+        line_of(p.walk).at(p.s, pp, t_, nn);
+        head = t_ * double(p.dir);
+      }
+      else {
+        along(p, p.ps, pos, head);
+      }
+      int fi, mode;
+      if (p.standing) {
+        if (p.has_face) {
+          head = p.face;
+        }
+        if (ty.idle && ty.idle_n > 1) {
+          int k = int((tt - p.t_stand) * ped_fps / ty.idle_step);
+          const int per = 2 * (ty.idle_n - 1);
+          k = ((k % per) + per) % per;
+          fi = k < ty.idle_n ? k : per - k;
+        }
+        else {
+          fi = 0;
+        }
+        mode = 1;
+      }
+      else {
+        const double x = pymod(p.walked, ty.prog.back());
+        fi = std::min(ty.n - 1, std::max(0, bisect_right(ty.prog, x) - 1));
+        mode = 0;
+      }
+      const double yaw = std::atan2(head.y, head.x) - 1.57079632679489661923;
+      const int state = !p.has_path ? 0 : (p.xref >= 0 ? 1 : 2);
+      p.frames.push_back({frame, pos.x, pos.y, pos.z, yaw, double(mode), double(fi), double(state)});
+    }
+  }
+
   /* -- Run. */
 
   void run()
@@ -588,6 +1624,9 @@ struct Sim {
           entries.push_back(i);
         }
       }
+    }
+    if (peds_on) {
+      peds_init();
     }
     on.assign(tracks.size(), {});
     merging.assign(tracks.size(), {});
@@ -871,6 +1910,12 @@ struct Sim {
             acc = std::min(acc, idm(c.v, v0, std::max(0.05, tr.length - 1.0 - (c.s + c.L / 2)), c.v));
           }
         }
+        if (!tr.lane && zon(juncs[tr.junction].keys[tracks[tr.exit].start_arm])) {
+          const double gz = tr.length - (c.s + c.L / 2) - 0.4;
+          if (gz > -0.5) {
+            acc = std::min(acc, idm(c.v, v0, std::max(0.05, gz + K.GAP0 - 0.3), c.v));
+          }
+        }
         int tracks_now[2] = {c.track, -1};
         if (c.lc.active && c.lc.moving && c.lc.from != c.track) {
           tracks_now[1] = c.lc.from;
@@ -895,12 +1940,28 @@ struct Sim {
               continue;
             }
             const char s_ = signal_state(st, t);
-            if (s_ == 'G' || (s_ == 'A' && c.v * c.v / (2 * 3.5) > gap + 1.0)) {
+            if ((s_ == 'G' || (s_ == 'A' && c.v * c.v / (2 * 3.5) > gap + 1.0)) && !zon(st.key)) {
+              continue;
+            }
+          }
+          else if (st.kind == STOP_LIGHT) {
+            if (gap < -0.5) {
+              continue;
+            }
+            char s_, w_;
+            light_state(st.cycle, st.walk, st.offset, t, s_, w_);
+            if ((s_ == 'G' || (s_ == 'A' && c.v * c.v / (2 * 3.5) > gap + 1.0)) && !zon(st.key)) {
               continue;
             }
           }
           else if (st.kind == STOP_ZEBRA) {
-            continue; /* Only stops for people, and there are none here. */
+            /* No lights: stop for people on it or waiting to cross. */
+            if (gap < -0.5) {
+              continue;
+            }
+            if (!zon(st.key) && !(zwant(st.key) && c.v * c.v / (2 * 3.0) < gap + 0.5)) {
+              continue;
+            }
           }
           else if (st.kind == STOP_JSIGNAL) {
             Junction &J = juncs[st.junction];
@@ -934,6 +1995,11 @@ struct Sim {
               else if (s_ == 'A' && gap < 3.0) {
                 go = true;
               }
+            }
+            if (zon(J.keys[st.arm]) ||
+                (c.next >= 0 && zon(J.keys[tracks[tracks[c.next].exit].start_arm])))
+            {
+              wait = true; /* People still on the crossing. */
             }
             if (c.next >= 0) {
               double d_;
@@ -1029,9 +2095,15 @@ struct Sim {
         alive.erase(std::find(alive.begin(), alive.end(), ci));
         done.push_back(ci);
       }
+      if (peds_on) {
+        ped_step(t, dt);
+      }
       /* Record at frames. */
       if (step % sub == 0 && t >= -1e-9) {
         const double frame = f0 + std::nearbyint(t * fps);
+        if (peds_on) {
+          ped_record(frame, t);
+        }
         for (int ci : alive) {
           Car &c = cars[ci];
           V3 p, fwd;
@@ -1100,7 +2172,12 @@ static bool read_sim(PyObject *desc, Sim &sim)
            R.num(k, "PED_CLEAR"),
            R.num(k, "LC_SIGNAL"),
            R.num(k, "LC_MOVE"),
-           R.num(k, "BLINK")};
+           R.num(k, "BLINK"),
+           R.num(k, "ZEBRA", 3.0),
+           R.num(k, "APPROACH", 1.6)};
+  const int n_keys = R.integer(desc, "n_keys", 0);
+  sim.on_zebra.assign(std::max(0, n_keys), 0);
+  sim.wanting.assign(std::max(0, n_keys), 0);
   sim.car_weights = R.doubles(R.item(desc, "car_weights"));
   sim.car_L = R.doubles(R.item(desc, "car_L"));
   sim.car_W = R.doubles(R.item(desc, "car_W"));
@@ -1140,6 +2217,14 @@ static bool read_sim(PyObject *desc, Sim &sim)
     J.offset = R.num(d, "offset");
     J.group_of = R.ints(R.item(d, "group_of"));
     J.opposite = R.ints(R.item(d, "opposite"));
+    J.keys = R.ints(R.item(d, "keys"));
+    const std::vector<V3> at = R.v3s(R.item(d, "at"));
+    J.at = at.empty() ? V3() : at[0];
+    J.R = R.num(d, "R");
+    J.arm_u = R.v3s(R.item(d, "arm_u"));
+    J.arm_p = R.v3s(R.item(d, "arm_p"));
+    J.arm_half = R.doubles(R.item(d, "arm_half"));
+    J.arm_side = R.ints(R.item(d, "arm_side"));
     sim.juncs.push_back(std::move(J));
   }
   PyObject *tracks = R.item(desc, "tracks");
@@ -1163,6 +2248,7 @@ static bool read_sim(PyObject *desc, Sim &sim)
       t.k = R.integer(d, "k");
       t.off = R.num(d, "off");
       t.flow = R.num(d, "flow");
+      t.road = R.integer(d, "road");
       t.start_kind = R.integer(d, "start_kind", 0);
       t.start_j = R.integer(d, "start_j");
       t.start_arm = R.integer(d, "start_arm");
@@ -1189,6 +2275,8 @@ static bool read_sim(PyObject *desc, Sim &sim)
         st.arm = R.integer(sd, "arm");
         st.n = R.integer(sd, "n", 0);
         st.g = R.integer(sd, "g", 0);
+        st.key = R.integer(sd, "key", -1);
+        st.cycle = R.num(sd, "cycle");
         t.stops.push_back(st);
       }
     }
@@ -1206,18 +2294,114 @@ static bool read_sim(PyObject *desc, Sim &sim)
     }
     sim.tracks.push_back(std::move(t));
   }
+
+  /* Walkers. */
+  PyObject *peds = PyDict_GetItemString(desc, "peds");
+  if (peds != nullptr && peds != Py_None) {
+    sim.peds_on = true;
+    sim.ped_fps = R.num(peds, "fps", sim.fps);
+    PyObject *types = R.item(peds, "types");
+    for (Py_ssize_t i = 0; types && i < PyList_Size(types); i++) {
+      PyObject *d = PyList_GetItem(types, i);
+      PedType ty;
+      ty.speed = R.num(d, "speed", 1.3);
+      ty.n = R.integer(d, "n", 1);
+      ty.idle = R.integer(d, "idle", 0) != 0;
+      ty.idle_n = R.integer(d, "idle_n", 0);
+      ty.idle_step = R.integer(d, "idle_step", 2);
+      ty.prog = R.doubles(R.item(d, "prog"));
+      ty.together = R.doubles(R.item(d, "together"));
+      sim.types.push_back(std::move(ty));
+    }
+    PyObject *xrefs = R.item(peds, "xrefs");
+    for (Py_ssize_t i = 0; xrefs && i < PyList_Size(xrefs); i++) {
+      PyObject *d = PyList_GetItem(xrefs, i);
+      Xref x;
+      x.kind = R.integer(d, "kind", 0);
+      x.key = R.integer(d, "key", -1);
+      x.signals = R.integer(d, "signals", 0) != 0;
+      x.s = R.num(d, "s");
+      x.green = R.num(d, "green");
+      x.walk = R.num(d, "walk");
+      x.offset = R.num(d, "offset");
+      x.road = R.integer(d, "road");
+      x.junction = R.integer(d, "junction");
+      x.arm = R.integer(d, "arm");
+      x.has_light = R.integer(d, "has_light", 0) != 0;
+      x.cycle = R.num(d, "cycle");
+      x.lwalk = R.num(d, "lwalk");
+      x.loffset = R.num(d, "loffset");
+      x.spacing = R.num(d, "spacing", 0.8);
+      x.in = R.num(d, "in");
+      x.out = R.num(d, "out");
+      x.s_road = R.num(d, "s_road");
+      x.zh = R.num(d, "zh");
+      x.jx_junction = R.integer(d, "jx_junction");
+      x.jx_arm = R.integer(d, "jx_arm");
+      sim.xrefs.push_back(x);
+    }
+    PyObject *pavs = R.item(peds, "pavs");
+    for (Py_ssize_t i = 0; pavs && i < PyList_Size(pavs); i++) {
+      PyObject *d = PyList_GetItem(pavs, i);
+      Pavement w;
+      w.road = R.integer(d, "road");
+      w.line = R.integer(d, "line");
+      w.other = R.integer(d, "other");
+      w.side = R.integer(d, "side", 1);
+      w.a = R.num(d, "a");
+      w.b = R.num(d, "b");
+      w.half = R.num(d, "half");
+      w.pw = R.num(d, "pw");
+      w.kerb = R.num(d, "kerb");
+      w.dens = R.num(d, "dens");
+      w.cross = R.num(d, "cross");
+      w.cyclic = R.integer(d, "cyclic", 0) != 0;
+      w.end_a_j = R.integer(d, "end_a_j");
+      w.end_a_arm = R.integer(d, "end_a_arm");
+      w.end_b_j = R.integer(d, "end_b_j");
+      w.end_b_arm = R.integer(d, "end_b_arm");
+      const std::vector<double> cr = R.doubles(R.item(d, "crossings"));
+      for (size_t j = 0; j + 1 < cr.size(); j += 2) {
+        w.crossings.emplace_back(cr[j], int(cr[j + 1]));
+      }
+      sim.pavs.push_back(std::move(w));
+    }
+    PyObject *wlines = R.item(peds, "wlines");
+    for (Py_ssize_t i = 0; wlines && i < PyList_Size(wlines); i++) {
+      PyObject *d = PyList_GetItem(wlines, i);
+      WLine wl;
+      wl.line = R.integer(d, "line");
+      wl.direction = R.integer(d, "direction", 0);
+      wl.width = R.num(d, "width");
+      wl.dens = R.num(d, "dens");
+      wl.cyclic = R.integer(d, "cyclic", 0) != 0;
+      wl.crossings = R.ints(R.item(d, "crossings"));
+      for (int e = 0; e < 2; e++) {
+        const std::vector<double> lk = R.doubles(R.item(d, e == 0 ? "links_a" : "links_b"));
+        for (size_t j = 0; j + 2 < lk.size(); j += 3) {
+          (e == 0 ? wl.links_a : wl.links_b).push_back({int(lk[j]), lk[j + 1], int(lk[j + 2])});
+        }
+      }
+      sim.wlines.push_back(std::move(wl));
+    }
+    const std::vector<int> ends = R.ints(R.item(peds, "ends"));
+    for (size_t j = 0; j + 3 < ends.size(); j += 4) {
+      sim.ends.push_back({ends[j], ends[j + 1], ends[j + 2], ends[j + 3]});
+    }
+  }
   return !R.failed && !PyErr_Occurred();
 }
 
 static PyObject *viz_traffic_simulate(PyObject * /*self*/, PyObject *args)
 {
-  PyObject *desc, *rng;
-  if (!PyArg_ParseTuple(args, "O!O:simulate", &PyDict_Type, &desc, &rng)) {
+  PyObject *desc, *rng, *ped_rng = Py_None;
+  if (!PyArg_ParseTuple(args, "O!O|O:simulate", &PyDict_Type, &desc, &rng, &ped_rng)) {
     return nullptr;
   }
   Sim sim;
-  sim.rng = rng;
-  if (!read_sim(desc, sim)) {
+  sim.rc = {rng, &sim.error};
+  sim.rp = {ped_rng, &sim.error};
+  if (!read_sim(desc, sim) || (sim.peds_on && ped_rng == Py_None)) {
     if (!PyErr_Occurred()) {
       PyErr_SetString(PyExc_ValueError, "viz traffic: bad description");
     }
@@ -1256,14 +2440,42 @@ static PyObject *viz_traffic_simulate(PyObject * /*self*/, PyObject *args)
     PyList_Append(result, item);
     Py_DECREF(item);
   }
-  return result;
+  /* Walkers: [(id, type, [(frame, x, y, z, yaw, mode, frame index, state), ...])] */
+  PyObject *walkers = PyList_New(0);
+  std::vector<int> p_order = sim.ped_done;
+  p_order.insert(p_order.end(), sim.ped_alive.begin(), sim.ped_alive.end());
+  for (int pi : p_order) {
+    const Ped &p = sim.peds[pi];
+    if (p.frames.empty()) {
+      continue;
+    }
+    PyObject *frames = PyList_New(Py_ssize_t(p.frames.size()));
+    for (size_t i = 0; i < p.frames.size(); i++) {
+      const auto &f = p.frames[i];
+      PyList_SET_ITEM(frames,
+                      i,
+                      Py_BuildValue("(iddddiii)",
+                                    int(f[0]),
+                                    f[1],
+                                    f[2],
+                                    f[3],
+                                    f[4],
+                                    int(f[5]),
+                                    int(f[6]),
+                                    int(f[7])));
+    }
+    PyObject *item = Py_BuildValue("(iiN)", p.id, p.typ, frames);
+    PyList_Append(walkers, item);
+    Py_DECREF(item);
+  }
+  return Py_BuildValue("(NN)", result, walkers);
 }
 
 static PyMethodDef viz_traffic_methods[] = {
     {"simulate",
      viz_traffic_simulate,
      METH_VARARGS,
-     "simulate(description, rng) -> cars\n\nThe car simulation of viz_traffic, in C++."},
+     "simulate(description, rng, ped_rng=None) -> (cars, walkers)\n\nThe traffic simulation of viz_traffic, in C++."},
     {nullptr, nullptr, 0, nullptr},
 };
 
