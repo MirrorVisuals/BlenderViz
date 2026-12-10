@@ -1046,10 +1046,17 @@ def _choose(rng, c):
     c.stuck = 0.0
 
 
-def _native_description(scene, tracks, juncs):
-    """The network as plain data for the C++ simulation (`_viz_traffic`)."""
+def _native_description(scene, tracks, juncs, peds=None):
+    """The network (and the walkers) as plain data for the C++ simulation (`_viz_traffic`)."""
     jidx = {id(J): i for i, J in enumerate(juncs)}
     lines, lidx = [], {}
+    keys, roads = {}, {}
+
+    def kid(k):
+        return keys.setdefault(k, len(keys))
+
+    def road_of(curve):
+        return roads.setdefault(curve.name, len(roads))
 
     def flat(vs):
         return [x for v in vs for x in (v[0], v[1], v[2])]
@@ -1073,17 +1080,23 @@ def _native_description(scene, tracks, juncs):
         d = {"lane": int(t.kind == "lane"), "length": t.length, "vmax": t.vmax, "cyclic": int(t.cyclic),
              "turns": [x.id for x in t.turns], "exit": t.exit.id if t.exit is not None else -1}
         if t.kind == "lane":
-            d.update(line=line_of(t.line), a=t.a, b=t.b, d=t.d, k=t.k, off=t.off, flow=t.road.traffic_road.flow)
+            d.update(line=line_of(t.line), a=t.a, b=t.b, d=t.d, k=t.k, off=t.off, flow=t.road.traffic_road.flow,
+                     road=road_of(t.road))
             d["start_kind"], d["start_j"], d["start_arm"] = end(t.start)
             d["end_kind"], d["end_j"], d["end_arm"] = end(t.end)
             d["siblings"] = [x for k, tr in t.siblings.items() for x in (k, tr.id)]
             stops = []
             for ss, kind, what in t.stops:
                 if kind == "signal":
-                    cr = what[0].__defaults__[0]
-                    stops.append({"ss": ss, "kind": 0, "green": cr.green, "walk": cr.walk, "offset": cr.offset})
+                    ref = what[0].__defaults__[0]
+                    if hasattr(ref, "cycle"):            # a drawn traffic light (walk line crossing)
+                        stops.append({"ss": ss, "kind": 4, "cycle": ref.cycle, "walk": ref.walk,
+                                      "offset": ref.offset, "key": kid(what[1])})
+                    else:
+                        stops.append({"ss": ss, "kind": 0, "green": ref.green, "walk": ref.walk,
+                                      "offset": ref.offset, "key": kid(what[1])})
                 elif kind == "zebra":
-                    stops.append({"ss": ss, "kind": 1})
+                    stops.append({"ss": ss, "kind": 1, "key": kid(what)})
                 elif kind == "jsignal":
                     _J, g, n = what[0].__defaults__
                     stops.append({"ss": ss, "kind": 2, "junction": jidx[id(what[1])], "arm": what[2], "n": n, "g": g})
@@ -1101,14 +1114,74 @@ def _native_description(scene, tracks, juncs):
         jd.append({"signals": int(jp.signals), "left": jp.left, "right": jp.right, "green": jp.green,
                    "arrow": jp.arrow, "walk": jp.walk, "offset": jp.offset,
                    "group_of": [J.group_of.get(i, 0) for i in range(n)],
-                   "opposite": [a["opposite"] if a["opposite"] is not None else -1 for a in J.arms]})
+                   "opposite": [a["opposite"] if a["opposite"] is not None else -1 for a in J.arms],
+                   "keys": [kid(("j", id(J), i)) for i in range(n)],
+                   "at": flat([J.at]), "R": J.R, "arm_u": flat([a["u"] for a in J.arms]),
+                   "arm_p": flat([a["p"] for a in J.arms]),
+                   "arm_half": [half_width(a["road"].traffic_road) for a in J.arms],
+                   "arm_side": [a["side"] for a in J.arms]})
+    pd = None
+    if peds is not None:
+        xrefs, xidx = [], {}
+
+        def xref(key, ref, arm, road=None, cx=None):
+            k = kid(key)
+            if cx is not None:
+                tag = ("w", id(cx))
+            else:
+                tag = ("x", k)
+            if tag in xidx:
+                return xidx[tag]
+            if cx is not None:
+                lp = cx["light"].traffic_light if cx["light"] is not None else None
+                x = {"kind": 2, "key": k, "has_light": int(lp is not None), "in": cx["in"], "out": cx["out"],
+                     "s_road": cx["s_road"], "zh": cx["zh"], "road": road_of(cx["road"])}
+                if lp is not None:
+                    x.update(cycle=lp.cycle, lwalk=lp.walk, loffset=lp.offset, spacing=lp.spacing)
+                if cx["junction"]:
+                    x.update(jx_junction=jidx[id(cx["junction"][0])], jx_arm=cx["junction"][1]["index"])
+            elif key[0] == "j":
+                x = {"kind": 1, "key": k, "junction": jidx[id(ref)], "arm": arm["index"]}
+            else:
+                x = {"kind": 0, "key": k, "signals": int(ref.signals), "s": ref.s, "green": ref.green,
+                     "walk": ref.walk, "offset": ref.offset, "road": road}
+            xidx[tag] = len(xrefs)
+            xrefs.append(x)
+            return xidx[tag]
+
+        pavs = []
+        for w in peds.walks:
+            r = w.road.traffic_road
+            ea = (jidx[id(w.end_a[0])], w.end_a[1]["index"]) if w.end_a else (-1, -1)
+            eb = (jidx[id(w.end_b[0])], w.end_b[1]["index"]) if w.end_b else (-1, -1)
+            pavs.append({"road": road_of(w.road), "line": line_of(w.line), "other": w.other.id, "side": w.side,
+                         "a": w.a, "b": w.b, "half": w.half, "pw": w.pw, "kerb": w.kerb,
+                         "dens": r.people / 100.0, "cross": r.cross, "cyclic": int(w.cyclic),
+                         "end_a_j": ea[0], "end_a_arm": ea[1], "end_b_j": eb[0], "end_b_arm": eb[1],
+                         "crossings": [x for s_c, key, ref, arm in w.crossings
+                                       for x in (s_c, xref(key, ref, arm, road_of(w.road)))]})
+        widx = {id(wl): i for i, wl in enumerate(peds.lines)}
+        wls = []
+        for wl in peds.lines:
+            m = wl.wp.direction
+            wls.append({"line": line_of(wl.line), "direction": 1 if m == "FORWARD" else (-1 if m == "BACKWARD" else 0),
+                        "width": wl.width, "dens": wl.wp.people / 100.0, "cyclic": int(wl.cyclic),
+                        "crossings": [xref(cx["key"], None, None, cx=cx) for cx in wl.crossings],
+                        "links_a": [x for o, s_, dd in wl.links["a"] for x in (widx[id(o)], s_, dd)],
+                        "links_b": [x for o, s_, dd in wl.links["b"] for x in (widx[id(o)], s_, dd)]})
+        ends = [x for (jid, arm, side), (w, end) in peds.ends.items()
+                for x in (jidx[jid], arm, ord(side), w.id * 2 + (1 if end == "b" else 0))]
+        pd = {"fps": peds.fps, "xrefs": xrefs, "pavs": pavs, "wlines": wls, "ends": ends,
+              "types": [{"speed": ty["speed"], "n": ty["n"], "idle": int(ty["idle"] is not None),
+                         "idle_n": ty["idle_n"], "idle_step": ty["idle_step"], "prog": ty["prog"],
+                         "together": ty["together"]} for ty in peds.types]}
     return {"fps": scene.render.fps / scene.render.fps_base, "f0": scene.frame_start, "f1": scene.frame_end,
             "consts": {"ACC": ACC, "DEC": DEC, "GAP0": GAP0, "HEADWAY": HEADWAY, "AMBER": AMBER,
                        "ALL_RED": ALL_RED, "PED_CLEAR": PED_CLEAR, "LC_SIGNAL": LC_SIGNAL, "LC_MOVE": LC_MOVE,
-                       "BLINK": BLINK},
+                       "BLINK": BLINK, "ZEBRA": ZEBRA, "APPROACH": APPROACH},
             "car_weights": [ty[7] for ty in CAR_TYPES], "car_L": [ty[1] for ty in CAR_TYPES],
             "car_W": [ty[2] for ty in CAR_TYPES], "n_colours": len(COLOURS),
-            "lines": lines, "tracks": td, "juncs": jd}
+            "lines": lines, "tracks": td, "juncs": jd, "peds": pd, "n_keys": len(keys)}
 
 
 def _native():
@@ -1127,10 +1200,22 @@ def simulate(scene, tracks, juncs, rng, peds=None):
     """Drive the cars; returns every car with its frames: (frame, x, y, z, yaw, brake, ind_l, ind_r).
     Uses the C++ version when there are no walkers (same results, much faster)."""
     native = _native()
-    if native is None or peds is not None:
+    if native is None:
         return _simulate_py(scene, tracks, juncs, rng, peds)
+    ped_rng = None
+    if peds is not None:
+        ped_rng = random.Random()
+        ped_rng.setstate(peds.rng_state)
+    desc = _native_description(scene, tracks, juncs, peds)
+    cars, walkers = native.simulate(desc, rng, ped_rng)
+    if peds is not None:
+        peds.peds, peds.done = [], []
+        for pid, typ, frames in walkers:
+            p = Ped()
+            p.id, p.typ, p.frames = pid, typ, frames
+            peds.done.append(p)
     out = []
-    for cid, ti, ci, frames in native.simulate(_native_description(scene, tracks, juncs), rng):
+    for cid, ti, ci, frames in cars:
         c = Car()
         c.id = cid
         typ = CAR_TYPES[ti]
@@ -1739,6 +1824,7 @@ class PedSim:
     at a zebra without lights, until the cars have stopped or are far enough off)."""
 
     def __init__(self, scene, roads, juncs, walks, ends, types, rng, fps, lines=()):
+        self.rng_state = rng.getstate()           # for the C++ simulation, which starts over
         self.walks, self.ends, self.types, self.rng, self.fps = walks, ends, types, rng, fps
         self.lines = list(lines)
         self.juncs = {id(J): J for J in juncs}
