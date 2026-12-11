@@ -183,12 +183,13 @@ def expand_trams(cars):
     """The built-in trams as their sections (each a short body bending at the joints), for touch checks."""
     from types import SimpleNamespace
     out = []
+    layout = TR.tram_layout(bpy.context.scene)
     for c in cars:
-        if c.kind != "tram" or abs(c.L - TR.TRAM_TYPE[1]) > 0.01:
+        if c.kind != "tram" or layout is None:
             out.append(c)
             continue
-        secs, gap = TR.tram_sections()
-        for i, ((cx, sl), fr) in enumerate(zip(secs, TR.tram_section_frames(c.frames))):
+        secs = layout[0]
+        for i, ((cx, sl), fr) in enumerate(zip(secs, TR.tram_section_frames(c.frames, secs))):
             out.append(SimpleNamespace(id=c.id * 100 + i, kind="tram", L=sl, W=c.W, frames=fr, tram_of=c.id))
     return out
 
