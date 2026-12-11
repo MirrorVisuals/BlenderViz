@@ -550,7 +550,90 @@ def _tram_standin():
     return me
 
 
-def tram_section_frames(frames):
+def _model_joints(me):
+    """Where a tram model bends: its joints (bellows) are narrower than the bodies either side, or at
+    least much more detailed (folds), so they show as dips in its width along its length that are
+    deep, or slight but busy with vertices. [x] of each joint's middle, back to front."""
+    L = me.get("L", 0.0)
+    if L < 12.0:
+        return []
+    step = 0.25
+    n = int(L / step) + 1
+    wid, cnt = [0.0] * n, [0] * n
+    for v in me.vertices:
+        if 0.9 < v.co.z < 2.6:                           # the body's sides, below the roof and above the wheels
+            i = min(n - 1, max(0, int((v.co.x + L / 2) / step)))
+            wid[i] = max(wid[i], abs(v.co.y))
+            cnt[i] += 1
+    have = [i for i in range(n) if cnt[i]]
+    if len(have) < 10:
+        return []
+    full = sorted(wid[i] for i in have)[int(len(have) * 0.7)]
+    busy = 2.5 * sorted(cnt[i] for i in have)[len(have) // 2]
+    dips = [i for i in have if wid[i] < full - 0.01 and 3.0 < i * step < L - 3.0]
+    runs = []
+    for i in dips:                                       # dips a bin or two apart are one
+        if runs and i - runs[-1][-1] <= 2:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    joints = []
+    for run in runs:
+        deep = min(wid[i] for i in run) < full - 0.07
+        dense = sum(cnt[i] for i in run) / len(run) >= busy
+        if (deep or dense) and (run[-1] - run[0] + 1) * step <= 2.0:
+            x = -L / 2 + (run[0] + run[-1] + 1) / 2 * step
+            if not joints or x - joints[-1] > 3.0:
+                joints.append(x)
+    return joints
+
+
+def tram_layout(scene):
+    """The tram that bends: ([(centre along it, length)] of its sections, back to front, [mesh]), for
+    the built-in tram or a model of the user's cut at its joints; None: one rigid piece."""
+    whole = tram_mesh(scene)
+    if whole.name == "Traffic Tram":
+        return tram_sections()[0], tram_section_meshes()
+    if not scene.traffic_tram_bend:
+        return None
+    key = "%s|%d" % (whole.get("src", ""), int(bool(whole.get("flip"))))
+    if whole.get("cut_key") != key:
+        cuts = _model_joints(whole)
+        whole["cut_key"], whole["joints"] = key, cuts
+    cuts = list(whole.get("joints", []))
+    if not cuts:
+        return None
+    L = whole["L"]
+    edges = [-L / 2 - 0.01] + cuts + [L / 2 + 0.01]
+    secs = [((a + b) / 2, b - a) for a, b in zip(edges, edges[1:])]
+    meshes = []
+    for i, (cx, sl) in enumerate(secs):
+        name = "Traffic Tram Model Section %d" % (i + 1)
+        me = bpy.data.meshes.get(name)
+        if me is None or me.get("cut_key") != key or len(me.vertices) == 0:
+            bm = bmesh.new()
+            bm.from_mesh(whole)
+            for x, keep_side in ((edges[i], 1), (edges[i + 1], -1)):
+                if -L / 2 < x < L / 2:
+                    geom = bm.verts[:] + bm.edges[:] + bm.faces[:]
+                    bmesh.ops.bisect_plane(bm, geom=geom, plane_co=(x, 0, 0), plane_no=(1, 0, 0))
+            bm.faces.ensure_lookup_table()
+            gone = [f for f in bm.faces if not (edges[i] - 1e-4 <= f.calc_center_median().x <= edges[i + 1] + 1e-4)]
+            bmesh.ops.delete(bm, geom=gone, context='FACES')
+            bmesh.ops.translate(bm, vec=(-cx, 0, 0), verts=bm.verts)
+            if me is None:
+                me = bpy.data.meshes.new(name)
+            me.materials.clear()                         # (before the faces: clearing slots resets their indices)
+            for m in whole.materials:
+                me.materials.append(m)
+            bm.to_mesh(me)
+            bm.free()
+            me["cut_key"] = key
+        meshes.append(me)
+    return secs, meshes
+
+
+def tram_section_frames(frames, secs=None):
     """A tram bending at its joints: for each section (back to front) its frames, (frame, x, y, z, yaw,
     ...) as the tram's own, with each section where the track was that far ahead of (behind) the
     tram's middle, turned along the chord between its ends."""
@@ -572,7 +655,7 @@ def tram_section_frames(frames):
         seg = D[k + 1] - D[k] if k + 1 < len(D) else 0.0
         return pts[k] if seg <= 0.0 else pts[k].lerp(pts[k + 1], (dist - D[k]) / seg)
     out = []
-    for cx, sl in tram_sections()[0]:
+    for cx, sl in (secs or tram_sections()[0]):
         h = sl * 0.4
         fs = []
         for f, dd in zip(frames, D):
@@ -3334,8 +3417,9 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
         elif c.kind == "bus":
             ob = bpy.data.objects.new("bus %03d" % c.id, bus_mesh(scene))
         elif c.kind == "tram":
-            if tram_mesh(scene).name == "Traffic Tram":
-                _build_tram(scene, col, c, lights)          # the built-in tram bends at its joints
+            layout = tram_layout(scene)
+            if layout is not None:
+                _build_tram(scene, col, c, lights, layout)  # bending at its joints
                 continue
             ob = bpy.data.objects.new("tram %03d" % c.id, tram_mesh(scene))
         else:
@@ -3371,10 +3455,11 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
     return col, cars
 
 
-def _build_tram(scene, col, c, lights):
-    """The built-in tram: one object a section, each keyed along the track (the front cab is "tram N")."""
-    for i, (me, fr) in enumerate(zip(tram_section_meshes(), tram_section_frames(c.frames))):
-        last = i == len(TRAM_SECTIONS) - 1
+def _build_tram(scene, col, c, lights, layout):
+    """A tram that bends: one object a section, each keyed along the track (the front cab is "tram N")."""
+    secs, meshes = layout
+    for i, (me, fr) in enumerate(zip(meshes, tram_section_frames(c.frames, secs))):
+        last = i == len(secs) - 1
         ob = bpy.data.objects.new("tram %03d" % c.id if last else "tram %03d.%d" % (c.id, i + 1), me)
         col.objects.link(ob)
         ob.color = (*scene.traffic_tram_colour, 1.0)
@@ -4205,6 +4290,8 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             col = box.column(align=True)
             col.prop(context.scene, "traffic_tram_model")
             col.prop(context.scene, "traffic_tram_flip")
+            if context.scene.traffic_tram_model:
+                col.prop(context.scene, "traffic_tram_bend")
             col.prop(context.scene, "traffic_tram_colour")
         lay.label(text="%.0f m long" % curve.get("traffic_length", 0.0))
         lay.operator("traffic.remove_road", icon='TRASH')
@@ -4243,6 +4330,9 @@ def register():
     bpy.types.Scene.traffic_tram_flip = BoolProperty(
         name="Turn Tram Round", default=False, update=_upd,
         description="The tram model drives backwards: turn it round")
+    bpy.types.Scene.traffic_tram_bend = BoolProperty(
+        name="Bend at Joints", default=True, update=_upd,
+        description="Cut the tram model at its joints (where it is narrower) so it bends round curves")
     bpy.types.Scene.traffic_tram_colour = FloatVectorProperty(
         name="Tram Colour", subtype='COLOR', size=3, min=0.0, max=1.0, default=(0.82, 0.82, 0.8), update=_upd,
         description="Paint of the built-in tram")
@@ -4256,6 +4346,7 @@ def unregister():
     del bpy.types.Scene.traffic_tram_model
     del bpy.types.Scene.traffic_tram_flip
     del bpy.types.Scene.traffic_tram_colour
+    del bpy.types.Scene.traffic_tram_bend
     del bpy.types.Object.traffic_light
     del bpy.types.Object.traffic_walk
     del bpy.types.Object.traffic_junction
