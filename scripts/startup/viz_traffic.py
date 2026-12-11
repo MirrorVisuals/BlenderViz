@@ -46,6 +46,8 @@ BUS_DWELL = 20.0                # seconds at each stop
 # the tram (built-in: a 30 m low-floor tram in five sections; a tram model brings its own size)
 TRAM_TYPE = ("tram", 30.0, 2.4, 3.4, 0.0, 1.0, 1.0, 0)
 TRAM_GAUGE = 1.435              # m between the rails
+TRAM_SEP = 3.2                  # m between the two tracks' centres (one each way), in the middle of a street
+TRAM_BED = 2.95                 # from the street's centre to the kerb of the tram bed
 # car paints, roughly as common as on the road (whites, greys, blacks and silvers most)
 COLOURS = ((0.85, 0.85, 0.85), (0.78, 0.78, 0.75), (0.92, 0.91, 0.88), (0.03, 0.03, 0.035), (0.015, 0.015, 0.02),
            (0.45, 0.46, 0.48), (0.22, 0.23, 0.25), (0.12, 0.13, 0.14), (0.55, 0.57, 0.60), (0.65, 0.66, 0.68),
@@ -151,6 +153,8 @@ def road_materials():
         _material("Traffic Kerb", (0.45, 0.45, 0.44), 0.7),
         _material("Traffic Marking", (0.8, 0.8, 0.78), 0.6),
         _material("Traffic Cycle Lane", (0.16, 0.035, 0.03), 0.85),
+        _material("Traffic Tram Bed", (0.085, 0.083, 0.08), 0.9),
+        _material("Traffic Verge", (0.05, 0.09, 0.025), 0.95),
     ]
 
 
@@ -430,54 +434,141 @@ def _bus_standin():
     return me
 
 
-def _tram_standin():
-    """A plain 30 m low-floor tram: five sections with bellows, a band of windows, sloped cab ends,
-    a pantograph on the middle section."""
-    name = "Traffic Tram"
-    me = bpy.data.meshes.get(name)
-    if me is not None:
-        return me
+TRAM_SECTIONS = (7.0, 4.6, 6.0, 4.6, 7.0)      # the built-in tram's sections, back to front (cabs at the ends)
+
+
+def tram_sections():
+    """[(centre along the tram, length)] of the built-in tram's sections, and the gap (bellows) between."""
+    L = TRAM_TYPE[1]
+    gap = (L - sum(TRAM_SECTIONS)) / (len(TRAM_SECTIONS) - 1)
+    out, x = [], -L / 2
+    for sl in TRAM_SECTIONS:
+        out.append((x + sl / 2, sl))
+        x += sl + gap
+    return out, gap
+
+
+def _tram_section_bm(i):
+    """One section of the built-in tram, centred on its own origin."""
+    secs, gap = tram_sections()
+    cx, sl = secs[i]
+    n = len(secs)
     L, W, H = TRAM_TYPE[1], TRAM_TYPE[2], TRAM_TYPE[3]
     bm = bmesh.new()
     X, Y, Z = Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))
     ax = (X, Y, Z)
-    secs = (7.0, 4.6, 6.0, 4.6, 7.0)                  # section lengths, cab sections at the ends
-    gap = (L - sum(secs)) / (len(secs) - 1)            # bellows between them
-    x = -L / 2
-    for i, sl in enumerate(secs):
-        cx = x + sl / 2
-        _box(bm, Vector((cx, 0, (0.3 + 0.95) / 2)), ax, (sl, W, 0.65), 0)           # skirt
-        _box(bm, Vector((cx, 0, (2.45 + H - 0.1) / 2)), ax, (sl, W, H - 0.1 - 2.45), 0)   # roof band
-        _box(bm, Vector((cx, 0, (0.95 + 2.45) / 2)), ax, (sl - 0.06, W - 0.04, 1.5), 1)   # windows
-        for px in [cx - sl / 2 + 0.1, cx + sl / 2 - 0.1] + ([cx] if sl > 5 else []):    # pillars
-            _box(bm, Vector((px, 0, 1.7)), ax, (0.16, W + 0.01, 1.5), 0)
-        for sg in (1, -1):                                                             # doors (one side each way)
-            _box(bm, Vector((cx, sg * (W / 2 + 0.005), 1.35)), ax, (1.3, 0.01, 2.0), 1)
-            _box(bm, Vector((cx, sg * (W / 2 + 0.008), 1.35)), ax, (0.05, 0.01, 2.0), 0)
-        if i < len(secs) - 1:
-            _box(bm, Vector((x + sl + gap / 2, 0, 1.75)), ax, (gap + 0.02, W - 0.3, 2.9), 6)  # bellows
-        x += sl + gap
-    _box(bm, Vector((0, 0, H - 0.05)), ax, (2.2, 1.6, 0.1), 6)                       # pantograph base
-    for sg in (1, -1):
-        _box(bm, Vector((sg * 0.45, 0, H + 0.35)), ax, (1.1, 0.05, 0.05), 6)
-        _box(bm, Vector((0, sg * 0.4, H + 0.7)), ax, (0.05, 0.05, 0.05), 6)
-    _box(bm, Vector((0, 0, H + 0.75)), ax, (0.25, 1.6, 0.05), 6)                     # collector bow
-    for e in (1, -1):                                                                  # cab ends
-        _box(bm, Vector((e * (L / 2 + 0.01), 0, 1.65)), ax, (0.04, W - 0.3, 1.5), 1)  # windscreen
+    _box(bm, Vector((0, 0, (0.3 + 0.95) / 2)), ax, (sl, W, 0.65), 0)                 # skirt
+    _box(bm, Vector((0, 0, (2.45 + H - 0.1) / 2)), ax, (sl, W, H - 0.1 - 2.45), 0)   # roof band
+    _box(bm, Vector((0, 0, (0.95 + 2.45) / 2)), ax, (sl - 0.06, W - 0.04, 1.5), 1)   # windows
+    for px in [-sl / 2 + 0.1, sl / 2 - 0.1] + ([0.0] if sl > 5 else []):              # pillars
+        _box(bm, Vector((px, 0, 1.7)), ax, (0.16, W + 0.01, 1.5), 0)
+    for sg in (1, -1):                                                                 # doors
+        _box(bm, Vector((0, sg * (W / 2 + 0.005), 1.35)), ax, (1.3, 0.01, 2.0), 1)
+        _box(bm, Vector((0, sg * (W / 2 + 0.008), 1.35)), ax, (0.05, 0.01, 2.0), 0)
+    hb = gap / 2 + 0.01                                                                # half a bellows each end
+    if i > 0:
+        _box(bm, Vector((-sl / 2 - hb / 2, 0, 1.75)), ax, (hb, W - 0.3, 2.9), 6)
+    if i < n - 1:
+        _box(bm, Vector((sl / 2 + hb / 2, 0, 1.75)), ax, (hb, W - 0.3, 2.9), 6)
+    if i == n // 2:                                                                    # pantograph
+        _box(bm, Vector((0, 0, H - 0.05)), ax, (2.2, 1.6, 0.1), 6)
         for sg in (1, -1):
-            _box(bm, Vector((e * (L / 2 + 0.01), sg * (W / 2 - 0.3), 0.55)), ax, (0.03, 0.25, 0.12), 2 if e > 0 else 3)
-        for wx in (e * (L / 2 - 1.8), e * (L / 2 - 5.2)):                               # bogies
+            _box(bm, Vector((sg * 0.45, 0, H + 0.35)), ax, (1.1, 0.05, 0.05), 6)
+            _box(bm, Vector((0, sg * 0.4, H + 0.7)), ax, (0.05, 0.05, 0.05), 6)
+        _box(bm, Vector((0, 0, H + 0.75)), ax, (0.25, 1.6, 0.05), 6)
+    wheels = []
+    for e in (1, -1):                                                                  # cab ends
+        if (e > 0 and i == n - 1) or (e < 0 and i == 0):
+            _box(bm, Vector((e * (sl / 2 + 0.01), 0, 1.65)), ax, (0.04, W - 0.3, 1.5), 1)  # windscreen
             for sg in (1, -1):
-                m = Matrix.Translation(Vector((wx, sg * (W / 2 - 0.45), 0.34))) @ Matrix.Rotation(math.pi / 2, 4, 'X')
-                res = bmesh.ops.create_cone(bm, cap_ends=True, segments=16, radius1=0.34, radius2=0.34, depth=0.2, matrix=m)
-                for f in {f for v in res["verts"] for f in v.link_faces}:
-                    f.material_index = 6
+                _box(bm, Vector((e * (sl / 2 + 0.01), sg * (W / 2 - 0.3), 0.55)), ax, (0.03, 0.25, 0.12),
+                     2 if e > 0 else 3)
+            wheels += [e * (sl / 2 - 1.8), e * (sl / 2 - 5.2)]
+    if i == n // 2:
+        wheels += [-1.0, 1.0]
+    for wx in wheels:                                                                  # bogies
+        for sg in (1, -1):
+            m = Matrix.Translation(Vector((wx, sg * (W / 2 - 0.45), 0.34))) @ Matrix.Rotation(math.pi / 2, 4, 'X')
+            res = bmesh.ops.create_cone(bm, cap_ends=True, segments=16, radius1=0.34, radius2=0.34, depth=0.2, matrix=m)
+            for f in {f for v in res["verts"] for f in v.link_faces}:
+                f.material_index = 6
+    return bm
+
+
+def tram_section_meshes():
+    """The built-in tram's sections as meshes (back to front), for a tram that bends at its joints."""
+    out = []
+    for i in range(len(TRAM_SECTIONS)):
+        name = "Traffic Tram Section %d" % (i + 1)
+        me = bpy.data.meshes.get(name)
+        if me is None:
+            bm = _tram_section_bm(i)
+            me = bpy.data.meshes.new(name)
+            bm.to_mesh(me)
+            bm.free()
+            for m in car_materials():
+                me.materials.append(m)
+        out.append(me)
+    return out
+
+
+def _tram_standin():
+    """A plain 30 m low-floor tram: five sections with bellows, a band of windows, cab ends, a
+    pantograph on the middle section (in one piece: see tram_section_meshes for one that bends)."""
+    name = "Traffic Tram"
+    me = bpy.data.meshes.get(name)
+    if me is not None:
+        return me
+    bm = bmesh.new()
+    secs = tram_section_meshes()
+    for (cx, sl), sme in zip(tram_sections()[0], secs):
+        tmp = sme.copy()
+        tmp.transform(Matrix.Translation((cx, 0.0, 0.0)))
+        bm.from_mesh(tmp)
+        bpy.data.meshes.remove(tmp)
     me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     bm.free()
     for m in car_materials():
         me.materials.append(m)
     return me
+
+
+def tram_section_frames(frames):
+    """A tram bending at its joints: for each section (back to front) its frames, (frame, x, y, z, yaw,
+    ...) as the tram's own, with each section where the track was that far ahead of (behind) the
+    tram's middle, turned along the chord between its ends."""
+    pts = [Vector((f[1], f[2], f[3])) for f in frames]
+    D = [0.0]
+    for a, b in zip(pts, pts[1:]):
+        D.append(D[-1] + (b - a).xy.length)
+    y0, y1 = frames[0][4], frames[-1][4]
+    d0, d1 = Vector((math.cos(y0), math.sin(y0), 0.0)), Vector((math.cos(y1), math.sin(y1), 0.0))
+
+    def at(dist):
+        if dist <= 0.0:
+            return pts[0] + d0 * dist
+        if dist >= D[-1]:
+            return pts[-1] + d1 * (dist - D[-1])
+        k = max(0, bisect.bisect_right(D, dist) - 1)
+        while k + 1 < len(D) and D[k + 1] - D[k] < 1e-9:
+            k += 1
+        seg = D[k + 1] - D[k] if k + 1 < len(D) else 0.0
+        return pts[k] if seg <= 0.0 else pts[k].lerp(pts[k + 1], (dist - D[k]) / seg)
+    out = []
+    for cx, sl in tram_sections()[0]:
+        h = sl * 0.4
+        fs = []
+        for f, dd in zip(frames, D):
+            a, b = at(dd + cx + h), at(dd + cx - h)
+            c = (a + b) / 2
+            ch = (a - b).xy
+            yaw = f[4]
+            if ch.length > 1e-6:
+                yaw = f[4] + (math.atan2(ch.y, ch.x) - f[4] + math.pi) % (2 * math.pi) - math.pi
+            fs.append((f[0], c.x, c.y, f[3], yaw) + tuple(f[5:]))
+        out.append(fs)
+    return out
 
 
 def build_tram_rails(tracks):
@@ -534,10 +625,29 @@ def build_bus_stops(scene, roads):
             b.inputs["Transmission Weight"].default_value = 0.9
     sign = _material("Traffic Stop Sign", (0.85, 0.6, 0.02), 0.4)
     tram_sign = _material("Traffic Tram Stop Sign", (0.05, 0.25, 0.6), 0.4)
+    def shelter(bm, c, t, out, depth, q, sign_mat):
+        """A shelter at c (on the ground), its back towards out; the stop sign at q."""
+        ax = (t, out, Z)
+        Ls = 4.0
+        for x in (-Ls / 2, Ls / 2):                      # posts and side glass
+            for y in (-depth / 2, depth / 2):
+                _box(bm, c + t * x + out * y + Z * 1.2, ax, (0.07, 0.07, 2.4), 0)
+            _box(bm, c + t * x + Z * 1.25, ax, (0.02, depth - 0.1, 1.9), 1)
+        _box(bm, c + out * (depth / 2) + Z * 1.25, ax, (Ls - 0.1, 0.02, 1.9), 1)      # back
+        _box(bm, c + Z * 2.45, ax, (Ls + 0.3, depth + 0.3, 0.1), 0)                   # roof
+        _box(bm, c + out * (depth / 2 - 0.25) + Z * 0.45, ax, (Ls * 0.6, 0.35, 0.06), 0)  # bench
+        _box(bm, q + Z * 1.4, ax, (0.07, 0.07, 2.8), 0)
+        _box(bm, q + Z * 2.6, ax, (0.03, 0.45, 0.45), sign_mat)
+
     for curve, line in roads:
         r = curve.traffic_road
-        stops = ([(st, 2) for st in r.bus_stops] if r.bus else []) + ([(st, 3) for st in r.tram_stops] if r.tram else [])
-        if not stops or r.pavement < 1.2:
+        mid = tram_middle(r)
+        stops = (([(st, 2) for st in r.bus_stops] if r.bus else []) +
+                 ([(st, 3) for st in r.tram_stops] if r.tram and not mid else []))
+        if r.pavement < 1.2:
+            stops = []
+        plat = [st for st in r.tram_stops] if mid else []
+        if not stops and not plat:
             continue
         bm = bmesh.new()
         half, pw, kb = half_width(r), r.pavement, r.kerb
@@ -549,19 +659,23 @@ def build_bus_stops(scene, roads):
                 out = n * sg                                   # away from the road
                 depth = min(1.4, pw - 0.6)
                 c = p + out * (half + pw - 0.15 - depth / 2) + Z * kb
-                ax = (t, out, Z)
-                Ls = 4.0
-                for x in (-Ls / 2, Ls / 2):                      # posts and side glass
-                    for y in (-depth / 2, depth / 2):
-                        _box(bm, c + t * x + out * y + Z * 1.2, ax, (0.07, 0.07, 2.4), 0)
-                    _box(bm, c + t * x + Z * 1.25, ax, (0.02, depth - 0.1, 1.9), 1)
-                _box(bm, c + out * (depth / 2) + Z * 1.25, ax, (Ls - 0.1, 0.02, 1.9), 1)      # back
-                _box(bm, c + Z * 2.45, ax, (Ls + 0.3, depth + 0.3, 0.1), 0)                   # roof
-                _box(bm, c + out * (depth / 2 - 0.25) + Z * 0.45, ax, (Ls * 0.6, 0.35, 0.06), 0)  # bench
                 # the stop sign at the kerb, where the bus front stops
                 q = p + t * (6.0 * (1 if sg < 0 else -1)) + out * (half + 0.5) + Z * kb
-                _box(bm, q + Z * 1.4, ax, (0.07, 0.07, 2.8), 0)
-                _box(bm, q + Z * 2.6, ax, (0.03, 0.45, 0.45), sign_mat)
+                shelter(bm, c, t, out, depth, q, sign_mat)
+        # Trams in the middle: a shelter on each platform, its back to the cars.
+        side = 1.0 if r.drive == 'LEFT' else -1.0
+        pwid = r.tram_platform
+        for st in plat:
+            if not (0.0 < st.s < line.length):
+                continue
+            p, t, n = line.at(st.s)
+            for sg in (1, -1):
+                out = n * sg
+                d = sg * side                                  # the way the trams on this side go
+                depth = min(1.4, pwid - 0.9)
+                c = p + out * (TRAM_BED + pwid - 0.25 - depth / 2) + Z * 0.26
+                q = p + t * (d * (TRAM_TYPE[1] / 2 - 2.0)) + out * (TRAM_BED + 0.45) + Z * 0.26
+                shelter(bm, c, t, out, depth, q, 3)
         me = bpy.data.meshes.new(curve.name + " Bus Stops")
         bm.to_mesh(me)
         bm.free()
@@ -763,6 +877,13 @@ class TrafficRoad(bpy.types.PropertyGroup):
     trams: FloatProperty(name="Trams an Hour", default=6.0, min=0.0, max=60.0, update=_upd,
                          description="Trams each way entering at an open end, an hour")
     tram_stops: CollectionProperty(type=TrafficBusStop)
+    tram_place: EnumProperty(name="Tram Track", update=_upd, default='MIDDLE', items=(
+        ('MIDDLE', "Middle", "Both tracks in the middle of the street on a kerbed bed of their own, with "
+                             "platforms beside them at the stops (the car lanes move out)"),
+        ('KERB', "Kerb Lane", "The trams share the kerb lane with the cars")))
+    tram_platform: FloatProperty(name="Platform Width", default=2.6, min=1.5, max=6.0, unit='LENGTH', update=_upd,
+                                 description="The strip each side of the tram bed: a platform at the stops, "
+                                             "grass between them")
     bike: EnumProperty(name="Cycle Lane", update=_upd, items=(
         ('NONE', "None", "No room for bikes of their own"),
         ('LANE', "Painted Lane", "A red lane at the kerb side of the carriageway, behind a white line"),
@@ -799,6 +920,10 @@ class TrafficJunction(bpy.types.PropertyGroup):
                          description="Seconds of green after each green for the cars turning across the oncoming "
                                      "lanes (0: they only find gaps)")
     corner: FloatProperty(name="Corner Radius", default=5.0, min=1.0, max=20.0, unit='LENGTH', update=_upd)
+    tram_way: EnumProperty(name="Trams", update=_upd, default='ACROSS', items=(
+        ('ACROSS', "Across the Island", "Trams go straight on through a gap in the island; the cars on the "
+                                        "ring give way to them"),
+        ('ROUND', "Round the Ring", "Trams go round the ring with the cars, giving way as they come in")))
 
 
 _BUSY = False
@@ -815,15 +940,42 @@ def lanes_of(r):
         for k in range(r.lanes):
             out.append((1, k, side * (k - (r.lanes - 1) / 2.0) * r.lane_width))
         return out
+    m = median_half(r)
     for d in (1, -1):
         for k in range(r.lanes):
-            out.append((d, k, d * side * (k + 0.5) * r.lane_width))
+            out.append((d, k, d * side * (m + (k + 0.5) * r.lane_width)))
     return out
+
+
+def tram_middle(r):
+    """The street's trams run in the middle, on a bed of their own."""
+    return r.tram and r.tram_place == 'MIDDLE' and not r.one_way
+
+
+def median_half(r):
+    """From the centre line to the first car lane: the tram bed and its platforms (0: none)."""
+    return TRAM_BED + r.tram_platform if tram_middle(r) else 0.0
+
+
+def tram_tracks_of(r):
+    """[(direction, offset)] of the tram tracks in the middle of the street."""
+    if not tram_middle(r):
+        return []
+    side = 1.0 if r.drive == 'LEFT' else -1.0
+    return [(d, d * side * TRAM_SEP / 2) for d in (1, -1)]
+
+
+def tram_platforms(r, line_length):
+    """[(s0, s1)] of the platforms along the street (a tram's length at each tram stop)."""
+    if not tram_middle(r):
+        return []
+    hl = TRAM_TYPE[1] / 2 + 1.0
+    return [(max(0.0, st.s - hl), min(line_length, st.s + hl)) for st in r.tram_stops]
 
 
 def car_half(r):
     """From the centre line to the edge of the car lanes."""
-    return r.lanes * r.lane_width / (2.0 if r.one_way else 1.0)
+    return median_half(r) + r.lanes * r.lane_width / (2.0 if r.one_way else 1.0)
 
 
 def bike_room(r):
@@ -1216,6 +1368,7 @@ def _ring_turns(J, tracks, incoming, outgoing):
                 t.pts, t.acc, t.length = pts, acc, acc[-1]
                 t.turn, t.junction, t.arm_in, t.exit, t.src = turn, J, a["index"], tout, tin
                 t.bike = tin.bike
+                t.tram = tin.tram and tram_middle(tin.road.traffic_road)
                 t.ring_in = acc[len(entry) - 1]
                 t.ring_out = acc[len(entry) - 1 + len(arc)]
                 t.ring_x0 = rc * ((dr * te) % tau)
@@ -1252,6 +1405,20 @@ def _untangle(pts):
             i = hit + 1
         else:
             i += 1
+    return out
+
+
+def _clip_convex(poly, n, d):
+    """The part of a convex polygon (plan, in order) where n . p >= d."""
+    out = []
+    k_n = len(poly)
+    for k in range(k_n):
+        a, b = poly[k], poly[(k + 1) % k_n]
+        da, db = n.dot(a) - d, n.dot(b) - d
+        if da >= 0.0:
+            out.append(a)
+        if (da >= 0.0) != (db >= 0.0):
+            out.append(a.lerp(b, da / (da - db)))
     return out
 
 
@@ -1296,15 +1463,38 @@ def build_roundabout(J):
             bm.faces.new((iv[k], ov[k], ov[k1], iv[k1])).material_index = 0
         except ValueError:
             pass
-    # The island: a kerb round it, paved on top.
+    # The island: a kerb round it, paved on top; cut through where trams cross it, their bed between.
     m = max(24, int(2 * math.pi * J.Ri / 0.4))
     ring = [c0 + Vector((math.cos(2 * math.pi * k / m), math.sin(2 * math.pi * k / m), 0.0)) * J.Ri for k in range(m)]
-    lo = [bm.verts.new(p) for p in ring]
-    hi = [bm.verts.new(p + Z * kh) for p in ring]
-    for k in range(m):
-        k1 = (k + 1) % m
-        bm.faces.new((lo[k], lo[k1], hi[k1], hi[k])).material_index = 2
-    bm.faces.new(hi).material_index = 1
+    cuts = []                                           # (point on the axis, unit normal) of each corridor
+    if J.jp.tram_way != 'ROUND':
+        for a in J.arms:
+            if tram_middle(a["road"].traffic_road):
+                nrm = Vector((-a["u"].y, a["u"].x, 0.0)).normalized()
+                q = a["p"].copy(); q.z = c0.z
+                if not any(abs(nrm.dot(n2)) > 0.99 and abs(nrm.dot(q - q2)) < 0.5 for q2, n2 in cuts):
+                    cuts.append((q, nrm))
+    pieces = [ring]
+    for q, nrm in cuts:
+        nxt = []
+        for poly in pieces:
+            for sg in (1, -1):
+                part = _clip_convex(poly, nrm * sg, nrm.dot(q) * sg + TRAM_BED)
+                if len(part) >= 3:
+                    nxt.append(part)
+        pieces = nxt
+    for poly in pieces:
+        lo = [bm.verts.new(p) for p in poly]
+        hi = [bm.verts.new(p + Z * kh) for p in poly]
+        k_n = len(poly)
+        for k in range(k_n):
+            k1 = (k + 1) % k_n
+            bm.faces.new((lo[k], lo[k1], hi[k1], hi[k])).material_index = 2
+        bm.faces.new(hi).material_index = 1
+    for q, nrm in cuts:                                 # the tram bed across
+        bed = _clip_convex(_clip_convex(ring, nrm, nrm.dot(q) - TRAM_BED), -nrm, -nrm.dot(q) - TRAM_BED)
+        if len(bed) >= 3:
+            bm.faces.new([bm.verts.new(p + Z * 0.002) for p in bed]).material_index = 5
     # Kerbs and pavement round the corners.
     for i, cor in enumerate(J.corners):
         a, b = J.arms[i], J.arms[(i + 1) % len(J.arms)]
@@ -1498,19 +1688,33 @@ def build_road(curve, line, pieces, juncs, extra=()):
     if r.bike == 'LANE':
         mid = [(-half, 0.0, 4), (-cw, 0.0, 0), (cw, 0.0, 4), (half, 0.0, 2)]
     sb, sh = cw + r.bike_strip, max(kb, 0.1)
+    med = median_half(r)
+    plats = tram_platforms(r, line.length)
 
-    def mid_at(d):
+    def centre(d, s):
+        """The car lanes, and in the middle the tram bed with a platform (at a stop) or grass beside it."""
+        if med <= 0.0:
+            return [(-cw, 0.0, 0)]
+        plat = any(p0 <= s <= p1 for p0, p1 in plats)
+        top, mat = (0.26, 1) if plat else (sh, 6)
+        z = top * (1.0 - d) + 0.01 * d          # dropped where people cross
+        return [(-cw, 0.0, 0), (-med, 0.0, 2), (-med, z, mat), (-TRAM_BED, z, 2), (-TRAM_BED, 0.0, 5),
+                (TRAM_BED, 0.0, 2), (TRAM_BED, z, mat), (med, z, 2), (med, 0.0, 0)]
+
+    def mid_at(d, s=0.0):
+        c = centre(d, s)
         if r.bike == 'LANE':
-            return [(-half, 0.0, 4), (-cw, 0.0, 0), (cw, 0.0, 4), (half, 0.0, 2)]
+            return [(-half, 0.0, 4)] + c + [(cw, 0.0, 4), (half, 0.0, 2)]
         if r.bike == 'PATH':
             z = sh * (1.0 - d) + 0.01 * d        # the separator dropped where people cross
-            return [(-half, 0.0, 4), (-sb, 0.0, 2), (-sb, z, 1), (-cw, z, 2), (-cw, 0.0, 0),
+            return [(-half, 0.0, 4), (-sb, 0.0, 2), (-sb, z, 1), (-cw, z, 2)] + c + [
                     (cw, 0.0, 2), (cw, z, 1), (sb, z, 2), (sb, 0.0, 4), (half, 0.0, 2)]
-        return [(-half, 0.0, 0), (half, 0.0, 2)]
+        c = [(-half, 0.0, 0)] + c[1:]
+        return c + [(half, 0.0, 2)]
 
-    def prof_at(d):
+    def prof_at(d, s=0.0):
         """The cross-section; d: how far the kerb is dropped (1 at a crossing, for a ramp)."""
-        mid = mid_at(d)
+        mid = mid_at(d, s)
         if pw <= 0.0:
             return [(-half, kb, 2)] + mid + [(half, kb, 0)]
         if pw <= 0.6 or kb <= 0.0:
@@ -1536,9 +1740,11 @@ def build_road(curve, line, pieces, juncs, extra=()):
         ss = set(_samples(line, a, b))
         for c0, c1, fl in ramps:
             ss.update(x for x in (c0 - fl, c0, c1, c1 + fl) if a < x < b)
+        for p0, p1 in plats:
+            ss.update(x for x in (p0 - 0.3, p0, p1, p1 + 0.3) if a < x < b)
         for s in sorted(ss):
             p, t, n = line.at(s)
-            prof = prof_at(drop(s))
+            prof = prof_at(drop(s), s)
             profs.append(prof)
             rows.append([bm.verts.new(p + n * o + Vector((0, 0, z))) for o, z, _ in prof])
         for i in range(len(rows) - 1):
@@ -1613,7 +1819,7 @@ def build_road(curve, line, pieces, juncs, extra=()):
         def solid(o, w):
             for x0, x1 in free(a, b):
                 strip(x0, x1, o, w)
-        if not r.one_way:
+        if not r.one_way and med <= 0.0:
             (solid if r.lanes > 1 else dashed)(0.0, 0.12)
         if r.bike == 'LANE':
             for sg in (-1, 1):
@@ -1868,7 +2074,7 @@ class Track:
     """Something a car drives along: a lane of a road stretch, or a turn through a junction."""
     __slots__ = ("id", "kind", "length", "cyclic", "line", "a", "b", "d", "k", "off", "road", "start", "end",
                  "turns", "stops", "exit", "turn", "junction", "arm_in", "vmax", "pts", "acc", "siblings", "src",
-                 "yield_to", "clear", "ring_in", "ring_out", "ring_x0", "bike", "bike_conf", "bus", "tram")
+                 "yield_to", "clear", "ring_in", "ring_out", "ring_x0", "bike", "bike_conf", "bus", "tram", "occ_conf")
 
     def pos(self, s):
         """(point, direction of travel) at s."""
@@ -1894,7 +2100,7 @@ def _new_track(tracks, kind):
     t.cyclic, t.start, t.end, t.turns, t.stops, t.exit, t.turn, t.junction, t.arm_in = False, None, None, [], [], None, None, None, None
     t.siblings = {}
     t.yield_to = t.clear = t.ring_in = t.ring_out = t.ring_x0 = None
-    t.bike, t.bike_conf, t.src, t.bus, t.tram = False, [], None, False, False
+    t.bike, t.bike_conf, t.src, t.bus, t.tram, t.occ_conf = False, [], None, False, False, []
     t.vmax = 99.0
     tracks.append(t)
     return t
@@ -1905,28 +2111,35 @@ def make_tracks(roads, juncs, cuts):
     incoming = {}            # (junction id, arm index) -> lane tracks coming in
     outgoing = {}
     bike_in, bike_out = {}, {}   # the same for cycle lanes
+    tram_in, tram_out = {}, {}   # and for tram tracks in the middle of a street
     for curve, line in roads:
         r = curve.traffic_road
         vmax = r.speed / 3.6
         for a, b, ea, eb in pieces_of(line, cuts[curve.name]):
             group = {}
             for d, k, off, bike in ([(d, k, off, False) for d, k, off in lanes_of(r)] +
-                                    [(d, 0, off, True) for d, off in bike_lanes_of(r)]):
+                                    [(d, 0, off, True) for d, off in bike_lanes_of(r)] +
+                                    [(d, 0, off, None) for d, off in tram_tracks_of(r)]):
+                own_tram = bike is None              # a tram track of its own (in the middle)
+                bike = bool(bike)
                 t = _new_track(tracks, "lane")
                 t.line, t.a, t.b, t.d, t.k, t.off, t.road = line, a, b, d, k, off, curve
                 t.length = b - a
                 t.vmax = min(vmax, BIKE_SPEED) if bike else vmax
                 t.bike = bike
-                t.bus = r.bus and not bike and k == (r.lanes - 1)
+                t.bus = r.bus and not bike and not own_tram and k == (r.lanes - 1)
                 if t.bus:
                     # stops: the bus's middle level with the shelter
                     for st in r.bus_stops:
                         if a + 8.0 < st.s < b - 8.0:
                             ss = (st.s + 6.0 - a) if d > 0 else (b - (st.s - 6.0))
                             t.stops.append((ss, "bus", st.dwell))
-                # (not into a roundabout: a tram does not fit round the ring; it would cross the island)
-                into_ring = any(e is not None and getattr(e, "ring", False) for e in (ea, eb))
-                t.tram = r.tram and not bike and k == (r.lanes - 1) and not into_ring
+                # In the kerb lane: not into a roundabout where trams cross the island (no way across
+                # from the kerb lane).
+                into_ring = any(e is not None and getattr(e, "ring", False) and e.jp.tram_way != 'ROUND'
+                                for e in (ea, eb))
+                t.tram = own_tram or (r.tram and not tram_middle(r) and not bike and k == (r.lanes - 1)
+                                      and not into_ring)
                 if t.tram:
                     # stops: the tram's middle level with the shelter
                     hl = TRAM_TYPE[1] / 2
@@ -1941,7 +2154,7 @@ def make_tracks(roads, juncs, cuts):
                     None if t.cyclic else ("open",))
                 t.end = ("junction", e_end, arm_at(e_end, curve, s_end)) if e_end is not None else (
                     None if t.cyclic else ("open",))
-                group.setdefault((d, bike, off if bike else 0.0), {})[k] = t
+                group.setdefault((d, "tram") if own_tram else (d, bike, off if bike else 0.0), {})[k] = t
                 # mid-block crossings on this stretch
                 for ci, cr in enumerate(road_crossings(r)):
                     if not (a + 1.0 < cr.s < b - 1.0):
@@ -1954,8 +2167,11 @@ def make_tracks(roads, juncs, cuts):
                         t.stops.append((ss + STOP_BACK - 0.5, "zebra", key))
                 if t.end and t.end[0] == "junction":
                     J, arm = t.end[1], t.end[2]
-                    (bike_in if bike else incoming).setdefault((id(J), arm["index"]), []).append(t)
-                    if J.signals:
+                    (bike_in if bike else tram_in if own_tram else incoming).setdefault(
+                        (id(J), arm["index"]), []).append(t)
+                    if own_tram and J.ring:
+                        pass                             # the ring gives way to the trams
+                    elif J.signals:
                         n, g = len(J.groups), J.group_of[arm["index"]]
                         t.stops.append((t.length - (ZEBRA + STOP_BACK + 0.6), "jsignal",
                                         ((lambda tt, far, J=J, g=g, n=n: arm_state(J.jp, n, g, tt, far)[0]), J,
@@ -1964,7 +2180,8 @@ def make_tracks(roads, juncs, cuts):
                         t.stops.append((t.length - 1.0, "giveway", (J, arm["index"])))
                 if t.start and t.start[0] == "junction":
                     J, arm = t.start[1], t.start[2]
-                    (bike_out if bike else outgoing).setdefault((id(J), arm["index"]), []).append(t)
+                    (bike_out if bike else tram_out if own_tram else outgoing).setdefault(
+                        (id(J), arm["index"]), []).append(t)
             for d, ks in group.items():
                 for k, t in ks.items():
                     t.siblings = ks
@@ -1973,8 +2190,13 @@ def make_tracks(roads, juncs, cuts):
         if J.ring:
             _ring_turns(J, tracks, incoming, outgoing)
             _ring_turns(J, tracks, bike_in, bike_out)
+            if J.jp.tram_way == 'ROUND':
+                _ring_turns(J, tracks, tram_in, tram_out)
+            else:
+                _tram_turns(J, tracks, tram_in, tram_out)
             continue
         _bike_turns(J, tracks, bike_in, bike_out)
+        _tram_turns(J, tracks, tram_in, tram_out)
         for a in J.arms:
             ins = incoming.get((id(J), a["index"]), [])
             if not ins:
@@ -2062,17 +2284,64 @@ def make_tracks(roads, juncs, cuts):
             hit = _paths_cross(t, u)
             if hit is not None:
                 t.bike_conf.append((u, hit[0], hit[1]))
+    # Trams on their own track: whoever's path cuts across a tram's lets the tram go first (at a
+    # junction: the cars and bikes turning across from the same arm; at a roundabout: all of them, the
+    # ring gives way to trams, crossing the island or coming round with them), and
+    # a tram does not run into anyone already standing on its way.
+    for T in tracks:
+        if T.kind != "turn" or not T.tram:
+            continue
+        J = T.junction
+        for u in tracks:
+            if u.kind != "turn" or u.junction is not J or u.tram:
+                continue
+            hit = _paths_cross(u, T, 2.9)
+            if hit is None:
+                continue
+            if J.ring or u.arm_in == T.arm_in:
+                u.bike_conf.append((T, hit[0], hit[1]))
+            T.occ_conf.append((u, hit[1], hit[0]))
     return tracks
 
 
-def _paths_cross(t, u):
-    """Where two turn paths first cross (or come within a bike's and a car's half width of each other):
-    (s along t, s along u), or None."""
+def _tram_turns(J, tracks, tram_in, tram_out):
+    """Trams through a junction: straight on from each arm's tram track to the one across."""
+    for a in J.arms:
+        for tin in tram_in.get((id(J), a["index"]), []):
+            p0, d0 = tin.pos(tin.length)
+            best = None
+            for b in J.arms:
+                if b is a:
+                    continue
+                for tout in tram_out.get((id(J), b["index"]), []):
+                    p3, d3 = tout.pos(0.0)
+                    ang = math.atan2(d0.x * d3.y - d0.y * d3.x, d0.dot(d3))
+                    side = (p3 - p0).xy.cross(d0.xy)       # (how far to one side it lands)
+                    if abs(ang) < 0.6 and (best is None or abs(side) < abs(best[0])):
+                        best = (side, tout, p3, d3)
+            if best is None:
+                continue
+            _, tout, p3, d3 = best
+            pts = _quintic(p0, d0, p3, d3)
+            acc = [0.0]
+            for x, y in zip(pts, pts[1:]):
+                acc.append(acc[-1] + (y - x).length)
+            t = _new_track(tracks, "turn")
+            t.pts, t.acc, t.length = pts, acc, acc[-1]
+            t.turn, t.junction, t.arm_in, t.exit, t.src = "S", J, a["index"], tout, tin
+            t.tram = True
+            t.vmax = _path_vmax(pts, tin.vmax)
+            tin.turns.append(t)
+
+
+def _paths_cross(t, u, near=1.6):
+    """Where two turn paths first cross (or come within near of each other, about a bike's and a car's
+    half width): (s along t, s along u), or None."""
     best = None
     for i in range(0, len(t.pts), 2):
         p = t.pts[i]
         for j in range(0, len(u.pts), 2):
-            if (p - u.pts[j]).xy.length < 1.6:
+            if (p - u.pts[j]).xy.length < near:
                 if best is None or t.acc[i] < best[0]:
                     best = (t.acc[i], u.acc[j])
                 break
@@ -2186,7 +2455,7 @@ def _native_description(scene, tracks, juncs, peds=None):
         if t.kind == "lane":
             rr = t.road.traffic_road
             d.update(line=line_of(t.line), a=t.a, b=t.b, d=t.d, k=t.k, off=t.off,
-                     flow=rr.bikes if t.bike else rr.flow, bus_flow=rr.buses / 60.0 if t.bus else 0.0,
+                     flow=rr.bikes if t.bike else (0.0 if t.tram and tram_middle(rr) else rr.flow), bus_flow=rr.buses / 60.0 if t.bus else 0.0,
                      tram_flow=rr.trams / 60.0 if t.tram else 0.0,
                      road=road_of(t.road))
             d["start_kind"], d["start_j"], d["start_arm"] = end(t.start)
@@ -2222,6 +2491,7 @@ def _native_description(scene, tracks, juncs, peds=None):
                 d.update(ring_in=t.ring_in, ring_out=t.ring_out, ring_x0=t.ring_x0)
             d["src"] = t.src.id if t.src is not None else -1
             d["bike_conf"] = [x for u, sc, sb in t.bike_conf for x in (u.id, sc, sb)]
+            d["occ_conf"] = [x for u, sc, sb in t.occ_conf for x in (u.id, sc, sb)]
         td.append(d)
     jd = []
     for J in juncs:
@@ -2832,6 +3102,9 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
         elif c.kind == "bus":
             ob = bpy.data.objects.new("bus %03d" % c.id, bus_mesh(scene))
         elif c.kind == "tram":
+            if tram_mesh(scene).name == "Traffic Tram":
+                _build_tram(scene, col, c, lights)          # the built-in tram bends at its joints
+                continue
             ob = bpy.data.objects.new("tram %03d" % c.id, tram_mesh(scene))
         else:
             ob = bpy.data.objects.new("car %03d" % c.id, car_mesh(c.kind))
@@ -2864,6 +3137,25 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
     LAST["cars"] = cars
     LAST["tracks"] = tracks
     return col, cars
+
+
+def _build_tram(scene, col, c, lights):
+    """The built-in tram: one object a section, each keyed along the track (the front cab is "tram N")."""
+    for i, (me, fr) in enumerate(zip(tram_section_meshes(), tram_section_frames(c.frames))):
+        last = i == len(TRAM_SECTIONS) - 1
+        ob = bpy.data.objects.new("tram %03d" % c.id if last else "tram %03d.%d" % (c.id, i + 1), me)
+        col.objects.link(ob)
+        ob.color = (*scene.traffic_tram_colour, 1.0)
+        ob["traffic_kind"] = "Car"
+        ob["lights"] = 1.0 if lights else 0.0
+        for k in ("brake", "ind_l", "ind_r"):
+            ob[k] = 0.0
+        ob.location = fr[0][1:4]
+        ob.rotation_euler = (0, 0, fr[0][4])
+        x, y, z, yaw, brake, ind_l, ind_r, vis = _native_keys(fr, (5, 6, 7), scene)
+        _keys_flat(ob, [("location", 0, x, False), ("location", 1, y, False), ("location", 2, z, False),
+                        ("rotation_euler", 2, yaw, False), ('["brake"]', 0, brake, True),
+                        ("hide_render", 0, vis, True), ("hide_viewport", 0, vis, True)])
 
 
 def auto_junctions(scene):
@@ -3577,6 +3869,7 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             col = lay.column(align=True)
             if j.kind == 'ROUNDABOUT':
                 col.prop(j, "radius")
+                col.prop(j, "tram_way")
             else:
                 col.prop(j, "signals")
                 if j.signals:
@@ -3661,6 +3954,9 @@ class TRAFFIC_PT_road(bpy.types.Panel):
         box.prop(r, "tram")
         if r.tram:
             box.prop(r, "trams")
+            box.prop(r, "tram_place")
+            if r.tram_place == 'MIDDLE':
+                box.prop(r, "tram_platform")
             for i, st in enumerate(r.tram_stops):
                 row = box.row(align=True)
                 row.prop(st, "s", text="")
