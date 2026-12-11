@@ -398,6 +398,10 @@ class JunctionTest(unittest.TestCase):
         if r.tram_place == 'MIDDLE':
             # the car lanes moved out past the tram bed and its platforms
             self.assertAlmostEqual(TR.car_half(r), TR.TRAM_BED + r.tram_platform + r.lane_width)
+            # a zebra out to the platforms just past each stop's
+            zs = TR.platform_zebras(r)
+            self.assertEqual(len(zs), len(r.tram_stops))
+            self.assertTrue(all(any(abs(cr.s - z) < 0.01 for cr in TR.road_crossings(r)) for z in zs))
         self.trams(signals=False)
         self.trams(lanes=2)
         self.trams(place='KERB')
