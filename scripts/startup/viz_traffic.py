@@ -1126,7 +1126,7 @@ def make_tracks(roads, juncs, cuts):
                     h = dist * 0.42
                     c1, c2 = p0 + d0 * h, p3 - d3 * h
                     pts = [p0 * (1 - f) ** 3 + c1 * (3 * f * (1 - f) ** 2) + c2 * (3 * f * f * (1 - f)) + p3 * f ** 3
-                           for f in (i / 24 for i in range(25))]
+                           for f in (i / 48 for i in range(49))]
                     acc = [0.0]
                     for x, y in zip(pts, pts[1:]):
                         acc.append(acc[-1] + (y - x).length)
@@ -1847,9 +1847,13 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
                         ("hide_render", 0, vis, True), ("hide_viewport", 0, vis, True)])
         if c.kind.startswith("model:"):
             g = ob.modifiers["Car Model"].node_group
-            spin, steer = _native().wheel_keys(fr, g.get("radius", 0.33), g.get("wheelbase", 2.8))
+            spin, steer, roll, pitch = _native().wheel_keys(fr, g.get("radius", 0.33), g.get("wheelbase", 2.8),
+                                                            fps, getattr(scene, "viz_car_lean", 1.0))
             path = 'modifiers["Car Model"].properties.inputs.%s.value'
-            _keys_flat(ob, [(path % g["spin"], 0, spin, False), (path % g["steer"], 0, steer, False)])
+            chans = [(path % g["spin"], 0, spin, False), (path % g["steer"], 0, steer, False)]
+            if g.get("roll") is not None:
+                chans += [(path % g["roll"], 0, roll, False), (path % g["pitch"], 0, pitch, False)]
+            _keys_flat(ob, chans)
     col["traffic_cars"] = len(cars)
     LAST.setdefault("timing", {})["car objects"] = round(time.time() - t2, 2)
     LAST["cars"] = cars
