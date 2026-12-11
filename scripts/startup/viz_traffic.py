@@ -16,7 +16,7 @@ import random
 import bpy
 import bmesh
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 ROOT = "Traffic"
 STEP = 0.5                      # road sampling, metres
@@ -35,6 +35,9 @@ CAR_TYPES = (
     ("suv", 4.8, 1.95, 1.75, 0.10, 0.74, 0.70, 3),
     ("van", 5.3, 2.00, 2.15, 0.02, 0.84, 1.20, 1),
 )
+# the bike (with its rider), as a car type: never picked for a car lane, only on cycle lanes
+BIKE_TYPE = ("bike", 1.8, 0.65, 1.75, 0.0, 1.0, 1.0, 0)
+BIKE_SPEED = 5.0                # m/s, about 18 km/h
 # car paints, roughly as common as on the road (whites, greys, blacks and silvers most)
 COLOURS = ((0.85, 0.85, 0.85), (0.78, 0.78, 0.75), (0.92, 0.91, 0.88), (0.03, 0.03, 0.035), (0.015, 0.015, 0.02),
            (0.45, 0.46, 0.48), (0.22, 0.23, 0.25), (0.12, 0.13, 0.14), (0.55, 0.57, 0.60), (0.65, 0.66, 0.68),
@@ -55,6 +58,11 @@ def car_types(scene):
     if models and scene.viz_car_models_only:
         return list(models)
     return list(CAR_TYPES) + models
+
+
+def sim_types(scene):
+    """The car types, and the bike last."""
+    return car_types(scene) + [BIKE_TYPE]
 
 
 # ---------------------------------------------------------------- materials
@@ -134,6 +142,7 @@ def road_materials():
         _material("Traffic Pavement", (0.32, 0.31, 0.30), 0.8),
         _material("Traffic Kerb", (0.45, 0.45, 0.44), 0.7),
         _material("Traffic Marking", (0.8, 0.8, 0.78), 0.6),
+        _material("Traffic Cycle Lane", (0.16, 0.035, 0.03), 0.85),
     ]
 
 
@@ -157,6 +166,101 @@ def _quad(bm, c, right, up, w, h, mat):
     face = bm.faces.new(vs)
     face.material_index = mat
     return face
+
+
+def _limb(bm, p0, p1, w, mat, d=None):
+    """A square bar from p0 to p1, w thick (d deep, across; default w)."""
+    ax = p1 - p0
+    L = ax.length
+    if L < 1e-6:
+        return
+    f = ax / L
+    side = f.cross(Vector((0, 0, 1)))
+    if side.length < 1e-6:
+        side = Vector((0, 1, 0))
+    side.normalize()
+    up = side.cross(f)
+    _box(bm, (p0 + p1) / 2, (f, side, up), (L, d if d is not None else w, w), mat)
+
+
+def _round(bm, p0, p1, r, mat, flat=1.0):
+    """A rounded limb from p0 to p1 (radius r; flat > 1: wider across than deep), ends capped by balls."""
+    ax = p1 - p0
+    L = ax.length
+    if L < 1e-6:
+        return
+    q = ax.normalized().to_track_quat('Z', 'X')
+    m = Matrix.Translation((p0 + p1) / 2) @ q.to_matrix().to_4x4() @ Matrix.Diagonal((1.0, flat, 1.0, 1.0))
+    res = bmesh.ops.create_cone(bm, cap_ends=False, segments=10, radius1=r, radius2=r, depth=L, matrix=m)
+    faces = {f for v in res["verts"] for f in v.link_faces}
+    for e in (p0, p1):
+        b = bmesh.ops.create_uvsphere(bm, u_segments=10, v_segments=6, radius=r,
+                                      matrix=Matrix.Translation(e) @ q.to_matrix().to_4x4() @ Matrix.Diagonal((1.0, flat, 1.0, 1.0)))
+        faces |= {f for v in b["verts"] for f in v.link_faces}
+    for f in faces:
+        f.material_index = mat
+    for f in faces:
+        f.smooth = True
+
+
+def bike_mesh():
+    """A bike with its rider (a stand-in): forward +X, left +Y, wheels on z = 0, centred."""
+    name = "Traffic Bike"
+    me = bpy.data.meshes.get(name)
+    if me is not None:
+        return me
+    bm = bmesh.new()
+    V = Vector
+    R = 0.34
+    back, front = V((-0.52, 0, R)), V((0.52, 0, R))
+    for c in (back, front):
+        # tyre and rim, a hub and spokes
+        n = 28
+        ring = [c + V((math.cos(2 * math.pi * k / n), 0, math.sin(2 * math.pi * k / n))) * (R - 0.02) for k in range(n)]
+        for k in range(n):
+            _limb(bm, ring[k], ring[(k + 1) % n], 0.045, 2, d=0.035)
+        rim = [c + (q - c) * 0.88 for q in ring]
+        for k in range(n):
+            _limb(bm, rim[k], rim[(k + 1) % n], 0.018, 1)
+        _limb(bm, c + V((0, -0.05, 0)), c + V((0, 0.05, 0)), 0.04, 1)
+        for k in range(0, n, 2):
+            _limb(bm, c, rim[k], 0.004, 1)
+    crank, seat, head = V((-0.05, 0, 0.32)), V((-0.2, 0, 0.88)), V((0.38, 0, 0.92))
+    for p0, p1 in ((back, crank), (back, seat), (crank, seat), (crank, head + V((-0.04, 0, -0.12))),
+                   (seat, head + V((-0.03, 0, -0.04))), (head, front), (head, head + V((-0.03, 0, 0.12)))):
+        _limb(bm, p0, p1, 0.035, 0)
+    _limb(bm, head + V((-0.06, 0.24, 0.12)), head + V((-0.06, -0.24, 0.12)), 0.03, 2)       # handlebar
+    _box(bm, seat + V((0, 0, 0.04)), (V((1, 0, 0)), V((0, 1, 0)), V((0, 0, 1))), (0.24, 0.13, 0.05), 2)
+    # the rider: hips over the saddle, leaning to the bars
+    hip, sh = seat + V((0.02, 0, 0.1)), V((0.12, 0, 1.47))
+    _round(bm, hip, sh, 0.15, 3, flat=1.25)
+    nk = sh + V((0.05, 0, 0.1))
+    _round(bm, sh, nk, 0.05, 4)
+    res = bmesh.ops.create_uvsphere(bm, u_segments=12, v_segments=8, radius=0.11,
+                                    matrix=Matrix.Translation(nk + V((0.04, 0, 0.12))))
+    for f in {f for v in res["verts"] for f in v.link_faces}:
+        f.material_index = 4
+    for sg in (1, -1):
+        y = V((0, sg, 0))
+        elbow = (sh + y * 0.19).lerp(head + V((-0.06, 0, 0.12)) + y * 0.2, 0.5) + V((-0.02, 0, -0.06)) + y * 0.03
+        _round(bm, sh + y * 0.19, elbow, 0.045, 3)                                          # arms
+        _round(bm, elbow, head + V((-0.06, 0, 0.12)) + y * 0.2, 0.038, 3)
+        knee = V((0.2, 0, 0.62)) + y * 0.13
+        foot = crank + V((0.1 * sg, 0, 0.12 * sg)) + y * 0.13
+        _round(bm, hip + y * 0.1, knee, 0.075, 5)
+        _round(bm, knee, foot, 0.055, 5)
+        _box(bm, foot + V((0.04, 0, -0.03)), (V((1, 0, 0)), V((0, 1, 0)), V((0, 0, 1))), (0.24, 0.1, 0.08), 2)
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    for m in (_material("Traffic Bike Frame", (0.02, 0.02, 0.022), 0.35, metal=0.3),
+              _material("Traffic Bike Steel", (0.6, 0.6, 0.62), 0.3, metal=1.0),
+              _material("Traffic Tyre", (0.02, 0.02, 0.02), 0.8),
+              _material("Traffic Rider Jacket", (0.5, 0.5, 0.5), 0.7, obj_colour=True),
+              _material("Traffic Rider Skin", (0.55, 0.38, 0.28), 0.6),
+              _material("Traffic Rider Trousers", (0.05, 0.06, 0.09), 0.8)):
+        me.materials.append(m)
+    return me
 
 
 def car_mesh(kind):
@@ -333,6 +437,17 @@ class TrafficRoad(bpy.types.PropertyGroup):
                          description="Share of people who cross at each crossing they pass")
     seed: IntProperty(name="Seed", default=0, update=_upd)
     crossings: CollectionProperty(type=TrafficCrossing)
+    bike: EnumProperty(name="Cycle Lane", update=_upd, items=(
+        ('NONE', "None", "No room for bikes of their own"),
+        ('LANE', "Painted Lane", "A red lane at the kerb side of the carriageway, behind a white line"),
+        ('PATH', "Separate Path", "A red path between the road and the pavement, kept apart from the cars "
+                                  "by a kerbed strip")))
+    bike_width: FloatProperty(name="Width", default=1.8, min=1.0, max=4.0, unit='LENGTH', update=_upd,
+                              description="Width of the cycle lane or path on each side")
+    bikes: FloatProperty(name="Bikes a Minute", default=3.0, min=0.0, max=30.0, update=_upd,
+                         description="Bikes entering each cycle lane a minute at an open end")
+    bike_strip: FloatProperty(name="Separator", default=0.8, min=0.3, max=4.0, unit='LENGTH', update=_upd,
+                              description="Width of the kerbed strip between the cars and the cycle path")
 
 
 class TrafficJunction(bpy.types.PropertyGroup):
@@ -380,8 +495,35 @@ def lanes_of(r):
     return out
 
 
-def half_width(r):
+def car_half(r):
+    """From the centre line to the edge of the car lanes."""
     return r.lanes * r.lane_width / (2.0 if r.one_way else 1.0)
+
+
+def bike_room(r):
+    """What a cycle lane or path adds on each side, beyond the car lanes (to the kerb)."""
+    if r.bike == 'LANE':
+        return r.bike_width
+    if r.bike == 'PATH':
+        return r.bike_width + r.bike_strip
+    return 0.0
+
+
+def bike_lanes_of(r):
+    """[(direction, offset)] of the cycle lanes (or paths): one each side, riding with the cars next
+    to them (on a one-way road both ride its way)."""
+    if r.bike == 'NONE':
+        return []
+    o = car_half(r) + (r.bike_strip if r.bike == 'PATH' else 0.0) + r.bike_width / 2
+    side = 1.0 if r.drive == 'LEFT' else -1.0
+    if r.one_way:
+        return [(1, o), (1, -o)]
+    return [(1, side * o), (-1, -side * o)]
+
+
+def half_width(r):
+    """From the centre line to the kerb: car lanes and any cycle lane or path."""
+    return car_half(r) + bike_room(r)
 
 
 def signal_state(cr, t):
@@ -747,6 +889,7 @@ def _ring_turns(J, tracks, incoming, outgoing):
                 t = _new_track(tracks, "turn")
                 t.pts, t.acc, t.length = pts, acc, acc[-1]
                 t.turn, t.junction, t.arm_in, t.exit, t.src = turn, J, a["index"], tout, tin
+                t.bike = tin.bike
                 t.ring_in = acc[len(entry) - 1]
                 t.ring_out = acc[len(entry) - 1 + len(arc)]
                 t.ring_x0 = rc * ((dr * te) % tau)
@@ -834,8 +977,8 @@ def build_roundabout(J):
     hi = [bm.verts.new(p + Z * kh) for p in ring]
     for k in range(m):
         k1 = (k + 1) % m
-        bm.faces.new((lo[k], lo[k1], hi[k1], hi[k])).material_index = 1
-    bm.faces.new(hi).material_index = 2
+        bm.faces.new((lo[k], lo[k1], hi[k1], hi[k])).material_index = 2
+    bm.faces.new(hi).material_index = 1
     # Kerbs and pavement round the corners.
     for i, cor in enumerate(J.corners):
         a, b = J.arms[i], J.arms[(i + 1) % len(J.arms)]
@@ -852,7 +995,7 @@ def build_roundabout(J):
         oh = [bm.verts.new(p + Z * kh) for p in edge]
         ol = [bm.verts.new(p) for p in edge]
         for k in range(len(pts) - 1):
-            for (x, y, mat) in ((lo, hi, 1), (hi, oh, 2), (oh, ol, 0)):
+            for (x, y, mat) in ((lo, hi, 2), (hi, oh, 1), (oh, ol, 2)):
                 try:
                     bm.faces.new((x[k], x[k + 1], y[k + 1], y[k])).material_index = mat
                 except ValueError:
@@ -1023,17 +1166,33 @@ def build_road(curve, line, pieces, juncs, extra=()):
     pw, kb = r.pavement, r.kerb
     ramps = _kerb_ramps(r, pieces, extra) if pw > 0.6 and kb > 0.0 else []
     rd = min(1.4, pw - 0.3)
+    cw = car_half(r)
+    # Kerb to kerb at road level: the car lanes, and a red cycle lane on each side (painted), or a red
+    # cycle path behind a kerbed strip (separate).
+    if r.bike == 'LANE':
+        mid = [(-half, 0.0, 4), (-cw, 0.0, 0), (cw, 0.0, 4), (half, 0.0, 2)]
+    sb, sh = cw + r.bike_strip, max(kb, 0.1)
+
+    def mid_at(d):
+        if r.bike == 'LANE':
+            return [(-half, 0.0, 4), (-cw, 0.0, 0), (cw, 0.0, 4), (half, 0.0, 2)]
+        if r.bike == 'PATH':
+            z = sh * (1.0 - d) + 0.01 * d        # the separator dropped where people cross
+            return [(-half, 0.0, 4), (-sb, 0.0, 2), (-sb, z, 1), (-cw, z, 2), (-cw, 0.0, 0),
+                    (cw, 0.0, 2), (cw, z, 1), (sb, z, 2), (sb, 0.0, 4), (half, 0.0, 2)]
+        return [(-half, 0.0, 0), (half, 0.0, 2)]
 
     def prof_at(d):
         """The cross-section; d: how far the kerb is dropped (1 at a crossing, for a ramp)."""
+        mid = mid_at(d)
         if pw <= 0.0:
-            return [(-half, kb, 2), (-half, 0.0, 0), (half, 0.0, 2), (half, kb, 0)]
+            return [(-half, kb, 2)] + mid + [(half, kb, 0)]
         if pw <= 0.6 or kb <= 0.0:
-            return [(-half - pw, 0.0, 2), (-half - pw, kb, 1), (-half, kb, 2), (-half, 0.0, 0), (half, 0.0, 2),
+            return [(-half - pw, 0.0, 2), (-half - pw, kb, 1), (-half, kb, 2)] + mid + [
                     (half, kb, 1), (half + pw, kb, 2), (half + pw, 0.0, 0)]
         ke = kb * (1.0 - d) + 0.01 * d
-        return [(-half - pw, 0.0, 2), (-half - pw, kb, 1), (-half - rd, kb, 1), (-half, ke, 2), (-half, 0.0, 0),
-                (half, 0.0, 2), (half, ke, 1), (half + rd, kb, 1), (half + pw, kb, 2), (half + pw, 0.0, 0)]
+        return [(-half - pw, 0.0, 2), (-half - pw, kb, 1), (-half - rd, kb, 1), (-half, ke, 2)] + mid + [
+                (half, ke, 1), (half + rd, kb, 1), (half + pw, kb, 2), (half + pw, 0.0, 0)]
 
     def drop(s):
         d = 0.0
@@ -1130,6 +1289,9 @@ def build_road(curve, line, pieces, juncs, extra=()):
                 strip(x0, x1, o, w)
         if not r.one_way:
             (solid if r.lanes > 1 else dashed)(0.0, 0.12)
+        if r.bike == 'LANE':
+            for sg in (-1, 1):
+                solid(sg * (car_half(r) - 0.08), 0.15)
         for d, k, o in lanes:
             if k < r.lanes - 1:
                 nxt = [x for x in lanes if x[0] == d and x[1] == k + 1][0][2]
@@ -1215,7 +1377,7 @@ def build_junction(J):
         oh = [bm.verts.new(v + Z * kh) for v in outer]
         ol = [bm.verts.new(v) for v in outer]
         for k in range(len(kerb) - 1):
-            for (x, y, mat) in ((lo, hi, 1), (hi, oh, 2), (oh, ol, 0)):
+            for (x, y, mat) in ((lo, hi, 2), (hi, oh, 1), (oh, ol, 2)):
                 f = bm.faces.new((x[k], x[k + 1], y[k + 1], y[k]))
                 f.material_index = mat
     if len(ring) >= 3:
@@ -1380,7 +1542,7 @@ class Track:
     """Something a car drives along: a lane of a road stretch, or a turn through a junction."""
     __slots__ = ("id", "kind", "length", "cyclic", "line", "a", "b", "d", "k", "off", "road", "start", "end",
                  "turns", "stops", "exit", "turn", "junction", "arm_in", "vmax", "pts", "acc", "siblings", "src",
-                 "yield_to", "clear", "ring_in", "ring_out", "ring_x0")
+                 "yield_to", "clear", "ring_in", "ring_out", "ring_x0", "bike", "bike_conf")
 
     def pos(self, s):
         """(point, direction of travel) at s."""
@@ -1406,6 +1568,7 @@ def _new_track(tracks, kind):
     t.cyclic, t.start, t.end, t.turns, t.stops, t.exit, t.turn, t.junction, t.arm_in = False, None, None, [], [], None, None, None, None
     t.siblings = {}
     t.yield_to = t.clear = t.ring_in = t.ring_out = t.ring_x0 = None
+    t.bike, t.bike_conf, t.src = False, [], None
     t.vmax = 99.0
     tracks.append(t)
     return t
@@ -1415,16 +1578,19 @@ def make_tracks(roads, juncs, cuts):
     tracks = []
     incoming = {}            # (junction id, arm index) -> lane tracks coming in
     outgoing = {}
+    bike_in, bike_out = {}, {}   # the same for cycle lanes
     for curve, line in roads:
         r = curve.traffic_road
         vmax = r.speed / 3.6
         for a, b, ea, eb in pieces_of(line, cuts[curve.name]):
             group = {}
-            for d, k, off in lanes_of(r):
+            for d, k, off, bike in ([(d, k, off, False) for d, k, off in lanes_of(r)] +
+                                    [(d, 0, off, True) for d, off in bike_lanes_of(r)]):
                 t = _new_track(tracks, "lane")
                 t.line, t.a, t.b, t.d, t.k, t.off, t.road = line, a, b, d, k, off, curve
                 t.length = b - a
-                t.vmax = vmax
+                t.vmax = min(vmax, BIKE_SPEED) if bike else vmax
+                t.bike = bike
                 t.cyclic = line.cyclic and not cuts[curve.name]
                 s_end, e_end = (b, eb) if d > 0 else (a, ea)
                 s_beg, e_beg = (a, ea) if d > 0 else (b, eb)
@@ -1432,7 +1598,7 @@ def make_tracks(roads, juncs, cuts):
                     None if t.cyclic else ("open",))
                 t.end = ("junction", e_end, arm_at(e_end, curve, s_end)) if e_end is not None else (
                     None if t.cyclic else ("open",))
-                group.setdefault(d, {})[k] = t
+                group.setdefault((d, bike, off if bike else 0.0), {})[k] = t
                 # mid-block crossings on this stretch
                 for ci, cr in enumerate(road_crossings(r)):
                     if not (a + 1.0 < cr.s < b - 1.0):
@@ -1445,7 +1611,7 @@ def make_tracks(roads, juncs, cuts):
                         t.stops.append((ss + STOP_BACK - 0.5, "zebra", key))
                 if t.end and t.end[0] == "junction":
                     J, arm = t.end[1], t.end[2]
-                    incoming.setdefault((id(J), arm["index"]), []).append(t)
+                    (bike_in if bike else incoming).setdefault((id(J), arm["index"]), []).append(t)
                     if J.signals:
                         n, g = len(J.groups), J.group_of[arm["index"]]
                         t.stops.append((t.length - (ZEBRA + STOP_BACK + 0.6), "jsignal",
@@ -1455,7 +1621,7 @@ def make_tracks(roads, juncs, cuts):
                         t.stops.append((t.length - 1.0, "giveway", (J, arm["index"])))
                 if t.start and t.start[0] == "junction":
                     J, arm = t.start[1], t.start[2]
-                    outgoing.setdefault((id(J), arm["index"]), []).append(t)
+                    (bike_out if bike else outgoing).setdefault((id(J), arm["index"]), []).append(t)
             for d, ks in group.items():
                 for k, t in ks.items():
                     t.siblings = ks
@@ -1463,7 +1629,9 @@ def make_tracks(roads, juncs, cuts):
     for J in juncs:
         if J.ring:
             _ring_turns(J, tracks, incoming, outgoing)
+            _ring_turns(J, tracks, bike_in, bike_out)
             continue
+        _bike_turns(J, tracks, bike_in, bike_out)
         for a in J.arms:
             ins = incoming.get((id(J), a["index"]), [])
             if not ins:
@@ -1531,7 +1699,82 @@ def make_tracks(roads, juncs, cuts):
         for p, s in zip(t.pts, t.acc):
             if any((p - q).length < 2.7 for q in opp):
                 t.clear = s
+    # Where paths through a junction cut across bikes': a turning car lets the bikes riding on (on or
+    # round towards the kerb) go first; a bike turning across the road waits for the cars.
+    def across(t):
+        rhs = t.src.road.traffic_road.drive == 'RIGHT' if t.src is not None else True
+        return t.turn != "S" and (t.turn == "R") != rhs
+    turns = [t for t in tracks if t.kind == "turn" and t.junction is not None and not t.junction.ring]
+    for t in turns:
+        if t.bike and not across(t):
+            continue
+        for u in turns:
+            if u is t or u.junction is not t.junction:
+                continue
+            if t.bike:
+                if u.bike:
+                    continue                             # the bike across waits for every car path it cuts
+            elif not u.bike or across(u) or u.arm_in != t.arm_in or u.turn == t.turn:
+                continue                                 # a car waits for the bikes riding on beside it
+            hit = _paths_cross(t, u)
+            if hit is not None:
+                t.bike_conf.append((u, hit[0], hit[1]))
     return tracks
+
+
+def _paths_cross(t, u):
+    """Where two turn paths first cross (or come within a bike's and a car's half width of each other):
+    (s along t, s along u), or None."""
+    best = None
+    for i in range(0, len(t.pts), 2):
+        p = t.pts[i]
+        for j in range(0, len(u.pts), 2):
+            if (p - u.pts[j]).xy.length < 1.6:
+                if best is None or t.acc[i] < best[0]:
+                    best = (t.acc[i], u.acc[j])
+                break
+    return best
+
+
+def _bike_turns(J, tracks, bike_in, bike_out):
+    """Bikes through a junction: from each arm's cycle lane on to the cycle lane of the arm across, or
+    round the corner towards the kerb; across the traffic only where there is no way on."""
+    for a in J.arms:
+        for tin in bike_in.get((id(J), a["index"]), []):
+            p0, d0 = tin.pos(tin.length)
+            rhs = tin.road.traffic_road.drive == 'RIGHT'
+            options = []
+            for b in J.arms:
+                if b is a:
+                    continue
+                for tout in bike_out.get((id(J), b["index"]), []):
+                    p3, d3 = tout.pos(0.0)
+                    ang = math.atan2(d0.x * d3.y - d0.y * d3.x, d0.dot(d3))
+                    if abs(ang) > 2.6:
+                        continue
+                    # the lane on the same side of the road as the bike (a one-way road has two)
+                    side_in = (p0 - a["p"]).xy.cross(d0.xy)
+                    side_out = (p3 - b["p"]).xy.cross(d3.xy)
+                    if side_in * side_out < 0:
+                        continue
+                    turn = "S" if abs(ang) < 0.6 else ("L" if ang > 0 else "R")
+                    options.append((turn, tout, p3, d3))
+            has_s = any(o[0] == "S" for o in options)
+            for turn, tout, p3, d3 in options:
+                near = (turn == "R") == rhs
+                if turn != "S" and not near and has_s:
+                    continue                                 # left across the traffic: not here
+                pts = _quintic(p0, d0, p3, d3)
+                acc = [0.0]
+                for x, y in zip(pts, pts[1:]):
+                    acc.append(acc[-1] + (y - x).length)
+                t = _new_track(tracks, "turn")
+                t.pts, t.acc, t.length = pts, acc, acc[-1]
+                t.turn, t.junction, t.arm_in, t.exit, t.src = turn, J, a["index"], tout, tin
+                t.bike = True
+                t.vmax = _path_vmax(pts, tin.vmax)
+                t.yield_to = a["opposite"] if (turn != "S" and not near and J.signals) else None
+                tin.turns.append(t)
 
 
 # ---------------------------------------------------------------- cars
@@ -1595,9 +1838,12 @@ def _native_description(scene, tracks, juncs, peds=None):
     td = []
     for t in tracks:
         d = {"lane": int(t.kind == "lane"), "length": t.length, "vmax": t.vmax, "cyclic": int(t.cyclic),
-             "turns": [x.id for x in t.turns], "exit": t.exit.id if t.exit is not None else -1}
+             "turns": [x.id for x in t.turns], "exit": t.exit.id if t.exit is not None else -1,
+             "bike": int(t.bike)}
         if t.kind == "lane":
-            d.update(line=line_of(t.line), a=t.a, b=t.b, d=t.d, k=t.k, off=t.off, flow=t.road.traffic_road.flow,
+            rr = t.road.traffic_road
+            d.update(line=line_of(t.line), a=t.a, b=t.b, d=t.d, k=t.k, off=t.off,
+                     flow=rr.bikes if t.bike else rr.flow,
                      road=road_of(t.road))
             d["start_kind"], d["start_j"], d["start_arm"] = end(t.start)
             d["end_kind"], d["end_j"], d["end_arm"] = end(t.end)
@@ -1626,6 +1872,8 @@ def _native_description(scene, tracks, juncs, peds=None):
                      clear=t.clear if t.clear is not None else -1.0)
             if t.ring_in is not None:
                 d.update(ring_in=t.ring_in, ring_out=t.ring_out, ring_x0=t.ring_x0)
+            d["src"] = t.src.id if t.src is not None else -1
+            d["bike_conf"] = [x for u, sc, sb in t.bike_conf for x in (u.id, sc, sb)]
         td.append(d)
     jd = []
     for J in juncs:
@@ -1703,8 +1951,9 @@ def _native_description(scene, tracks, juncs, peds=None):
             "consts": {"ACC": ACC, "DEC": DEC, "GAP0": GAP0, "HEADWAY": HEADWAY, "AMBER": AMBER,
                        "ALL_RED": ALL_RED, "PED_CLEAR": PED_CLEAR, "LC_SIGNAL": LC_SIGNAL, "LC_MOVE": LC_MOVE,
                        "BLINK": BLINK, "ZEBRA": ZEBRA, "APPROACH": APPROACH},
-            "car_weights": [ty[7] for ty in car_types(scene)], "car_L": [ty[1] for ty in car_types(scene)],
-            "car_W": [ty[2] for ty in car_types(scene)], "n_colours": len(COLOURS),
+            "car_weights": [ty[7] for ty in sim_types(scene)], "car_L": [ty[1] for ty in sim_types(scene)],
+            "car_W": [ty[2] for ty in sim_types(scene)], "bike_kind": len(sim_types(scene)) - 1,
+            "n_colours": len(COLOURS),
             "lines": lines, "tracks": td, "juncs": jd, "peds": pd, "n_keys": len(keys)}
 
 
@@ -1731,7 +1980,7 @@ def simulate(scene, tracks, juncs, rng, peds=None):
             p.id, p.typ, p.frames = pid, typ, frames
             peds.done.append(p)
     out = []
-    types = car_types(scene)
+    types = sim_types(scene)
     for cid, ti, ci, frames in cars:
         c = Car()
         c.id = cid
@@ -2229,6 +2478,8 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
             k = jr.uniform(0.8, 1.2)
             ob["viz_paint"] = tuple(min(1.0, v * k * jr.uniform(0.93, 1.07)) for v in c.colour) + (1.0,)
             ob["viz_paint_on"] = 1.0 if scene.viz_car_models_paint else 0.0
+        elif c.kind == "bike":
+            ob = bpy.data.objects.new("bike %03d" % c.id, bike_mesh())
         else:
             ob = bpy.data.objects.new("car %03d" % c.id, car_mesh(c.kind))
         col.objects.link(ob)
@@ -2964,6 +3215,12 @@ class TRAFFIC_PT_road(bpy.types.Panel):
         col.prop(r, "lane_width")
         if r.surface:
             col.prop(r, "pavement"); col.prop(r, "kerb")
+        col = lay.column(align=True)
+        col.prop(r, "bike")
+        if r.bike != 'NONE':
+            col.prop(r, "bike_width"); col.prop(r, "bikes")
+            if r.bike == 'PATH':
+                col.prop(r, "bike_strip")
         col = lay.column(align=True)
         col.prop(r, "speed"); col.prop(r, "flow"); col.prop(r, "lights"); col.prop(r, "seed")
         if r.pavement > 0:

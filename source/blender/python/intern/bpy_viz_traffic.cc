@@ -176,6 +176,10 @@ struct Track {
   bool lane = true;
   double length = 0, vmax = 99;
   bool cyclic = false;
+  bool bike = false; /* A cycle lane, or a bike's path through a junction. */
+  /* Turn: the lane it starts from; where it cuts across bikes' paths: (bike path, s here, s there). */
+  int src = -1;
+  std::vector<std::array<double, 3>> bike_conf;
   /* Lane. */
   int line = -1, d = 1, k = 0;
   double a = 0, b = 0, off = 0, flow = 0;
@@ -501,6 +505,7 @@ struct Sim {
   std::vector<Track> tracks;
   std::vector<Junction> juncs;
   std::vector<double> car_weights, car_L, car_W;
+  int bike_kind = -1;
   int n_colours = 0;
   double fps = 30, t = -30.0;
   int f0 = 1, f1 = 250;
@@ -723,7 +728,7 @@ struct Sim {
   {
     Car c;
     c.id = int(cars.size());
-    c.kind = choices(car_weights);
+    c.kind = (tracks[track].bike && bike_kind >= 0) ? bike_kind : choices(car_weights);
     c.L = car_L[c.kind];
     c.W = car_W[c.kind];
     c.track = track;
@@ -843,6 +848,55 @@ struct Sim {
     return best;
   }
 
+  /* -- Bikes. */
+
+  /** A car on (or coming to) turn tt, at s_on along it, that cuts across bikes' paths: how far it
+   * may go before it has to wait for a bike (1e9: on it goes). */
+  double bike_wait(int ci, int tt, double s_on) const
+  {
+    const Car &c = cars[ci];
+    const double front = s_on + c.L / 2;
+    double gap = 1e9;
+    for (const auto &bc : tracks[tt].bike_conf) {
+      const int bt = int(bc[0]);
+      const double sc = bc[1], sb = bc[2];
+      if (front > sc + 0.3) {
+        continue; /* Already across. */
+      }
+      const double t_car = std::max(0.0, sc - front) / std::max(c.v, 2.0);
+      bool wait = false;
+      const auto coming = [&](const Car &b, double dist) {
+        /* A bike dist before the crossing point (negative: on it, not yet past). */
+        if (dist < -(b.L / 2 + 1.2)) {
+          return false;
+        }
+        if (dist < 1.5) {
+          return true;
+        }
+        return b.v > 0.5 && dist < b.v * (t_car + 2.0) + 3.0;
+      };
+      for (int bi : on[bt]) {
+        const Car &b = cars[bi];
+        if (coming(b, sb - b.s)) {
+          wait = true;
+        }
+      }
+      const int src = tracks[bt].src;
+      if (!wait && src >= 0) {
+        for (int bi : on[src]) {
+          const Car &b = cars[bi];
+          if (b.next == bt && coming(b, tracks[src].length - b.s + sb)) {
+            wait = true;
+          }
+        }
+      }
+      if (wait) {
+        gap = std::min(gap, sc - 1.0 - front);
+      }
+    }
+    return gap < -0.5 ? 1e9 : gap;
+  }
+
   /* -- Roundabouts. */
 
   /** Where a car on a path through a roundabout is round its ring (metres, the way cars circle),
@@ -949,6 +1003,29 @@ struct Sim {
     const double vt = std::max(0.1, std::min(tn.vmax, c.v));
     const double t_on = c.v * c.v / 4.0 + 2.0 * dist / (vt + tn.vmax) +
                         std::max(0.0, tn.vmax - c.v) / 2.0 * 0.5;
+    /* One at a time from each arm: a bike and a car side by side wait for each other. */
+    for (size_t k = 0; k < tracks.size(); k++) {
+      const Track &tk = tracks[k];
+      if (tk.lane || tk.junction != tn.junction || tk.arm_in != tn.arm_in || int(k) == c.track) {
+        continue;
+      }
+      for (int oi : on[k]) {
+        if (oi != ci && cars[oi].s < tk.ring_in + cars[oi].L) {
+          return false;
+        }
+      }
+      /* Or at the line beside us, and there first. */
+      if (tk.src >= 0 && tk.src != c.track) {
+        const Track &ln = tracks[tk.src];
+        for (int oi : on[tk.src]) {
+          const Car &o = cars[oi];
+          const double rem = ln.length - (o.s + o.L / 2);
+          if (oi != ci && o.next == int(k) && rem < 1.5 && o.id < c.id) {
+            return false;
+          }
+        }
+      }
+    }
     for (int oi : ring_on[tn.junction]) {
       if (oi == ci) {
         continue;
@@ -967,6 +1044,7 @@ struct Sim {
       if (down < (o.L + c.L) / 2 + 2.0) {
         return false;
       }
+
       if (up > to.ring_out - o.s + 0.5) {
         continue; /* Leaves before it gets there. */
       }
@@ -2388,6 +2466,17 @@ struct Sim {
           }
         }
         {
+          /* Turning across the cycle lane: let the bikes riding on go first. */
+          const int tt = tr.lane ? c.next : c.track;
+          const double s_on = tr.lane ? c.s - tr.length : c.s;
+          if (tt >= 0 && !tracks[tt].bike_conf.empty()) {
+            const double gap = bike_wait(ci, tt, s_on);
+            if (gap < 1e8) {
+              acc = std::min(acc, idm(c.v, v0, std::max(0.05, gap + K.GAP0 - 0.3), c.v));
+            }
+          }
+        }
+        {
           double g;
           const int o = ring_leader(ci, g);
           if (o >= 0) {
@@ -2653,6 +2742,7 @@ static bool read_sim(PyObject *desc, Sim &sim)
   sim.car_weights = R.doubles(R.item(desc, "car_weights"));
   sim.car_L = R.doubles(R.item(desc, "car_L"));
   sim.car_W = R.doubles(R.item(desc, "car_W"));
+  sim.bike_kind = R.integer(desc, "bike_kind", -1);
   sim.n_colours = R.integer(desc, "n_colours", 1);
   if (R.failed) {
     return false;
@@ -2725,6 +2815,7 @@ static bool read_sim(PyObject *desc, Sim &sim)
     t.cyclic = R.integer(d, "cyclic", 0) != 0;
     t.turns = R.ints(R.item(d, "turns"));
     t.exit = R.integer(d, "exit");
+    t.bike = R.integer(d, "bike", 0) != 0;
     if (t.lane) {
       t.line = R.integer(d, "line");
       t.a = R.num(d, "a");
@@ -2778,6 +2869,16 @@ static bool read_sim(PyObject *desc, Sim &sim)
       t.ring_in = R.num(d, "ring_in", -1.0);
       t.ring_out = R.num(d, "ring_out", -1.0);
       t.ring_x0 = R.num(d, "ring_x0", 0.0);
+      t.src = R.integer(d, "src", -1);
+      {
+        PyObject *bc = PyDict_GetItemString(d, "bike_conf");
+        if (bc != nullptr) {
+          const std::vector<double> f = R.doubles(bc);
+          for (size_t j = 0; j + 2 < f.size(); j += 3) {
+            t.bike_conf.push_back({f[j], f[j + 1], f[j + 2]});
+          }
+        }
+      }
       t.pts = R.v3s(R.item(d, "pts"));
       t.acc = R.doubles(R.item(d, "acc"));
     }
