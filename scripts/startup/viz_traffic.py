@@ -533,7 +533,31 @@ def layout(scene):
             s_c = a["s"] - a["side"] * J.R
             lo, hi = s_c - J.R, s_c + J.R
             cuts[a["road"].name].append((lo, hi, J))
+    # Roundabouts: a zebra on every arm, a car length out from the ring.
+    _RING_X.clear()
+    for J in juncs:
+        if J.ring:
+            for a in J.arms:
+                _RING_X.setdefault(a["road"].name, []).append(a["s"] + a["side"] * (RING_ZEBRA + ZEBRA / 2))
     return roads, juncs, cuts
+
+
+class _Zebra:
+    """A zebra the street makes itself (on a roundabout's arm), like a crossing without lights."""
+    signals = False
+    green = walk = offset = 0.0
+
+    def __init__(self, s):
+        self.s = s
+
+
+_RING_X = {}
+RING_ZEBRA = 6.0                # roundabout zebras: this far out from where the arm meets the ring
+
+
+def road_crossings(r):
+    """The road's crossings: those set on it, then the zebras its roundabouts add."""
+    return list(r.crossings) + [_Zebra(s) for s in _RING_X.get(r.id_data.name, ())]
 
 
 # ---------------------------------------------------------------- roundabouts
@@ -833,7 +857,8 @@ def build_roundabout(J):
                     bm.faces.new((x[k], x[k + 1], y[k + 1], y[k])).material_index = mat
                 except ValueError:
                     pass
-    # Give-way lines: two dashed lines across the lanes coming in, at the mouth of each arm.
+    # Give way: shark teeth across the lanes coming in, where the arm meets the ring, pointing at the
+    # drivers who have to wait.
     lift = Z * 0.004
     for a in J.arms:
         u = a["u"]
@@ -844,12 +869,12 @@ def build_roundabout(J):
         if L < 0.5:
             continue
         ax = across / L
-        for back in (0.5, 1.1):
-            x = 0.15
-            while x + 0.5 <= L - 0.1:
-                q = mid + ax * (x + 0.25) - u * back + lift
-                _quad(bm, q, ax, u, 0.5, 0.3, 3)
-                x += 1.0
+        n = max(1, int((L - 0.2) / 0.75))
+        step = (L - 0.2) / n
+        for k in range(n):
+            q = mid + ax * (0.1 + step * (k + 0.5)) + u * 0.3 + lift
+            v = [bm.verts.new(x) for x in (q - ax * 0.25, q + ax * 0.25, q + u * 0.6)]
+            bm.faces.new(v if (ax.cross(u)).z > 0 else v[::-1]).material_index = 3
     bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.002)
     bmesh.ops.dissolve_degenerate(bm, dist=0.002, edges=bm.edges)
     bm.normal_update()
@@ -949,7 +974,7 @@ def _kerb_ramps(r, pieces, extra):
     for s_x, zh, lit in extra:
         core = max(0.5, zh - 0.3)
         out.append((s_x - core, s_x + core, 0.9))
-    for cr in r.crossings:
+    for cr in road_crossings(r):
         core = ZEBRA / 2 - 0.3
         out.append((cr.s - core, cr.s + core, 0.9))
     for a, b, ea, eb in pieces:
@@ -1053,7 +1078,7 @@ def build_road(curve, line, pieces, juncs, extra=()):
 
     lanes = lanes_of(r)
     # where lane lines stop: crossings, and the zebra and stop line before each junction
-    blocked = [(cr.s - ZEBRA / 2 - STOP_BACK - 0.4, cr.s + ZEBRA / 2 + STOP_BACK + 0.4) for cr in r.crossings]
+    blocked = [(cr.s - ZEBRA / 2 - STOP_BACK - 0.4, cr.s + ZEBRA / 2 + STOP_BACK + 0.4) for cr in road_crossings(r)]
     zebras, stops = [], []
     for s_x, zh, lit in extra:
         zebras.append((s_x - zh, s_x + zh))
@@ -1061,7 +1086,7 @@ def build_road(curve, line, pieces, juncs, extra=()):
         if lit:
             for d in ((1,) if r.one_way else (1, -1)):
                 stops.append((s_x - zh - STOP_BACK if d > 0 else s_x + zh + STOP_BACK, d))
-    for cr in r.crossings:
+    for cr in road_crossings(r):
         zebras.append((cr.s - ZEBRA / 2, cr.s + ZEBRA / 2))
         for d in ((1,) if r.one_way else (1, -1)):
             stops.append((cr.s - ZEBRA / 2 - STOP_BACK if d > 0 else cr.s + ZEBRA / 2 + STOP_BACK, d))
@@ -1268,7 +1293,7 @@ def build_signals(scene, roads, juncs):
     for curve, line in roads:
         r = curve.traffic_road
         half = half_width(r)
-        for ci, cr in enumerate(r.crossings):
+        for ci, cr in enumerate(road_crossings(r)):
             if not cr.signals:
                 continue
             bm = bmesh.new()
@@ -1409,7 +1434,7 @@ def make_tracks(roads, juncs, cuts):
                     None if t.cyclic else ("open",))
                 group.setdefault(d, {})[k] = t
                 # mid-block crossings on this stretch
-                for ci, cr in enumerate(r.crossings):
+                for ci, cr in enumerate(road_crossings(r)):
                     if not (a + 1.0 < cr.s < b - 1.0):
                         continue
                     ss = (cr.s - ZEBRA / 2 - STOP_BACK - 0.6 - a) if d > 0 else (b - (cr.s + ZEBRA / 2 + STOP_BACK + 0.6))
@@ -1745,7 +1770,7 @@ def make_walks(roads, juncs, cuts):
                 w.end_a = (ea, arm_at(ea, curve, a)) if ea is not None else None
                 w.end_b = (eb, arm_at(eb, curve, b)) if eb is not None else None
                 w.crossings = []
-                for ci, cr in enumerate(r.crossings):
+                for ci, cr in enumerate(road_crossings(r)):
                     if a + 1.0 < cr.s < b - 1.0:
                         w.crossings.append((cr.s, ("c", curve.name, ci), cr, None))
                 for J, s_at, sg in ((ea, a, 1), (eb, b, -1)):
