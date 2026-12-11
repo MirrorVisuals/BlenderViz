@@ -3,7 +3,7 @@
 Keep this short. Move items to "Done" with the commit id when finished.
 
 ## Next
-- **Roundabouts** (traffic, do first): single-lane, adjustable radius (mini to large), 3-5 arms; entering cars give way to traffic already on it. Two-lane later.
+- **Roundabouts, later:** two-lane rings; zebra crossings on the arms; option for a grass island; faster paths on large rings (now about 15 km/h on every size).
 - **Cycle lanes** (traffic, after roundabouts): both kinds, chosen per street: a painted lane at the kerb side of the carriageway, and a separate raised cycle path between road and pavement with its own crossings. Cyclists ride them.
 - **Public transport** (traffic, after cycle lanes): buses and trams, with bus stops and tram stops.
 - Bus, tram and bicycle models come from the user's own library, found like the cars (never shipped), with simple built-in stand-ins when none are found.
@@ -33,6 +33,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `0d5de0295f2` Roundabouts: single lane, radius 9-40 m, give way on entry, island and kerbed corners, preset.
 - `67e363843d1` People: no foot sliding when standing or stepping round each other (body turns into the sidestep).
 - `b5aac7adf3e` Junction turns: eased entry (steering winds on), speed from the tightest point (right turns 0.42 g -> 0.26 g), turning-across cars hold oncoming lanes until clear.
 - `707cd241b59` Body lean on the suspension (bends, braking), smooth heading through turns (48-point paths).
