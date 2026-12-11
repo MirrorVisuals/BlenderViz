@@ -87,17 +87,13 @@ ccl_device float cirrus_fbm(const float x,
                             const int octaves,
                             const uint s,
                             const float footprint,
-                            const float gain = 0.5f,
-                            const int fine = 0)
+                            const float gain = 0.5f)
 {
   float total = 0.0f;
   float amp = 1.0f;
   float norm = 0.0f;
   float freq = 1.0f;
-  /* `fine` more octaves past the usual ones add detail only where a pixel is small enough to see
-   * it (the cloud layer overhead, or zoomed in); they don't change the normalisation, so the look
-   * further away stays the same. */
-  for (int o = 0; o < octaves + fine; o++) {
+  for (int o = 0; o < octaves; o++) {
     const float w = saturatef(1.0f / (freq * 2.5f * footprint) - 1.0f);
     if (w > 0.0f) {
       /* Turn each octave's lattice, so stretched noise doesn't line up with it in bands. */
@@ -108,9 +104,7 @@ ccl_device float cirrus_fbm(const float x,
                             (x * so + y * co) * freq - 7.7f * float(o),
                             s + uint(o));
     }
-    if (o < octaves) {
-      norm += amp;
-    }
+    norm += amp;
     amp *= gain;
     freq *= 2.0f;
   }
@@ -161,7 +155,7 @@ ccl_device float cirrus_density(const ccl_global SVMNodeTexSkyCloudsData &c,
   /* Cirrus forms long torn bands along the wind; cloudlet fields (dapple) broader patches. */
   const float dp = c.dapple;
   const float cover = cirrus_fbm(
-      uw / (30.0f - 8.0f * dp), vw / (5.0f + 13.0f * dp), 4, s + 11, fp / 5.0f, 0.5f, 4);
+      uw / (30.0f - 8.0f * dp), vw / (5.0f + 13.0f * dp), 4, s + 11, fp / 5.0f);
   const float threshold = 0.25f - 0.8f * c.amount;
 
   /* Fibres combed through the band at an angle to it: streaks of random width. */
@@ -169,8 +163,8 @@ ccl_device float cirrus_density(const ccl_global SVMNodeTexSkyCloudsData &c,
   const float sg = sinf(c.comb);
   const float uf = uw * cg + vw * sg;
   const float vf = -uw * sg + vw * cg;
-  const float fib = cirrus_fbm(uf / 9.0f, vf / 0.25f, 4, s + 21, fp / 0.25f, 0.5f, 3);
-  const float fib2 = cirrus_fbm(uw / 10.0f, vw / 0.35f, 3, s + 23, fp / 0.35f, 0.5f, 3);
+  const float fib = cirrus_fbm(uf / 9.0f, vf / 0.25f, 4, s + 21, fp / 0.25f);
+  const float fib2 = cirrus_fbm(uw / 10.0f, vw / 0.35f, 3, s + 23, fp / 0.35f);
   const float fibres = powf(saturatef(0.5f + 1.3f * (0.8f * fib + 0.2f * fib2)), 1.5f);
   /* The edges of the band fray along the fibres. */
   const float mask = cirrus_smoothstep(
@@ -181,7 +175,7 @@ ccl_device float cirrus_density(const ccl_global SVMNodeTexSkyCloudsData &c,
 
   /* A soft veil, thickest in the middle of a band. */
   const float veil = mask *
-                     (0.55f + 0.45f * cirrus_fbm(uw / 6.0f, vw / 1.5f, 3, s + 13, fp / 1.5f, 0.5f, 3));
+                     (0.55f + 0.45f * cirrus_fbm(uw / 6.0f, vw / 1.5f, 3, s + 13, fp / 1.5f));
 
   float shape = 0.0f;
   if (dp < 1.0f) {
@@ -196,7 +190,7 @@ ccl_device float cirrus_density(const ccl_global SVMNodeTexSkyCloudsData &c,
                         0.12f * cirrus_fbm(uw / 0.4f, vw / 0.4f, 2, s + 53, fp / 0.4f);
     const float row = floorf(phase);
     const float across = phase - row - 0.5f;
-    const float erosion = 0.22f * cirrus_fbm(uw / 0.15f, vw / 0.15f, 3, s + 49, fp / 0.15f, 0.5f, 2);
+    const float erosion = 0.22f * cirrus_fbm(uw / 0.15f, vw / 0.15f, 3, s + 49, fp / 0.15f);
     /* Along each row, cloudlets of random length with gaps: soft ellipses. */
     const float along = vw / 1.1f + row * 0.37f;
     const float k0 = floorf(along);
@@ -560,40 +554,6 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
     a = saturatef(a * (1.0f + 2.0f * c.edge_detail * edge * fminf(n, 0.0f)) +
                   0.6f * c.edge_detail * edge * fmaxf(n, 0.0f) * (1.0f - a));
   }
-  /* Overhead the photos are soft (a cloud map has much less detail toward its middle than toward
-   * its edge, and a pixel overhead covers few metres of the cloud layer): fine fibres along the
-   * wind, down to the pixel. They only vary clouds that are there. */
-  if (c.altitude > 0.0f && a > 0.0f && dir.z > 0.3f) {
-    const float earth = c.earth_radius;
-    const float h = c.altitude;
-    const float b = earth * dir.z;
-    const float t = -b + sqrtf(b * b + 2.0f * earth * h + h * h);
-    const float cos_incidence = (earth * dir.z + t) / (earth + h);
-    const bool unknown = (path_flag & PATH_RAY_IMPORTANCE_BAKE) || !(sd->dI > 0.0f);
-    const float pixel_angle = unknown ? 0.02f : clamp(sd->dI, 1e-5f, 0.05f);
-    const float footprint = t * pixel_angle / fmaxf(cos_incidence, 0.05f);
-    /* How much sharper than the photo a pixel is: the photo's blur is about a degree overhead,
-     * a fifth of that halfway down. */
-    const float photo_blur = (M_PI_F / 180.0f) * (0.05f + 0.95f * cirrus_smoothstep(0.7f, 1.0f, dir.z));
-    const float missing = saturatef(log2f(photo_blur / pixel_angle) / 3.0f);
-    const float k = missing * cirrus_smoothstep(0.7f, 0.95f, dir.z);
-    if (k > 0.0f) {
-      /* Along the wind. (The map's own slope is too blurred overhead to follow: it swirls.) */
-      const float2 along = make_float2(cosf(c.direction), sinf(c.direction));
-      const float x = dir.x * t + c.offset_x;
-      const float y = dir.y * t + c.offset_y;
-      const float u = (x * along.x + y * along.y);
-      const float v = (-x * along.y + y * along.x);
-      /* Soft wisps a few hundred metres long, only a little drawn out (the photo's streaks may
-       * run another way than the wind), with finer ones in them down to the pixel. */
-      const float fib = cirrus_fbm(u / 0.6f, v / 0.15f, 3, c.seed + 131u, footprint / 0.15f, 0.55f, 4);
-      const float brk = cirrus_fbm(u / 0.35f, v / 0.35f, 2, c.seed + 137u, footprint / 0.35f, 0.55f, 3);
-      const float n = 0.6f * fib + 0.4f * brk;
-      /* Thin parts tear more than thick ones. */
-      a = saturatef(a * (1.0f + 1.0f * k * (1.2f - a) * n));
-    }
-  }
-
   /* Procedural cirrocumulus, mixed in by their transmittance. */
   float cells_relief = 1.0f;
   float a_cells = 0.0f;
