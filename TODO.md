@@ -3,10 +3,13 @@
 Keep this short. Move items to "Done" with the commit id when finished.
 
 ## Next
+- **Roundabouts** (traffic, do first): single-lane, adjustable radius (mini to large), 3-5 arms; entering cars give way to traffic already on it. Two-lane later.
+- **Cycle lanes** (traffic, after roundabouts): both kinds, chosen per street: a painted lane at the kerb side of the carriageway, and a separate raised cycle path between road and pavement with its own crossings. Cyclists ride them.
+- **Public transport** (traffic, after cycle lanes): buses and trams, with bus stops and tram stops.
+- Bus, tram and bicycle models come from the user's own library, found like the cars (never shipped), with simple built-in stand-ins when none are found.
 - **Waiting pedestrians:** in shot 4 of the traffic video, the couple at the zebra crossing still stand very close. Maybe make them a walking pair.
 
 ## Later
-- **More traffic:** roundabouts, cycle lanes with cyclists, and public transport (buses and trams) with bus stops and tram stops.
 - **Cirrus overhead looks soft.** The cloud-map photos have little detail at the zenith.
   - Already tried and reverted: noise wisps, and fibres generated in code ("Sharp Detail"). Both looked fake.
   - The real fix is better photos: fisheye shots taken straight up, or HDRIs with a sharp zenith.
