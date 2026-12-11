@@ -2669,6 +2669,29 @@ def _native_description(scene, tracks, juncs, peds=None):
                          "end_a_j": ea[0], "end_a_arm": ea[1], "end_b_j": eb[0], "end_b_arm": eb[1],
                          "crossings": [x for s_c, key, ref, arm in w.crossings
                                        for x in (s_c, xref(key, ref, arm, road_of(w.road)))]})
+        # the tram platforms: who comes to them over which zebra, and the trams that stop beside them
+        plats = []
+        tidx = {id(t): i for i, t in enumerate(tracks)}
+        secs, _gap = tram_sections()
+        for w in peds.walks:
+            r = w.road.traffic_road
+            if not tram_middle(r):
+                continue
+            hl = TRAM_TYPE[1] / 2 + 1.0
+            for st, xs in zip(r.tram_stops, platform_zebras(r)):
+                if not (w.a + 1.0 < xs < w.b - 1.0):
+                    continue
+                xi = [xref(key, ref, arm, road_of(w.road)) for s_c, key, ref, arm in w.crossings if abs(s_c - xs) < 0.01]
+                tr = [t for t in tracks if t.kind == "lane" and t.tram and t.road == w.road and
+                      (t.off > 0) == (w.side > 0) and t.a < st.s < t.b]
+                if not xi or not tr:
+                    continue
+                t = tr[0]
+                plats.append({"line": line_of(w.line), "side": w.side, "pav": w.id, "xref": xi[0],
+                              "track": tidx[id(t)], "s0": st.s - hl, "s1": st.s + hl, "xs": xs,
+                              "lat_in": TRAM_BED, "lat_out": median_half(r), "z": 0.26,
+                              "mid_s": st.s - t.a if t.d > 0 else t.b - st.s,
+                              "doors": [st.s + cx for cx, sl in secs]})
         widx = {id(wl): i for i, wl in enumerate(peds.lines)}
         wls = []
         for wl in peds.lines:
@@ -2680,7 +2703,7 @@ def _native_description(scene, tracks, juncs, peds=None):
                         "links_b": [x for o, s_, dd in wl.links["b"] for x in (widx[id(o)], s_, dd)]})
         ends = [x for (jid, arm, side), (w, end) in peds.ends.items()
                 for x in (jidx[jid], arm, ord(side), w.id * 2 + (1 if end == "b" else 0))]
-        pd = {"fps": peds.fps, "xrefs": xrefs, "pavs": pavs, "wlines": wls, "ends": ends,
+        pd = {"fps": peds.fps, "xrefs": xrefs, "pavs": pavs, "wlines": wls, "ends": ends, "platforms": plats,
               "ground": ground_buffers(scene),
               "types": [{"speed": ty["speed"], "n": ty["n"], "idle": int(ty["idle"] is not None),
                          "idle_n": ty["idle_n"], "idle_step": ty["idle_step"], "prog": ty["prog"],

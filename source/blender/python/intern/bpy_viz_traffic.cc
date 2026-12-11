@@ -416,7 +416,23 @@ struct Ped {
   /* At the last recorded frame: side step, distance walked and time; and the body's turn towards
    * where they actually go (a sidestep turns the body, so the feet don't slide sideways). */
   double side_rec = 0, walked_rec = 0, t_rec = -1e9, turn = 0;
+  /* At a tram stop: the platform (-1: none), what they do there (PL_*), their place on it, and the
+   * point on the path where the road ends (-1: the usual, three on from where they wait). */
+  int plat = -1, pstate = 0, spot = -1, road_end = -1;
   std::vector<std::array<double, 8>> frames;
+};
+
+enum { PL_NONE = 0, PL_TO_SPOT = 1, PL_WAITING = 2, PL_BOARDING = 3, PL_LEAVING = 4 };
+
+/** A tram platform in the middle of the street, on one side of the tram bed: people come over the
+ * zebra past its end to wait on it, get on the trams that stop beside it, and get off them. */
+struct Platform {
+  int line = -1, side = 1, pav = -1, xref = -1, track = -1;
+  double s0 = 0, s1 = 0, xs = 0, lat_in = 0, lat_out = 0, z = 0, mid_s = 0;
+  std::vector<double> doors; /* Along the road, beside the tram's doors when it stands at the stop. */
+  std::vector<char> taken;   /* The places to wait, a grid along and across it. */
+  int n_along = 0, n_across = 0;
+  int last_tram = -1;
 };
 
 /** \} */
@@ -1204,6 +1220,7 @@ struct Sim {
   std::vector<PedType> types;
   std::vector<std::array<int, 4>> ends; /* (junction, arm, side 'L'/'R', pavement * 2 + end_b). */
   std::vector<Ped> peds;
+  std::vector<Platform> plats;
   std::vector<int> ped_alive, ped_done;
   std::vector<std::array<double, 3>> arrive;      /* (pavement, end_b, time) */
   std::vector<std::array<double, 3>> line_arrive; /* (walk line, end_b, time) */
@@ -1354,11 +1371,178 @@ struct Sim {
     return wl.direction == 0 || (wl.direction == 1 && !end_b) || (wl.direction == -1 && end_b);
   }
 
+  /* -- Tram platforms. */
+
+  V3 plat_point(const Platform &pl, double s, double lat) const
+  {
+    V3 p, t_, n;
+    lines[pl.line].at(s, p, t_, n);
+    return p + n * (pl.side * lat) + V3{0, 0, pl.z};
+  }
+  V3 plat_face(const Platform &pl) const
+  {
+    V3 p, t_, n;
+    lines[pl.line].at((pl.s0 + pl.s1) / 2, p, t_, n);
+    return n * double(-pl.side); /* Towards the tracks. */
+  }
+  /** A free place to wait on the platform (and take it), -1: full. */
+  int take_spot(Platform &pl)
+  {
+    std::vector<int> free_;
+    for (int i = 0; i < int(pl.taken.size()); i++) {
+      if (!pl.taken[i]) {
+        free_.push_back(i);
+      }
+    }
+    if (free_.empty() || int(free_.size()) * 3 < int(pl.taken.size())) {
+      return -1; /* Two thirds full: enough. */
+    }
+    const int i = free_[rp.randrange(int(free_.size()))];
+    pl.taken[i] = 1;
+    return i;
+  }
+  V3 spot_point(const Platform &pl, int i) const
+  {
+    const int a = i / pl.n_across, b = i % pl.n_across;
+    const double s = pl.s0 + 2.0 + (pl.s1 - pl.s0 - 4.0) * (a + 0.5) / pl.n_along;
+    const double lat = pl.lat_in + 0.8 + (pl.lat_out - pl.lat_in - 1.2) * (b + 0.5) / pl.n_across;
+    return plat_point(pl, s + ((i * 7919) % 100 - 50) * 0.004, lat);
+  }
+  /** The tram standing at the platform's stop (-1: none). */
+  int tram_at(const Platform &pl, double tt) const
+  {
+    for (int ci : alive) {
+      const Car &c = cars[ci];
+      if (c.kind == tram_kind && c.track == pl.track && c.dwell_until > tt && std::abs(c.s - pl.mid_s) < 4.0) {
+        return ci;
+      }
+    }
+    return -1;
+  }
+  /** Someone coming over the platform's zebra from the pavement: on over the car lanes to the
+   * platform, and along it to a place to wait (their path after the kerb replaced). */
+  void to_platform(Ped &p, int k)
+  {
+    Platform &pl = plats[k];
+    const int spot = take_spot(pl);
+    if (spot < 0) {
+      return;
+    }
+    const int edge = p.wait + 1;
+    std::vector<V3> pts(p.pts.begin(), p.pts.begin() + edge + 1);
+    V3 lp, t_, n;
+    lines[pl.line].at(pl.xs, lp, t_, n);
+    const V3 e = pts.back(); /* Off the kerb, at the road's edge. */
+    const double along = (e - lp).dot(t_);
+    pts.push_back(plat_point(pl, pl.xs + along, pl.lat_out) - V3{0, 0, pl.z});
+    pts.push_back(plat_point(pl, pl.xs + along, pl.lat_out - 0.5));
+    pts.push_back(plat_point(pl, pl.s1 - 0.6, (pl.lat_in + pl.lat_out) / 2));
+    pts.push_back(spot_point(pl, spot));
+    set_path(p, std::move(pts));
+    p.road_end = edge + 1;
+    p.plat = k;
+    p.spot = spot;
+    p.pstate = PL_TO_SPOT;
+  }
+  /** Off a tram at a door: along the platform to its end, then over the zebra to the pavement. */
+  void off_tram(int k, double door_s, double tt)
+  {
+    Platform &pl = plats[k];
+    const Pavement &w = pavs[pl.pav];
+    const Xref &x = xrefs[pl.xref];
+    const int d2 = rp.choice(2) == 0 ? 1 : -1;
+    const int pi = new_ped({0, pl.pav}, pl.xs, d2, tt);
+    Ped &p = peds[pi];
+    const double jit = rp.uniform(-1.2, 1.2);
+    const double u2 = keep_right({0, pl.pav}, d2);
+    const double s2 = pl.xs + jit + d2 * 1.5;
+    std::vector<V3> pts{plat_point(pl, door_s + rp.uniform(-0.4, 0.4), pl.lat_in + 0.35),
+                        plat_point(pl, door_s, pl.lat_in + 1.1),
+                        plat_point(pl, pl.s1 - 0.6, (pl.lat_in + pl.lat_out) / 2),
+                        plat_point(pl, pl.xs + jit, pl.lat_out - 0.35),
+                        plat_point(pl, pl.xs + jit, pl.lat_out) - V3{0, 0, pl.z},
+                        pav_point(w, pl.xs + jit, -0.15), pav_point(w, pl.xs + jit, 0.3),
+                        pav_point(w, pl.xs + jit, std::min(std::max(u2, 1.5), std::max(0.4, w.pw - 0.45))),
+                        pav_point(w, s2, u2)};
+    set_path(p, std::move(pts));
+    p.ps = 0.0;
+    p.wait = 3;
+    p.xref = pl.xref;
+    p.then_walk = {0, pl.pav};
+    p.then_s = s2;
+    p.then_d = d2;
+    p.then_u = u2;
+    p.plat = k;
+    p.pstate = PL_LEAVING;
+    V3 f = p.pts[5] - p.pts[4];
+    const double l = f.length();
+    p.face = l > 0 ? f * (1.0 / l) : f;
+    p.has_face = true;
+    wanting[x.key]++;
+    ped_alive.push_back(pi);
+  }
+  /** Waiting on the platform at their place. */
+  void wait_at_spot(Ped &p, double tt)
+  {
+    const Platform &pl = plats[p.plat];
+    const V3 at = spot_point(pl, p.spot);
+    set_path(p, {at - plat_face(pl) * 0.01, at});
+    p.ps = p.acc.back();
+    p.pstate = PL_WAITING;
+    p.standing = true;
+    p.t_stand = tt;
+    p.face = plat_face(pl);
+    p.has_face = true;
+    p.xref = -1;
+    p.wait = -1;
+  }
+  /** The platforms: trams coming in let people off; those waiting get on. */
+  void platforms_step(double tt)
+  {
+    for (int k = 0; k < int(plats.size()); k++) {
+      Platform &pl = plats[k];
+      const int ci = tram_at(pl, tt);
+      if (ci < 0 || cars[ci].id == pl.last_tram) {
+        continue;
+      }
+      pl.last_tram = cars[ci].id;
+      if (pavs[pl.pav].dens <= 0.0) {
+        continue;
+      }
+      const int n_off = rp.randrange(4);
+      for (int i = 0; i < n_off && !error; i++) {
+        off_tram(k, pl.doors[rp.randrange(int(pl.doors.size()))], tt);
+      }
+    }
+  }
+
   void peds_init()
   {
     on_zebra.assign(on_zebra.size(), 0);
     if (types.empty()) {
       return;
+    }
+    for (int k = 0; k < int(plats.size()); k++) {
+      Platform &pl = plats[k];
+      pl.n_along = std::max(1, int((pl.s1 - pl.s0 - 4.0) / 1.6));
+      pl.n_across = std::max(1, int((pl.lat_out - pl.lat_in - 1.2) / 0.9));
+      pl.taken.assign(pl.n_along * pl.n_across, 0);
+      if (pavs[pl.pav].dens <= 0.0) {
+        continue;
+      }
+      const int n = 1 + rp.randrange(3);
+      for (int i = 0; i < n; i++) {
+        const int spot = take_spot(pl);
+        if (spot < 0) {
+          break;
+        }
+        const int pi = new_ped({0, pl.pav}, pl.xs, 1, -30.0);
+        Ped &p = peds[pi];
+        p.plat = k;
+        p.spot = spot;
+        wait_at_spot(p, -30.0 + rp.uniform(0.0, 20.0));
+        ped_alive.push_back(pi);
+      }
     }
     for (int wi = 0; wi < int(pavs.size()); wi++) {
       const Pavement &w = pavs[wi];
@@ -1903,6 +2087,7 @@ struct Sim {
 
   void ped_step(double tt, double dt)
   {
+    platforms_step(tt);
     for (auto &ar : arrive) {
       if (tt >= ar[2]) {
         const int wi = int(ar[0]);
@@ -1959,6 +2144,12 @@ struct Sim {
             if (rp.random() < w.cross) {
               p.s = s_old;
               start_crossing(p, s_c, xi);
+              for (int k = 0; k < int(plats.size()); k++) {
+                if (plats[k].pav == p.walk.index && plats[k].xref == xi && rp.random() < 0.4) {
+                  to_platform(p, k);
+                  break;
+                }
+              }
               break;
             }
           }
@@ -1983,6 +2174,30 @@ struct Sim {
           const char armside = w.side == juncs[j].arm_side[arm] ? 'L' : 'R';
           start_corner(p, j, arm, armside);
         }
+        continue;
+      }
+      if (p.pstate == PL_WAITING) {
+        Platform &pl = plats[p.plat];
+        if (tram_at(pl, tt) < 0) {
+          continue;
+        }
+        /* The tram is in: to the nearest door. */
+        const V3 at = p.pts.back();
+        V3 lp, t_, n;
+        lines[pl.line].at(pl.s0, lp, t_, n);
+        const double s_at = pl.s0 + (at - lp).dot(t_);
+        double best = pl.doors[0];
+        for (double ds : pl.doors) {
+          if (std::abs(ds - s_at) < std::abs(best - s_at)) {
+            best = ds;
+          }
+        }
+        pl.taken[p.spot] = 0;
+        set_path(p, {at, plat_point(pl, best + rp.uniform(-0.4, 0.4), pl.lat_in + 0.3)});
+        p.ps = 0.0;
+        p.pstate = PL_BOARDING;
+        p.standing = false;
+        p.has_face = false;
         continue;
       }
       /* On a path (crossing or corner). */
@@ -2022,14 +2237,36 @@ struct Sim {
         p.walked = stop_goal(p.walked, 0.0, ty.prog.back(), ty.together);
         p.goal = false;
       }
-      if (p.on_road && p.wait >= 0 && p.ps >= p.acc[p.wait + 3]) {
+      if (p.on_road && p.wait >= 0 && p.ps >= p.acc[p.road_end >= 0 ? p.road_end : p.wait + 3]) {
         p.on_road = false;
         p.wait = -1; /* Across: no more waiting on this path. */
         const int key = xrefs[p.xref].key;
         on_zebra[key] = std::max(0, on_zebra[key] - 1);
         p.standing = false;
       }
+      if (p.ps >= p.acc.back() && p.pstate == PL_TO_SPOT) {
+        wait_at_spot(p, tt);
+        continue;
+      }
+      if (p.ps >= p.acc.back() && p.pstate == PL_BOARDING) {
+        if (tram_at(plats[p.plat], tt) >= 0) {
+          p.gone = true; /* On the tram. */
+        }
+        else {
+          p.spot = take_spot(plats[p.plat]); /* Missed it: wait for the next. */
+          if (p.spot < 0) {
+            p.gone = true;
+          }
+          else {
+            wait_at_spot(p, tt);
+          }
+        }
+        continue;
+      }
       if (p.ps >= p.acc.back()) {
+        p.pstate = PL_NONE;
+        p.plat = -1;
+        p.road_end = -1;
         p.walk = p.then_walk;
         p.s = p.then_s;
         p.dir = p.then_d;
@@ -3239,6 +3476,27 @@ static bool read_sim(PyObject *desc, Sim &sim)
         w.crossings.emplace_back(cr[j], int(cr[j + 1]));
       }
       sim.pavs.push_back(std::move(w));
+    }
+    PyObject *pls = R.item(peds, "platforms");
+    for (Py_ssize_t i = 0; pls && i < PyList_Size(pls); i++) {
+      PyObject *d = PyList_GetItem(pls, i);
+      Platform pl;
+      pl.line = R.integer(d, "line");
+      pl.side = R.integer(d, "side", 1);
+      pl.pav = R.integer(d, "pav");
+      pl.xref = R.integer(d, "xref");
+      pl.track = R.integer(d, "track");
+      pl.s0 = R.num(d, "s0");
+      pl.s1 = R.num(d, "s1");
+      pl.xs = R.num(d, "xs");
+      pl.lat_in = R.num(d, "lat_in");
+      pl.lat_out = R.num(d, "lat_out");
+      pl.z = R.num(d, "z");
+      pl.mid_s = R.num(d, "mid_s");
+      pl.doors = R.doubles(R.item(d, "doors"));
+      if (!pl.doors.empty()) {
+        sim.plats.push_back(std::move(pl));
+      }
     }
     PyObject *wlines = R.item(peds, "wlines");
     for (Py_ssize_t i = 0; wlines && i < PyList_Size(wlines); i++) {
