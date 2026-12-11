@@ -3,7 +3,7 @@
 Keep this short. Move items to "Done" with the commit id when finished.
 
 ## Next
-- **Roundabouts, later:** two-lane rings; zebra crossings on the arms; option for a grass island; faster paths on large rings (now about 15 km/h on every size).
+- **Roundabouts, later:** two-lane rings; option for a grass island; faster paths on large rings (now about 15 km/h on every size).
 - **Cycle lanes** (traffic, after roundabouts): both kinds, chosen per street: a painted lane at the kerb side of the carriageway, and a separate raised cycle path between road and pavement with its own crossings. Cyclists ride them.
 - **Public transport** (traffic, after cycle lanes): buses and trams, with bus stops and tram stops.
 - Bus, tram and bicycle models come from the user's own library, found like the cars (never shipped), with simple built-in stand-ins when none are found.
