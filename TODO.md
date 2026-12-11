@@ -4,7 +4,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 
 ## Next
 - **Roundabouts, later:** two-lane rings; option for a grass island; faster paths on large rings (now about 15 km/h on every size).
-- **Cycle lanes** (traffic, after roundabouts): both kinds, chosen per street: a painted lane at the kerb side of the carriageway, and a separate raised cycle path between road and pavement with its own crossings. Cyclists ride them.
+- **Cycle lanes, later:** a separate cycle ring round roundabouts (bikes now share the car ring, slow under heavy traffic); red bike crossings with block markings through junctions; two-stage left turns for bikes; pedalling; riders from the user's library if they get some (now a built-in stand-in).
 - **Public transport** (traffic, after cycle lanes): buses and trams, with bus stops and tram stops.
 - Bus, tram and bicycle models come from the user's own library, found like the cars (never shipped), with simple built-in stand-ins when none are found.
 - **Waiting pedestrians:** in shot 4 of the traffic video, the couple at the zebra crossing still stand very close. Maybe make them a walking pair.
@@ -33,6 +33,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `ceffbc4225c` Cycle lanes (painted or separate path, per street) with cyclists; roundabout zebras and shark teeth.
 - `0d5de0295f2` Roundabouts: single lane, radius 9-40 m, give way on entry, island and kerbed corners, preset.
 - `67e363843d1` People: no foot sliding when standing or stepping round each other (body turns into the sidestep).
 - `b5aac7adf3e` Junction turns: eased entry (steering winds on), speed from the tightest point (right turns 0.42 g -> 0.26 g), turning-across cars hold oncoming lanes until clear.
