@@ -33,6 +33,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `f66c1dd2ed9` Trams in the middle of the street with platforms; through roundabouts (across the island or round the ring); the tram bends at its joints.
 - `8816ba3f137` Unsignalled junctions: no touches (cars past stopping keep their right of way; 0 in 46 seeded runs).
 - `341797080cf` Trams: tram lines per street, rails, tram stops, 30 m stand-in tram or the user's model.
 - `4f63e93d794` Buses: routes per street, bus stops with shelters, dwell at stops; bus model from the user's file or a stand-in.
