@@ -1946,8 +1946,26 @@ class CYCLES_OT_world_cloud_map_preset(Operator):
         sky.cloud_cell_size = 0.0
         if sky.cloud_density <= 0.0:
             sky.cloud_density = 1.0
+        # The cloud height and shading the map was made for: from a .json next to it (a mackerel
+        # sky is lower than cirrus), otherwise the usual ones.
+        settings = dict(CLOUD_MAP_PRESET_DEFAULTS)
+        import json
+        import os
+        sidecar = os.path.splitext(self.preset)[0] + ".json"
+        if os.path.exists(sidecar):
+            try:
+                with open(sidecar, encoding="utf-8") as f:
+                    settings.update({k: float(v) for k, v in json.load(f).items() if k in settings})
+            except (OSError, ValueError, TypeError) as ex:
+                self.report({'WARNING'}, "Cloud map settings not read: %s" % ex)
+        for key, value in settings.items():
+            setattr(sky, key, value)
         sky.use_clouds = True
         return {'FINISHED'}
+
+
+# Sky node settings a cloud map preset may set in its .json (with these values when it has none).
+CLOUD_MAP_PRESET_DEFAULTS = {"cloud_altitude": 9000.0, "cloud_map_shading": 0.5}
 
 
 class CYCLES_OT_world_cloud_map_clear(Operator):

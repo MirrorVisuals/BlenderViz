@@ -211,6 +211,18 @@ sky.use_clouds = False
 after_clear = render("after_sunset_clear")
 check(mean(after, 0) > mean(after_clear, 0), "just after sunset they are still lit from above")
 
+print("Cloud map presets")
+from cycles import ui as cycles_ui
+presets = dict(cycles_ui.cloud_map_presets())
+check("Mackerel Sky" in presets, "the Mackerel Sky map comes with BlenderViz")
+if "Mackerel Sky" in presets and "Cirrus Streaks" in presets:
+    bpy.ops.cycles.world_cloud_map_preset(preset=presets["Mackerel Sky"])
+    check(abs(sky.cloud_altitude - 6000.0) < 1.0 and abs(sky.cloud_map_shading - 1.0) < 1e-4,
+          "Mackerel Sky sets its own height and shading (from its .json)")
+    bpy.ops.cycles.world_cloud_map_preset(preset=presets["Cirrus Streaks"])
+    check(abs(sky.cloud_altitude - 9000.0) < 1.0 and abs(sky.cloud_map_shading - 0.5) < 1e-4,
+          "a cirrus map puts the usual height and shading back")
+
 print()
 if failures:
     print("{:d} FAILED:".format(len(failures)))
