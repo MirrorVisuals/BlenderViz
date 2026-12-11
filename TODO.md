@@ -15,7 +15,8 @@ Keep this short. Move items to "Done" with the commit id when finished.
   - New sky builder `cloud_sources\sky_build.py`: Sentinel-2 .SAFE zips (several tiles, about 210 km), opacity from band 10 (cirrus) or the visible bands (cells), optional Z-Image repaint (whole scene at 20 m plus 5 m overhead), optional shading from thickness (green channel). Tiles also come without a login from Google's public archive (`cloud_sources\candidates\fetch_gcs.py`).
   - Z-Image repaint (strength 0.5) of the Streaks scene: fibrous overhead, user liked it ("Test Streaks Painted", not shipped). Check the Z-Image licence before shipping any painted map. For cloudlets it makes spiky frost, so the Mackerel Sky is the data unpainted.
   - Tried: the cirrus layer of 2026-07-24 (`check_logs\cirrus210`). Band 10 runs strong there (gain 0.25 needed), the visible sharpening pulls in the low cells below (`--no_sharpen`), and what is left is an even cirrostratus veil: flat haze in the render; the Z-Image repaint lost the veil and drew arcs. Not usable.
-  - Next: a 210 km cirrus sky from the Biscay pass 2026-05-30 (fibrous cirrus over clear sea; tiles in `candidates\DOWNLOAD.txt`, or `fetch_gcs.py` without a login).
+  - Biscay 2026-05-30 works (`check_logs\biscay`): band 10 gain 0.35, floor at the 45th percentile (else overcast), overhead at a partly cloudy spot (4430, 3630). Shipped as Cirrus Wide. Its overhead is still soft (band 10 is 60 m); the Z-Image repaint did not help (soft, plus a few drawn-looking hooks).
+  - The 2026 products read band 10 about 0.1 above zero everywhere; the old Browser exports did not. Worth checking before more scenes.
   - True cirrocumulus is too small for 20 m data; the mackerel cells are low cloud shrunk 3x (about 3 degrees).
 - **Cumulus:** crisper shapes up close. The low parts of tall clouds could be darker (shadow from the clouds below).
 - **Groups:**
@@ -29,6 +30,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `COMMIT` Cirrus Wide cloud map: 160 x 210 km of Sentinel-2 cirrus (Bay of Biscay 2026-05-30), so far less repetition toward the horizon.
 - `d7224c0ce59` Mackerel Sky cloud map (Sentinel-2 2026-07-24, west of Ireland), shaded cells; a preset .json can set the cloud height and map shading.
 - `abe059ec81f` Cirrus glow pink at sunset (sunlight taken at the cloud height, not half of it).
 - `8a9508ccf89` Revert of the cirrus overhead wisps.
