@@ -987,6 +987,8 @@ class TrafficRoad(bpy.types.PropertyGroup):
     tram_platform: FloatProperty(name="Platform Width", default=2.6, min=1.5, max=6.0, unit='LENGTH', update=_upd,
                                  description="The strip each side of the tram bed: a platform at the stops, "
                                              "grass between them")
+    tram_zebras: BoolProperty(name="Zebras to Platforms", default=True, update=_upd,
+                              description="A zebra across the street at the end of each stop's platforms")
     tram_wires: BoolProperty(name="Overhead Wires", default=True, update=_upd,
                              description="Poles beside the tracks and a contact wire over them")
     bike: EnumProperty(name="Cycle Lane", update=_upd, items=(
@@ -1280,9 +1282,19 @@ _RING_X = {}
 RING_ZEBRA = 6.0                # roundabout zebras: this far out from where the arm meets the ring
 
 
+def platform_zebras(r):
+    """[s] of the zebras out to the tram platforms in the middle of the street: one just past the end
+    of each stop's platforms, across the whole street."""
+    if not tram_middle(r) or not r.tram_zebras:
+        return []
+    hl = TRAM_TYPE[1] / 2 + 1.0
+    return [st.s + hl + ZEBRA / 2 + 0.3 for st in r.tram_stops]
+
+
 def road_crossings(r):
-    """The road's crossings: those set on it, then the zebras its roundabouts add."""
-    return list(r.crossings) + [_Zebra(s) for s in _RING_X.get(r.id_data.name, ())]
+    """The road's crossings: those set on it, then the zebras its roundabouts and tram platforms add."""
+    return (list(r.crossings) + [_Zebra(s) for s in _RING_X.get(r.id_data.name, ())] +
+            [_Zebra(s) for s in platform_zebras(r)])
 
 
 # ---------------------------------------------------------------- roundabouts
@@ -1802,6 +1814,8 @@ def build_road(curve, line, pieces, juncs, extra=()):
             return [(-cw, 0.0, 0)]
         plat = any(p0 <= s <= p1 for p0, p1 in plats)
         top, mat = (0.26, 1) if plat else (sh, 6)
+        if d > 0.5:
+            mat = 1                              # paved where people cross
         z = top * (1.0 - d) + 0.01 * d          # dropped where people cross
         return [(-cw, 0.0, 0), (-med, 0.0, 2), (-med, z, mat), (-TRAM_BED, z, 2), (-TRAM_BED, 0.0, 5),
                 (TRAM_BED, 0.0, 2), (TRAM_BED, z, mat), (med, z, 2), (med, 0.0, 0)]
@@ -1936,7 +1950,8 @@ def build_road(curve, line, pieces, juncs, extra=()):
     for z0, z1 in zebras:
         o = -half + 0.25
         while o + 0.5 <= half - 0.15:
-            strip(z0, z1, o + 0.25, 0.5)
+            if med <= 0.0 or abs(o + 0.25) > med + 0.25:       # not over the tram bed and its platforms (none painted there)
+                strip(z0, z1, o + 0.25, 0.5)
             o += 1.0
     for sl, d in stops:
         offs = [x[2] for x in lanes if x[0] == d]
@@ -4064,6 +4079,8 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             if r.tram_place == 'MIDDLE':
                 box.prop(r, "tram_platform")
             box.prop(r, "tram_wires")
+            if r.tram_place == 'MIDDLE':
+                box.prop(r, "tram_zebras")
             for i, st in enumerate(r.tram_stops):
                 row = box.row(align=True)
                 row.prop(st, "s", text="")
