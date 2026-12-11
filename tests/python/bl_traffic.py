@@ -187,7 +187,8 @@ class JunctionTest(unittest.TestCase):
         for f, lst in byf.items():
             for i, (a, fa) in enumerate(lst):
                 for b, fb in lst[i + 1:]:
-                    if abs(fa[1] - fb[1]) < 6 and abs(fa[2] - fb[2]) < 6:
+                    near = max(6.0, (a.L + b.L) / 2 + 1.0)
+                    if abs(fa[1] - fb[1]) < near and abs(fa[2] - fb[2]) < near:
                         def what(fr):
                             tr = tracks[fr[8]]
                             return "%s %s arm %s s?" % (tr.kind, tr.turn or tr.k, tr.arm_in)
@@ -310,6 +311,37 @@ class JunctionTest(unittest.TestCase):
 
     def test_cycle_lanes_roundabout(self):
         self.bikes('LANE', False, ring=14.0)
+
+    def buses(self, signals, lanes):
+        cross_roads(signals=signals, frames=3600, lanes=lanes)
+        TR._BUSY = True
+        r = bpy.data.objects["A"].traffic_road
+        r.bus = True
+        r.buses = 20.0
+        for s in (40.0, 160.0):
+            r.bus_stops.add().s = s
+        TR._BUSY = False
+        TR.rebuild_all(bpy.context.scene)
+        cars, tracks = TR.LAST["cars"], TR.LAST["tracks"]
+        self.check(cars, tracks, "buses")
+        buses = [c for c in cars if c.kind == "bus"]
+        self.assertGreater(len(buses), 0)
+        stood = 0
+        for c in buses:
+            still = 0
+            for fa, fb in zip(c.frames, c.frames[1:]):
+                still = still + 1 if math.dist(fa[1:3], fb[1:3]) < 0.002 else 0
+                if still == 30 * 15:
+                    stood += 1          # stood at least 15 s: at a stop (a red light is shorter)
+            self.assertFalse({tracks[f[8]].turn for f in c.frames if tracks[f[8]].kind == "turn"} - {"S"})
+            self.assertEqual(len({tracks[f[8]].k for f in c.frames if tracks[f[8]].kind == "lane"}), 1)  # no lane changes
+        self.assertGreater(stood, 0)
+        self.assertTrue(any(o.name.endswith("Bus Stops") for o in bpy.data.objects))
+
+    def test_buses(self):
+        self.buses(True, 1)
+        self.buses(False, 1)
+        self.buses(True, 2)
 
     def test_two_lanes(self):
         cross_roads(lanes=2, flow=14.0, frames=3000)

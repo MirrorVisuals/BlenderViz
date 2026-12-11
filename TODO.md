@@ -5,8 +5,8 @@ Keep this short. Move items to "Done" with the commit id when finished.
 ## Next
 - **Roundabouts, later:** two-lane rings; option for a grass island; faster paths on large rings (now about 15 km/h on every size).
 - **Cycle lanes, later:** a separate cycle ring round roundabouts (bikes now share the car ring, slow under heavy traffic); red bike crossings with block markings through junctions; two-stage left turns for bikes; pedalling; riders from the user's library if they get some (now a built-in stand-in).
-- **Public transport** (traffic, after cycle lanes): buses and trams, with bus stops and tram stops.
-- Bus, tram and bicycle models come from the user's own library, found like the cars (never shipped), with simple built-in stand-ins when none are found.
+- **Trams** (next): tram tracks in the street, tram stops, trams (stand-in; the user's library has no tram).
+- **Buses, later:** bus bays (pull in out of the lane); bus lanes; buses turning along a route; people getting on and off.
 - **Waiting pedestrians:** in shot 4 of the traffic video, the couple at the zebra crossing still stand very close. Maybe make them a walking pair.
 
 ## Later
