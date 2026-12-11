@@ -243,35 +243,93 @@ def bike_mesh():
         _limb(bm, p0, p1, 0.035, 0)
     _limb(bm, head + V((-0.06, 0.24, 0.12)), head + V((-0.06, -0.24, 0.12)), 0.03, 2)       # handlebar
     _box(bm, seat + V((0, 0, 0.04)), (V((1, 0, 0)), V((0, 1, 0)), V((0, 0, 1))), (0.24, 0.13, 0.05), 2)
-    # the rider: hips over the saddle, leaning to the bars
-    hip, sh = seat + V((0.02, 0, 0.1)), V((0.12, 0, 1.47))
-    _round(bm, hip, sh, 0.15, 3, flat=1.25)
-    nk = sh + V((0.05, 0, 0.1))
-    _round(bm, sh, nk, 0.05, 4)
-    res = bmesh.ops.create_uvsphere(bm, u_segments=12, v_segments=8, radius=0.11,
-                                    matrix=Matrix.Translation(nk + V((0.04, 0, 0.12))))
-    for f in {f for v in res["verts"] for f in v.link_faces}:
-        f.material_index = 4
-    for sg in (1, -1):
-        y = V((0, sg, 0))
-        elbow = (sh + y * 0.19).lerp(head + V((-0.06, 0, 0.12)) + y * 0.2, 0.5) + V((-0.02, 0, -0.06)) + y * 0.03
-        _round(bm, sh + y * 0.19, elbow, 0.045, 3)                                          # arms
-        _round(bm, elbow, head + V((-0.06, 0, 0.12)) + y * 0.2, 0.038, 3)
-        knee = V((0.2, 0, 0.62)) + y * 0.13
-        foot = crank + V((0.1 * sg, 0, 0.12 * sg)) + y * 0.13
-        _round(bm, hip + y * 0.1, knee, 0.075, 5)
-        _round(bm, knee, foot, 0.055, 5)
-        _box(bm, foot + V((0.04, 0, -0.03)), (V((1, 0, 0)), V((0, 1, 0)), V((0, 0, 1))), (0.24, 0.1, 0.08), 2)
+    _rider(bm, seat, head, crank, 3)
     me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     bm.free()
-    for m in (_material("Traffic Bike Frame", (0.02, 0.02, 0.022), 0.35, metal=0.3),
-              _material("Traffic Bike Steel", (0.6, 0.6, 0.62), 0.3, metal=1.0),
-              _material("Traffic Tyre", (0.02, 0.02, 0.02), 0.8),
-              _material("Traffic Rider Jacket", (0.5, 0.5, 0.5), 0.7, obj_colour=True),
-              _material("Traffic Rider Skin", (0.55, 0.38, 0.28), 0.6),
-              _material("Traffic Rider Trousers", (0.05, 0.06, 0.09), 0.8)):
+    for m in _bike_materials() + _rider_materials():
         me.materials.append(m)
+    return me
+
+
+def _bike_materials():
+    return [_material("Traffic Bike Frame", (0.02, 0.02, 0.022), 0.35, metal=0.3),
+            _material("Traffic Bike Steel", (0.6, 0.6, 0.62), 0.3, metal=1.0),
+            _material("Traffic Tyre", (0.02, 0.02, 0.02), 0.8)]
+
+
+def _rider_materials():
+    return [_material("Traffic Rider Jacket", (0.5, 0.5, 0.5), 0.7, obj_colour=True),
+            _material("Traffic Rider Skin", (0.55, 0.38, 0.28), 0.6),
+            _material("Traffic Rider Trousers", (0.05, 0.06, 0.09), 0.8)]
+
+
+def _rider(bm, seat, head, crank, m0):
+    """A rider (a stand-in) on a bike: hips over the saddle (`seat`, just under its top), hands on the
+    bars (`head` + (-0.06, 0, 0.12) and 0.2 either side), feet on the pedals round `crank`; its
+    materials jacket, skin, trousers from m0 on (shoes: m0 - 1)."""
+    V = Vector
+    hip = seat + V((0.02, 0, 0.1))
+    sh = hip + V((0.3, 0, 0.49))
+    _round(bm, hip, sh, 0.15, m0, flat=1.25)
+    nk = sh + V((0.05, 0, 0.1))
+    _round(bm, sh, nk, 0.05, m0 + 1)
+    res = bmesh.ops.create_uvsphere(bm, u_segments=12, v_segments=8, radius=0.11,
+                                    matrix=Matrix.Translation(nk + V((0.04, 0, 0.12))))
+    for f in {f for v in res["verts"] for f in v.link_faces}:
+        f.material_index = m0 + 1
+    for sg in (1, -1):
+        y = V((0, sg, 0))
+        elbow = (sh + y * 0.19).lerp(head + V((-0.06, 0, 0.12)) + y * 0.2, 0.5) + V((-0.02, 0, -0.06)) + y * 0.03
+        _round(bm, sh + y * 0.19, elbow, 0.045, m0)                                         # arms
+        _round(bm, elbow, head + V((-0.06, 0, 0.12)) + y * 0.2, 0.038, m0)
+        knee = crank + V((0.25, 0, 0.3)) + y * 0.13
+        foot = crank + V((0.1 * sg, 0, 0.12 * sg)) + y * 0.13
+        _round(bm, hip + y * 0.1, knee, 0.075, m0 + 2)
+        _round(bm, knee, foot, 0.055, m0 + 2)
+        _box(bm, foot + V((0.04, 0, -0.03)), (V((1, 0, 0)), V((0, 1, 0)), V((0, 0, 1))), (0.24, 0.1, 0.08),
+             m0 - 1)
+
+
+def bike_model_mesh(scene):
+    """The bike: the scene's bike model with a rider on it, else the built-in bike and rider."""
+    path = bpy.path.abspath(scene.traffic_bike_model) if scene.traffic_bike_model else ""
+    if not (path and os.path.isfile(path)):
+        return bike_mesh()
+    flip = scene.traffic_bike_flip
+    name = "Traffic Bike Model"
+    me = bpy.data.meshes.get(name)
+    if me is not None and me.get("src") == path and bool(me.get("flip")) == flip and me.get("rider"):
+        return me
+    try:
+        me = _load_bus_model(path, flip, name, (1.4, 2.2), wide=None)
+    except Exception as ex:
+        print("traffic: model not loaded:", path, ex)
+        me = None
+    if me is None:
+        return bike_mesh()
+    # The rider: hips on the saddle (the top of the back half), hands on the bars (the top of the front
+    # half), feet round the bottom bracket below the saddle.
+    V = Vector
+    L = me["L"]
+    back = [v.co for v in me.vertices if v.co.x < -0.05 * L]
+    front = [v.co for v in me.vertices if v.co.x > 0.1 * L]
+    if not back or not front:
+        return me
+    sad = max(back, key=lambda c: c.z)
+    bar = max(front, key=lambda c: c.z)
+    seat = V((sad.x, 0.0, sad.z - 0.065))
+    head = V((bar.x + 0.06, 0.0, bar.z - 0.14))
+    crank = V((seat.x + 0.15, 0.0, 0.32))
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    n = len(me.materials)
+    _rider(bm, seat, head, crank, n + 1)          # (shoes: n, a dark frame material)
+    bm.to_mesh(me)
+    bm.free()
+    for m in [_bike_materials()[0]] + _rider_materials():
+        me.materials.append(m)
+    me["rider"] = True
     return me
 
 
@@ -319,7 +377,7 @@ def bus_type(scene):
     return BUS_TYPE
 
 
-def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0)):
+def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0), wide=(1.8, 3.3, 2.55)):
     ext = os.path.splitext(path)[1].lower()
     before = set(bpy.data.objects)
     if ext == ".obj":
@@ -398,8 +456,11 @@ def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0)):
     # a model in other units (centimetres, millimetres, inches): the scale that makes it vehicle sized
     k = next((u for u in (1.0, 0.01, 0.001, 0.0254, 0.1) if fit[0] <= size.x * u <= fit[1]),
              (fit[0] + fit[1]) / 3.0 / max(size.x, 1e-6))
-    if not 1.8 <= size.y * k <= 3.3:
-        k = 2.55 / max(size.y, 1e-6)              # an odd scale: going by its width (a bus's, a tram's)
+    if wide is None:
+        if not fit[0] <= size.x * k <= fit[1]:
+            k = (fit[0] + fit[1]) / 2 / max(size.x, 1e-6)
+    elif not wide[0] <= size.y * k <= wide[1]:
+        k = wide[2] / max(size.y, 1e-6)           # an odd scale: going by its width (a bus's, a tram's)
     bmesh.ops.transform(bm, matrix=Matrix.Diagonal((k, k, k, 1.0)) @ Matrix.Translation(
         (-(lo.x + hi.x) / 2, -(lo.y + hi.y) / 2, -lo.z)), verts=bm.verts)
     old = bpy.data.meshes.get(name)
@@ -3413,7 +3474,7 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
             ob["viz_paint"] = tuple(min(1.0, v * k * jr.uniform(0.93, 1.07)) for v in c.colour) + (1.0,)
             ob["viz_paint_on"] = 1.0 if scene.viz_car_models_paint else 0.0
         elif c.kind == "bike":
-            ob = bpy.data.objects.new("bike %03d" % c.id, bike_mesh())
+            ob = bpy.data.objects.new("bike %03d" % c.id, bike_model_mesh(scene))
         elif c.kind == "bus":
             ob = bpy.data.objects.new("bus %03d" % c.id, bus_mesh(scene))
         elif c.kind == "tram":
@@ -4239,6 +4300,9 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             col.prop(r, "bike_width"); col.prop(r, "bikes")
             if r.bike == 'PATH':
                 col.prop(r, "bike_strip")
+            col.prop(context.scene, "traffic_bike_model")
+            if context.scene.traffic_bike_model:
+                col.prop(context.scene, "traffic_bike_flip")
         col = lay.column(align=True)
         col.prop(r, "speed"); col.prop(r, "flow"); col.prop(r, "lights"); col.prop(r, "seed")
         if r.pavement > 0:
@@ -4330,6 +4394,12 @@ def register():
     bpy.types.Scene.traffic_tram_flip = BoolProperty(
         name="Turn Tram Round", default=False, update=_upd,
         description="The tram model drives backwards: turn it round")
+    bpy.types.Scene.traffic_bike_model = StringProperty(
+        name="Bike Model", subtype='FILE_PATH', default="", update=_upd,
+        description="A bike model of yours (.glb, .blend, .obj or .fbx) for the cyclists, a rider put on it; empty: a built-in bike")
+    bpy.types.Scene.traffic_bike_flip = BoolProperty(
+        name="Turn Bike Round", default=False, update=_upd,
+        description="The bike model rides backwards: turn it round")
     bpy.types.Scene.traffic_tram_bend = BoolProperty(
         name="Bend at Joints", default=True, update=_upd,
         description="Cut the tram model at its joints (where it is narrower) so it bends round curves")
@@ -4347,6 +4417,8 @@ def unregister():
     del bpy.types.Scene.traffic_tram_flip
     del bpy.types.Scene.traffic_tram_colour
     del bpy.types.Scene.traffic_tram_bend
+    del bpy.types.Scene.traffic_bike_model
+    del bpy.types.Scene.traffic_bike_flip
     del bpy.types.Object.traffic_light
     del bpy.types.Object.traffic_walk
     del bpy.types.Object.traffic_junction
