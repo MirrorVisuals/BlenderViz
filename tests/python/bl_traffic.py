@@ -425,7 +425,8 @@ class JunctionTest(unittest.TestCase):
 
 
 class PeopleTest(unittest.TestCase):
-    def test_people(self):
+    def people_scene(self):
+        """An empty scene with one test person (walking and waiting); skips without the people files."""
         import os
         sys.path.insert(0, os.path.dirname(__file__))
         import bl_people as T
@@ -452,6 +453,10 @@ class PeopleTest(unittest.TestCase):
         types = TR.ped_types()
         self.assertEqual(len(types), 1)
         self.assertIsNotNone(types[0]["idle"])
+        return sc
+
+    def test_people(self):
+        sc = self.people_scene()
         # a street with a crossing with lights and a zebra without
         cd = bpy.data.curves.new("street", 'CURVE'); cd.dimensions = '3D'
         sp = cd.splines.new('POLY'); sp.points.add(1)
@@ -599,6 +604,60 @@ def poly(name, pts):
 
 
 class LinesTest(unittest.TestCase):
+    def test_tram_platform_people(self):
+        """People go over the platform zebras to wait on the platforms, get on the trams that stop there,
+        and get off them and walk back over the zebra; none are touched by a car or a tram."""
+        sc = PeopleTest.people_scene(self)
+        sc.frame_end = 3600
+        cd = bpy.data.curves.new("street", 'CURVE'); cd.dimensions = '3D'
+        sp = cd.splines.new('POLY'); sp.points.add(1)
+        sp.points[0].co = (0, 0, 0, 1); sp.points[1].co = (200, 0, 0, 1)
+        curve = bpy.data.objects.new("Street", cd); sc.collection.objects.link(curve)
+        r = curve.traffic_road
+        TR._BUSY = True
+        r.enabled = True; r.lanes = 1; r.flow = 10; r.people = 10; r.cross = 0.8
+        r.tram = True; r.trams = 60.0
+        for x in (50.0, 130.0):
+            r.tram_stops.add().s = x
+        TR._BUSY = False
+        TR.rebuild_all(sc)
+        peds, cars = TR.LAST["peds"], TR.LAST["cars"]
+        med = TR.median_half(r)
+        stops = [st.s for st in r.tram_stops]
+        hl = TR.TRAM_TYPE[1] / 2 + 1.0
+
+        def on_platform(f):
+            return TR.TRAM_BED - 0.1 < abs(f[2]) < med + 0.1 and any(abs(f[1] - x) < hl + 0.5 for x in stops)
+        waited = boarded = alighted = 0
+        for p in peds:
+            fs = p.frames
+            if any(f[5] == 1 and on_platform(f) for f in fs):
+                waited += 1
+            if fs[-1][0] < sc.frame_end - 2 and on_platform(fs[-1]):
+                boarded += 1
+            if fs[0][0] > sc.frame_start + 2 and on_platform(fs[0]):
+                alighted += 1
+                if fs[-1][0] < sc.frame_end - 2:      # gone before the end: off along the pavement
+                    self.assertGreater(abs(fs[-1][2]), med + 1.0, "got off and vanished in the street")
+        print("TRAFFIC platforms: %d waited, %d got on, %d got off" % (waited, boarded, alighted))
+        self.assertGreater(waited, 5)
+        self.assertGreater(boarded, 0)
+        self.assertGreater(alighted, 0)
+        # nobody touched by a car or a tram (the trams as their sections)
+        at = {}
+        for c in expand_trams(cars):
+            for f in c.frames:
+                at.setdefault(f[0], []).append((c, f))
+        hits = 0
+        for p in peds:
+            for f in p.frames:
+                for c, cf in at.get(f[0], ()):
+                    ca, sa = math.cos(cf[4]), math.sin(cf[4])
+                    dx, dy = f[1] - cf[1], f[2] - cf[2]
+                    if abs(dx * ca + dy * sa) < c.L / 2 + 0.2 and abs(-dx * sa + dy * ca) < c.W / 2 + 0.2:
+                        hits += 1
+        self.assertEqual(hits, 0)
+
     def test_lines(self):
         if not make_test_people():
             self.skipTest("Anima files not installed")
