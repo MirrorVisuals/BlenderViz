@@ -191,6 +191,9 @@ struct Track {
   /* Turning across: how far along the path the car's rear must be to be clear of the oncoming
    * lanes (< 0: unknown, use 80 % of the path). */
   double clear = -1.0;
+  /* Through a roundabout: on the ring from ring_in to ring_out along the path, starting at the ring
+   * coordinate ring_x0 (metres round the ring, in the way cars circle). */
+  double ring_in = -1.0, ring_out = -1.0, ring_x0 = 0.0;
   std::vector<V3> pts;
   std::vector<double> acc;
 
@@ -216,6 +219,13 @@ struct Junction {
   std::vector<V3> arm_u, arm_p;
   std::vector<double> arm_half;
   std::vector<int> arm_side;
+  /* Roundabout: cars circle on a ring of radius ring_r (lane centre) round `at`, anticlockwise
+   * (ring_dir 1) or clockwise (-1); entering cars give way to those on it. ring_corners[i]: the
+   * outer kerb from arm i's left kerb round to arm i+1's right kerb, for walkers. */
+  bool ring = false;
+  double ring_r = 0.0;
+  int ring_dir = 1;
+  std::vector<std::vector<V3>> ring_corners;
   int holder = -1, banned = -1;
   double since = 0.0, ban_until = -1e9;
 };
@@ -511,6 +521,7 @@ struct Sim {
   std::vector<int> alive, done;
   std::vector<std::vector<int>> on;
   std::vector<std::vector<int>> merging;
+  std::vector<std::vector<int>> ring_on; /* Cars on each roundabout (on, entering or leaving its ring). */
 
   /* Random numbers: the cars' and the walkers' Python generators. */
   Rng rc, rp;
@@ -734,9 +745,16 @@ struct Sim {
     for (auto &l : on) {
       l.clear();
     }
+    for (auto &l : ring_on) {
+      l.clear();
+    }
     for (int ci : alive) {
       const Car &c = cars[ci];
       on[c.track].push_back(ci);
+      double x_;
+      if (ring_x(c, x_)) {
+        ring_on[tracks[c.track].junction].push_back(ci);
+      }
       if (c.lc.active && c.lc.moving && c.lc.from != c.track) {
         on[c.lc.from].push_back(ci);
       }
@@ -823,6 +841,140 @@ struct Sim {
     }
     r_gap = bd - (c.L + cars[best].L) / 2;
     return best;
+  }
+
+  /* -- Roundabouts. */
+
+  /** Where a car on a path through a roundabout is round its ring (metres, the way cars circle),
+   * while it is on the ring or just entering or leaving it. */
+  bool ring_x(const Car &c, double &x) const
+  {
+    const Track &tr = tracks[c.track];
+    if (tr.lane || tr.ring_in < 0.0 || tr.junction < 0 || !juncs[tr.junction].ring) {
+      return false;
+    }
+    /* Coming in or going out it is at an angle to the ring: count it on less far, and for less
+     * long on a small ring. */
+    const double C = 2.0 * M_PI_VIZ * juncs[tr.junction].ring_r;
+    if (c.s < tr.ring_in - std::min(7.0, 0.15 * C) || c.s > tr.ring_out + std::min(3.0, 0.1 * C)) {
+      return false;
+    }
+    const double d = c.s - tr.ring_in;
+    x = pymod(tr.ring_x0 + (d < 0.0 ? 0.6 * d : d), C);
+    return true;
+  }
+
+  /** The car ahead of ci round the ring, whatever path it takes (within half the ring, 40 m at
+   * most); r_gap: bumper to bumper. */
+  int ring_leader(int ci, double &r_gap) const
+  {
+    r_gap = 1e9;
+    const Car &c = cars[ci];
+    double x;
+    if (!ring_x(c, x)) {
+      return -1;
+    }
+    const int j = tracks[c.track].junction;
+    const double C = 2.0 * M_PI_VIZ * juncs[j].ring_r;
+    int best = -1;
+    double bd = std::min(40.0, 0.5 * C);
+    for (int oi : ring_on[j]) {
+      if (oi == ci) {
+        continue;
+      }
+      double xo;
+      if (!ring_x(cars[oi], xo)) {
+        continue;
+      }
+      const double dx = pymod(xo - x, C);
+      if (dx < 1e-6 && cars[oi].id > c.id) {
+        continue;
+      }
+      if (dx < bd) {
+        best = oi;
+        bd = dx;
+      }
+    }
+    if (best >= 0) {
+      r_gap = bd - (c.L + cars[best].L) / 2;
+    }
+    /* And whoever is physically in front, where paths coming in and going out cut across (on a
+     * small ring most of it). Of two cars each in front of the other, the one further round goes. */
+    V3 p, f;
+    pos(tracks[c.track], c.s, p, f);
+    const double mine = c.s - tracks[c.track].ring_in;
+    for (int oi : ring_on[j]) {
+      if (oi == ci) {
+        continue;
+      }
+      const Car &o = cars[oi];
+      V3 po, fo;
+      pos(tracks[o.track], o.s, po, fo);
+      const auto in_front = [](const V3 &a, const V3 &fa, const V3 &b, double w, double &lon) {
+        const V3 d{b.x - a.x, b.y - a.y, 0.0};
+        lon = d.x * fa.x + d.y * fa.y;
+        const double lat = std::abs(d.x * fa.y - d.y * fa.x);
+        return lon > 0.0 && lat < w;
+      };
+      const double w = (c.W + o.W) / 2 + 0.5;
+      double lon, lon_back;
+      if (!in_front(p, f, po, w, lon)) {
+        continue;
+      }
+      if (in_front(po, fo, p, w, lon_back) && mine > o.s - tracks[o.track].ring_in) {
+        continue;
+      }
+      const double g = lon - (c.L + o.L) / 2;
+      if (g < r_gap) {
+        r_gap = g;
+        best = oi;
+      }
+    }
+    return best;
+  }
+
+  /** May car ci, waiting to enter a roundabout on path t2, go: nobody on the ring coming up to
+   * where it joins (within about 3 s) and nobody just past it? Cars leaving the ring before they
+   * get there do not count. */
+  bool ring_clear(int ci, int t2) const
+  {
+    const Track &tn = tracks[t2];
+    if (tn.junction < 0 || tn.ring_in < 0.0) {
+      return true;
+    }
+    const double C = 2.0 * M_PI_VIZ * juncs[tn.junction].ring_r;
+    const Car &c = cars[ci];
+    /* How long c takes to be on the ring, from where it is now (pulling away at about 2 m/s2). */
+    const double dist = tracks[c.track].length - c.s + tn.ring_in + c.L / 2;
+    const double vt = std::max(0.1, std::min(tn.vmax, c.v));
+    const double t_on = c.v * c.v / 4.0 + 2.0 * dist / (vt + tn.vmax) +
+                        std::max(0.0, tn.vmax - c.v) / 2.0 * 0.5;
+    for (int oi : ring_on[tn.junction]) {
+      if (oi == ci) {
+        continue;
+      }
+      const Car &o = cars[oi];
+      const Track &to = tracks[o.track];
+      if (o.s > to.ring_out) {
+        continue; /* Leaving. */
+      }
+      double xo;
+      if (!ring_x(o, xo)) {
+        continue;
+      }
+      const double up = pymod(tn.ring_x0 - xo, C);   /* Still to go to where c joins. */
+      const double down = pymod(xo - tn.ring_x0, C); /* Already past it. */
+      if (down < (o.L + c.L) / 2 + 2.0) {
+        return false;
+      }
+      if (up > to.ring_out - o.s + 0.5) {
+        continue; /* Leaves before it gets there. */
+      }
+      if (up < 6.0 + o.v * (t_on + 1.2)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   int behind_on(int track, int ci, double s, double &r_gap) const
@@ -1254,6 +1406,41 @@ struct Sim {
       p = J.arm_p[arm] + (side == 'R' ? right * h : right * -h);
       d = ua * -1.0;
     };
+    if (J.ring && !J.ring_corners.empty()) {
+      /* Round a roundabout: along its outer kerb, out on the pavement. */
+      const int n = int(J.arm_u.size());
+      int ci = -1;
+      bool rev = false;
+      if (side_a == 'L' && arm_b == (arm_a + 1) % n) {
+        ci = arm_a;
+      }
+      else if (side_a == 'R' && arm_a == (arm_b + 1) % n) {
+        ci = arm_b;
+        rev = true;
+      }
+      if (ci >= 0 && ci < int(J.ring_corners.size()) && J.ring_corners[ci].size() >= 2) {
+        const std::vector<V3> &k = J.ring_corners[ci];
+        const size_t m = k.size();
+        std::vector<V3> off(m);
+        for (size_t i = 0; i < m; i++) {
+          /* Out from the kerb: to the right of the way it runs (anticlockwise, road on the left). */
+          const V3 d = k[std::min(m - 1, i + 1)] - k[i == 0 ? 0 : i - 1];
+          const double l = std::sqrt(d.x * d.x + d.y * d.y);
+          off[i] = l > 1e-9 ? V3{d.y / l, -d.x / l, 0.0} : V3{0, 0, 0};
+        }
+        std::vector<V3> out{p0};
+        for (size_t i = 1; i + 1 < m; i++) {
+          const size_t idx = rev ? m - 1 - i : i;
+          const double f = double(i) / double(m - 1);
+          const double u = u_a + (u_b - u_a) * f;
+          V3 q = k[idx] + off[idx] * u;
+          q.z = p0.z + (p1.z - p0.z) * f;
+          out.push_back(q);
+        }
+        out.push_back(p1);
+        return out;
+      }
+    }
     V3 pa, da, pb, db, c;
     kerb_line(arm_a, side_a, u_a, pa, da);
     kerb_line(arm_b, side_b, u_b, pb, db);
@@ -1899,6 +2086,7 @@ struct Sim {
     }
     on.assign(tracks.size(), {});
     merging.assign(tracks.size(), {});
+    ring_on.assign(juncs.size(), {});
     for (int i = 0; i < int(tracks.size()); i++) {
       if (!tracks[i].lane) {
         merging[tracks[i].exit].push_back(i);
@@ -2199,6 +2387,13 @@ struct Sim {
             acc = std::min(acc, idm(c.v, v0, g, c.v - cars[o].v));
           }
         }
+        {
+          double g;
+          const int o = ring_leader(ci, g);
+          if (o >= 0) {
+            acc = std::min(acc, idm(c.v, v0, g, c.v - cars[o].v));
+          }
+        }
         for (const Stop &st : tr.stops) {
           double gap = st.ss - (c.s + c.L / 2);
           if (gap > 120.0) {
@@ -2290,6 +2485,14 @@ struct Sim {
               continue;
             }
             Junction &J = juncs[st.junction];
+            if (J.ring) {
+              /* Roundabout: give way to the cars on the ring; once over the line, go on. */
+              if (gap < -0.5 || (c.next >= 0 && ring_clear(ci, c.next))) {
+                continue;
+              }
+              acc = std::min(acc, idm(c.v, v0, std::max(0.05, gap + K.GAP0 - 0.3), c.v));
+              continue;
+            }
             if (J.holder == st.arm) {
               continue;
             }
@@ -2494,6 +2697,19 @@ static bool read_sim(PyObject *desc, Sim &sim)
     J.arm_p = R.v3s(R.item(d, "arm_p"));
     J.arm_half = R.doubles(R.item(d, "arm_half"));
     J.arm_side = R.ints(R.item(d, "arm_side"));
+    J.ring = R.integer(d, "ring", 0) != 0;
+    if (J.ring) {
+      J.ring_r = R.num(d, "ring_r");
+      J.ring_dir = R.integer(d, "ring_dir", 1);
+      const std::vector<V3> cp = R.v3s(R.item(d, "ring_corners"));
+      const std::vector<int> cn = R.ints(R.item(d, "ring_corner_n"));
+      size_t k = 0;
+      for (int m : cn) {
+        J.ring_corners.emplace_back(cp.begin() + std::min(k, cp.size()),
+                                    cp.begin() + std::min(k + size_t(m), cp.size()));
+        k += size_t(m);
+      }
+    }
     sim.juncs.push_back(std::move(J));
   }
   PyObject *tracks = R.item(desc, "tracks");
@@ -2559,6 +2775,9 @@ static bool read_sim(PyObject *desc, Sim &sim)
       t.arm_in = R.integer(d, "arm_in");
       t.yield_to = R.integer(d, "yield_to");
       t.clear = R.num(d, "clear", -1.0);
+      t.ring_in = R.num(d, "ring_in", -1.0);
+      t.ring_out = R.num(d, "ring_out", -1.0);
+      t.ring_x0 = R.num(d, "ring_x0", 0.0);
       t.pts = R.v3s(R.item(d, "pts"));
       t.acc = R.doubles(R.item(d, "acc"));
     }
