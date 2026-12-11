@@ -715,6 +715,77 @@ def build_tram_wires(tracks):
     return keep
 
 
+def tram_ring_crossings(J, tracks):
+    """Where trams cut across a roundabout's ring (crossing the island): [point], one for both tracks."""
+    if not J.ring or J.jp.tram_way == 'ROUND':
+        return []
+    C = J.at
+    pts = []
+    for u in tracks:
+        if u.kind != "turn" or not u.tram or u.junction is not J:
+            continue
+        rs = [((p - C).xy.length, p) for p in u.pts]
+        for (r0, p0), (r1, p1) in zip(rs, rs[1:]):
+            if (r0 - J.rc) * (r1 - J.rc) <= 0.0 and r0 != r1:
+                f = (J.rc - r0) / (r1 - r0)
+                pts.append(p0.lerp(p1, f))
+    out = []
+    for p in pts:
+        for i, (q, n) in enumerate(out):
+            if (p - q).length < 6.0:
+                out[i] = ((q * n + p) / (n + 1), n + 1)
+                break
+        else:
+            out.append((p, 1))
+    return [q for q, n in out]
+
+
+def build_tram_warnings(scene, tracks, juncs, cars):
+    """Two red lamps flashing in turn on the island, facing the ring's traffic before each place the
+    trams cross it, while a tram comes up to it or is on it: the cars on the ring stop."""
+    Z = Vector((0, 0, 1))
+    fps = scene.render.fps / scene.render.fps_base
+    trams = [c for c in cars if c.kind == "tram"]
+    for J in juncs:
+        if not J.ring or not J.jp.tram_lights:
+            continue
+        for k, P in enumerate(tram_ring_crossings(J, tracks)):
+            C = J.at
+            rv = (P - C).xy.to_3d()
+            ang = math.atan2(rv.y, rv.x)
+            arc = TRAM_BED + 4.0                          # back along the ring, past the tram's way
+            a2 = ang - J.dir * arc / max(1.0, J.Ri)
+            rad = J.Ri - 0.45
+            Q = Vector((C.x + math.cos(a2) * rad, C.y + math.sin(a2) * rad, C.z + 0.12))
+            tan = Vector((-math.sin(a2), math.cos(a2), 0.0)) * J.dir   # the way the ring's traffic goes
+            face, side = -tan, (-tan).cross(Z)
+            bm = bmesh.new()
+            _box(bm, Q + Z * 1.4, (face, side, Z), (0.1, 0.1, 2.8), 0)
+            head = Q + Z * 2.45 + face * 0.08
+            _box(bm, head, (face, side, Z), (0.08, 0.8, 0.36), 1)
+            for sg, mat in ((1, 2), (-1, 5)):
+                _quad(bm, head + face * 0.042 + side * (sg * 0.2), side, Z, 0.22, 0.22, mat)
+            # when: a tram up to it (nose within 6 s, or 4 m) or on it
+            busy = set()
+            for c in trams:
+                fr = c.frames
+                for a, b in zip(fr, fr[1:]):
+                    d0 = math.dist(a[1:3], P.xy)
+                    d1 = math.dist(b[1:3], P.xy)
+                    v = abs(d0 - d1) * fps
+                    if d1 < c.L / 2 + 4.0 or (d1 < d0 and d1 - c.L / 2 < 4.0 + v * 6.0):
+                        busy.add(int(b[0]))
+            f0 = scene.frame_start
+
+            def state(t, busy=busy, f0=f0):
+                f = f0 + int(round(t * fps))
+                if f not in busy:
+                    return "-", "-"
+                return ("R", "-") if int(t * 2.4) % 2 == 0 else ("-", "R")
+            tag = "%s tram %d" % (J.ob.name, k)
+            _signal_object(tag, "Tram Lights", bm, state, scene)
+
+
 def build_bus_stops(scene, roads):
     """A shelter and a stop sign on the pavement at each bus stop, on both sides of the road."""
     keep = set()
@@ -1031,6 +1102,9 @@ class TrafficJunction(bpy.types.PropertyGroup):
         ('ACROSS', "Across the Island", "Trams go straight on through a gap in the island; the cars on the "
                                         "ring give way to them"),
         ('ROUND', "Round the Ring", "Trams go round the ring with the cars, giving way as they come in")))
+    tram_lights: BoolProperty(name="Tram Warning Lights", default=True, update=_upd,
+                              description="Two red lamps flashing in turn on the island, before each place the "
+                                          "trams cross the ring, while a tram comes")
 
 
 _BUSY = False
@@ -3228,6 +3302,7 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
     t1 = time.time()
     peds = [p for p in (pedsim.done + pedsim.peds) if p.frames] if pedsim else []
     build_peds(scene, peds, types)
+    build_tram_warnings(scene, tracks, juncs, cars)
     t2 = time.time()
     LAST["timing"] = {"simulate": round(t1 - t0, 2), "people objects": round(t2 - t1, 2)}
     LAST["peds"] = peds
@@ -4014,6 +4089,8 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             if j.kind == 'ROUNDABOUT':
                 col.prop(j, "radius")
                 col.prop(j, "tram_way")
+                if j.tram_way == 'ACROSS':
+                    col.prop(j, "tram_lights")
             else:
                 col.prop(j, "signals")
                 if j.signals:

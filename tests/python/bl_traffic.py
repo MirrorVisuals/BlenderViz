@@ -411,7 +411,17 @@ class JunctionTest(unittest.TestCase):
 
     def test_trams_roundabout(self):
         self.trams(ring=14.0)
+        # warning lights on the island where the trams cross the ring, flashing while one comes
+        lights = [o for o in bpy.data.objects if o.name.endswith("Tram Lights")]
+        self.assertEqual(len(lights), 2)
+        sc = bpy.context.scene
+        on = 0
+        for f in range(sc.frame_start, sc.frame_end, 5):
+            sc.frame_set(f)
+            on += any(o["r"] > 0.5 or o["pr"] > 0.5 for o in lights)
+        self.assertGreater(on, 10)
         self.trams(ring=14.0, way='ROUND')
+        self.assertFalse([o for o in bpy.data.objects if o.name.endswith("Tram Lights")])
 
     def test_buses(self):
         self.buses(True, 1)
