@@ -2252,6 +2252,8 @@ struct Sim {
     const int nj = int(juncs.size());
     auto key = [&](int j, int arm) { return j * 64 + arm; };
     std::vector<std::vector<char>> inside(nj);
+    /* Arms with a car that is past stopping: its front over the line, or too close to stop gently. */
+    std::vector<std::vector<char>> committed(nj);
     std::vector<int> crossing(nj * 64), coming(nj * 64), far_in(nj * 64), far_wait(nj * 64);
 
     int step = 0;
@@ -2298,6 +2300,9 @@ struct Sim {
       for (auto &s_ : inside) {
         s_.clear();
       }
+      for (auto &s_ : committed) {
+        s_.clear();
+      }
       std::fill(crossing.begin(), crossing.end(), 0);
       std::fill(coming.begin(), coming.end(), 0);
       std::fill(far_in.begin(), far_in.end(), 0);
@@ -2319,6 +2324,12 @@ struct Sim {
         }
         else if (tr.end_kind == END_JUNCTION) {
           const double rem = tr.length - (c.s + c.L / 2);
+          if (c.next >= 0 && (rem < -0.3 || (c.v > 0.5 && rem < c.v * c.v / (2.0 * 3.0) + 0.5))) {
+            auto &cm = committed[tr.end_j];
+            if (std::find(cm.begin(), cm.end(), char(tr.end_arm)) == cm.end()) {
+              cm.push_back(char(tr.end_arm));
+            }
+          }
           if (c.L > 8.0 && rem < -0.3 && c.next >= 0) {
             /* A long vehicle with its front already in the junction: it is in there. */
             const Track &nt = tracks[c.next];
@@ -2352,7 +2363,8 @@ struct Sim {
           continue;
         }
         std::vector<int> near;
-        bool nose_in = false; /* A car of the holder's with its front already over the line. */
+        const auto &cm = committed[j];
+        const bool nose_in = std::find(cm.begin(), cm.end(), char(J.holder)) != cm.end();
         for (int ci : alive) {
           const Car &c = cars[ci];
           const Track &tr = tracks[c.track];
@@ -2361,9 +2373,6 @@ struct Sim {
           {
             if (std::find(near.begin(), near.end(), tr.end_arm) == near.end()) {
               near.push_back(tr.end_arm);
-            }
-            if (tr.end_arm == J.holder && tr.length - (c.s + c.L / 2) < -0.3) {
-              nose_in = true;
             }
           }
         }
@@ -2708,6 +2717,11 @@ struct Sim {
               for (char x : inside[st.junction]) {
                 if (int(x) != st.arm) {
                   others_inside = true;
+                }
+              }
+              for (char x : committed[st.junction]) {
+                if (int(x) != st.arm) {
+                  others_inside = true; /* Someone else can no longer stop: let them through. */
                 }
               }
               if (!others_inside && gap < 25.0) {

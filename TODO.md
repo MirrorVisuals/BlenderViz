@@ -6,7 +6,6 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Roundabouts, later:** two-lane rings; option for a grass island; faster paths on large rings (now about 15 km/h on every size).
 - **Cycle lanes, later:** a separate cycle ring round roundabouts (bikes now share the car ring, slow under heavy traffic); red bike crossings with block markings through junctions; two-stage left turns for bikes; pedalling; riders from the user's library if they get some (now a built-in stand-in).
 - **Trams, later:** through roundabouts (straight across the island, with tram signals; now tram lines stop short of a roundabout); own track in the middle of the street (vrije baan) with island platforms; overhead wires and poles; bending at the joints on curves; turning trams.
-- **Unsignalled junctions:** cars turning can still touch inside the box now and then (two-lane crossroads, seen before buses and trams too).
 - **Buses, later:** bus bays (pull in out of the lane); bus lanes; buses turning along a route; people getting on and off.
 - **Waiting pedestrians:** in shot 4 of the traffic video, the couple at the zebra crossing still stand very close. Maybe make them a walking pair.
 
