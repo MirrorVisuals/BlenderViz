@@ -326,6 +326,8 @@ def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0)):
         bpy.ops.wm.obj_import(filepath=path)
     elif ext == ".fbx":
         bpy.ops.import_scene.fbx(filepath=path)
+    elif ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=path)
     elif ext == ".blend":
         with bpy.data.libraries.load(path) as (src, dst):
             dst.objects = list(src.objects)
@@ -335,11 +337,21 @@ def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0)):
     else:
         return None
     new = [o for o in bpy.data.objects if o not in before]
+    # Leave out what comes with the vehicle but is not it: loose lines (no faces), and flat sheets far
+    # longer than the vehicle (a stretch of track or road it was shown on).
+    boxes = {}
+    for o in new:
+        if o.type == 'MESH' and len(o.data.polygons):
+            ws = [o.matrix_world @ Vector(c) for c in o.bound_box]
+            boxes[o] = [max(w[i] for w in ws) - min(w[i] for w in ws) for i in range(3)]
+    solid = [b for b in boxes.values() if min(b) >= 0.15]
+    longest = max((max(b) for b in solid), default=0.0)
+    keep_obs = {o for o, b in boxes.items() if not (min(b) < 0.15 and longest > 0.0 and max(b) > 1.3 * longest)}
     bm = bmesh.new()
     mats = []
     try:
         for o in new:
-            if o.type != 'MESH':
+            if o.type != 'MESH' or o not in keep_obs:
                 continue
             me2 = o.data.copy()
             me2.transform(o.matrix_world)
@@ -386,6 +398,8 @@ def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0)):
     # a model in other units (centimetres, millimetres, inches): the scale that makes it vehicle sized
     k = next((u for u in (1.0, 0.01, 0.001, 0.0254, 0.1) if fit[0] <= size.x * u <= fit[1]),
              (fit[0] + fit[1]) / 3.0 / max(size.x, 1e-6))
+    if not 1.8 <= size.y * k <= 3.3:
+        k = 2.55 / max(size.y, 1e-6)              # an odd scale: going by its width (a bus's, a tram's)
     bmesh.ops.transform(bm, matrix=Matrix.Diagonal((k, k, k, 1.0)) @ Matrix.Translation(
         (-(lo.x + hi.x) / 2, -(lo.y + hi.y) / 2, -lo.z)), verts=bm.verts)
     old = bpy.data.meshes.get(name)
