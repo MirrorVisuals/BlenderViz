@@ -387,6 +387,9 @@ struct Ped {
   double slot_s = 0, slot_u = 0;
   /* Sideways step (to the right of the way they walk) to get round other people, and its goal. */
   double side = 0, side_t = 0;
+  /* At the last recorded frame: side step, distance walked and time; and the body's turn towards
+   * where they actually go (a sidestep turns the body, so the feet don't slide sideways). */
+  double side_rec = 0, walked_rec = 0, t_rec = -1e9, turn = 0;
   std::vector<std::array<double, 8>> frames;
 };
 
@@ -1671,7 +1674,7 @@ struct Sim {
         p.has_face = false;
       }
     }
-    separate(dt);
+    separate(tt, dt);
     std::vector<int> keep;
     for (int pi : ped_alive) {
       if (peds[pi].gone) {
@@ -1701,7 +1704,7 @@ struct Sim {
   /** People step sideways round whoever is in their way (walking or standing): face to face both
    * keep right, otherwise they move away from the other's side; then they ease back. Works on top
    * of the lanes people keep on the pavements, also on crossings, corners and among waiting people. */
-  void separate(double dt)
+  void separate(double tt, double dt)
   {
     const size_t n = ped_alive.size();
     std::vector<double> px(n), py(n), hx(n), hy(n);
@@ -1728,14 +1731,22 @@ struct Sim {
       grid[key(px[i], py[i])].push_back(int(i));
     }
     const double reach = 1.8, room = 0.7, most = 0.75;
+    /* The last few steps to a waiting place: back onto it while still walking, as they stay where
+     * they stop. */
+    std::vector<char> arr(n, 0);
+    for (size_t i = 0; i < n; i++) {
+      const Ped &p = peds[ped_alive[i]];
+      arr[i] = p.has_path && p.xref >= 0 && !p.on_road && p.wait >= 0 && p.acc[p.wait] - p.ps < 3.0 &&
+               !may_cross(p, tt); /* Will have to stop and wait. */
+    }
     for (size_t i = 0; i < n; i++) {
       Ped &p = peds[ped_alive[i]];
       if (p.standing) {
-        p.side += std::clamp(-p.side, -0.3 * dt, 0.3 * dt); /* Settle onto their place. */
-        continue;
+        continue; /* Standing still: stay put (sliding back onto their place would skate the feet). */
       }
       double push = 0.0;
       bool hit = false;
+      const bool arriving = arr[i];
       const double rx = hy[i], ry = -hx[i];
       for (int dx = -1; dx <= 1; dx++) {
         for (int dy = -1; dy <= 1; dy++) {
@@ -1749,6 +1760,9 @@ struct Sim {
             }
             const Ped &q = peds[ped_alive[j]];
             const double ddx = px[j] - px[i], ddy = py[j] - py[i];
+            if (arriving) {
+              continue; /* Waiting places are spaced already: head for their own. */
+            }
             const double ahead = ddx * hx[i] + ddy * hy[i];
             const double lat = ddx * rx + ddy * ry;
             if (ahead < -0.15 || ahead > reach || std::abs(lat) > room) {
@@ -1791,7 +1805,9 @@ struct Sim {
         lo_s = hi_s = 0.0;
       }
       p.side_t = hit ? std::clamp(p.side + push, lo_s, hi_s) : std::clamp(0.0, lo_s, hi_s);
-      const double rate = (hit ? 1.0 : 0.4) * dt;
+      /* Sideways no faster than about 3/4 of their walking pace (a step aside, not a crab walk);
+       * drifting back to their line slower still. */
+      const double rate = std::min(hit || arriving ? 1.0 : 0.4, std::max(0.05, 0.75 * std::abs(p.v))) * dt;
       p.side += std::clamp(p.side_t - p.side, -rate, rate);
     }
   }
@@ -1839,7 +1855,23 @@ struct Sim {
         fi = std::min(ty.n - 1, std::max(0, bisect_right(ty.prog, x) - 1));
         mode = 0;
       }
-      const double yaw = std::atan2(head.y, head.x) - 1.57079632679489661923;
+      /* Turn the body towards where they really go: along the way plus the sidestep. */
+      double want = 0.0;
+      const double dtr = tt - p.t_rec;
+      if (!p.standing && dtr > 1e-6 && dtr < 1.0) {
+        const double fwd = (p.walked - p.walked_rec) / dtr;
+        const double lat = (p.side - p.side_rec) / dtr;
+        if (fwd > 0.2) {
+          want = std::clamp(std::atan2(lat, fwd), -0.65, 0.65);
+        }
+      }
+      p.turn += (want - p.turn) * 0.3;
+      p.side_rec = p.side;
+      p.walked_rec = p.walked;
+      p.t_rec = tt;
+      /* The side step is to the right of the way they walk: stepping right turns them clockwise. */
+      const double yaw = std::atan2(head.y, head.x) - (p.standing ? 0.0 : p.turn) -
+                         1.57079632679489661923;
       const int state = !p.has_path ? 0 : (p.xref >= 0 ? 1 : 2);
       const double gz = ground.at(pos.x, pos.y, pos.z);
       p.frames.push_back({frame, pos.x, pos.y, gz, yaw, double(mode), double(fi), double(state)});
