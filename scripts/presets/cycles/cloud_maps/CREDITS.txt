@@ -1,0 +1,2 @@
+The Cirrus and Mackerel Sky maps contain modified Copernicus Sentinel data 2026
+(Sentinel-2 L1C, European Space Agency / European Commission).

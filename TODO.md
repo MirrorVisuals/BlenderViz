@@ -12,6 +12,10 @@ Keep this short. Move items to "Done" with the commit id when finished.
   - The real fix is better photos: fisheye shots taken straight up, or HDRIs with a sharp zenith.
   - 2026-12-11 test (`check_logs\cirrus_ai`): the maps are satellite data (visible bands at 20 m, native 10 m). SeedVR2 7B upscale: barely sharper. SDXL img2img (denoise 0.35, large scales kept from the data): real-looking fibres in the map, but they hardly show in the render. Inside the clouds the render has almost no tonal contrast, so the shading (and edge softness 0.2 = about 50 m overhead) is now the bottleneck, not the map.
   - Reference photos (look only, some are stock, never ship): `cloud_sources\reference`. Compared with them, the renders overhead lack: contrast against a deep blue sky, striated fibres inside (ours are lumpy, maybe Detail noise), and at sunset the overhead cirrus is too dark and brown (real: bright pink while the sun is a few degrees below the horizon).
+  - New sky builder `cloud_sources\sky_build.py`: Sentinel-2 .SAFE zips (several tiles, about 210 km), opacity from band 10 (cirrus) or the visible bands (cells), optional Z-Image repaint (whole scene at 20 m plus 5 m overhead), optional shading from thickness (green channel). Tiles also come without a login from Google's public archive (`cloud_sources\candidates\fetch_gcs.py`).
+  - Z-Image repaint (strength 0.5) of the Streaks scene: fibrous overhead, user liked it ("Test Streaks Painted", not shipped). Check the Z-Image licence before shipping any painted map. For cloudlets it makes spiky frost, so the Mackerel Sky is the data unpainted.
+  - Next: a 210 km cirrus sky from the Biscay pass 2026-05-30 (tiles in `candidates\DOWNLOAD.txt`) or the cirrus layer of the 2026-07-24 scene (band 10, fibres and contrails).
+  - True cirrocumulus is too small for 20 m data; the mackerel cells are low cloud shrunk 3x (about 3 degrees).
 - **Cumulus:** crisper shapes up close. The low parts of tall clouds could be darker (shadow from the clouds below).
 - **Groups:**
   - An appended group brings only its box.
@@ -24,6 +28,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `279e0741788` Mackerel Sky cloud map (Sentinel-2 2026-07-24, west of Ireland), shaded cells; a preset .json can set the cloud height and map shading.
 - `abe059ec81f` Cirrus glow pink at sunset (sunlight taken at the cloud height, not half of it).
 - `8a9508ccf89` Revert of the cirrus overhead wisps.
 - `480870fdc85` Cumulus sunlight colour changes with height (redder bases at sunset).
