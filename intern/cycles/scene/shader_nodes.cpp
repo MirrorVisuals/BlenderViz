@@ -990,10 +990,13 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
 SVMNodeTexSkyCloudsData SkyTextureNode::clouds_data()
 {
   /* The sun as seen from the clouds: through less air than from the ground, so whiter, and
-   * still shining on them for a while after it has set below. Low sunlight reaching a cloud
-   * comes along a path that dips below it, so it is taken at half the cloud height: warmer. */
+   * still shining on them for a while after it has set below. Taken at the cloud height itself:
+   * the transmittance is traced along the real path to the sun, which already dips below the
+   * cloud when the sun is low (about 0.5 km at 9 km up with the sun 0.7 degrees below the
+   * horizon). Halving the height made that dip far deeper, so the clouds were dark and brown at
+   * sunset instead of glowing. */
   float sun[3];
-  sun_irradiance_at(0.5f * (cloud_altitude + altitude), sun);
+  sun_irradiance_at(cloud_altitude, sun);
 
   const float eye = altitude / 1000.0f;
   const float h = max(cloud_altitude / 1000.0f - eye, 0.0f);

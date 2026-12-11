@@ -10,6 +10,8 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Cirrus overhead looks soft.** The cloud-map photos have little detail at the zenith.
   - Already tried and reverted: noise wisps, and fibres generated in code ("Sharp Detail"). Both looked fake.
   - The real fix is better photos: fisheye shots taken straight up, or HDRIs with a sharp zenith.
+  - 2026-12-11 test (`check_logs\cirrus_ai`): the maps are satellite data (visible bands at 20 m, native 10 m). SeedVR2 7B upscale: barely sharper. SDXL img2img (denoise 0.35, large scales kept from the data): real-looking fibres in the map, but they hardly show in the render. Inside the clouds the render has almost no tonal contrast, so the shading (and edge softness 0.2 = about 50 m overhead) is now the bottleneck, not the map.
+  - Reference photos (look only, some are stock, never ship): `cloud_sources\reference`. Compared with them, the renders overhead lack: contrast against a deep blue sky, striated fibres inside (ours are lumpy, maybe Detail noise), and at sunset the overhead cirrus is too dark and brown (real: bright pink while the sun is a few degrees below the horizon).
 - **Cumulus:** crisper shapes up close. The low parts of tall clouds could be darker (shadow from the clouds below).
 - **Groups:**
   - An appended group brings only its box.
