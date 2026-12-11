@@ -20,6 +20,7 @@ from mathutils import Vector
 
 ROOT = "Traffic"
 STEP = 0.5                      # road sampling, metres
+TURN_ACC = 2.5                  # sideways acceleration cars allow themselves through junction turns, m/s2
 AMBER, ALL_RED, PED_CLEAR = 3.0, 2.0, 5.0
 ZEBRA = 3.0                     # zebra width along the road
 STOP_BACK = 1.5                 # stop line distance before the zebra
@@ -1011,7 +1012,7 @@ class Track:
     """Something a car drives along: a lane of a road stretch, or a turn through a junction."""
     __slots__ = ("id", "kind", "length", "cyclic", "line", "a", "b", "d", "k", "off", "road", "start", "end",
                  "turns", "stops", "exit", "turn", "junction", "arm_in", "vmax", "pts", "acc", "siblings", "src",
-                 "yield_to")
+                 "yield_to", "clear")
 
     def pos(self, s):
         """(point, direction of travel) at s."""
@@ -1036,7 +1037,7 @@ def _new_track(tracks, kind):
     t.id, t.kind = len(tracks), kind
     t.cyclic, t.start, t.end, t.turns, t.stops, t.exit, t.turn, t.junction, t.arm_in = False, None, None, [], [], None, None, None, None
     t.siblings = {}
-    t.yield_to = None
+    t.yield_to = t.clear = None
     t.vmax = 99.0
     tracks.append(t)
     return t
@@ -1123,20 +1124,42 @@ def make_tracks(roads, juncs, cuts):
                     p3, d3 = tout.pos(0.0)
                     t = _new_track(tracks, "turn")
                     dist = (p3 - p0).length
-                    h = dist * 0.42
-                    c1, c2 = p0 + d0 * h, p3 - d3 * h
-                    pts = [p0 * (1 - f) ** 3 + c1 * (3 * f * (1 - f) ** 2) + c2 * (3 * f * f * (1 - f)) + p3 * f ** 3
-                           for f in (i / 48 for i in range(49))]
+                    # Quintic Hermite: straight at both ends (no curvature), so the steering winds on
+                    # and off through the turn like on a real easement instead of snapping on at entry.
+                    h = dist * 1.13
+                    v0, v1 = d0 * h, d3 * h
+                    pts = []
+                    for f in (i / 48 for i in range(49)):
+                        f3, f4, f5 = f ** 3, f ** 4, f ** 5
+                        pts.append(p0 * (1 - 10 * f3 + 15 * f4 - 6 * f5) + v0 * (f - 6 * f3 + 8 * f4 - 3 * f5)
+                                   + v1 * (-4 * f3 + 7 * f4 - 3 * f5) + p3 * (10 * f3 - 15 * f4 + 6 * f5))
                     acc = [0.0]
                     for x, y in zip(pts, pts[1:]):
                         acc.append(acc[-1] + (y - x).length)
                     t.pts, t.acc, t.length = pts, acc, acc[-1]
                     t.turn, t.junction, t.arm_in, t.exit, t.src = turn, J, a["index"], tout, tin
-                    radius = dist / max(0.2, 2 * math.sin(abs(ang) / 2)) if turn != "S" else 999.0
-                    t.vmax = min(tin.vmax, max(4.0, math.sqrt(2.2 * radius)))
+                    # Speed from the tightest point of the path: about 0.25 g sideways, as drivers take
+                    # town corners (at least 9 km/h).
+                    kmax = 0.0
+                    for x, y, z in zip(pts, pts[1:], pts[2:]):
+                        u, w = (y - x).xy, (z - y).xy
+                        if u.length > 1e-6 and w.length > 1e-6:
+                            kmax = max(kmax, abs(u.angle_signed(w, 0.0)) / ((u.length + w.length) / 2))
+                    t.vmax = min(tin.vmax, max(2.5, math.sqrt(TURN_ACC / kmax))) if kmax > 1e-4 else tin.vmax
                     # turning across the oncoming lanes: give way to the opposite arm (it has green too)
                     t.yield_to = a["opposite"] if (turn != "S" and not near and J.jp.signals) else None
                     tin.turns.append(t)
+    # Turning across: where along its path the car is clear of the oncoming paths (its centre more
+    # than a car's half width plus a lane's half width from them).
+    for t in tracks:
+        if t.kind != "turn" or t.yield_to is None:
+            continue
+        opp = [p for u in tracks if u.kind == "turn" and u.junction is t.junction and u.arm_in == t.yield_to
+               for p in u.pts]
+        t.clear = 0.0
+        for p, s in zip(t.pts, t.acc):
+            if any((p - q).length < 2.7 for q in opp):
+                t.clear = s
     return tracks
 
 
@@ -1228,7 +1251,8 @@ def _native_description(scene, tracks, juncs, peds=None):
             d["stops"] = stops
         else:
             d.update(turn=t.turn, junction=jidx[id(t.junction)], arm_in=t.arm_in,
-                     yield_to=t.yield_to if t.yield_to is not None else -1, pts=flat(t.pts), acc=t.acc)
+                     yield_to=t.yield_to if t.yield_to is not None else -1, pts=flat(t.pts), acc=t.acc,
+                     clear=t.clear if t.clear is not None else -1.0)
         td.append(d)
     jd = []
     for J in juncs:

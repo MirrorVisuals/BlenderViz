@@ -188,6 +188,9 @@ struct Track {
   /* Turn. */
   char turn = 0;
   int junction = -1, arm_in = -1, exit = -1, yield_to = -1;
+  /* Turning across: how far along the path the car's rear must be to be clear of the oncoming
+   * lanes (< 0: unknown, use 80 % of the path). */
+  double clear = -1.0;
   std::vector<V3> pts;
   std::vector<double> acc;
 
@@ -1937,7 +1940,7 @@ struct Sim {
           if (tr.yield_to < 0) {
             crossing[key(tr.junction, tr.arm_in)]++;
           }
-          else if (c.s < 0.8 * tr.length) {
+          else if (tr.clear >= 0.0 ? c.s - c.L / 2 < tr.clear : c.s < 0.8 * tr.length) {
             far_in[key(tr.junction, tr.arm_in)]++;
           }
         }
@@ -2523,6 +2526,7 @@ static bool read_sim(PyObject *desc, Sim &sim)
       t.junction = R.integer(d, "junction");
       t.arm_in = R.integer(d, "arm_in");
       t.yield_to = R.integer(d, "yield_to");
+      t.clear = R.num(d, "clear", -1.0);
       t.pts = R.v3s(R.item(d, "pts"));
       t.acc = R.doubles(R.item(d, "acc"));
     }
