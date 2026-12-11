@@ -28,7 +28,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
-- `279e0741788` Mackerel Sky cloud map (Sentinel-2 2026-07-24, west of Ireland), shaded cells; a preset .json can set the cloud height and map shading.
+- `d7224c0ce59` Mackerel Sky cloud map (Sentinel-2 2026-07-24, west of Ireland), shaded cells; a preset .json can set the cloud height and map shading.
 - `abe059ec81f` Cirrus glow pink at sunset (sunlight taken at the cloud height, not half of it).
 - `8a9508ccf89` Revert of the cirrus overhead wisps.
 - `480870fdc85` Cumulus sunlight colour changes with height (redder bases at sunset).
