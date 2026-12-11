@@ -31,6 +31,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `707cd241b59` Body lean on the suspension (bends, braking), smooth heading through turns (48-point paths).
 - `83d63cf33e8` Cirrus Wide cloud map: 160 x 210 km of Sentinel-2 cirrus (Bay of Biscay 2026-05-30), so far less repetition toward the horizon.
 - `d7224c0ce59` Mackerel Sky cloud map (Sentinel-2 2026-07-24, west of Ireland), shaded cells; a preset .json can set the cloud height and map shading.
 - `abe059ec81f` Cirrus glow pink at sunset (sunlight taken at the cloud height, not half of it).
