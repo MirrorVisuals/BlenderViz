@@ -159,7 +159,7 @@ struct Line {
 };
 
 enum { END_NONE = 0, END_OPEN = 1, END_JUNCTION = 2 };
-enum { STOP_SIGNAL = 0, STOP_ZEBRA = 1, STOP_JSIGNAL = 2, STOP_GIVEWAY = 3, STOP_LIGHT = 4, STOP_BUS = 5 };
+enum { STOP_SIGNAL = 0, STOP_ZEBRA = 1, STOP_JSIGNAL = 2, STOP_GIVEWAY = 3, STOP_LIGHT = 4, STOP_BUS = 5, STOP_TRAM = 6 };
 
 struct Stop {
   double ss = 0;
@@ -186,6 +186,7 @@ struct Track {
   int line = -1, d = 1, k = 0;
   double a = 0, b = 0, off = 0, flow = 0;
   double bus_flow = 0; /* Buses a minute entering (the kerb lane of a bus route). */
+  double tram_flow = 0; /* Trams a minute entering (the kerb lane of a tram line). */
   int road = -1;
   int start_kind = END_NONE, start_j = -1, start_arm = -1;
   int end_kind = END_NONE, end_j = -1, end_arm = -1;
@@ -511,7 +512,13 @@ struct Sim {
   std::vector<Track> tracks;
   std::vector<Junction> juncs;
   std::vector<double> car_weights, car_L, car_W;
-  int bike_kind = -1, bus_kind = -1;
+  int bike_kind = -1, bus_kind = -1, tram_kind = -1;
+
+  /* Buses and trams: straight on along their route, in their lane. */
+  bool fixed_route(int kind) const
+  {
+    return kind >= 0 && (kind == bus_kind || kind == tram_kind);
+  }
   int n_colours = 0;
   double fps = 30, t = -30.0;
   int f0 = 1, f1 = 250;
@@ -726,8 +733,8 @@ struct Sim {
   void choose(Car &c)
   {
     c.want = want_of(c.track);
-    if (c.kind == bus_kind && c.want && c.want != 'S' && match(c.track, 'S') >= 0) {
-      c.want = 'S'; /* A bus keeps to its route: straight on along the road. */
+    if (fixed_route(c.kind) && c.want && c.want != 'S' && match(c.track, 'S') >= 0) {
+      c.want = 'S'; /* A bus or tram keeps to its route: straight on along the road. */
     }
     c.next = c.want ? match(c.track, c.want) : -1;
     c.stuck = 0.0;
@@ -2194,18 +2201,21 @@ struct Sim {
         s += spacing * uniform(0.7, 1.3);
       }
     }
-    /* Buses: some already on their routes, then arriving at the open ends. */
-    for (int tr : lanes) {
-      const double bf = tracks[tr].bus_flow;
-      if (bf <= 0 || bus_kind < 0) {
+    /* Buses and trams: some already on their routes, then arriving at the open ends. */
+    for (int pass = 0; pass < 2; pass++) {
+     const int pkind = pass ? tram_kind : bus_kind;
+     for (int tr : lanes) {
+      const double bf = pass ? tracks[tr].tram_flow : tracks[tr].bus_flow;
+      if (bf <= 0 || pkind < 0) {
         continue;
       }
+      const double half = car_L[pkind] / 2;
       const double spacing = tracks[tr].vmax * 0.5 * 60.0 / bf;
-      double s = uniform(10.0, spacing);
-      while (s < tracks[tr].length - 15.0 && !error) {
+      double s = uniform(half + 4.0, std::max(half + 5.0, spacing));
+      while (s < tracks[tr].length - half - 3.0 && !error) {
         bool free = true;
         for (int oi : alive) {
-          if (cars[oi].track == tr && std::abs(cars[oi].s - s) < 25.0) {
+          if (cars[oi].track == tr && std::abs(cars[oi].s - s) < half + cars[oi].L / 2 + 15.0) {
             free = false;
           }
         }
@@ -2215,15 +2225,19 @@ struct Sim {
           }
         }
         if (free) {
-          alive.push_back(new_car(tr, s, tracks[tr].vmax * 0.6, bus_kind));
+          alive.push_back(new_car(tr, s, tracks[tr].vmax * 0.6, pkind));
         }
         s += spacing * uniform(0.8, 1.2);
       }
+     }
     }
-    std::vector<double> bus_arrive(tracks.size(), 1e18);
+    std::vector<double> bus_arrive(tracks.size(), 1e18), tram_arrive(tracks.size(), 1e18);
     for (int tr : entries) {
       if (tracks[tr].bus_flow > 0 && bus_kind >= 0) {
         bus_arrive[tr] = t + uniform(0.0, 60.0 / tracks[tr].bus_flow);
+      }
+      if (tracks[tr].tram_flow > 0 && tram_kind >= 0) {
+        tram_arrive[tr] = t + uniform(0.0, 60.0 / tracks[tr].tram_flow);
       }
     }
     std::vector<double> arrive(tracks.size(), 0.0);
@@ -2245,18 +2259,23 @@ struct Sim {
       sort_tracks();
       /* Arrivals at open road ends. */
       for (int tr : entries) {
-        if (t >= bus_arrive[tr]) {
+        for (int pass = 0; pass < 2; pass++) {
+          double &when = pass ? tram_arrive[tr] : bus_arrive[tr];
+          if (t < when) {
+            continue;
+          }
+          const int pkind = pass ? tram_kind : bus_kind;
           int last = -1;
           for (int oi : on[tr]) {
             if (last < 0 || cars[oi].s < cars[last].s) {
               last = oi;
             }
           }
-          const double half = car_L[bus_kind] / 2;
+          const double half = car_L[pkind] / 2;
           if (last < 0 || cars[last].s - cars[last].L / 2 > 2.0 * half + 8.0 + cars[last].v) {
             const double v = last < 0 ? tracks[tr].vmax : std::min(tracks[tr].vmax, cars[last].v + 1.0);
-            alive.push_back(new_car(tr, -half, v, bus_kind));
-            bus_arrive[tr] = t + 60.0 / tracks[tr].bus_flow * uniform(0.85, 1.15);
+            alive.push_back(new_car(tr, -half, v, pkind));
+            when = t + 60.0 / (pass ? tracks[tr].tram_flow : tracks[tr].bus_flow) * uniform(0.85, 1.15);
           }
         }
         if (!has_arrive[tr] || t < arrive[tr]) {
@@ -2300,6 +2319,17 @@ struct Sim {
         }
         else if (tr.end_kind == END_JUNCTION) {
           const double rem = tr.length - (c.s + c.L / 2);
+          if (c.L > 8.0 && rem < -0.3 && c.next >= 0) {
+            /* A long vehicle with its front already in the junction: it is in there. */
+            const Track &nt = tracks[c.next];
+            auto &in = inside[nt.junction];
+            if (std::find(in.begin(), in.end(), char(nt.arm_in)) == in.end()) {
+              in.push_back(char(nt.arm_in));
+            }
+            if (nt.yield_to < 0) {
+              crossing[key(nt.junction, nt.arm_in)]++;
+            }
+          }
           bool starting = false; /* Waiting at the line, or in a queue that is pulling away. */
           if (c.v <= 1.0 && rem >= 2.0 && rem < 25.0) {
             double lg;
@@ -2322,6 +2352,7 @@ struct Sim {
           continue;
         }
         std::vector<int> near;
+        bool nose_in = false; /* A car of the holder's with its front already over the line. */
         for (int ci : alive) {
           const Car &c = cars[ci];
           const Track &tr = tracks[c.track];
@@ -2331,10 +2362,13 @@ struct Sim {
             if (std::find(near.begin(), near.end(), tr.end_arm) == near.end()) {
               near.push_back(tr.end_arm);
             }
+            if (tr.end_arm == J.holder && tr.length - (c.s + c.L / 2) < -0.3) {
+              nose_in = true;
+            }
           }
         }
         const auto &in = inside[j];
-        if (std::find(in.begin(), in.end(), char(J.holder)) == in.end()) {
+        if (!nose_in && std::find(in.begin(), in.end(), char(J.holder)) == in.end()) {
           const bool holder_near = std::find(near.begin(), near.end(), J.holder) != near.end();
           const bool others = int(near.size()) > (holder_near ? 1 : 0);
           if (!holder_near || (others && t - J.since > 8.0)) {
@@ -2365,8 +2399,8 @@ struct Sim {
         return false;
       };
       auto start_lc = [&](int ci, int from, int to) {
-        if (cars[ci].kind == bus_kind) {
-          return; /* Buses keep to the kerb lane. */
+        if (fixed_route(cars[ci].kind)) {
+          return; /* Buses and trams keep to the kerb lane. */
         }
         LaneChange &lc = cars[ci].lc;
         lc = LaneChange();
@@ -2553,9 +2587,11 @@ struct Sim {
           if (gap > 120.0) {
             continue;
           }
-          if (st.kind == STOP_BUS) {
-            /* Only buses stop here, and only once: pull up, stand, then go on. */
-            if (c.kind != bus_kind || gap < -1.0 || (c.served_track == c.track && c.served_ss == st.ss)) {
+          if (st.kind == STOP_BUS || st.kind == STOP_TRAM) {
+            /* Only buses (trams) stop here, and only once: pull up, stand, then go on. */
+            if (c.kind != (st.kind == STOP_BUS ? bus_kind : tram_kind) || gap < -1.0 ||
+                (c.served_track == c.track && c.served_ss == st.ss))
+            {
               continue;
             }
             if (gap < 0.8 && c.v < 0.4) {
@@ -2838,6 +2874,7 @@ static bool read_sim(PyObject *desc, Sim &sim)
   sim.car_W = R.doubles(R.item(desc, "car_W"));
   sim.bike_kind = R.integer(desc, "bike_kind", -1);
   sim.bus_kind = R.integer(desc, "bus_kind", -1);
+  sim.tram_kind = R.integer(desc, "tram_kind", -1);
   sim.n_colours = R.integer(desc, "n_colours", 1);
   if (R.failed) {
     return false;
@@ -2920,6 +2957,7 @@ static bool read_sim(PyObject *desc, Sim &sim)
       t.off = R.num(d, "off");
       t.flow = R.num(d, "flow");
       t.bus_flow = R.num(d, "bus_flow", 0.0);
+      t.tram_flow = R.num(d, "tram_flow", 0.0);
       t.road = R.integer(d, "road");
       t.start_kind = R.integer(d, "start_kind", 0);
       t.start_j = R.integer(d, "start_j");

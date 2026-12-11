@@ -338,6 +338,40 @@ class JunctionTest(unittest.TestCase):
         self.assertGreater(stood, 0)
         self.assertTrue(any(o.name.endswith("Bus Stops") for o in bpy.data.objects))
 
+    def test_trams(self):
+        cross_roads(signals=True, frames=3600)
+        TR._BUSY = True
+        r = bpy.data.objects["A"].traffic_road
+        r.tram = True
+        r.trams = 40.0
+        for s in (40.0, 160.0):
+            r.tram_stops.add().s = s
+        TR._BUSY = False
+        TR.rebuild_all(bpy.context.scene)
+        cars, tracks = TR.LAST["cars"], TR.LAST["tracks"]
+        self.check(cars, tracks, "trams")
+        trams = [c for c in cars if c.kind == "tram"]
+        self.assertGreater(len(trams), 0)
+        self.assertAlmostEqual(trams[0].L, TR.TRAM_TYPE[1])
+        stood = 0
+        for c in trams:
+            still = 0
+            for fa, fb in zip(c.frames, c.frames[1:]):
+                still = still + 1 if math.dist(fa[1:3], fb[1:3]) < 0.002 else 0
+                if still == 30 * 15:
+                    stood += 1
+            self.assertFalse({tracks[f[8]].turn for f in c.frames if tracks[f[8]].kind == "turn"} - {"S"})
+        self.assertGreater(stood, 0)
+        rails = bpy.data.objects.get("A Tram Rails")
+        self.assertTrue(rails is not None and len(rails.data.polygons) > 100)
+        # no trams into a roundabout (they do not fit round the ring)
+        cross_roads(signals=True, frames=600, ring=14.0)
+        TR._BUSY = True
+        bpy.data.objects["A"].traffic_road.tram = True
+        TR._BUSY = False
+        TR.rebuild_all(bpy.context.scene)
+        self.assertFalse([c for c in TR.LAST["cars"] if c.kind == "tram"])
+
     def test_buses(self):
         self.buses(True, 1)
         self.buses(False, 1)

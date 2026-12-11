@@ -43,6 +43,9 @@ BIKE_SPEED = 5.0                # m/s, about 18 km/h
 # the bus (the built-in one; a bus model brings its own length and width)
 BUS_TYPE = ("bus", 12.0, 2.55, 3.1, 0.0, 1.0, 1.0, 0)
 BUS_DWELL = 20.0                # seconds at each stop
+# the tram (built-in: a 30 m low-floor tram in five sections; a tram model brings its own size)
+TRAM_TYPE = ("tram", 30.0, 2.4, 3.4, 0.0, 1.0, 1.0, 0)
+TRAM_GAUGE = 1.435              # m between the rails
 # car paints, roughly as common as on the road (whites, greys, blacks and silvers most)
 COLOURS = ((0.85, 0.85, 0.85), (0.78, 0.78, 0.75), (0.92, 0.91, 0.88), (0.03, 0.03, 0.035), (0.015, 0.015, 0.02),
            (0.45, 0.46, 0.48), (0.22, 0.23, 0.25), (0.12, 0.13, 0.14), (0.55, 0.57, 0.60), (0.65, 0.66, 0.68),
@@ -66,8 +69,8 @@ def car_types(scene):
 
 
 def sim_types(scene):
-    """The car types, then the bike and the bus."""
-    return car_types(scene) + [BIKE_TYPE, bus_type(scene)]
+    """The car types, then the bike, the bus and the tram."""
+    return car_types(scene) + [BIKE_TYPE, bus_type(scene), tram_type(scene)]
 
 
 # ---------------------------------------------------------------- materials
@@ -268,21 +271,40 @@ def bike_mesh():
     return me
 
 
+def _user_model(path, flip, name, size):
+    """A vehicle model of the user's (its meshes joined, the long way along +X, on z = 0, centred),
+    cached as the mesh `name`; None if there is none or it does not load."""
+    path = bpy.path.abspath(path) if path else ""
+    if not (path and os.path.isfile(path)):
+        return None
+    me = bpy.data.meshes.get(name)
+    if me is not None and me.get("src") == path and bool(me.get("flip")) == flip:
+        return me
+    try:
+        return _load_bus_model(path, flip, name, size)
+    except Exception as ex:
+        print("traffic: model not loaded:", path, ex)
+        return None
+
+
 def bus_mesh(scene):
-    """The bus: the scene's bus model (a file of the user's: its meshes joined, the long way along +X,
-    on z = 0, centred), else a built-in one."""
-    path = bpy.path.abspath(scene.traffic_bus_model) if scene.traffic_bus_model else ""
-    if path and os.path.isfile(path):
-        me = bpy.data.meshes.get("Traffic Bus Model")
-        if me is not None and me.get("src") == path and bool(me.get("flip")) == scene.traffic_bus_flip:
-            return me
-        try:
-            me = _load_bus_model(path, scene.traffic_bus_flip)
-            if me is not None:
-                return me
-        except Exception as ex:
-            print("traffic: bus model not loaded:", ex)
-    return _bus_standin()
+    """The bus: the scene's bus model, else a built-in one."""
+    return (_user_model(scene.traffic_bus_model, scene.traffic_bus_flip, "Traffic Bus Model", (3.0, 25.0))
+            or _bus_standin())
+
+
+def tram_mesh(scene):
+    """The tram: the scene's tram model, else a built-in one."""
+    return (_user_model(scene.traffic_tram_model, scene.traffic_tram_flip, "Traffic Tram Model", (12.0, 60.0))
+            or _tram_standin())
+
+
+def tram_type(scene):
+    """The tram as a car type, with the size of the tram model if there is one."""
+    me = tram_mesh(scene)
+    if me.get("L"):
+        return ("tram", me["L"], min(me["W"], 2.65)) + TRAM_TYPE[3:]
+    return TRAM_TYPE
 
 
 def bus_type(scene):
@@ -293,7 +315,7 @@ def bus_type(scene):
     return BUS_TYPE
 
 
-def _load_bus_model(path, flip):
+def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0)):
     ext = os.path.splitext(path)[1].lower()
     before = set(bpy.data.objects)
     if ext == ".obj":
@@ -358,11 +380,12 @@ def _load_bus_model(path, flip):
     hi = Vector([max(v.co[i] for v in bm.verts) for i in range(3)])
     size = hi - lo
     # a model in other units (centimetres, millimetres, inches): the scale that makes it vehicle sized
-    k = next((u for u in (1.0, 0.01, 0.001, 0.0254, 0.1) if 3.0 <= size.x * u <= 25.0), 12.0 / max(size.x, 1e-6))
+    k = next((u for u in (1.0, 0.01, 0.001, 0.0254, 0.1) if fit[0] <= size.x * u <= fit[1]),
+             (fit[0] + fit[1]) / 3.0 / max(size.x, 1e-6))
     bmesh.ops.transform(bm, matrix=Matrix.Diagonal((k, k, k, 1.0)) @ Matrix.Translation(
         (-(lo.x + hi.x) / 2, -(lo.y + hi.y) / 2, -lo.z)), verts=bm.verts)
-    old = bpy.data.meshes.get("Traffic Bus Model")
-    me = bpy.data.meshes.new("Traffic Bus Model")
+    old = bpy.data.meshes.get(name)
+    me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     bm.free()
     for m in mats:
@@ -407,6 +430,97 @@ def _bus_standin():
     return me
 
 
+def _tram_standin():
+    """A plain 30 m low-floor tram: five sections with bellows, a band of windows, sloped cab ends,
+    a pantograph on the middle section."""
+    name = "Traffic Tram"
+    me = bpy.data.meshes.get(name)
+    if me is not None:
+        return me
+    L, W, H = TRAM_TYPE[1], TRAM_TYPE[2], TRAM_TYPE[3]
+    bm = bmesh.new()
+    X, Y, Z = Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))
+    ax = (X, Y, Z)
+    secs = (7.0, 4.6, 6.0, 4.6, 7.0)                  # section lengths, cab sections at the ends
+    gap = (L - sum(secs)) / (len(secs) - 1)            # bellows between them
+    x = -L / 2
+    for i, sl in enumerate(secs):
+        cx = x + sl / 2
+        _box(bm, Vector((cx, 0, (0.3 + 0.95) / 2)), ax, (sl, W, 0.65), 0)           # skirt
+        _box(bm, Vector((cx, 0, (2.45 + H - 0.1) / 2)), ax, (sl, W, H - 0.1 - 2.45), 0)   # roof band
+        _box(bm, Vector((cx, 0, (0.95 + 2.45) / 2)), ax, (sl - 0.06, W - 0.04, 1.5), 1)   # windows
+        for px in [cx - sl / 2 + 0.1, cx + sl / 2 - 0.1] + ([cx] if sl > 5 else []):    # pillars
+            _box(bm, Vector((px, 0, 1.7)), ax, (0.16, W + 0.01, 1.5), 0)
+        for sg in (1, -1):                                                             # doors (one side each way)
+            _box(bm, Vector((cx, sg * (W / 2 + 0.005), 1.35)), ax, (1.3, 0.01, 2.0), 1)
+            _box(bm, Vector((cx, sg * (W / 2 + 0.008), 1.35)), ax, (0.05, 0.01, 2.0), 0)
+        if i < len(secs) - 1:
+            _box(bm, Vector((x + sl + gap / 2, 0, 1.75)), ax, (gap + 0.02, W - 0.3, 2.9), 6)  # bellows
+        x += sl + gap
+    _box(bm, Vector((0, 0, H - 0.05)), ax, (2.2, 1.6, 0.1), 6)                       # pantograph base
+    for sg in (1, -1):
+        _box(bm, Vector((sg * 0.45, 0, H + 0.35)), ax, (1.1, 0.05, 0.05), 6)
+        _box(bm, Vector((0, sg * 0.4, H + 0.7)), ax, (0.05, 0.05, 0.05), 6)
+    _box(bm, Vector((0, 0, H + 0.75)), ax, (0.25, 1.6, 0.05), 6)                     # collector bow
+    for e in (1, -1):                                                                  # cab ends
+        _box(bm, Vector((e * (L / 2 + 0.01), 0, 1.65)), ax, (0.04, W - 0.3, 1.5), 1)  # windscreen
+        for sg in (1, -1):
+            _box(bm, Vector((e * (L / 2 + 0.01), sg * (W / 2 - 0.3), 0.55)), ax, (0.03, 0.25, 0.12), 2 if e > 0 else 3)
+        for wx in (e * (L / 2 - 1.8), e * (L / 2 - 5.2)):                               # bogies
+            for sg in (1, -1):
+                m = Matrix.Translation(Vector((wx, sg * (W / 2 - 0.45), 0.34))) @ Matrix.Rotation(math.pi / 2, 4, 'X')
+                res = bmesh.ops.create_cone(bm, cap_ends=True, segments=16, radius1=0.34, radius2=0.34, depth=0.2, matrix=m)
+                for f in {f for v in res["verts"] for f in v.link_faces}:
+                    f.material_index = 6
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    for m in car_materials():
+        me.materials.append(m)
+    return me
+
+
+def build_tram_rails(tracks):
+    """Grooved rails set into the road along every tram lane and its straight-on paths through junctions."""
+    keep = set()
+    per_road = {}
+    for t in tracks:
+        if t.kind == "lane" and t.tram:
+            per_road.setdefault(t.road.name, []).append((t, 0.0, t.length))
+            for u in t.turns:
+                u = tracks[u] if isinstance(u, int) else u
+                if u.turn == 'S':
+                    per_road.setdefault(t.road.name, []).append((u, 0.0, u.length))
+    rail = _material("Traffic Rail", (0.62, 0.6, 0.58), 0.22, metal=1.0)     # polished by the wheels
+    groove = _material("Traffic Rail Groove", (0.01, 0.01, 0.01), 0.9)
+    Z = Vector((0, 0, 1))
+    for road, runs in per_road.items():
+        bm = bmesh.new()
+        for t, s0, s1 in runs:
+            n_s = max(2, int((s1 - s0) / 1.5) + 1)
+            for side in (1, -1):
+                for o, w, m in ((TRAM_GAUGE / 2 + 0.03, 0.07, 0), (TRAM_GAUGE / 2 - 0.02, 0.035, 1)):
+                    prev = None
+                    for i in range(n_s):
+                        s = s0 + (s1 - s0) * i / (n_s - 1)
+                        p, d = t.pos(s)
+                        left = Z.cross(d).normalized()
+                        c = p + left * side * o + Z * (0.005 if m == 0 else 0.0055)
+                        row = (bm.verts.new(c - left * w / 2), bm.verts.new(c + left * w / 2))
+                        if prev is not None:
+                            f = bm.faces.new((prev[0], row[0], row[1], prev[1]))
+                            f.material_index = m
+                        prev = row
+        me = bpy.data.meshes.new(road + " Tram Rails")
+        bm.to_mesh(me)
+        bm.free()
+        me.materials.append(rail)
+        me.materials.append(groove)
+        _own_object(road, "Tram Rails", me, road + " Tram Rails")
+        keep.add((road, "Tram Rails"))
+    return keep
+
+
 def build_bus_stops(scene, roads):
     """A shelter and a stop sign on the pavement at each bus stop, on both sides of the road."""
     keep = set()
@@ -419,13 +533,15 @@ def build_bus_stops(scene, roads):
         if b is not None and "Transmission Weight" in b.inputs:
             b.inputs["Transmission Weight"].default_value = 0.9
     sign = _material("Traffic Stop Sign", (0.85, 0.6, 0.02), 0.4)
+    tram_sign = _material("Traffic Tram Stop Sign", (0.05, 0.25, 0.6), 0.4)
     for curve, line in roads:
         r = curve.traffic_road
-        if not r.bus or not r.bus_stops or r.pavement < 1.2:
+        stops = ([(st, 2) for st in r.bus_stops] if r.bus else []) + ([(st, 3) for st in r.tram_stops] if r.tram else [])
+        if not stops or r.pavement < 1.2:
             continue
         bm = bmesh.new()
         half, pw, kb = half_width(r), r.pavement, r.kerb
-        for st in r.bus_stops:
+        for st, sign_mat in stops:
             if not (0.0 < st.s < line.length):
                 continue
             p, t, n = line.at(st.s)
@@ -445,11 +561,11 @@ def build_bus_stops(scene, roads):
                 # the stop sign at the kerb, where the bus front stops
                 q = p + t * (6.0 * (1 if sg < 0 else -1)) + out * (half + 0.5) + Z * kb
                 _box(bm, q + Z * 1.4, ax, (0.07, 0.07, 2.8), 0)
-                _box(bm, q + Z * 2.6, ax, (0.03, 0.45, 0.45), 2)
+                _box(bm, q + Z * 2.6, ax, (0.03, 0.45, 0.45), sign_mat)
         me = bpy.data.meshes.new(curve.name + " Bus Stops")
         bm.to_mesh(me)
         bm.free()
-        for m in (frame, glass, sign):
+        for m in (frame, glass, sign, tram_sign):
             me.materials.append(m)
         _own_object(curve.name, "Bus Stops", me, curve.name + " Bus Stops")
         keep.add((curve.name, "Bus Stops"))
@@ -642,6 +758,11 @@ class TrafficRoad(bpy.types.PropertyGroup):
     buses: FloatProperty(name="Buses an Hour", default=8.0, min=0.0, max=120.0, update=_upd,
                          description="Buses each way entering at an open end, an hour")
     bus_stops: CollectionProperty(type=TrafficBusStop)
+    tram: BoolProperty(name="Tram Line", default=False, update=_upd,
+                       description="Trams run along this street on rails in its kerb lane, both ways, and call at its stops")
+    trams: FloatProperty(name="Trams an Hour", default=6.0, min=0.0, max=60.0, update=_upd,
+                         description="Trams each way entering at an open end, an hour")
+    tram_stops: CollectionProperty(type=TrafficBusStop)
     bike: EnumProperty(name="Cycle Lane", update=_upd, items=(
         ('NONE', "None", "No room for bikes of their own"),
         ('LANE', "Painted Lane", "A red lane at the kerb side of the carriageway, behind a white line"),
@@ -1747,7 +1868,7 @@ class Track:
     """Something a car drives along: a lane of a road stretch, or a turn through a junction."""
     __slots__ = ("id", "kind", "length", "cyclic", "line", "a", "b", "d", "k", "off", "road", "start", "end",
                  "turns", "stops", "exit", "turn", "junction", "arm_in", "vmax", "pts", "acc", "siblings", "src",
-                 "yield_to", "clear", "ring_in", "ring_out", "ring_x0", "bike", "bike_conf", "bus")
+                 "yield_to", "clear", "ring_in", "ring_out", "ring_x0", "bike", "bike_conf", "bus", "tram")
 
     def pos(self, s):
         """(point, direction of travel) at s."""
@@ -1773,7 +1894,7 @@ def _new_track(tracks, kind):
     t.cyclic, t.start, t.end, t.turns, t.stops, t.exit, t.turn, t.junction, t.arm_in = False, None, None, [], [], None, None, None, None
     t.siblings = {}
     t.yield_to = t.clear = t.ring_in = t.ring_out = t.ring_x0 = None
-    t.bike, t.bike_conf, t.src, t.bus = False, [], None, False
+    t.bike, t.bike_conf, t.src, t.bus, t.tram = False, [], None, False, False
     t.vmax = 99.0
     tracks.append(t)
     return t
@@ -1803,6 +1924,16 @@ def make_tracks(roads, juncs, cuts):
                         if a + 8.0 < st.s < b - 8.0:
                             ss = (st.s + 6.0 - a) if d > 0 else (b - (st.s - 6.0))
                             t.stops.append((ss, "bus", st.dwell))
+                # (not into a roundabout: a tram does not fit round the ring; it would cross the island)
+                into_ring = any(e is not None and getattr(e, "ring", False) for e in (ea, eb))
+                t.tram = r.tram and not bike and k == (r.lanes - 1) and not into_ring
+                if t.tram:
+                    # stops: the tram's middle level with the shelter
+                    hl = TRAM_TYPE[1] / 2
+                    for st in r.tram_stops:
+                        if a + hl + 2.0 < st.s < b - hl - 2.0:
+                            ss = (st.s + hl - a) if d > 0 else (b - (st.s - hl))
+                            t.stops.append((ss, "tram", st.dwell))
                 t.cyclic = line.cyclic and not cuts[curve.name]
                 s_end, e_end = (b, eb) if d > 0 else (a, ea)
                 s_beg, e_beg = (a, ea) if d > 0 else (b, eb)
@@ -2056,6 +2187,7 @@ def _native_description(scene, tracks, juncs, peds=None):
             rr = t.road.traffic_road
             d.update(line=line_of(t.line), a=t.a, b=t.b, d=t.d, k=t.k, off=t.off,
                      flow=rr.bikes if t.bike else rr.flow, bus_flow=rr.buses / 60.0 if t.bus else 0.0,
+                     tram_flow=rr.trams / 60.0 if t.tram else 0.0,
                      road=road_of(t.road))
             d["start_kind"], d["start_j"], d["start_arm"] = end(t.start)
             d["end_kind"], d["end_j"], d["end_arm"] = end(t.end)
@@ -2074,6 +2206,8 @@ def _native_description(scene, tracks, juncs, peds=None):
                     stops.append({"ss": ss, "kind": 1, "key": kid(what)})
                 elif kind == "bus":
                     stops.append({"ss": ss, "kind": 5, "dwell": what})
+                elif kind == "tram":
+                    stops.append({"ss": ss, "kind": 6, "dwell": what})
                 elif kind == "jsignal":
                     _J, g, n = what[0].__defaults__
                     stops.append({"ss": ss, "kind": 2, "junction": jidx[id(what[1])], "arm": what[2], "n": n, "g": g})
@@ -2166,8 +2300,8 @@ def _native_description(scene, tracks, juncs, peds=None):
                        "ALL_RED": ALL_RED, "PED_CLEAR": PED_CLEAR, "LC_SIGNAL": LC_SIGNAL, "LC_MOVE": LC_MOVE,
                        "BLINK": BLINK, "ZEBRA": ZEBRA, "APPROACH": APPROACH},
             "car_weights": [ty[7] for ty in sim_types(scene)], "car_L": [ty[1] for ty in sim_types(scene)],
-            "car_W": [ty[2] for ty in sim_types(scene)], "bike_kind": len(sim_types(scene)) - 2,
-            "bus_kind": len(sim_types(scene)) - 1,
+            "car_W": [ty[2] for ty in sim_types(scene)], "bike_kind": len(sim_types(scene)) - 3,
+            "bus_kind": len(sim_types(scene)) - 2, "tram_kind": len(sim_types(scene)) - 1,
             "n_colours": len(COLOURS),
             "lines": lines, "tracks": td, "juncs": jd, "peds": pd, "n_keys": len(keys)}
 
@@ -2697,10 +2831,13 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
             ob = bpy.data.objects.new("bike %03d" % c.id, bike_mesh())
         elif c.kind == "bus":
             ob = bpy.data.objects.new("bus %03d" % c.id, bus_mesh(scene))
+        elif c.kind == "tram":
+            ob = bpy.data.objects.new("tram %03d" % c.id, tram_mesh(scene))
         else:
             ob = bpy.data.objects.new("car %03d" % c.id, car_mesh(c.kind))
         col.objects.link(ob)
-        ob.color = (*(scene.traffic_bus_colour if c.kind == "bus" else c.colour), 1.0)
+        ob.color = (*(scene.traffic_bus_colour if c.kind == "bus" else
+                      scene.traffic_tram_colour if c.kind == "tram" else c.colour), 1.0)
         ob["traffic_kind"] = "Car"
         ob["lights"] = 1.0 if lights else 0.0
         for k in ("brake", "ind_l", "ind_r"):
@@ -2788,8 +2925,9 @@ def rebuild_all(scene=None):
         keep |= build_signals(scene, roads, juncs)
         keep |= build_lights(scene, wcross)
         keep |= build_bus_stops(scene, roads)
-        _clear_owned(keep)
         tracks = make_tracks(roads, juncs, cuts)
+        keep |= build_tram_rails(tracks)
+        _clear_owned(keep)
         walk_stops(wcross, tracks)
         walks, ends = make_walks(roads, juncs, cuts)
         seed = sum(c.traffic_road.seed for c, _ in roads)
@@ -2982,6 +3120,7 @@ class TRAFFIC_OT_add_bus_stop(bpy.types.Operator):
     bl_idname = "traffic.add_bus_stop"
     bl_label = "Add Bus Stop at Cursor"
     bl_options = {'REGISTER', 'UNDO'}
+    tram: BoolProperty(name="Tram Stop", default=False)
 
     @classmethod
     def poll(cls, context):
@@ -2996,8 +3135,12 @@ class TRAFFIC_OT_add_bus_stop(bpy.types.Operator):
         s = min(max(s, 15.0), max(15.0, line.length - 15.0))
         _BUSY = True
         try:
-            curve.traffic_road.bus = True
-            curve.traffic_road.bus_stops.add().s = s
+            if self.tram:
+                curve.traffic_road.tram = True
+                curve.traffic_road.tram_stops.add().s = s
+            else:
+                curve.traffic_road.bus = True
+                curve.traffic_road.bus_stops.add().s = s
         finally:
             _BUSY = False
         rebuild_all(context.scene)
@@ -3010,12 +3153,13 @@ class TRAFFIC_OT_remove_bus_stop(bpy.types.Operator):
     bl_label = "Remove Bus Stop"
     bl_options = {'REGISTER', 'UNDO'}
     index: IntProperty()
+    tram: BoolProperty(default=False)
 
     def execute(self, context):
         curve = _road_curve(context)
         if curve is None:
             return {'CANCELLED'}
-        curve.traffic_road.bus_stops.remove(self.index)
+        (curve.traffic_road.tram_stops if self.tram else curve.traffic_road.bus_stops).remove(self.index)
         rebuild_all(context.scene)
         return {'FINISHED'}
 
@@ -3513,6 +3657,21 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             col.prop(context.scene, "traffic_bus_model")
             col.prop(context.scene, "traffic_bus_flip")
             col.prop(context.scene, "traffic_bus_colour")
+        box = lay.box()
+        box.prop(r, "tram")
+        if r.tram:
+            box.prop(r, "trams")
+            for i, st in enumerate(r.tram_stops):
+                row = box.row(align=True)
+                row.prop(st, "s", text="")
+                row.prop(st, "dwell", text="")
+                op = row.operator("traffic.remove_bus_stop", text="", icon='X')
+                op.index, op.tram = i, True
+            box.operator("traffic.add_bus_stop", text="Add Tram Stop at Cursor", icon='ADD').tram = True
+            col = box.column(align=True)
+            col.prop(context.scene, "traffic_tram_model")
+            col.prop(context.scene, "traffic_tram_flip")
+            col.prop(context.scene, "traffic_tram_colour")
         lay.label(text="%.0f m long" % curve.get("traffic_length", 0.0))
         lay.operator("traffic.remove_road", icon='TRASH')
         self.footer(context, lay)
@@ -3544,6 +3703,15 @@ def register():
     bpy.types.Scene.traffic_bus_colour = FloatVectorProperty(
         name="Bus Colour", subtype='COLOR', size=3, min=0.0, max=1.0, default=(0.85, 0.85, 0.82), update=_upd,
         description="Paint of the built-in bus")
+    bpy.types.Scene.traffic_tram_model = StringProperty(
+        name="Tram Model", subtype='FILE_PATH', default="", update=_upd,
+        description="A tram model of yours (.blend, .obj or .fbx) for the trams; empty: a built-in tram")
+    bpy.types.Scene.traffic_tram_flip = BoolProperty(
+        name="Turn Tram Round", default=False, update=_upd,
+        description="The tram model drives backwards: turn it round")
+    bpy.types.Scene.traffic_tram_colour = FloatVectorProperty(
+        name="Tram Colour", subtype='COLOR', size=3, min=0.0, max=1.0, default=(0.82, 0.82, 0.8), update=_upd,
+        description="Paint of the built-in tram")
 
 
 def unregister():
@@ -3551,6 +3719,9 @@ def unregister():
     del bpy.types.Scene.traffic_bus_model
     del bpy.types.Scene.traffic_bus_flip
     del bpy.types.Scene.traffic_bus_colour
+    del bpy.types.Scene.traffic_tram_model
+    del bpy.types.Scene.traffic_tram_flip
+    del bpy.types.Scene.traffic_tram_colour
     del bpy.types.Object.traffic_light
     del bpy.types.Object.traffic_walk
     del bpy.types.Object.traffic_junction
