@@ -135,6 +135,8 @@ class CarsTest(unittest.TestCase):
 
 def overlap(a, fa, b, fb, margin=0.15):
     """Do two cars (as boxes in plan) overlap?"""
+    if getattr(a, "tram_of", None) is not None and getattr(a, "tram_of", None) == getattr(b, "tram_of", None):
+        return False                     # sections of one tram (joined by bellows)
     def axes(f):
         c, s_ = math.cos(f[4]), math.sin(f[4])
         return (c, s_), (-s_, c)
@@ -177,8 +179,23 @@ def cross_roads(signals=True, tee=False, frames=1800, lanes=1, flow=10.0, ring=0
     return j
 
 
+def expand_trams(cars):
+    """The built-in trams as their sections (each a short body bending at the joints), for touch checks."""
+    from types import SimpleNamespace
+    out = []
+    for c in cars:
+        if c.kind != "tram" or abs(c.L - TR.TRAM_TYPE[1]) > 0.01:
+            out.append(c)
+            continue
+        secs, gap = TR.tram_sections()
+        for i, ((cx, sl), fr) in enumerate(zip(secs, TR.tram_section_frames(c.frames))):
+            out.append(SimpleNamespace(id=c.id * 100 + i, kind="tram", L=sl, W=c.W, frames=fr, tram_of=c.id))
+    return out
+
+
 class JunctionTest(unittest.TestCase):
     def check(self, cars, tracks, name):
+        cars = expand_trams(cars)
         byf = {}
         for c in cars:
             for fr in c.frames:
@@ -338,39 +355,52 @@ class JunctionTest(unittest.TestCase):
         self.assertGreater(stood, 0)
         self.assertTrue(any(o.name.endswith("Bus Stops") for o in bpy.data.objects))
 
-    def test_trams(self):
-        cross_roads(signals=True, frames=3600)
+    def trams(self, signals=True, lanes=1, ring=0.0, place='MIDDLE', way='ACROSS'):
+        j = cross_roads(signals=signals, frames=3600, lanes=lanes, ring=ring)
         TR._BUSY = True
         r = bpy.data.objects["A"].traffic_road
         r.tram = True
         r.trams = 40.0
+        r.tram_place = place
         for s in (40.0, 160.0):
             r.tram_stops.add().s = s
+        j.traffic_junction.tram_way = way
         TR._BUSY = False
         TR.rebuild_all(bpy.context.scene)
         cars, tracks = TR.LAST["cars"], TR.LAST["tracks"]
-        self.check(cars, tracks, "trams")
+        name = "trams %s %s %s" % (place, way, "ring" if ring else "lights" if signals else "give way")
+        self.check(cars, tracks, name)
         trams = [c for c in cars if c.kind == "tram"]
         self.assertGreater(len(trams), 0)
-        self.assertAlmostEqual(trams[0].L, TR.TRAM_TYPE[1])
-        stood = 0
+        stood, crossed = 0, 0
         for c in trams:
             still = 0
             for fa, fb in zip(c.frames, c.frames[1:]):
                 still = still + 1 if math.dist(fa[1:3], fb[1:3]) < 0.002 else 0
                 if still == 30 * 15:
                     stood += 1
-            self.assertFalse({tracks[f[8]].turn for f in c.frames if tracks[f[8]].kind == "turn"} - {"S"})
-        self.assertGreater(stood, 0)
+            turns = {tracks[f[8]].turn for f in c.frames if tracks[f[8]].kind == "turn"}
+            self.assertFalse(turns - {"S"})
+            crossed += bool(turns)
+        self.assertGreater(stood, 0, name)
+        self.assertGreater(crossed, 0, name)
         rails = bpy.data.objects.get("A Tram Rails")
         self.assertTrue(rails is not None and len(rails.data.polygons) > 100)
-        # no trams into a roundabout (they do not fit round the ring)
-        cross_roads(signals=True, frames=600, ring=14.0)
-        TR._BUSY = True
-        bpy.data.objects["A"].traffic_road.tram = True
-        TR._BUSY = False
-        TR.rebuild_all(bpy.context.scene)
-        self.assertFalse([c for c in TR.LAST["cars"] if c.kind == "tram"])
+        print("TRAFFIC %s: %d trams, %d crossed, %d cars" % (name, len(trams), crossed, len(cars) - len(trams)))
+        return r
+
+    def test_trams(self):
+        r = self.trams()
+        if r.tram_place == 'MIDDLE':
+            # the car lanes moved out past the tram bed and its platforms
+            self.assertAlmostEqual(TR.car_half(r), TR.TRAM_BED + r.tram_platform + r.lane_width)
+        self.trams(signals=False)
+        self.trams(lanes=2)
+        self.trams(place='KERB')
+
+    def test_trams_roundabout(self):
+        self.trams(ring=14.0)
+        self.trams(ring=14.0, way='ROUND')
 
     def test_buses(self):
         self.buses(True, 1)

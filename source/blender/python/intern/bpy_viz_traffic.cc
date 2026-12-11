@@ -182,6 +182,9 @@ struct Track {
   /* Turn: the lane it starts from; where it cuts across bikes' paths: (bike path, s here, s there). */
   int src = -1;
   std::vector<std::array<double, 3>> bike_conf;
+  /* A tram's path: (other path, s on this one, s on the other) where it must not run into anyone
+   * standing on the other path. */
+  std::vector<std::array<double, 3>> occ_conf;
   /* Lane. */
   int line = -1, d = 1, k = 0;
   double a = 0, b = 0, off = 0, flow = 0;
@@ -235,6 +238,8 @@ struct Junction {
   int ring_dir = 1;
   std::vector<std::vector<V3>> ring_corners;
   int holder = -1, banned = -1;
+  bool others_waiting = false; /* Cars of other arms at the line while the holder's go. */
+  int tram_arm = -1;            /* An arm with a tram waiting to cross: it goes next. */
   double since = 0.0, ban_until = -1e9;
 };
 
@@ -823,7 +828,7 @@ struct Sim {
         std::vector<int> group = tr.lane ? tr.turns : std::vector<int>{nxt};
         for (int g : group) {
           for (int oi : on[g]) {
-            if (oi == ci || (g != nxt && cars[oi].s > 8.0)) {
+            if (oi == ci || (g != nxt && cars[oi].s > 15.0)) {
               continue;
             }
             if (rem + cars[oi].s < bd) {
@@ -887,10 +892,11 @@ struct Sim {
         if (dist < -(b.L / 2 + 1.2)) {
           return false;
         }
-        if (dist < 1.5) {
+        const double dn = b.L > 8.0 ? dist - b.L / 2 : dist; /* A tram's nose is far ahead of its middle. */
+        if (dn < 1.5) {
           return true;
         }
-        return b.v > 0.5 && dist < b.v * (t_car + 2.0) + 3.0;
+        return b.v > 0.5 && dn < b.v * (t_car + 2.0) + 3.0;
       };
       for (int bi : on[bt]) {
         const Car &b = cars[bi];
@@ -912,6 +918,87 @@ struct Sim {
       }
     }
     return gap < -0.5 ? 1e9 : gap;
+  }
+
+  /** A tram on (or coming to) turn tt, at s_on along it: how far it may go before someone standing
+   * (or still crossing) on a path across it is in the way (1e9: on it goes). */
+  double occ_wait(int ci, int tt, double s_on) const
+  {
+    const Car &c = cars[ci];
+    const double front = s_on + c.L / 2;
+    double gap = 1e9;
+    for (const auto &oc : tracks[tt].occ_conf) {
+      const int ot = int(oc[0]);
+      const double sc = oc[1], so = oc[2];
+      if (front > sc + 0.3) {
+        continue;
+      }
+      bool in_way = false;
+      const auto over = [&](const Car &b, double dist) {
+        /* b's centre dist before the crossing point: its body on it (or about to be, slowly). */
+        return dist > -(b.L / 2 + 2.0) && dist < b.L / 2 + 2.0;
+      };
+      for (int bi : on[ot]) {
+        if (over(cars[bi], so - cars[bi].s)) {
+          in_way = true;
+        }
+      }
+      const int src = tracks[ot].src;
+      if (!in_way && src >= 0) {
+        for (int bi : on[src]) {
+          const Car &b = cars[bi];
+          if (b.next == ot && over(b, tracks[src].length - b.s + so)) {
+            in_way = true;
+          }
+        }
+      }
+      if (in_way) {
+        gap = std::min(gap, sc - 1.0 - front);
+      }
+    }
+    return gap < -0.5 ? 1e9 : gap;
+  }
+
+  /** A tram looking out from its front along its own track: the gap to anyone in the way just ahead
+   * of its nose (1e9: nobody), whatever path they are on. A long vehicle's middle is far behind its
+   * nose, where on a bend the cars it could hit are. */
+  double nose_gap(int ci) const
+  {
+    const Car &c = cars[ci];
+    const Track &tr = tracks[c.track];
+    double s = c.s + c.L / 2;
+    const Track *t = &tr;
+    if (s > t->length) {
+      const int nt = t->lane ? c.next : t->exit;
+      if (nt >= 0) {
+        s -= t->length;
+        t = &tracks[nt];
+      }
+    }
+    V3 nose, fwd;
+    pos(*t, s, nose, fwd);
+    const V3 left{-fwd.y, fwd.x, 0.0};
+    double gap = 1e9;
+    for (int oi : alive) {
+      if (oi == ci) {
+        continue;
+      }
+      const Car &o = cars[oi];
+      V3 op, of;
+      pos(tracks[o.track], o.s, op, of);
+      const V3 d = op - nose;
+      const double lon = d.dot(fwd), lat = std::abs(d.dot(left));
+      if (lon < -3.0 || lon > 20.0) {
+        continue;
+      }
+      const double ca = std::abs(of.dot(fwd)), sa = std::abs(of.dot(left));
+      const double ext_lon = ca * o.L / 2 + sa * o.W / 2, ext_lat = sa * o.L / 2 + ca * o.W / 2;
+      if (lat > c.W / 2 + ext_lat + 0.3 || lon + ext_lon < 0.0) {
+        continue;
+      }
+      gap = std::min(gap, lon - ext_lon - 0.5);
+    }
+    return gap;
   }
 
   /* -- Roundabouts. */
@@ -2363,6 +2450,7 @@ struct Sim {
           continue;
         }
         std::vector<int> near;
+        J.tram_arm = -1;
         const auto &cm = committed[j];
         const bool nose_in = std::find(cm.begin(), cm.end(), char(J.holder)) != cm.end();
         for (int ci : alive) {
@@ -2374,12 +2462,16 @@ struct Sim {
             if (std::find(near.begin(), near.end(), tr.end_arm) == near.end()) {
               near.push_back(tr.end_arm);
             }
+            if (c.kind == tram_kind && tram_kind >= 0) {
+              J.tram_arm = tr.end_arm;
+            }
           }
         }
         const auto &in = inside[j];
+        const bool holder_near = std::find(near.begin(), near.end(), J.holder) != near.end();
+        const bool others = int(near.size()) > (holder_near ? 1 : 0);
+        J.others_waiting = others || (J.tram_arm >= 0 && J.tram_arm != J.holder);
         if (!nose_in && std::find(in.begin(), in.end(), char(J.holder)) == in.end()) {
-          const bool holder_near = std::find(near.begin(), near.end(), J.holder) != near.end();
-          const bool others = int(near.size()) > (holder_near ? 1 : 0);
           if (!holder_near || (others && t - J.since > 8.0)) {
             if (holder_near) {
               J.banned = J.holder;
@@ -2583,6 +2675,19 @@ struct Sim {
               acc = std::min(acc, idm(c.v, v0, std::max(0.05, gap + K.GAP0 - 0.3), c.v));
             }
           }
+          if (c.kind == tram_kind && tram_kind >= 0) {
+            const double g = nose_gap(ci);
+            if (g < 1e8) {
+              acc = std::min(acc, idm(c.v, v0, std::max(0.05, g + 0.5), c.v));
+            }
+          }
+          if (tt >= 0 && !tracks[tt].occ_conf.empty()) {
+            /* A tram: not into anyone standing on its way. */
+            const double gap = occ_wait(ci, tt, s_on);
+            if (gap < 1e8) {
+              acc = std::min(acc, idm(c.v, v0, std::max(0.05, gap + K.GAP0 - 0.3), c.v));
+            }
+          }
         }
         {
           double g;
@@ -2710,7 +2815,14 @@ struct Sim {
               continue;
             }
             if (J.holder == st.arm) {
-              continue;
+              /* Taking turns: after a while, with others waiting, no more in from here (but those who
+               * can no longer stop gently go on). */
+              const bool tram_next = J.tram_arm >= 0 && J.tram_arm != st.arm;
+              if (!((tram_next || (J.others_waiting && t - J.since > 10.0)) &&
+                    gap > c.v * c.v / (2.0 * 3.0) + 0.5))
+              {
+                continue;
+              }
             }
             if (J.holder < 0 && (J.banned != st.arm || t >= J.ban_until)) {
               bool others_inside = false;
@@ -2723,6 +2835,9 @@ struct Sim {
                 if (int(x) != st.arm) {
                   others_inside = true; /* Someone else can no longer stop: let them through. */
                 }
+              }
+              if (J.tram_arm >= 0 && J.tram_arm != st.arm) {
+                others_inside = true; /* A tram is waiting elsewhere: it goes first. */
               }
               if (!others_inside && gap < 25.0) {
                 J.holder = st.arm;
@@ -3025,6 +3140,13 @@ static bool read_sim(PyObject *desc, Sim &sim)
           const std::vector<double> f = R.doubles(bc);
           for (size_t j = 0; j + 2 < f.size(); j += 3) {
             t.bike_conf.push_back({f[j], f[j + 1], f[j + 2]});
+          }
+        }
+        PyObject *oc = PyDict_GetItemString(d, "occ_conf");
+        if (oc != nullptr) {
+          const std::vector<double> f = R.doubles(oc);
+          for (size_t j = 0; j + 2 < f.size(); j += 3) {
+            t.occ_conf.push_back({f[j], f[j + 1], f[j + 2]});
           }
         }
       }
