@@ -3,7 +3,6 @@
 Keep this short. Move items to "Done" with the commit id when finished.
 
 ## Next
-- **Car turning behaviour** (traffic): how cars take corners at junctions (path, speed, lane).
 - **Waiting pedestrians:** in shot 4 of the traffic video, the couple at the zebra crossing still stand very close. Maybe make them a walking pair.
 
 ## Later
@@ -31,6 +30,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `b5aac7adf3e` Junction turns: eased entry (steering winds on), speed from the tightest point (right turns 0.42 g -> 0.26 g), turning-across cars hold oncoming lanes until clear.
 - `707cd241b59` Body lean on the suspension (bends, braking), smooth heading through turns (48-point paths).
 - `83d63cf33e8` Cirrus Wide cloud map: 160 x 210 km of Sentinel-2 cirrus (Bay of Biscay 2026-05-30), so far less repetition toward the horizon.
 - `d7224c0ce59` Mackerel Sky cloud map (Sentinel-2 2026-07-24, west of Ireland), shaded cells; a preset .json can set the cloud height and map shading.
