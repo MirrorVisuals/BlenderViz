@@ -34,6 +34,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `341797080cf` Trams: tram lines per street, rails, tram stops, 30 m stand-in tram or the user's model.
 - `4f63e93d794` Buses: routes per street, bus stops with shelters, dwell at stops; bus model from the user's file or a stand-in.
 - `ceffbc4225c` Cycle lanes (painted or separate path, per street) with cyclists; roundabout zebras and shark teeth.
 - `0d5de0295f2` Roundabouts: single lane, radius 9-40 m, give way on entry, island and kerbed corners, preset.
