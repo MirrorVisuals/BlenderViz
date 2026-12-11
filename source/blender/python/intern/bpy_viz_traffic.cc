@@ -630,7 +630,17 @@ struct Sim {
       return;
     }
     p = lerp(tr.pts[i], tr.pts[i + 1], f);
-    fwd = d;
+    /* Heading blended between the tangents at the piece's ends, so it turns smoothly instead of
+     * in steps at each joint of the sampled curve. */
+    auto unit = [](V3 v, const V3 &fb) {
+      const double l = v.length();
+      return l > 1e-9 ? v * (1.0 / l) : fb;
+    };
+    auto seg_dir = [&](int k) { return unit(tr.pts[k + 1] - tr.pts[k], d); };
+    const int last = int(tr.pts.size()) - 2;
+    const V3 t0 = i > 0 ? unit(seg_dir(i - 1) + d, d) : d;
+    const V3 t1 = i < last ? unit(d + seg_dir(i + 1), d) : d;
+    fwd = unit(lerp(t0, t1, f), d);
   }
 
   int match(int tin, char want) const
@@ -3007,15 +3017,16 @@ static std::vector<float> thin_keys(const std::vector<double> &f, const std::vec
 }
 
 /**
- * wheel_keys(frames, radius, wheelbase) -> (spin, steer): float32 (frame, value) buffers.
+ * wheel_keys(frames, radius, wheelbase, fps=24, lean=1) -> (spin, steer, roll, pitch): float32
+ * (frame, value) buffers. Roll and pitch: the body's lean on its suspension.
  * frames: the car's frames (frame, x, y, z, yaw, ...). Spin: the wheels' roll (radians) from the
  * distance driven; steer: the front wheels' angle from the turning rate (bicycle model).
  */
 static PyObject *viz_traffic_wheel_keys(PyObject * /*self*/, PyObject *args)
 {
   PyObject *frames;
-  double radius, wheelbase;
-  if (!PyArg_ParseTuple(args, "Odd:wheel_keys", &frames, &radius, &wheelbase)) {
+  double radius, wheelbase, fps = 24.0, lean = 1.0;
+  if (!PyArg_ParseTuple(args, "Odd|dd:wheel_keys", &frames, &radius, &wheelbase, &fps, &lean)) {
     return nullptr;
   }
   PyObject *fast = PySequence_Fast(frames, "frames must be a sequence");
@@ -3047,12 +3058,16 @@ static PyObject *viz_traffic_wheel_keys(PyObject * /*self*/, PyObject *args)
     return nullptr;
   }
   const double r = std::max(0.05, radius);
-  std::vector<double> spin(n, 0.0), steer(n, 0.0), dist(n, 0.0), head(n, 0.0);
+  std::vector<double> spin(n, 0.0), steer(n, 0.0), dist(n, 0.0), head(n, 0.0), curv(n, 0.0),
+      vel(n, 0.0);
   head[0] = n ? yaw[0] : 0.0;
+  fps = std::max(1.0, fps);
   for (Py_ssize_t i = 1; i < n; i++) {
     const double dx = x[i] - x[i - 1], dy = y[i] - y[i - 1];
     /* Signed distance along the heading (backing up turns the wheels back). */
     const double ds = dx * std::cos(yaw[i]) + dy * std::sin(yaw[i]);
+    const double dt = (fr[i] - fr[i - 1]) / fps;
+    vel[i] = dt > 1e-9 ? ds / dt : vel[i - 1];
     spin[i] = spin[i - 1] + ds / r;
     dist[i] = dist[i - 1] + std::abs(ds);
     double dyaw = yaw[i] - yaw[i - 1];
@@ -3080,30 +3095,88 @@ static PyObject *viz_traffic_wheel_keys(PyObject * /*self*/, PyObject *args)
     }
     const double len = dist[b0] - dist[a0];
     if (len > 0.5) {
-      const double curv = (head[b0] - head[a0]) / len;
-      steer[i] = std::clamp(std::atan(wheelbase * curv), -0.6, 0.6);
+      curv[i] = (head[b0] - head[a0]) / len;
+      steer[i] = std::clamp(std::atan(wheelbase * curv[i]), -0.6, 0.6);
     }
     else {
       steer[i] = i ? steer[i - 1] : 0.0; /* Standing: the wheels stay as they are. */
+      curv[i] = i ? curv[i - 1] : 0.0;
     }
   }
-  /* Smooth a little more over time. */
-  std::vector<double> sm(n, 0.0);
-  for (Py_ssize_t i = 0; i < n; i++) {
-    double s = 0.0;
-    int c = 0;
-    for (Py_ssize_t k = std::max<Py_ssize_t>(0, i - 3); k <= std::min<Py_ssize_t>(n - 1, i + 3); k++) {
-      s += steer[k];
-      c++;
+  /* Smooth a little more over time (moving average over +-h frames). */
+  auto smooth = [n](const std::vector<double> &v, int h) {
+    std::vector<double> out(n, 0.0);
+    for (Py_ssize_t i = 0; i < n; i++) {
+      double s = 0.0;
+      int c = 0;
+      for (Py_ssize_t k = std::max<Py_ssize_t>(0, i - h); k <= std::min<Py_ssize_t>(n - 1, i + h); k++) {
+        s += v[k];
+        c++;
+      }
+      out[i] = s / c;
     }
-    sm[i] = s / c;
+    return out;
+  };
+  const std::vector<double> sm = smooth(steer, 3);
+
+  /* Body lean on the suspension. Lateral acceleration (v * |v| * curvature) rolls the body to
+   * the outside of the bend; braking dips the nose, pulling away lifts it. The body follows its
+   * target through a soft spring with a little overshoot, so it settles after a bend or a stop. */
+  std::vector<double> roll(n, 0.0), pitch(n, 0.0);
+  if (n > 1 && lean > 0.0) {
+    const double G = 9.81;
+    const double ROLL_PER_G = 0.105 * lean;  /* About 6 degrees a g. */
+    const double PITCH_PER_G = 0.07 * lean;  /* About 4 degrees a g. */
+    const std::vector<double> v = smooth(vel, 2);
+    std::vector<double> alon(n, 0.0), alat(n, 0.0);
+    for (Py_ssize_t i = 0; i < n; i++) {
+      const Py_ssize_t a = std::max<Py_ssize_t>(0, i - 1), b = std::min<Py_ssize_t>(n - 1, i + 1);
+      const double dt = (fr[b] - fr[a]) / fps;
+      alon[i] = dt > 1e-9 ? (v[b] - v[a]) / dt : 0.0;
+      alat[i] = v[i] * std::abs(v[i]) * curv[i];
+    }
+    alon = smooth(alon, 2);
+    alat = smooth(alat, 2);
+    auto target = [&](Py_ssize_t i, double &tr, double &tp) {
+      tr = std::clamp(ROLL_PER_G * alat[i] / G, -0.09, 0.09);
+      tp = std::clamp(-PITCH_PER_G * alon[i] / G, -0.06, 0.06);
+    };
+    const double w = 2.0 * M_PI_VIZ * 1.3, zeta = 0.45; /* 1.3 Hz body, under-damped. */
+    double r_ = 0, rv = 0, p_ = 0, pv = 0;
+    target(0, r_, p_);
+    roll[0] = r_;
+    pitch[0] = p_;
+    for (Py_ssize_t i = 1; i < n; i++) {
+      double tr, tp;
+      target(i, tr, tp);
+      const double dt = (fr[i] - fr[i - 1]) / fps;
+      if (dt > 0.5) { /* A gap (car out of sight): start settled. */
+        r_ = tr;
+        p_ = tp;
+        rv = pv = 0.0;
+      }
+      else {
+        const int sub = std::max(1, int(std::ceil(dt * 240.0)));
+        const double h = dt / sub;
+        for (int k = 0; k < sub; k++) {
+          rv += (w * w * (tr - r_) - 2.0 * zeta * w * rv) * h;
+          r_ += rv * h;
+          pv += (w * w * (tp - p_) - 2.0 * zeta * w * pv) * h;
+          p_ += pv * h;
+        }
+      }
+      roll[i] = r_;
+      pitch[i] = p_;
+    }
   }
-  const std::vector<float> a = thin_keys(fr, spin, 0.02), b = thin_keys(fr, sm, 0.005);
+
+  const std::vector<float> a = thin_keys(fr, spin, 0.02), b = thin_keys(fr, sm, 0.005),
+                           c = thin_keys(fr, roll, 0.0015), d = thin_keys(fr, pitch, 0.0015);
   auto bytes = [](const std::vector<float> &v) {
     return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(v.data()),
                                      Py_ssize_t(v.size() * sizeof(float)));
   };
-  return Py_BuildValue("(NN)", bytes(a), bytes(b));
+  return Py_BuildValue("(NNNN)", bytes(a), bytes(b), bytes(c), bytes(d));
 }
 
 /** \} */
@@ -3116,8 +3189,9 @@ static PyMethodDef viz_traffic_methods[] = {
     {"wheel_keys",
      viz_traffic_wheel_keys,
      METH_VARARGS,
-     "wheel_keys(frames, radius, wheelbase) -> (spin, steer)\n\n"
-     "Wheel roll and front-wheel steering keys of a car, as float32 (frame, value) buffers."},
+     "wheel_keys(frames, radius, wheelbase, fps=24, lean=1) -> (spin, steer, roll, pitch)\n\n"
+     "Wheel roll, front-wheel steering and body lean (roll and pitch on the suspension, scaled by "
+     "lean) keys of a car, as float32 (frame, value) buffers."},
     {"simplify",
      viz_traffic_simplify,
      METH_VARARGS,

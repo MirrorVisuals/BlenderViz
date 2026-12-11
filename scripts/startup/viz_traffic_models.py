@@ -408,7 +408,11 @@ def _group(name, coll, to_car):
     ng.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
     spin = ng.interface.new_socket("Spin", in_out='INPUT', socket_type='NodeSocketFloat')
     steer = ng.interface.new_socket("Steer", in_out='INPUT', socket_type='NodeSocketFloat')
+    roll = ng.interface.new_socket("Roll", in_out='INPUT', socket_type='NodeSocketFloat')
+    pitch = ng.interface.new_socket("Pitch", in_out='INPUT', socket_type='NodeSocketFloat')
     ng.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    # The body leans about a point between the wheels, at wheel-centre height.
+    pivot = (sum((c for c, r in centres.values()), Vector()) / len(centres)) if centres else Vector((0, 0, 0.33))
     n, L = ng.nodes, ng.links
     gi, go = n.new("NodeGroupInput"), n.new("NodeGroupOutput")
     join = n.new("GeometryNodeJoinGeometry")
@@ -454,6 +458,22 @@ def _group(name, coll, to_car):
             back.inputs["Translation"].default_value = c
             L.new(last.outputs[0], back.inputs["Geometry"])
             last = back
+        elif key == "body":
+            to0 = n.new("GeometryNodeTransform")
+            to0.inputs["Translation"].default_value = -pivot
+            L.new(last.outputs[0], to0.inputs["Geometry"])
+            cx = n.new("ShaderNodeCombineXYZ")
+            L.new(gi.outputs[roll.identifier], cx.inputs[0])
+            L.new(gi.outputs[pitch.identifier], cx.inputs[1])
+            e = n.new("FunctionNodeEulerToRotation")
+            L.new(cx.outputs[0], e.inputs[0])
+            lean = n.new("GeometryNodeTransform")
+            L.new(e.outputs[0], lean.inputs["Rotation"])
+            L.new(to0.outputs[0], lean.inputs["Geometry"])
+            back = n.new("GeometryNodeTransform")
+            back.inputs["Translation"].default_value = pivot
+            L.new(lean.outputs[0], back.inputs["Geometry"])
+            last = back
         L.new(last.outputs[0], join.inputs[0])
         y -= 300
     isv = n.new("GeometryNodeIsViewport")
@@ -465,7 +485,8 @@ def _group(name, coll, to_car):
     L.new(sw.outputs[0], go.inputs[0])
     gi.location, join.location, isv.location, sw.location, go.location = (-400, 0), (1400, 0), (1400, 200), (1600, 0), (1800, 0)
     ng["spin"], ng["steer"] = spin.identifier, steer.identifier
-    ng["viz_version"] = 4
+    ng["roll"], ng["pitch"] = roll.identifier, pitch.identifier
+    ng["viz_version"] = 5
     rs = [r for c, r in centres.values() if r > 0.05]
     ng["radius"] = sum(rs) / len(rs) if rs else 0.33
     ft = [c for (ax, sd), (c, r) in centres.items() if ax == "ft"]
@@ -501,8 +522,8 @@ def _exclude(scene, coll, state):
 def load(scene, entry):
     """Set up one car of the library in this scene (once)."""
     if entry.collection and entry.proxy and entry.group:
-        if entry.group.get("viz_version", 0) < 4:
-            # Set up by an older version (posed wheels, paint flakes kept): set the car up again.
+        if entry.group.get("viz_version", 0) < 5:
+            # Set up by an older version (posed wheels, paint flakes kept, no body lean): set the car up again.
             unload(entry)
             return load(scene, entry)
         if entry.group.get("spin") is None:
@@ -682,6 +703,7 @@ def draw(layout, context):
         col.prop(sc, "viz_car_models_only")
         col.prop(sc, "viz_car_models_paint")
         col.prop(sc, "viz_car_proxy_faces")
+        col.prop(sc, "viz_car_lean")
         if 0 <= sc.viz_car_models_index < len(sc.viz_car_models):
             e = sc.viz_car_models[sc.viz_car_models_index]
             if e.proxy:
@@ -711,11 +733,15 @@ def register():
     S.viz_car_proxy_faces = IntProperty(
         name="Viewport Faces", default=20000, min=2000, max=200000,
         description="Faces of the stand-in each car shows in the viewport (renders use the full car)")
+    S.viz_car_lean = FloatProperty(
+        name="Body Lean", default=1.0, min=0.0, soft_max=3.0,
+        description="How much the car bodies lean on their suspension in bends and dip when braking "
+                    "(0: off; renders only, used at the next traffic rebuild)")
 
 
 def unregister():
     S = bpy.types.Scene
-    for p in ("viz_car_proxy_faces", "viz_car_models_paint", "viz_car_models_only", "viz_car_models_path",
+    for p in ("viz_car_lean", "viz_car_proxy_faces", "viz_car_models_paint", "viz_car_models_only", "viz_car_models_path",
               "viz_car_models_index", "viz_car_models"):
         delattr(S, p)
     for c in reversed(CLASSES):

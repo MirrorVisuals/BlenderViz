@@ -7,6 +7,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Waiting pedestrians:** in shot 4 of the traffic video, the couple at the zebra crossing still stand very close. Maybe make them a walking pair.
 
 ## Later
+- **More traffic:** roundabouts, cycle lanes with cyclists, and public transport (buses and trams) with bus stops and tram stops.
 - **Cirrus overhead looks soft.** The cloud-map photos have little detail at the zenith.
   - Already tried and reverted: noise wisps, and fibres generated in code ("Sharp Detail"). Both looked fake.
   - The real fix is better photos: fisheye shots taken straight up, or HDRIs with a sharp zenith.
