@@ -24,6 +24,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `abe059ec81f` Cirrus glow pink at sunset (sunlight taken at the cloud height, not half of it).
 - `8a9508ccf89` Revert of the cirrus overhead wisps.
 - `480870fdc85` Cumulus sunlight colour changes with height (redder bases at sunset).
 - `f8719f907f6` Far cumulus melt into the horizon glow (no more black clouds at sunset).
