@@ -270,6 +270,47 @@ class JunctionTest(unittest.TestCase):
         self.assertGreater(turns.get("L", 0), 2)
         self.assertGreater(turns.get("R", 0), 2)
 
+    def bikes(self, kind, signals, ring=0.0, tee=False):
+        cross_roads(signals=signals, frames=2400, ring=ring, tee=tee)
+        TR._BUSY = True
+        for n in ("A", "B"):
+            r = bpy.data.objects[n].traffic_road
+            r.bike, r.bikes = kind, 4.0
+        TR._BUSY = False
+        TR.rebuild_all(bpy.context.scene)
+        cars, tracks = TR.LAST["cars"], TR.LAST["tracks"]
+        name = "%s bikes%s" % (kind.lower(), " ring" if ring else (" lights" if signals else ""))
+        self.check(cars, tracks, name)
+        bikes = [c for c in cars if c.kind == "bike"]
+        self.assertGreater(len(bikes), 10)
+        for c in bikes:                              # bikes keep to their own lanes and paths
+            for fr in c.frames[::15]:
+                self.assertTrue(tracks[fr[8]].bike, "bike %d off its lane at frame %d" % (c.id, fr[0]))
+        for c in cars:
+            if c.kind != "bike":
+                self.assertFalse(any(tracks[fr[8]].bike for fr in c.frames[::15]), "car %d on a cycle lane" % c.id)
+        turns = {}
+        for c in bikes:
+            for tid in {fr[8] for fr in c.frames}:
+                if tracks[tid].kind == "turn":
+                    turns[tracks[tid].turn] = turns.get(tracks[tid].turn, 0) + 1
+        print("TRAFFIC %s: %d bikes, turns %s" % (name, len(bikes), turns))
+        return turns
+
+    def test_cycle_lanes(self):
+        turns = self.bikes('LANE', True)
+        self.assertGreater(turns.get("S", 0), 3)
+        self.assertGreater(turns.get("R", 0), 3)
+        r = bpy.data.objects["A"].traffic_road
+        self.assertAlmostEqual(TR.half_width(r), TR.car_half(r) + r.bike_width)
+
+    def test_cycle_paths(self):
+        self.bikes('PATH', False)
+        self.bikes('PATH', False, tee=True)
+
+    def test_cycle_lanes_roundabout(self):
+        self.bikes('LANE', False, ring=14.0)
+
     def test_two_lanes(self):
         cross_roads(lanes=2, flow=14.0, frames=3000)
         turns = self.check(TR.LAST["cars"], TR.LAST["tracks"], "two lanes")
