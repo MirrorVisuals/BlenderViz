@@ -151,7 +151,7 @@ def overlap(a, fa, b, fb, margin=0.15):
     return True
 
 
-def cross_roads(signals=True, tee=False, frames=1800, lanes=1, flow=10.0):
+def cross_roads(signals=True, tee=False, frames=1800, lanes=1, flow=10.0, ring=0.0):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     sc = bpy.context.scene
     sc.render.fps = 30
@@ -169,6 +169,11 @@ def cross_roads(signals=True, tee=False, frames=1800, lanes=1, flow=10.0):
     j = TR.add_junction(bpy.context, Vector((1.0, 1.0, 0.0)))
     if not signals:
         j.traffic_junction.signals = False       # rebuilds
+    if ring:
+        TR._BUSY = True
+        j.traffic_junction.radius = ring
+        TR._BUSY = False
+        j.traffic_junction.kind = 'ROUNDABOUT'   # rebuilds
     return j
 
 
@@ -234,6 +239,36 @@ class JunctionTest(unittest.TestCase):
         out = sum(1 for c in TR.LAST["cars"] if c.frames[-1][0] < bpy.context.scene.frame_end)
         print("TRAFFIC tee: %d cars drove through and away" % out)
         self.assertGreater(out, 12)
+
+    def test_roundabout(self):
+        cross_roads(frames=3000, ring=14.0)
+        J = TR.LAST["juncs"][0]
+        self.assertTrue(J.ring)
+        self.assertFalse(J.signals)
+        self.assertFalse([o for o in bpy.data.objects if o.get("traffic_kind") == "Signals"])
+        self.assertIsNotNone(bpy.data.objects.get("Junction Surface"))
+        turns = self.check(TR.LAST["cars"], TR.LAST["tracks"], "roundabout")
+        for k in "LRS":
+            self.assertGreater(turns.get(k, 0), 2)
+        # everyone on a path through goes round the island the right way, never inside it
+        tracks = TR.LAST["tracks"]
+        for c in TR.LAST["cars"]:
+            for a, b in zip(c.frames, c.frames[1:]):
+                if tracks[b[8]].kind == "turn" and tracks[b[8]].ring_in is not None:
+                    r = math.hypot(b[1] - J.at.x, b[2] - J.at.y)
+                    self.assertGreater(r, J.Ri + 0.5, "car %d inside the island at frame %d" % (c.id, b[0]))
+                    cross = (a[1] - J.at.x) * (b[2] - J.at.y) - (a[2] - J.at.y) * (b[1] - J.at.x)
+                    self.assertGreaterEqual(cross * J.dir, -1e-3, "car %d goes round the wrong way" % c.id)
+        out = sum(1 for c in TR.LAST["cars"] if c.frames[-1][0] < bpy.context.scene.frame_end)
+        print("TRAFFIC roundabout: %d cars drove through and away" % out)
+        self.assertGreater(out, 20)
+
+    def test_roundabout_compact(self):
+        cross_roads(frames=2400, tee=True, ring=9.0)
+        self.assertEqual(len(TR.LAST["juncs"][0].arms), 3)
+        turns = self.check(TR.LAST["cars"], TR.LAST["tracks"], "compact roundabout")
+        self.assertGreater(turns.get("L", 0), 2)
+        self.assertGreater(turns.get("R", 0), 2)
 
     def test_two_lanes(self):
         cross_roads(lanes=2, flow=14.0, frames=3000)
@@ -576,6 +611,14 @@ class PresetTest(unittest.TestCase):
         self.assertEqual(len(TR.LAST["juncs"]), 1)
         self.assertEqual(len(TR.LAST["juncs"][0].arms), 3)
         self.assertTrue(TR.LAST["wcross"] and all(cx["junction"] is not None for cx in TR.LAST["wcross"]))
+
+    def test_roundabout(self):
+        have = self.build('ROUNDABOUT')
+        self.assertEqual(len(TR.LAST["juncs"]), 1)
+        self.assertTrue(TR.LAST["juncs"][0].ring)
+        self.assertGreater(len(TR.LAST["cars"]), 5)
+        if have:
+            self.assertGreater(len(TR.LAST["peds"]), 5)
 
     def stops(self, peds):
         """People stop to wait on a step with their feet together, and set off from it."""

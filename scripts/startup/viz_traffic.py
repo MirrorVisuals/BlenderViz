@@ -337,6 +337,11 @@ class TrafficRoad(bpy.types.PropertyGroup):
 
 class TrafficJunction(bpy.types.PropertyGroup):
     enabled: BoolProperty(default=False)
+    kind: EnumProperty(name="Kind", update=_upd, items=(
+        ('CROSSING', "Junction", "The roads meet at a crossing, with or without traffic lights"),
+        ('ROUNDABOUT', "Roundabout", "One lane round a central island; cars entering give way to those on it")))
+    radius: FloatProperty(name="Radius", default=14.0, min=9.0, max=40.0, unit='LENGTH', update=_upd,
+                          description="Outer radius of the roundabout's carriageway (9 m: compact, 25 m: large)")
     signals: BoolProperty(name="Traffic Lights", default=True, update=_upd,
                           description="Lights give each arm its turn, then the pedestrians; without them "
                                       "cars take turns")
@@ -434,6 +439,13 @@ class Junction:
         self.arms = []           # dicts: road, s (where the arm is cut), side (+1: road s grows away), u
         self.R = 0.0
         self.holder, self.since, self.banned, self.ban_until = None, 0.0, None, -1e9
+        # A roundabout: carriageway between the island (Ri) and Ro, cars circling on the lane centre
+        # rc, anticlockwise (dir 1, driving on the right) or clockwise (-1).
+        self.ring = self.jp.kind == 'ROUNDABOUT'
+        self.signals = self.jp.signals and not self.ring
+        self.Ro = self.Ri = self.rc = 0.0
+        self.dir = 1
+        self.corners = []
 
 
 def _roads(scene):
@@ -482,6 +494,8 @@ def layout(scene):
                 sin = abs(a[4].x * b[4].y - a[4].y * b[4].x)
                 R = max(R, half_width(b[0].traffic_road) / max(0.5, sin))
         J.R = R + J.jp.corner * 0.6
+        if J.ring:
+            _ring_size(J, [c for c, _, _, _, _ in dirs])
         for c, line, s, side, u in dirs:
             sc = s + side * J.R
             p, t, n = line.at(sc)
@@ -505,6 +519,8 @@ def layout(scene):
                 continue
             J.groups.append([a["index"]] + ([a["opposite"]] if a["opposite"] is not None else []))
         J.group_of = {i: gi for gi, g in enumerate(J.groups) for i in g}
+        if J.ring:
+            J.corners = _ring_corners(J)
         juncs.append(J)
     cuts = {c.name: [] for c, _ in roads}
     for J in juncs:
@@ -518,6 +534,331 @@ def layout(scene):
             lo, hi = s_c - J.R, s_c + J.R
             cuts[a["road"].name].append((lo, hi, J))
     return roads, juncs, cuts
+
+
+# ---------------------------------------------------------------- roundabouts
+
+def _ring_size(J, curves):
+    """A roundabout's carriageway (island Ri to Ro), the lane centre cars circle on, which way they
+    go round, and how far out the arms start (past the ring, plus the corner)."""
+    jp = J.jp
+    J.Ro = jp.radius
+    lw = max(c.traffic_road.lane_width for c in curves)
+    J.Ri = max(1.0, J.Ro - min(lw + 1.75, J.Ro - 1.0))
+    J.rc = (J.Ro + J.Ri) / 2
+    J.dir = -1 if curves[0].traffic_road.drive == 'LEFT' else 1
+    edge = 0.0
+    for c in curves:
+        h = half_width(c.traffic_road)
+        edge = max(edge, math.sqrt(max(0.0, J.Ro * J.Ro - h * h)))
+    J.R = max(J.R, edge + jp.corner + 0.5)
+
+
+def _ring_hit(k, u, c0, Ro):
+    """Where the kerb line k + x u, going in towards the centre c0, first meets the circle Ro."""
+    w = (k - c0).xy
+    uu = u.xy
+    b = w.dot(uu)
+    disc = b * b - w.length_squared + Ro * Ro
+    if disc < 0.0:
+        return None
+    x = -b + math.sqrt(disc)
+    p = k + u * x
+    p.z = c0.z
+    return p
+
+
+def _ring_corners(J):
+    """The outer kerb of a roundabout between each arm and the next one anticlockwise: from arm i's
+    left kerb in along the arm, round a corner onto the ring, along it, and out to arm i+1's right
+    kerb. Also sets each arm's kerb and pavement edge points."""
+    c0 = J.at.copy()
+    Ro, rf = J.Ro, J.jp.corner
+    for a in J.arms:
+        r = a["road"].traffic_road
+        u = a["u"]
+        right = Vector((u.y, -u.x, 0.0))
+        h = half_width(r)
+        p = a["p"].copy(); p.z = c0.z
+        a["kerb_r"], a["kerb_l"] = p + right * h, p - right * h
+        a["out_r"], a["out_l"] = p + right * (h + r.pavement), p - right * (h + r.pavement)
+        a["kerb_h"] = r.kerb
+
+    def ang(v):
+        return math.atan2(v.y - c0.y, v.x - c0.x)
+
+    def on_circle(t):
+        return c0 + Vector((math.cos(t), math.sin(t), 0.0)) * Ro
+    m = len(J.arms)
+    out = []
+    if m < 2:
+        return out
+    for i, a in enumerate(J.arms):
+        b = J.arms[(i + 1) % m]
+        ka, kb = a["kerb_l"], b["kerb_r"]
+        A, B = _ring_hit(ka, a["u"], c0, Ro), _ring_hit(kb, b["u"], c0, Ro)
+        if A is None or B is None:
+            out.append([ka, kb])
+            continue
+        fa, fb = min(rf, (ka - A).length), min(rf, (kb - B).length)
+        La, Lb = A + a["u"] * fa, B + b["u"] * fb
+        ta, tb = ang(A) + fa / Ro, ang(B) - fb / Ro
+        span = (tb - ta) % (2 * math.pi)
+        sep = (ang(b["p"]) - ang(a["p"])) % (2 * math.pi)
+        pts = [ka]
+        if (ka - La).length > 0.05:
+            pts.append(La)
+        if span > sep:
+            # The arms are so close that their corners meet: one curve between them.
+            pts += _bez(La, (A + B) / 2, Lb, 12)[1:]
+        else:
+            pts += _bez(La, A, on_circle(ta), 8)[1:]
+            n = max(2, int(span * Ro / 0.6))
+            pts += [on_circle(ta + span * k / n) for k in range(1, n)]
+            pts += _bez(on_circle(tb), B, Lb, 8)
+        if (kb - Lb).length > 0.05:
+            pts.append(kb)
+        for q in pts:
+            q.z = c0.z
+        out.append(pts)
+    return out
+
+
+def _quintic(p0, d0, p3, d3, n=48, k=1.13):
+    """A path from p0 heading d0 to p3 heading d3, straight at both ends (no curvature), so the
+    steering winds on and off."""
+    h = (p3 - p0).length * k
+    v0, v1 = d0 * h, d3 * h
+    out = []
+    for f in (i / n for i in range(n + 1)):
+        f3, f4, f5 = f ** 3, f ** 4, f ** 5
+        out.append(p0 * (1 - 10 * f3 + 15 * f4 - 6 * f5) + v0 * (f - 6 * f3 + 8 * f4 - 3 * f5)
+                   + v1 * (-4 * f3 + 7 * f4 - 3 * f5) + p3 * (10 * f3 - 15 * f4 + 6 * f5))
+    return out
+
+
+def _path_vmax(pts, vmax):
+    """The speed a path allows: about TURN_ACC sideways at its tightest (at least 9 km/h)."""
+    kmax = 0.0
+    for x, y, z in zip(pts, pts[1:], pts[2:]):
+        u, w = (y - x).xy, (z - y).xy
+        if u.length > 1e-6 and w.length > 1e-6:
+            kmax = max(kmax, abs(u.angle_signed(w, 0.0)) / ((u.length + w.length) / 2))
+    return min(vmax, max(2.5, math.sqrt(TURN_ACC / kmax))) if kmax > 1e-4 else vmax
+
+
+def _ring_turns(J, tracks, incoming, outgoing):
+    """The paths through a roundabout: from each arm's kerb lane in, a curve onto the ring, round it
+    and a curve out to the kerb lane of every other arm."""
+    c0 = J.at
+    rc, dr = J.rc, J.dir
+    tau = 2 * math.pi
+
+    def ang(p):
+        return math.atan2(p.y - c0.y, p.x - c0.x)
+
+    def on_ring(t, z):
+        return Vector((c0.x + rc * math.cos(t), c0.y + rc * math.sin(t), z))
+
+    def tangent(t):
+        return Vector((-math.sin(t), math.cos(t), 0.0)) * dr
+
+    def kerb_lane(lst):
+        n = max(t.k for t in lst) + 1
+        return next((t for t in lst if t.k == n - 1), lst[0])
+    # Where the lanes meet the ring, so that a path coming in from one arm keeps clear of those going
+    # out to the next: each curve takes at most 40% of the way between them.
+    in_at, out_at = [], []
+    for b in J.arms:
+        lst = incoming.get((id(J), b["index"]), [])
+        if lst:
+            in_at.append(ang(kerb_lane(lst).pos(kerb_lane(lst).length)[0]))
+        lst = outgoing.get((id(J), b["index"]), [])
+        if lst:
+            out_at.append(ang(kerb_lane(lst).pos(0.0)[0]))
+
+    def room(t, others, way):
+        gaps = [(way * (o - t)) % tau for o in others]
+        gaps = [g for g in gaps if g > 0.05]
+        return 0.4 * min(gaps) if gaps else 0.75
+    for a in J.arms:
+        ins = incoming.get((id(J), a["index"]), [])
+        if not ins:
+            continue
+        n_in = max(t.k for t in ins) + 1
+        for tin in ins:
+            if tin.k != n_in - 1:
+                continue                             # one lane round: only the kerb lane goes on
+            p0, d0 = tin.pos(tin.length)
+            # Onto the ring a little on round from the arm, as a right (left) turn would take it.
+            te = ang(p0) + dr * min(0.75, max(0.5, (p0 - c0).xy.length - rc) / rc,
+                                    room(ang(p0), out_at, dr))
+            for b in J.arms:
+                if b is a:
+                    continue
+                outs = outgoing.get((id(J), b["index"]), [])
+                if not outs:
+                    continue
+                n_out = max(t.k for t in outs) + 1
+                tout = next((t for t in outs if t.k == n_out - 1), outs[0])
+                p3, d3 = tout.pos(0.0)
+                turn_ang = math.atan2(d0.x * d3.y - d0.y * d3.x, d0.dot(d3))
+                if abs(turn_ang) > 2.6:
+                    continue                         # no U-turns
+                turn = "S" if abs(turn_ang) < 0.6 else ("L" if turn_ang > 0 else "R")
+                tx = ang(p3) - dr * min(0.75, max(0.5, (p3 - c0).xy.length - rc) / rc,
+                                        room(ang(p3), in_at, -dr))
+                span = (dr * (tx - te)) % tau
+                if span > 2 * math.pi - 0.1:
+                    span = 0.05                      # next arm: off again almost as soon as on
+                entry = _quintic(p0, d0, on_ring(te, p0.z), tangent(te), 24)
+                n = max(2, int(span * rc / 0.5))
+                arc = [on_ring(te + dr * span * k / n, p0.z + (p3.z - p0.z) * k / n) for k in range(1, n + 1)]
+                tx = te + dr * span
+                leave = _quintic(arc[-1], tangent(tx), p3, d3, 24)[1:]
+                pts = entry + arc + leave
+                acc = [0.0]
+                for x, y in zip(pts, pts[1:]):
+                    acc.append(acc[-1] + (y - x).length)
+                t = _new_track(tracks, "turn")
+                t.pts, t.acc, t.length = pts, acc, acc[-1]
+                t.turn, t.junction, t.arm_in, t.exit, t.src = turn, J, a["index"], tout, tin
+                t.ring_in = acc[len(entry) - 1]
+                t.ring_out = acc[len(entry) - 1 + len(arc)]
+                t.ring_x0 = rc * ((dr * te) % tau)
+                t.vmax = _path_vmax(pts, tin.vmax)
+                tin.turns.append(t)
+
+
+def _untangle(pts):
+    """An offset line where it would fold over itself (round a tight inside bend) cut short: the
+    points of the fold all go to where it crosses itself."""
+    out = [p.copy() for p in pts]
+    n = len(out)
+
+    def cross(a, b, c, d):
+        r, s = b - a, d - c
+        den = r.x * s.y - r.y * s.x
+        if abs(den) < 1e-12:
+            return None
+        t = ((c.x - a.x) * s.y - (c.y - a.y) * s.x) / den
+        u = ((c.x - a.x) * r.y - (c.y - a.y) * r.x) / den
+        return t if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0 else None
+    i = 0
+    while i < n - 3:
+        hit = None
+        for j in range(n - 2, i + 1, -1):
+            t = cross(out[i], out[i + 1], out[j], out[j + 1])
+            if t is not None:
+                hit = j
+                break
+        if hit is not None:
+            q = out[i].lerp(out[i + 1], t)
+            for k in range(i + 1, hit + 1):
+                out[k] = q.copy()
+            i = hit + 1
+        else:
+            i += 1
+    return out
+
+
+def build_roundabout(J):
+    """A roundabout's surface: the carriageway round a kerbed island, kerbed corners with pavement
+    between the arms, and give-way lines where cars come in."""
+    bm = bmesh.new()
+    Z = Vector((0, 0, 1))
+    c0 = J.at
+    kh = max([a["kerb_h"] for a in J.arms] + [0.12])
+
+    def ang(p):
+        return math.atan2(p.y - c0.y, p.x - c0.x)
+
+    def dense(pts, step=0.6):
+        out = [pts[0]]
+        for p in pts[1:]:
+            n = max(1, int(math.ceil((p - out[-1]).length / step)))
+            q0 = out[-1]
+            out += [q0.lerp(p, k / n) for k in range(1, n + 1)]
+        return out
+    # The carriageway: from the island out to the arms' mouths and the corners.
+    outer = []
+    for i, a in enumerate(J.arms):
+        cor = J.corners[i] if i < len(J.corners) else [a["kerb_l"]]
+        outer += dense([a["kerb_r"], a["kerb_l"]])[:-1]
+        outer += dense(cor)[:-1]
+    clean = []
+    for p in outer:
+        if not clean or (p - clean[-1]).length > 0.02:
+            clean.append(p)
+    if len(clean) > 2 and (clean[0] - clean[-1]).length < 0.02:
+        clean.pop()
+    ov = [bm.verts.new(p) for p in clean]
+    iv = [bm.verts.new(c0 + Vector((math.cos(ang(p)), math.sin(ang(p)), 0.0)) * J.Ri) for p in clean]
+    n = len(clean)
+    for k in range(n):
+        k1 = (k + 1) % n
+        if (ov[k].co - ov[k1].co).length < 1e-4:
+            continue
+        try:
+            bm.faces.new((iv[k], ov[k], ov[k1], iv[k1])).material_index = 0
+        except ValueError:
+            pass
+    # The island: a kerb round it, paved on top.
+    m = max(24, int(2 * math.pi * J.Ri / 0.4))
+    ring = [c0 + Vector((math.cos(2 * math.pi * k / m), math.sin(2 * math.pi * k / m), 0.0)) * J.Ri for k in range(m)]
+    lo = [bm.verts.new(p) for p in ring]
+    hi = [bm.verts.new(p + Z * kh) for p in ring]
+    for k in range(m):
+        k1 = (k + 1) % m
+        bm.faces.new((lo[k], lo[k1], hi[k1], hi[k])).material_index = 1
+    bm.faces.new(hi).material_index = 2
+    # Kerbs and pavement round the corners.
+    for i, cor in enumerate(J.corners):
+        a, b = J.arms[i], J.arms[(i + 1) % len(J.arms)]
+        pw = max(a["road"].traffic_road.pavement, b["road"].traffic_road.pavement, 0.3)
+        pts = dense(cor, 0.5)
+        offs = []
+        for k in range(len(pts)):
+            d = pts[min(len(pts) - 1, k + 1)] - pts[max(0, k - 1)]
+            d = Vector((d.y, -d.x, 0.0))
+            offs.append(d.normalized() if d.length > 1e-9 else Vector((0, 0, 0)))
+        edge = _untangle([p + o * pw for p, o in zip(pts, offs)])
+        lo = [bm.verts.new(p) for p in pts]
+        hi = [bm.verts.new(p + Z * kh) for p in pts]
+        oh = [bm.verts.new(p + Z * kh) for p in edge]
+        ol = [bm.verts.new(p) for p in edge]
+        for k in range(len(pts) - 1):
+            for (x, y, mat) in ((lo, hi, 1), (hi, oh, 2), (oh, ol, 0)):
+                try:
+                    bm.faces.new((x[k], x[k + 1], y[k + 1], y[k])).material_index = mat
+                except ValueError:
+                    pass
+    # Give-way lines: two dashed lines across the lanes coming in, at the mouth of each arm.
+    lift = Z * 0.004
+    for a in J.arms:
+        u = a["u"]
+        side = a["kerb_l"] if J.dir > 0 else a["kerb_r"]
+        mid = a["p"].copy(); mid.z = c0.z
+        across = side - mid
+        L = across.length
+        if L < 0.5:
+            continue
+        ax = across / L
+        for back in (0.5, 1.1):
+            x = 0.15
+            while x + 0.5 <= L - 0.1:
+                q = mid + ax * (x + 0.25) - u * back + lift
+                _quad(bm, q, ax, u, 0.5, 0.3, 3)
+                x += 1.0
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.002)
+    bmesh.ops.dissolve_degenerate(bm, dist=0.002, edges=bm.edges)
+    bm.normal_update()
+    me = bpy.data.meshes.new(J.ob.name + " Surface")
+    bm.to_mesh(me)
+    bm.free()
+    for mt in road_materials():
+        me.materials.append(mt)
+    return _own_object(J.ob.name, "Junction", me, J.ob.name + " Surface")
 
 
 def pieces_of(line, cuts):
@@ -613,7 +954,7 @@ def _kerb_ramps(r, pieces, extra):
         out.append((cr.s - core, cr.s + core, 0.9))
     for a, b, ea, eb in pieces:
         for J, at_s, sgn in ((ea, a, 1), (eb, b, -1)):
-            if J is None or not J.jp.signals:
+            if J is None or not J.signals:
                 continue
             p0, p1 = at_s + sgn * 1.0, at_s + sgn * ZEBRA
             out.append((min(p0, p1), max(p0, p1), 0.9))
@@ -728,7 +1069,7 @@ def build_road(curve, line, pieces, juncs, extra=()):
         for J, at_s, sgn in ((ea, a, 1), (eb, b, -1)):
             if J is None:
                 continue
-            if J.jp.signals:
+            if J.signals:
                 z0 = at_s if sgn > 0 else at_s - ZEBRA
                 zebras.append((z0, z0 + ZEBRA))
                 d_in = -sgn                         # lanes driving towards this junction
@@ -801,6 +1142,8 @@ def _bez(p0, c, p1, n=10):
 
 def build_junction(J):
     """The junction's own surface: asphalt between the arms, kerbed corners with pavement."""
+    if J.ring:
+        return build_roundabout(J)
     bm = bmesh.new()
     Z = Vector((0, 0, 1))
     m = len(J.arms)
@@ -939,7 +1282,7 @@ def build_signals(scene, roads, juncs):
             _signal_object(tag, "Signals", bm, lambda t, cr=cr: signal_state(cr, t), scene)
             keep.add((tag, "Signals"))
     for J in juncs:
-        if not J.jp.signals:
+        if not J.signals:
             continue
         for a in J.arms:
             r = a["road"].traffic_road
@@ -1012,7 +1355,7 @@ class Track:
     """Something a car drives along: a lane of a road stretch, or a turn through a junction."""
     __slots__ = ("id", "kind", "length", "cyclic", "line", "a", "b", "d", "k", "off", "road", "start", "end",
                  "turns", "stops", "exit", "turn", "junction", "arm_in", "vmax", "pts", "acc", "siblings", "src",
-                 "yield_to", "clear")
+                 "yield_to", "clear", "ring_in", "ring_out", "ring_x0")
 
     def pos(self, s):
         """(point, direction of travel) at s."""
@@ -1037,7 +1380,7 @@ def _new_track(tracks, kind):
     t.id, t.kind = len(tracks), kind
     t.cyclic, t.start, t.end, t.turns, t.stops, t.exit, t.turn, t.junction, t.arm_in = False, None, None, [], [], None, None, None, None
     t.siblings = {}
-    t.yield_to = t.clear = None
+    t.yield_to = t.clear = t.ring_in = t.ring_out = t.ring_x0 = None
     t.vmax = 99.0
     tracks.append(t)
     return t
@@ -1078,7 +1421,7 @@ def make_tracks(roads, juncs, cuts):
                 if t.end and t.end[0] == "junction":
                     J, arm = t.end[1], t.end[2]
                     incoming.setdefault((id(J), arm["index"]), []).append(t)
-                    if J.jp.signals:
+                    if J.signals:
                         n, g = len(J.groups), J.group_of[arm["index"]]
                         t.stops.append((t.length - (ZEBRA + STOP_BACK + 0.6), "jsignal",
                                         ((lambda tt, far, J=J, g=g, n=n: arm_state(J.jp, n, g, tt, far)[0]), J,
@@ -1093,6 +1436,9 @@ def make_tracks(roads, juncs, cuts):
                     t.siblings = ks
     # turns through each junction: from every lane coming in to the lanes going out of the other arms
     for J in juncs:
+        if J.ring:
+            _ring_turns(J, tracks, incoming, outgoing)
+            continue
         for a in J.arms:
             ins = incoming.get((id(J), a["index"]), [])
             if not ins:
@@ -1147,7 +1493,7 @@ def make_tracks(roads, juncs, cuts):
                             kmax = max(kmax, abs(u.angle_signed(w, 0.0)) / ((u.length + w.length) / 2))
                     t.vmax = min(tin.vmax, max(2.5, math.sqrt(TURN_ACC / kmax))) if kmax > 1e-4 else tin.vmax
                     # turning across the oncoming lanes: give way to the opposite arm (it has green too)
-                    t.yield_to = a["opposite"] if (turn != "S" and not near and J.jp.signals) else None
+                    t.yield_to = a["opposite"] if (turn != "S" and not near and J.signals) else None
                     tin.turns.append(t)
     # Turning across: where along its path the car is clear of the oncoming paths (its centre more
     # than a car's half width plus a lane's half width from them).
@@ -1253,12 +1599,14 @@ def _native_description(scene, tracks, juncs, peds=None):
             d.update(turn=t.turn, junction=jidx[id(t.junction)], arm_in=t.arm_in,
                      yield_to=t.yield_to if t.yield_to is not None else -1, pts=flat(t.pts), acc=t.acc,
                      clear=t.clear if t.clear is not None else -1.0)
+            if t.ring_in is not None:
+                d.update(ring_in=t.ring_in, ring_out=t.ring_out, ring_x0=t.ring_x0)
         td.append(d)
     jd = []
     for J in juncs:
         jp = J.jp
         n = len(J.arms)
-        jd.append({"signals": int(jp.signals), "left": jp.left, "right": jp.right, "green": jp.green,
+        jd.append({"signals": int(J.signals), "left": jp.left, "right": jp.right, "green": jp.green,
                    "arrow": jp.arrow, "walk": jp.walk, "offset": jp.offset,
                    "group_of": [J.group_of.get(i, 0) for i in range(n)],
                    "opposite": [a["opposite"] if a["opposite"] is not None else -1 for a in J.arms],
@@ -1266,7 +1614,10 @@ def _native_description(scene, tracks, juncs, peds=None):
                    "at": flat([J.at]), "R": J.R, "arm_u": flat([a["u"] for a in J.arms]),
                    "arm_p": flat([a["p"] for a in J.arms]),
                    "arm_half": [half_width(a["road"].traffic_road) for a in J.arms],
-                   "arm_side": [a["side"] for a in J.arms]})
+                   "arm_side": [a["side"] for a in J.arms],
+                   "ring": int(J.ring), "ring_r": J.rc, "ring_dir": J.dir,
+                   "ring_corners": flat([p for c in J.corners for p in c]),
+                   "ring_corner_n": [len(c) for c in J.corners]})
     pd = None
     if peds is not None:
         xrefs, xidx = [], {}
@@ -1398,7 +1749,7 @@ def make_walks(roads, juncs, cuts):
                     if a + 1.0 < cr.s < b - 1.0:
                         w.crossings.append((cr.s, ("c", curve.name, ci), cr, None))
                 for J, s_at, sg in ((ea, a, 1), (eb, b, -1)):
-                    if J is not None and J.jp.signals and J.jp.walk > 0:
+                    if J is not None and J.signals and J.jp.walk > 0:
                         arm = arm_at(J, curve, s_at)
                         w.crossings.append((s_at + sg * ZEBRA / 2, ("j", id(J), arm["index"]), J, arm))
                 walks.append(w)
@@ -1610,7 +1961,7 @@ def make_walklines(scene, roads, cuts):
                 # on a junction's own zebra: the junction's lights decide
                 jx = None
                 for lo, hi, J in cuts.get(curve.name, ()):
-                    if not J.jp.signals or J.jp.walk <= 0:
+                    if not J.signals or J.jp.walk <= 0:
                         continue
                     for edge, sg in ((lo, -1), (hi, 1)):
                         if -1.0 <= (s_r - edge) * sg <= ZEBRA + 1.5:
@@ -2358,7 +2709,8 @@ def _line_curve(name, pts, at):
 
 def add_preset(context, kind, at):
     """A ready street at `at`: STREET (a road with walk lines on both sides, one crossing with a light
-    and one zebra), CROSSROADS (two roads crossing, with lights) or TEE (one road ending on another)."""
+    and one zebra), CROSSROADS (two roads crossing, with lights), TEE (one road ending on another) or
+    ROUNDABOUT (two roads crossing at a roundabout, people on the pavements)."""
     global _BUSY
     scene = context.scene
     made = []
@@ -2379,12 +2731,12 @@ def add_preset(context, kind, at):
                 made.append(ob)
         else:
             a = _line_curve("Road A", [(-100, 0), (100, 0)], at)
-            b = _line_curve("Road B", [(0, -100), (0, 100 if kind == 'CROSSROADS' else 0)], at)
+            b = _line_curve("Road B", [(0, -100), (0, 0 if kind == 'TEE' else 100)], at)
             for ob in (a, b):
                 r = ob.traffic_road
                 r.enabled = True
-                r.pavement = 0.0
-                r.people = 0.0
+                r.pavement = 3.0 if kind == 'ROUNDABOUT' else 0.0
+                r.people = 4.0 if kind == 'ROUNDABOUT' else 0.0
             made = [a, b]
     finally:
         _BUSY = False
@@ -2397,6 +2749,16 @@ def add_preset(context, kind, at):
     else:
         rebuild_all(scene)
     J = min(LAST.get("juncs") or (), key=lambda J: (J.at.to_2d() - at.to_2d()).length, default=None)
+    if kind == 'ROUNDABOUT':
+        if J is not None:
+            _BUSY = True
+            try:
+                J.ob.traffic_junction.kind = 'ROUNDABOUT'
+            finally:
+                _BUSY = False
+            made.append(J.ob)
+        rebuild_all(scene)
+        return made
     d = (J.R if J is not None else 6.25) + 1.5             # on the junction's zebras
     lines = [("Walk N", [(-60, d), (60, d)]), ("Walk S", [(-60, -d), (60, -d)])]
     if kind == 'CROSSROADS':
@@ -2424,7 +2786,8 @@ class TRAFFIC_OT_add_preset(bpy.types.Operator):
     kind: EnumProperty(name="Preset", items=(
         ('STREET', "Street", "A road with walk lines on both sides, a crossing with lights and a zebra"),
         ('CROSSROADS', "Crossroads", "Two roads crossing, with traffic lights and zebras on every arm"),
-        ('TEE', "T-Junction", "A road ending on another, with lights and zebras")))
+        ('TEE', "T-Junction", "A road ending on another, with lights and zebras"),
+        ('ROUNDABOUT', "Roundabout", "Two roads crossing at a roundabout, with pavements")))
 
     def execute(self, context):
         made = add_preset(context, self.kind, context.scene.cursor.location.copy())
@@ -2529,10 +2892,14 @@ class TRAFFIC_PT_road(bpy.types.Panel):
         if jo is not None:
             j = jo.traffic_junction
             lay.label(text="Junction", icon='CON_TRACKTO')
+            lay.prop(j, "kind", expand=True)
             col = lay.column(align=True)
-            col.prop(j, "signals")
-            if j.signals:
-                col.prop(j, "green"); col.prop(j, "arrow"); col.prop(j, "walk"); col.prop(j, "offset")
+            if j.kind == 'ROUNDABOUT':
+                col.prop(j, "radius")
+            else:
+                col.prop(j, "signals")
+                if j.signals:
+                    col.prop(j, "green"); col.prop(j, "arrow"); col.prop(j, "walk"); col.prop(j, "offset")
             col = lay.column(align=True)
             col.label(text="Turning")
             col.prop(j, "left"); col.prop(j, "right")
