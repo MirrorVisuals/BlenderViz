@@ -386,6 +386,10 @@ class JunctionTest(unittest.TestCase):
         self.assertGreater(crossed, 0, name)
         rails = bpy.data.objects.get("A Tram Rails")
         self.assertTrue(rails is not None and len(rails.data.polygons) > 100)
+        wires = bpy.data.objects.get("A Tram Wires")
+        self.assertTrue(wires is not None and len(wires.data.polygons) > 100)
+        top = max(v.co.z for v in wires.data.vertices)
+        self.assertLess(top, 7.0)
         print("TRAFFIC %s: %d trams, %d crossed, %d cars" % (name, len(trams), crossed, len(cars) - len(trams)))
         return r
 
@@ -397,6 +401,9 @@ class JunctionTest(unittest.TestCase):
         self.trams(signals=False)
         self.trams(lanes=2)
         self.trams(place='KERB')
+        r = bpy.data.objects["A"].traffic_road
+        r.tram_wires = False
+        self.assertIsNone(bpy.data.objects.get("A Tram Wires"))
 
     def test_trams_roundabout(self):
         self.trams(ring=14.0)

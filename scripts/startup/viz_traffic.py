@@ -470,12 +470,14 @@ def _tram_section_bm(i):
         _box(bm, Vector((-sl / 2 - hb / 2, 0, 1.75)), ax, (hb, W - 0.3, 2.9), 6)
     if i < n - 1:
         _box(bm, Vector((sl / 2 + hb / 2, 0, 1.75)), ax, (hb, W - 0.3, 2.9), 6)
-    if i == n // 2:                                                                    # pantograph
-        _box(bm, Vector((0, 0, H - 0.05)), ax, (2.2, 1.6, 0.1), 6)
+    if i == n // 2:                                                                    # pantograph, up on the wire
+        _box(bm, Vector((0, 0, H + 0.05)), ax, (2.2, 1.6, 0.1), 6)
+        top = WIRE_Z - 0.04
+        knee = Vector((0.15, 0, H + (top - H) * 0.55))
         for sg in (1, -1):
-            _box(bm, Vector((sg * 0.45, 0, H + 0.35)), ax, (1.1, 0.05, 0.05), 6)
-            _box(bm, Vector((0, sg * 0.4, H + 0.7)), ax, (0.05, 0.05, 0.05), 6)
-        _box(bm, Vector((0, 0, H + 0.75)), ax, (0.25, 1.6, 0.05), 6)
+            _tube(bm, [Vector((-0.95, sg * 0.55, H + 0.12)), knee + Y * sg * 0.3], 0.07, 6)   # lower arm
+            _tube(bm, [knee + Y * sg * 0.3, Vector((-0.35, sg * 0.25, top - 0.06))], 0.05, 6)  # upper arm
+        _box(bm, Vector((-0.35, 0, top - 0.03)), ax, (0.3, 1.7, 0.05), 6)                 # the head on the wire
     wheels = []
     for e in (1, -1):                                                                  # cab ends
         if (e > 0 and i == n - 1) or (e < 0 and i == 0):
@@ -609,6 +611,107 @@ def build_tram_rails(tracks):
         me.materials.append(groove)
         _own_object(road, "Tram Rails", me, road + " Tram Rails")
         keep.add((road, "Tram Rails"))
+    return keep
+
+
+WIRE_Z = 5.8          # the contact wire above the rails
+WIRE_SPAN = 30.0      # between the poles
+WIRE_ZIG = 0.2        # the wire zigzags this far either side, so it wears the pantograph evenly
+
+
+def _wire_off(t, s):
+    """Where the contact wire is, to the left of a tram lane's centre, at s along it: furthest out at
+    each pole (a pole every WIRE_SPAN along the road), the other way at the next."""
+    sr = t.a + s if t.d > 0 else t.b - s
+    g = (sr / (2 * WIRE_SPAN)) % 1.0
+    tri = 1.0 - 4.0 * g if g < 0.5 else 4.0 * g - 3.0
+    return WIRE_ZIG * tri * t.d
+
+
+def _tube(bm, pts, w, mat):
+    """A thin square tube along pts."""
+    Z = Vector((0, 0, 1))
+    rings = []
+    for i, p in enumerate(pts):
+        a, b = pts[max(0, i - 1)], pts[min(len(pts) - 1, i + 1)]
+        d = (b - a)
+        d = d.normalized() if d.length > 1e-9 else Vector((1, 0, 0))
+        side = d.cross(Z)
+        side = side.normalized() if side.length > 1e-6 else Vector((1, 0, 0))
+        up = side.cross(d).normalized()
+        rings.append([bm.verts.new(p + (side * x + up * y) * (w / 2)) for x, y in ((1, 1), (-1, 1), (-1, -1), (1, -1))])
+    for r0, r1 in zip(rings, rings[1:]):
+        for k in range(4):
+            f = bm.faces.new((r0[k], r1[k], r1[(k + 1) % 4], r0[(k + 1) % 4]))
+            f.material_index = mat
+
+
+def build_tram_wires(tracks):
+    """Overhead line: a contact wire over every tram track (zigzagging between the poles, and on through
+    the junctions), and poles beside the tracks with arms out over them."""
+    keep = set()
+    Z = Vector((0, 0, 1))
+    pole_m = _material("Traffic Wire Pole", (0.16, 0.18, 0.17), 0.45, metal=0.6)
+    wire_m = _material("Traffic Contact Wire", (0.22, 0.14, 0.09), 0.35, metal=1.0)
+    per_road = {}
+    for t in tracks:
+        if t.kind == "lane" and t.tram and t.road.traffic_road.tram_wires:
+            per_road.setdefault(t.road.name, []).append(t)
+    for road, lanes in per_road.items():
+        r = lanes[0].road.traffic_road
+        bm = bmesh.new()
+        crossings = [cr.s for cr in road_crossings(r)]
+        for t in lanes:
+            # the wire along the lane
+            n_s = max(2, int(t.length / 1.5) + 1)
+            pts = []
+            for i in range(n_s):
+                s = t.length * i / (n_s - 1)
+                p, d = t.pos(s)
+                pts.append(p + Z.cross(d).normalized() * _wire_off(t, s) + Z * WIRE_Z)
+            _tube(bm, pts, 0.025, 1)
+            # and on through the junction, from where it is at the lane's end to where it is at the next
+            for u in t.turns:
+                u = tracks[u] if isinstance(u, int) else u
+                if u.turn != 'S':
+                    continue
+                w0 = _wire_off(t, t.length)
+                ex = tracks[u.exit] if isinstance(u.exit, int) else u.exit
+                w1 = _wire_off(ex, 0.0) if ex is not None and ex.kind == "lane" else w0
+                n_u = max(2, int(u.length / 1.0) + 1)
+                pts = []
+                for i in range(n_u):
+                    f = i / (n_u - 1)
+                    p, d = u.pos(u.length * f)
+                    pts.append(p + Z.cross(d).normalized() * (w0 + (w1 - w0) * f) + Z * WIRE_Z)
+                _tube(bm, pts, 0.025, 1)
+            # poles beside the track, out from the street's middle, each with its arms out over the wire
+            side = 1.0 if t.off >= 0.0 else -1.0
+            reach = (TRAM_BED - TRAM_SEP / 2 + 0.4) if tram_middle(r) else (r.lane_width / 2 + bike_room(r) + 0.7)
+            sr = math.ceil((t.a + 8.0) / WIRE_SPAN) * WIRE_SPAN
+            while sr < t.b - 8.0:
+                if all(abs(sr - c) > 5.0 for c in crossings):
+                    p, tan, n = t.line.at(sr)
+                    s = sr - t.a if t.d > 0 else t.b - sr
+                    over = p + n * t.off
+                    left = n * t.d                       # the lane's left
+                    wire = over + left * _wire_off(t, s) + Z * WIRE_Z
+                    base = p + n * (t.off + side * reach)
+                    out = n * side
+                    _box(bm, base + Z * 3.3, (tan, n, Z), (0.22, 0.22, 6.6), 0)
+                    tip = over - out * 0.6
+                    a0, a1 = base + Z * 6.35, tip + Z * 6.35
+                    _box(bm, (a0 + a1) / 2, (out, tan, Z), ((a1 - a0).length, 0.07, 0.07), 0)      # the arm
+                    _tube(bm, [base + Z * 5.75, wire.copy()], 0.04, 0)                              # the registration arm
+                    _tube(bm, [Vector((wire.x, wire.y, a0.z)), wire.copy()], 0.015, 1)           # the hanger
+                sr += WIRE_SPAN
+        me = bpy.data.meshes.new(road + " Tram Wires")
+        bm.to_mesh(me)
+        bm.free()
+        me.materials.append(pole_m)
+        me.materials.append(wire_m)
+        _own_object(road, "Tram Wires", me, road + " Tram Wires")
+        keep.add((road, "Tram Wires"))
     return keep
 
 
@@ -884,6 +987,8 @@ class TrafficRoad(bpy.types.PropertyGroup):
     tram_platform: FloatProperty(name="Platform Width", default=2.6, min=1.5, max=6.0, unit='LENGTH', update=_upd,
                                  description="The strip each side of the tram bed: a platform at the stops, "
                                              "grass between them")
+    tram_wires: BoolProperty(name="Overhead Wires", default=True, update=_upd,
+                             description="Poles beside the tracks and a contact wire over them")
     bike: EnumProperty(name="Cycle Lane", update=_upd, items=(
         ('NONE', "None", "No room for bikes of their own"),
         ('LANE', "Painted Lane", "A red lane at the kerb side of the carriageway, behind a white line"),
@@ -3219,6 +3324,7 @@ def rebuild_all(scene=None):
         keep |= build_bus_stops(scene, roads)
         tracks = make_tracks(roads, juncs, cuts)
         keep |= build_tram_rails(tracks)
+        keep |= build_tram_wires(tracks)
         _clear_owned(keep)
         walk_stops(wcross, tracks)
         walks, ends = make_walks(roads, juncs, cuts)
@@ -3957,6 +4063,7 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             box.prop(r, "tram_place")
             if r.tram_place == 'MIDDLE':
                 box.prop(r, "tram_platform")
+            box.prop(r, "tram_wires")
             for i, st in enumerate(r.tram_stops):
                 row = box.row(align=True)
                 row.prop(st, "s", text="")
