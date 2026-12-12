@@ -94,6 +94,8 @@ const viewer = new Viewer({
 });
 const vt = viewer.getPlugin(VirtualTourPlugin);
 vt.addEventListener('node-changed', ({ node, data }) => {
+  // The hotspot clicked to get here is removed with its tooltip still shown: clear it.
+  document.querySelectorAll('.psv-virtual-tour-tooltip').forEach(t => t.remove());
   document.getElementById('nodename').textContent = node.name;
   if (!data.fromLink) viewer.rotate({ yaw: node.data.startYaw, pitch: node.data.startPitch });
   const u = new URL(location); u.searchParams.set('node', node.id); history.replaceState(null, '', u);
