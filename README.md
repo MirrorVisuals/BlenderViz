@@ -486,36 +486,49 @@ the material.
 
 ### 360 Tour Editor: panoramas as a web virtual tour
 
-Editor Type menu > **360 Tour Editor**. A node editor for tours made from any 2:1
-equirectangular images (renders from any renderer), independent of the scene. Code in
-`scripts/startup/viz_tour`.
+Editor Type menu > **360 Tour Editor**. A node editor for web virtual tours made from any 2:1
+equirectangular images (renders from any renderer), independent of the scene. Publish them to
+your own free website in one click and share or embed them for clients. Code in
+`scripts/startup/viz_tour` (`__init__.py` the editor, `viewer.html` the web viewer).
 
-- **Import Panoramas** (sidebar, Tour tab): one Panorama node per image of a folder.
-- **Connect two nodes** to put a hotspot in each panorama, pointing to the other.
+**Building a tour** (sidebar, Tour tab)
+- **Import Panoramas:** one Panorama node per image of a folder, with a thumbnail.
+- **Connect nodes** to make hotspots. Every connection has its own socket, with a free one
+  always at the end; the arrow toggle on a connection makes it two-way (a hotspot back) or
+  one-way. Hotspots can also be added and removed in the Panorama panel.
 - **360 View** (header or Ctrl+Tab): look around the active panorama (drag, wheel zoom), drag
-  hotspots and info points into place, double-click a hotspot to walk to it. Set Start View and
-  Plan North from the current view.
+  hotspots and info points into place, double-click a hotspot to walk to it. The sidebar stays
+  usable: the **Panoramas** list and the arrow on each hotspot switch panorama without leaving
+  the view. Set Start View and Plan North from the current view.
+- **Info points:** a title and text (HTML allowed) that open in a side panel.
 - **Floor Plan:** choose a plan image (Tour Settings), click to pin the active panorama. Shown as
   a minimap in the viewer, turned to each panorama's north.
 - **Style** (Tour Settings): Modern (glass rings, pulse), Classic (walking arrows, serif, solid
   bars) or Minimal (thin rings, no boxes). Changes hotspots, info points, title and controls; the
   360 View in Blender draws the same hotspots.
-- **Preview** exports to a temporary folder and opens it in the browser (served on this
-  computer). **Export** writes the static site (`index.html`, `tour.json`, `panos/`, `thumbs/`)
-  to upload to any web host. The viewer library loads from a public CDN.
-- **Publish Online:** one click. The first time it asks you to sign in to GitHub (free account)
-  and makes one public repository, `tours`, for all your tours: each tour is a folder, with a home
-  page listing them (`https://<your name>.github.io/tours/`, a tour at `.../tours/<tour name>/`).
-  Publishing again uploads only the changes; the bin button takes a tour off the web. Needs Git
-  installed. Tour Settings: Web Name (the tour's folder) and Own Repository (any other git host).
-  It never writes into a repository it didn't make, or over another tour with the same name.
-- **Client Site:** the website a tour goes to, one per client (empty: `tours`). Each is its own
-  repository with a home page listing only that client's tours: `https://<account>.github.io/<site>/`.
+- Also in Tour Settings: title, accent colour, logo, autorotate, gyroscope / VR, image size and
+  JPEG quality. The active node is the start panorama.
+
+**Viewing and publishing**
+- **Preview in Browser** exports to a temporary folder and opens it, served on this computer.
+  **Export** writes the static site (`index.html`, `tour.json`, `panos/`, `thumbs/`) for any web
+  host. The viewer library loads from a public CDN.
+- **Publish Online:** one click. The first time it asks you to sign in to GitHub (free account),
+  then makes the repository, uploads the tour and turns on its website (GitHub Pages). Publishing
+  again uploads only the changes; the bin button takes a tour off the web. Needs Git installed.
+- **Client sites:** **Account** and **Site** choose where a tour goes (dropdowns of your account,
+  your organisations and accounts that invited you, and their repositories, tour sites first).
+  Each site is a repository with a home page of its tours: `https://<account>.github.io/<site>/`,
+  a tour at `.../<site>/<tour>/` (Web Name in Tour Settings). Empty Site: `tours`.
+- **Account area:** shows who is signed in, with Sign in / Switch.
+- **Use Existing Repository** (Tour Settings) adds a tour folder to a repository made elsewhere
+  (for example a client's, after they invite you), using its Pages branch and folder and leaving
+  everything else alone. **Own Repository** publishes to any other git host.
+- **Safety:** it never writes into a repository it didn't make (unless you tick Use Existing), and
+  asks before replacing an online tour with the same name (**Replace Online Tour**, for a tour
+  published from another file or before saving). Tours on free GitHub websites are public.
 - **Share / Embed:** Copy Link and Copy Embed Code (an iframe for a client's website) in the
-  sidebar after publishing; the home page has Share and Embed buttons on every tour card.
-- **Account:** the sidebar shows who is signed in to GitHub, with Sign in / Switch. Account can
-  also be an organisation you belong to. Use Existing Repository (Tour Settings) adds a tour folder
-  to a repository made elsewhere (its own branch and Pages folder), leaving everything else alone.
+  sidebar after publishing; every tour card on a site's home page has Share and Embed buttons.
 - Test: `tests/python/bl_viz_tour_editor.py <panorama folder> <output folder>` (ends with
   `RESULT: ALL PASSED`).
 
