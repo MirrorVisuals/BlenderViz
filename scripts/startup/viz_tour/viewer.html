@@ -78,6 +78,7 @@ if (tour.autorotate) plugins.push([AutorotatePlugin, { autostartDelay: 4000, aut
 if (tour.vr) plugins.push(GyroscopePlugin, StereoPlugin);
 plugins.push([VirtualTourPlugin, {
   positionMode: 'manual', renderMode: '2d', nodes: tour.nodes, startNodeId: start.id, preload: true,
+  showLinkTooltip: false,
   arrowStyle: { element: linkEl, size: { width: 46, height: 46 } },
   map: tour.map || undefined,
   transitionOptions: { showLoader: true, speed: '20rpm', effect: 'fade', rotation: true },
