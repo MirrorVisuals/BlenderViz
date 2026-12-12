@@ -508,6 +508,8 @@ equirectangular images (renders from any renderer), independent of the scene. Co
   It never writes into a repository it didn't make, or over another tour with the same name.
 - **Client Site:** the website a tour goes to, one per client (empty: `tours`). Each is its own
   repository with a home page listing only that client's tours: `https://<account>.github.io/<site>/`.
+- **Share / Embed:** Copy Link and Copy Embed Code (an iframe for a client's website) in the
+  sidebar after publishing; the home page has Share and Embed buttons on every tour card.
 - **Account:** the sidebar shows who is signed in to GitHub, with Sign in / Switch. Account can
   also be an organisation you belong to. Use Existing Repository (Tour Settings) adds a tour folder
   to a repository made elsewhere (its own branch and Pages folder), leaving everything else alone.
