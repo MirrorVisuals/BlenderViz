@@ -1,0 +1,68 @@
+/* SPDX-FileCopyrightText: 2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#include "stdcycles.h"
+
+float mesh_blend_falloff(float t, string falloff_type)
+{
+  float x = 1.0 - clamp(t, 0.0, 1.0);
+  if (falloff_type == "linear") {
+    return x;
+  }
+  if (falloff_type == "smooth") {
+    return x * x * (3.0 - 2.0 * x);
+  }
+  if (falloff_type == "sphere") {
+    return sqrt(max(0.0, 1.0 - (1.0 - x) * (1.0 - x)));
+  }
+  return x * x;
+}
+
+shader node_mesh_blend(float DistanceIn = 0.1,
+                       float Falloff = 1.0,
+                       normal Normal = N,
+                       int samples = 8,
+                       string falloff_type = "smooth",
+                       output float Factor = 0.0,
+                       output float DistanceOut = DistanceIn)
+{
+  float blend_distance = max(DistanceIn, 0.0);
+  float falloff = clamp(Falloff, 0.0, 1.0);
+  float nearest = blend_distance;
+
+  if (blend_distance > 0.0) {
+    vector Nn = normalize(Normal);
+    vector T = normalize(cross(abs(Nn[2]) < 0.999 ? vector(0, 0, 1) : vector(1, 0, 0), Nn));
+    vector B = cross(Nn, T);
+    point seed = P * 1000.0;
+    for (int i = 0; i < samples; i++) {
+      /* Uniform hemisphere. Hits on the shading object itself are ignored. */
+      float u = cellnoise(seed, float(i));
+      float v = cellnoise(seed, float(i) + 0.5);
+      float r = sqrt(max(0.0, 1.0 - u * u));
+      float phi = M_2PI * v;
+      vector D = T * (r * cos(phi)) + B * (r * sin(phi)) + Nn * u;
+      if (trace(P, D, "maxdist", nearest)) {
+        float self_hit = 0.0;
+        float hit_dist = nearest;
+        getmessage("trace", "hitself", self_hit);
+        getmessage("trace", "hitdist", hit_dist);
+        if (self_hit == 0.0) {
+          nearest = min(nearest, hit_dist);
+        }
+      }
+    }
+  }
+
+  DistanceOut = nearest;
+  if (nearest >= blend_distance) {
+    Factor = 0.0;
+  }
+  else {
+    float transition = blend_distance * falloff;
+    float inner = blend_distance - transition;
+    Factor = (nearest <= inner) ? 1.0 :
+                                  mesh_blend_falloff((nearest - inner) / transition, falloff_type);
+  }
+}

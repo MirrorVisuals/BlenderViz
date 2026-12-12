@@ -488,6 +488,18 @@ void raycast_eval([[resource_table]] KernelGlobals & /*kg*/,
 {
 }
 
+/* Mesh Blend Node. */
+
+float mesh_blend_eval([[resource_table]] KernelGlobals & /*kg*/,
+                      const ShadingData & /*sd*/,
+                      float3 /*position*/,
+                      float3 /*normal*/,
+                      float max_distance,
+                      const float /*sample_count*/)
+{
+  return max_distance;
+}
+
 /* Image Texture Node. */
 
 float texture_lod_bias_get([[resource_table]] KernelGlobals & /*kg*/)

@@ -29,6 +29,7 @@
 #include "eevee_uniform.bsl.hh"
 #include "eevee_utility_tx.bsl.hh"
 #include "gpu_shader_codegen_lib.glsl"
+#include "gpu_shader_math_constants.bsl.hh"
 #include "gpu_shader_math_base.bsl.hh"
 #include "gpu_shader_utildefines.bsl.hh"
 
@@ -637,6 +638,63 @@ void raycast_eval(KernelGlobals &kg,
       }
     }
   }
+}
+
+/**
+ * Mesh Blend node: distance to the nearest other object, found by tracing a few screen-space rays
+ * over the hemisphere around \a normal. Returns \a max_distance when nothing is found.
+ * Only objects visible on screen can be found.
+ */
+float mesh_blend_eval(KernelGlobals &kg,
+                      const ShadingData &sd,
+                      float3 position,
+                      float3 normal,
+                      float max_distance,
+                      const float sample_count)
+{
+  float nearest = max_distance;
+  if (kg.pipe.use_raycast) [[static_branch]] {
+    if (max_distance <= 0.0f) {
+      return nearest;
+    }
+    float3 T = normalize(cross(abs(normal.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
+                                                         float3(1.0f, 0.0f, 0.0f),
+                               normal));
+    float3 B = cross(normal, T);
+
+    float offset_u = kg.sampling.rng_1D_get(SAMPLING_RAYTRACE_U);
+    float offset_v = kg.sampling.rng_1D_get(SAMPLING_RAYTRACE_V);
+    int samples = max(1, int(sample_count));
+    for (int i = 0; i < samples; i++) {
+      /* Uniform hemisphere directions, so grazing rays find objects standing on the surface. */
+      float u = random::interleaved_gradient(sd.frag_co.xy, float(i), offset_u);
+      float v = random::interleaved_gradient(sd.frag_co.xy, float(i) + 17.0f, offset_v);
+      float r = sqrt(max(0.0f, 1.0f - u * u));
+      float phi = M_TAU * v;
+      float3 direction = T * (r * cos(phi)) + B * (r * sin(phi)) + normal * u;
+
+      bool is_hit;
+      bool self_hit;
+      float hit_distance;
+      float3 hit_position;
+      float3 hit_normal;
+      raycast_eval(kg,
+                   sd,
+                   position,
+                   direction,
+                   nearest,
+                   false,
+                   is_hit,
+                   self_hit,
+                   hit_distance,
+                   hit_position,
+                   hit_normal);
+      if (is_hit && !self_hit) {
+        nearest = min(nearest, hit_distance);
+      }
+    }
+  }
+  return nearest;
 }
 
 float3 nodetree_displacement(KernelGlobals &kg, ShadingData &sd);

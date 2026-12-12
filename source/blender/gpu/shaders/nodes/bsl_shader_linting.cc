@@ -98,6 +98,7 @@
 #include "gpu_shader_material_map_range.bsl.hh"                /* IWYU pragma: export */
 #include "gpu_shader_material_mapping.bsl.hh"                  /* IWYU pragma: export */
 #include "gpu_shader_material_matrix_svd.bsl.hh"               /* IWYU pragma: export */
+#include "gpu_shader_material_mesh_blend.bsl.hh"               /* IWYU pragma: export */
 #include "gpu_shader_material_metallic.bsl.hh"                 /* IWYU pragma: export */
 #include "gpu_shader_material_mix_color.bsl.hh"                /* IWYU pragma: export */
 #include "gpu_shader_material_mix_shader.bsl.hh"               /* IWYU pragma: export */
