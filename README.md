@@ -500,6 +500,10 @@ equirectangular images (renders from any renderer), independent of the scene. Co
 - **Preview** exports to a temporary folder and opens it in the browser (served on this
   computer). **Export** writes the static site (`index.html`, `tour.json`, `panos/`, `thumbs/`)
   to upload to any web host. The viewer library loads from a public CDN.
+- **Publish:** paste a repository address (for example `https://github.com/name/my-tour.git`)
+  and press Publish: it exports to the output folder, commits and pushes it (git must be
+  installed and signed in). On GitHub, turn on Pages once (Settings > Pages > main, root); the
+  tour is then at `https://name.github.io/my-tour/`. Republishing uploads only the changes.
 - Test: `tests/python/bl_viz_tour_editor.py <panorama folder> <output folder>` (ends with
   `RESULT: ALL PASSED`).
 
