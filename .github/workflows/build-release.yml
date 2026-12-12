@@ -76,7 +76,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential ninja-build libx11-dev libxxf86vm-dev libxcursor-dev \
             libxi-dev libxrandr-dev libxinerama-dev libegl-dev libwayland-dev wayland-protocols \
-            libxkbcommon-dev libdbus-1-dev linux-libc-dev
+            libxkbcommon-dev libdbus-1-dev linux-libc-dev gcc-14 g++-14
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-14" >> "$GITHUB_ENV"
 
       - name: macOS tools
         if: runner.os == 'macOS'
