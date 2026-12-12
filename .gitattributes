@@ -113,3 +113,8 @@ scripts/modules/_bpy_internal/assets/remote_library/*_openapi.py linguist-genera
 
 # BlenderViz cloud maps: normal git files (GitHub takes no LFS uploads to a public fork).
 scripts/presets/cycles/cloud_maps/*.png -filter -diff -merge -text
+
+# BlenderViz files stored as normal git files (GitHub takes no LFS uploads to a public fork).
+scripts/presets/cycles/cumulus/*.bin -filter -diff -merge -text
+scripts/startup/viz_scatter_setups/*.png -filter -diff -merge -text
+scripts/startup/viz_dwg_import/_vendor/ezdxf/resources/*.png -filter -diff -merge -text
