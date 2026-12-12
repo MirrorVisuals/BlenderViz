@@ -1320,6 +1320,20 @@ struct SVMNodeAmbientOcclusion {
 static_assert(alignof(SVMNodeAmbientOcclusion) <= alignof(uint));
 static_assert(sizeof(SVMNodeAmbientOcclusion) % sizeof(uint) == 0);
 
+/* NODE_MESH_BLEND */
+struct SVMNodeMeshBlend {
+  SVMInputFloat dist;
+  SVMInputFloat falloff;
+  uint8_t samples;
+  uint8_t falloff_type;
+  SVMStackOffset normal_offset;
+  SVMStackOffset out_factor_offset;
+  SVMStackOffset out_distance_offset;
+  uint8_t _pad[3];
+};
+static_assert(alignof(SVMNodeMeshBlend) <= alignof(uint));
+static_assert(sizeof(SVMNodeMeshBlend) % sizeof(uint) == 0);
+
 /* NODE_RAYCAST */
 struct SVMNodeRaycast {
   SVMInputFloat3 position;

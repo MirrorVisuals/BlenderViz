@@ -3518,6 +3518,55 @@ void AmbientOcclusionNode::compile(OSLCompiler &compiler)
   compiler.add(this, "node_ambient_occlusion");
 }
 
+/* Mesh Blend */
+
+NODE_DEFINE(MeshBlendNode)
+{
+  NodeType *type = NodeType::add("mesh_blend", create, NodeType::SHADER);
+
+  SOCKET_INT(samples, "Samples", 8);
+
+  static NodeEnum falloff_type_enum;
+  falloff_type_enum.insert("linear", NODE_MESH_BLEND_LINEAR);
+  falloff_type_enum.insert("smooth", NODE_MESH_BLEND_SMOOTH);
+  falloff_type_enum.insert("sphere", NODE_MESH_BLEND_SPHERE);
+  falloff_type_enum.insert("sharp", NODE_MESH_BLEND_SHARP);
+  SOCKET_ENUM(falloff_type, "Falloff Type", falloff_type_enum, NODE_MESH_BLEND_SMOOTH);
+
+  SOCKET_IN_FLOAT(distance, "Distance", 0.1f);
+  SOCKET_IN_FLOAT(falloff, "Falloff", 1.0f);
+  SOCKET_IN_NORMAL(normal, "Normal", zero_float3(), SocketType::LINK_NORMAL);
+
+  SOCKET_OUT_FLOAT(factor, "Factor");
+  SOCKET_OUT_FLOAT(distance, "Distance");
+
+  return type;
+}
+
+MeshBlendNode::MeshBlendNode() : ShaderNode(get_node_type()) {}
+
+void MeshBlendNode::compile(SVMCompiler &compiler)
+{
+  compiler.add_node(this,
+                    NODE_MESH_BLEND,
+                    SVMNodeMeshBlend{
+                        .dist = compiler.input_float("Distance"),
+                        .falloff = compiler.input_float("Falloff"),
+                        .samples = uint8_t(clamp(samples, 1, 128)),
+                        .falloff_type = uint8_t(falloff_type),
+                        .normal_offset = compiler.input_link("Normal"),
+                        .out_factor_offset = compiler.output("Factor"),
+                        .out_distance_offset = compiler.output("Distance"),
+                    });
+}
+
+void MeshBlendNode::compile(OSLCompiler &compiler)
+{
+  compiler.parameter(this, "samples");
+  compiler.parameter(this, "falloff_type");
+  compiler.add(this, "node_mesh_blend");
+}
+
 /* Volume Closure */
 
 VolumeNode::VolumeNode(const NodeType *node_type) : ShaderNode(node_type)

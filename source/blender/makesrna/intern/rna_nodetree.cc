@@ -6827,6 +6827,39 @@ static void def_sh_ambient_occlusion(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
+static void def_sh_mesh_blend(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem falloff_type_items[] = {
+      {SHD_MESH_BLEND_LINEAR, "LINEAR", 0, "Linear", "Linear transition"},
+      {SHD_MESH_BLEND_SMOOTH, "SMOOTH", 0, "Smooth", "Smooth (smoothstep) transition"},
+      {SHD_MESH_BLEND_SPHERE,
+       "SPHERE",
+       0,
+       "Sphere",
+       "Rounded transition that stays strong near the contact"},
+      {SHD_MESH_BLEND_SHARP,
+       "SHARP",
+       0,
+       "Sharp",
+       "Quadratic transition that fades quickly away from the contact"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "samples", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "custom1");
+  RNA_def_property_range(prop, 1, 128);
+  RNA_def_property_ui_text(prop, "Samples", "Number of rays to trace per shader evaluation");
+  RNA_def_property_update(prop, 0, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "falloff_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
+  RNA_def_property_enum_items(prop, falloff_type_items);
+  RNA_def_property_ui_text(prop, "Falloff Type", "Shape of the transition curve");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
 static void def_sh_subsurface(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
@@ -10699,6 +10732,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeParticleInfo");
   define("ShaderNode", "ShaderNodePointInfo");
   define("ShaderNode", "ShaderNodeRadialTiling", def_sh_radial_tiling);
+  define("ShaderNode", "ShaderNodeMeshBlend", def_sh_mesh_blend);
   define("ShaderNode", "ShaderNodeRaycast", def_sh_raycast);
   define("ShaderNode", "ShaderNodeRGB");
   define("ShaderNode", "ShaderNodeRGBCurve", def_rgb_curve);
@@ -11073,6 +11107,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("GeometryNode", "GeometryNodeMergeLayers");
   define("GeometryNode", "GeometryNodeMergePoints");
   define("GeometryNode", "GeometryNodeMeshBevel");
+  define("GeometryNode", "GeometryNodeMeshBlend");
   define("GeometryNode", "GeometryNodeMeshBoolean");
   define("GeometryNode", "GeometryNodeMeshCircle");
   define("GeometryNode", "GeometryNodeMeshCone");

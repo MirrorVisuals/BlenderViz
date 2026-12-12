@@ -699,6 +699,14 @@ enum eNodeAO_Flag : short {
 };
 ENUM_OPERATORS(eNodeAO_Flag)
 
+/** #bNode::custom2 of the Mesh Blend shader node. */
+enum eNodeMeshBlendFalloff : short {
+  SHD_MESH_BLEND_LINEAR = 0,
+  SHD_MESH_BLEND_SMOOTH = 1,
+  SHD_MESH_BLEND_SPHERE = 2,
+  SHD_MESH_BLEND_SHARP = 3,
+};
+
 /** Mapping node vector types. */
 enum eNodeMapping_VectorType : short {
   NODE_MAPPING_TYPE_POINT = 0,

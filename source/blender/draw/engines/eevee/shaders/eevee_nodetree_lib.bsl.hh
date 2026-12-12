@@ -15,6 +15,7 @@
 #include "eevee_nodetree_closures_lib.glsl"
 #include "eevee_pipeline.bsl.hh"
 #include "eevee_ray_trace_screen_lib.bsl.hh"
+#include "gpu_shader_math_constants_lib.glsl"
 #include "eevee_renderpass.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
@@ -415,6 +416,65 @@ void raycast_eval([[maybe_unused]] float3 position,
     }
   }
 #endif
+}
+
+/**
+ * Mesh Blend node: distance to the nearest other object, found by tracing a few screen-space rays
+ * over the hemisphere around \a normal. Returns \a max_distance when nothing is found.
+ * Only objects visible on screen can be found.
+ */
+float mesh_blend_eval([[maybe_unused]] float3 position,
+                      [[maybe_unused]] float3 normal,
+                      float max_distance,
+                      [[maybe_unused]] const float sample_count)
+{
+  float nearest = max_distance;
+#if defined(MAT_RAYCAST)
+  if (max_distance <= 0.0f) {
+    return nearest;
+  }
+  {
+    FRAGMENT_SHADER_CREATE_INFO(draw_view);
+
+    [[resource_table]] const eevee::Sampling &samp = resource_table_get(eevee::Sampling);
+
+    float3 T = normalize(cross(abs(normal.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
+                                                         float3(1.0f, 0.0f, 0.0f),
+                               normal));
+    float3 B = cross(normal, T);
+
+    float offset_u = samp.rng_1D_get(SAMPLING_RAYTRACE_U);
+    float offset_v = samp.rng_1D_get(SAMPLING_RAYTRACE_V);
+    int samples = max(1, int(sample_count));
+    for (int i = 0; i < samples; i++) {
+      /* Uniform hemisphere directions, so grazing rays find objects standing on the surface. */
+      float u = interleaved_gradient_noise(gl_FragCoord.xy, float(i), offset_u);
+      float v = interleaved_gradient_noise(gl_FragCoord.xy, float(i) + 17.0f, offset_v);
+      float r = sqrt(max(0.0f, 1.0f - u * u));
+      float phi = M_TAU * v;
+      float3 direction = T * (r * cos(phi)) + B * (r * sin(phi)) + normal * u;
+
+      bool is_hit;
+      bool self_hit;
+      float hit_distance;
+      float3 hit_position;
+      float3 hit_normal;
+      raycast_eval(position,
+                   direction,
+                   nearest,
+                   false,
+                   is_hit,
+                   self_hit,
+                   hit_distance,
+                   hit_position,
+                   hit_normal);
+      if (is_hit && !self_hit) {
+        nearest = min(nearest, hit_distance);
+      }
+    }
+  }
+#endif
+  return nearest;
 }
 
 #ifndef GPU_METAL

@@ -84,6 +84,7 @@
 #ifdef __SHADER_RAYTRACE__
 #  include "kernel/svm/ao.h"
 #  include "kernel/svm/bevel.h"
+#  include "kernel/svm/mesh_blend.h"
 #  include "kernel/svm/raycast.h"
 #endif
 
@@ -638,6 +639,10 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
       SVM_CASE(NODE_AMBIENT_OCCLUSION)
       svm_node_ao<node_feature_mask>(
           kg, state, sd, stack, svm_node_get<SVMNodeAmbientOcclusion>(kg, &offset));
+      break;
+      SVM_CASE(NODE_MESH_BLEND)
+      svm_node_mesh_blend<node_feature_mask>(
+          kg, state, sd, stack, svm_node_get<SVMNodeMeshBlend>(kg, &offset));
       break;
       SVM_CASE(NODE_RAYCAST)
       {

@@ -899,6 +899,26 @@ class AmbientOcclusionNode : public ShaderNode {
   NODE_SOCKET_API(bool, inside)
 };
 
+class MeshBlendNode : public ShaderNode {
+ public:
+  SHADER_NODE_CLASS(MeshBlendNode)
+
+  bool has_spatial_varying() override
+  {
+    return true;
+  }
+  uint get_feature() override
+  {
+    return KERNEL_FEATURE_NODE_RAYTRACE;
+  }
+
+  NODE_SOCKET_API(float, distance)
+  NODE_SOCKET_API(float, falloff)
+  NODE_SOCKET_API(float3, normal)
+  NODE_SOCKET_API(int, samples)
+  NODE_SOCKET_API(NodeMeshBlendFalloff, falloff_type)
+};
+
 class VolumeNode : public ShaderNode {
  public:
   VolumeNode(const NodeType *node_type);

@@ -433,6 +433,14 @@ enum NodeAO {
   NODE_AO_GLOBAL_RADIUS = (1 << 2),
 };
 
+/* Matches #eNodeMeshBlendFalloff in DNA. */
+enum NodeMeshBlendFalloff {
+  NODE_MESH_BLEND_LINEAR = 0,
+  NODE_MESH_BLEND_SMOOTH = 1,
+  NODE_MESH_BLEND_SPHERE = 2,
+  NODE_MESH_BLEND_SHARP = 3,
+};
+
 enum ShaderType {
   SHADER_TYPE_SURFACE,
   SHADER_TYPE_VOLUME,

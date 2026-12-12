@@ -791,6 +791,12 @@ static ShaderNode *add_node(Scene *scene,
     ao->set_only_local(b_node.custom2 & blender::SHD_AO_LOCAL);
     node = ao;
   }
+  else if (b_node.is_type("ShaderNodeMeshBlend"_ustr)) {
+    MeshBlendNode *mesh_blend = graph->create_node<MeshBlendNode>();
+    mesh_blend->set_samples(b_node.custom1);
+    mesh_blend->set_falloff_type(NodeMeshBlendFalloff(b_node.custom2));
+    node = mesh_blend;
+  }
   else if (b_node.is_type("ShaderNodeVolumeScatter"_ustr)) {
     ScatterVolumeNode *scatter = graph->create_node<ScatterVolumeNode>();
     switch (b_node.custom1) {

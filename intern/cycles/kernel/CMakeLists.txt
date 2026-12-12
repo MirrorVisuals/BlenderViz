@@ -94,6 +94,7 @@ set(SRC_KERNEL_SVM_HEADERS
   svm/ramp_util.h
   svm/radial_tiling.h
   svm/radial_tiling_shared.h
+  svm/mesh_blend.h
   svm/raycast.h
   svm/scene_time.h
   svm/sepcomb_color.h

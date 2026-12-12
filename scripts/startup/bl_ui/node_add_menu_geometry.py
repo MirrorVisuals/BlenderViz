@@ -301,6 +301,7 @@ class NODE_MT_gn_geometry_sample_base(node_add_menu.NodeMenu):
     def draw(self, _context):
         layout = self.layout
         self.node_operator(layout, "GeometryNodeProximity")
+        self.node_operator(layout, "GeometryNodeMeshBlend")
         self.node_operator(layout, "GeometryNodeIndexOfNearest")
         self.node_operator(layout, "GeometryNodeRaycast")
         self.node_operator(layout, "GeometryNodeSampleIndex")
