@@ -507,7 +507,10 @@ equirectangular images (renders from any renderer), independent of the scene. Co
   installed. Tour Settings: Web Name (the tour's folder) and Own Repository (any other git host).
   It never writes into a repository it didn't make, or over another tour with the same name.
 - **Client Site:** the website a tour goes to, one per client (empty: `tours`). Each is its own
-  repository with a home page listing only that client's tours: `https://<your name>.github.io/<client>/`.
+  repository with a home page listing only that client's tours: `https://<account>.github.io/<site>/`.
+- **Account:** the sidebar shows who is signed in to GitHub, with Sign in / Switch. Account can
+  also be an organisation you belong to. Use Existing Repository (Tour Settings) adds a tour folder
+  to a repository made elsewhere (its own branch and Pages folder), leaving everything else alone.
 - Test: `tests/python/bl_viz_tour_editor.py <panorama folder> <output folder>` (ends with
   `RESULT: ALL PASSED`).
 
