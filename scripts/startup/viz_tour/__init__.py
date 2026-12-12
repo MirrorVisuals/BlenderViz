@@ -1201,7 +1201,7 @@ def publish(root, repo_url, staging, name, tour_uid, message, remove=False):
         shutil.copytree(staging, dst)
     write_index(root)
     if not commit_push(root, message):
-        return "Nothing changed since the last publish"
+        return "Online and up to date"
     return "Removed from the web" if remove else "Published"
 
 
