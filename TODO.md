@@ -7,6 +7,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Cycle lanes, later:** a separate cycle ring round roundabouts (bikes now share the car ring, slow under heavy traffic); red bike crossings with block markings through junctions; two-stage left turns for bikes; pedalling; riders from the user's library if they get some (now a built-in stand-in).
 - **Trams, later:** trams waiting for people still getting on; turning trams; a tram model of the user's bending at its joints (only the built-in tram bends now).
 - **Buses, later:** bus bays (pull in out of the lane); bus lanes; buses turning along a route; people getting on and off.
+- **360 Tour Editor, later:** comments on tours for clients; private tours (password or a private host); hotspot icons per hotspot; drag hotspots straight from a node link onto the 360 view; a tour-wide music / narration track; test the Publish and Switch buttons end to end with a second GitHub account.
 - **Waiting pedestrians:** in shot 4 of the traffic video, the couple at the zebra crossing still stand very close. Maybe make them a walking pair.
 
 ## Later
@@ -33,8 +34,12 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
-- `f0b5a6efa3d` 360 Tour (Tour tab): tour cameras rendered as panoramas and exported as a web tour (hotspots, info points, highlights, floor-plan minimap, VR). Later: comments, a hosted share link.
-- 360 Tour Editor (Editor Type menu): node-based tour from a folder of panoramas, hotspots placed in a 360 view, floor-plan pins, browser preview. Replaces the camera-based Tour tab and `_viz_tour`. Later: comments, a hosted share link.
+- `f0b5a6efa3d` 360 Tour (Tour tab): camera-based first version, since replaced by the 360 Tour Editor.
+- `4fb46ba8f6a`..`24504a6ad38` 360 Tour Editor (Editor Type menu), replacing the camera-based Tour tab and `_viz_tour`:
+  - Node-based tours from a folder of panoramas; a socket per connection, two-way or one-way; hotspots and info points placed in a 360 view; panorama switching from the sidebar; floor-plan pins with north.
+  - Preview in the browser; Export; one-click Publish Online to GitHub Pages (sign-in, repository and Pages made for you).
+  - Client sites with a home page each, organisations and invited repositories, Use Existing Repository, Replace Online Tour, account area.
+  - Share / Embed (sidebar and home page cards); Modern, Classic and Minimal styles.
 - `d4a0b3cfd2b` Mesh Blend nodes: blend materials where meshes meet (Geometry Nodes: Add > Geometry > Sample; Shader: Add > Input, Cycles ray-traced, EEVEE screen-space). Later: test the OSL path.
 - `295d1f67b08` Physics drop (Scatter tab): selected objects fall and settle on the scene; Spray Copies drops linked copies under the cursor (C++ on a temporary Bullet world).
 - `f66c1dd2ed9` Trams in the middle of the street with platforms; through roundabouts (across the island or round the ring); the tram bends at its joints.
