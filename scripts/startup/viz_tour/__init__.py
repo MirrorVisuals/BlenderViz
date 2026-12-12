@@ -290,6 +290,7 @@ class VizTourTree(NodeTree):
     repo_url: StringProperty(name="Own Repository", description="Optional: publish to this git repository "
                              "instead of one made for you on GitHub (you set up its web hosting yourself)")
     publish_status: StringProperty()
+    tour_uid: StringProperty()
     publish_url: StringProperty()
 
     def update(self):
@@ -972,7 +973,7 @@ def write_jpeg(img_src, dst, max_w, quality, size=None):
         bpy.data.images.remove(img)
 
 
-def export_tour(tree, outdir, report):
+def export_tour(tree, outdir, report, uid=None):
     nodes = [n for n in tour_nodes(tree) if n.image]
     if not nodes:
         report({'ERROR'}, "No panoramas with images")
@@ -1028,6 +1029,8 @@ def export_tour(tree, outdir, report):
 
     tour = {"title": tree.title, "accent": accent, "autorotate": tree.autorotate, "vr": tree.vr,
             "logo": None, "nodes": out_nodes, "map": plan}
+    if uid:
+        tour["uid"] = uid
     logo = bpy.path.abspath(tree.logo) if tree.logo else ""
     if logo and os.path.isfile(logo):
         name = "logo" + os.path.splitext(logo)[1].lower()
@@ -1100,46 +1103,106 @@ def serve(outdir, port):
         _server.update(httpd=httpd, dir=outdir)
 
 
+REPO_NAME = "tours"
+
+
 def pages_url(repo_url):
     """https://github.com/owner/repo(.git) or git@github.com:owner/repo.git -> https://owner.github.io/repo/"""
     m = re.match(r"(?:https://github\.com/|git@github\.com:)([^/]+)/([^/]+?)(?:\.git)?/?$", repo_url.strip())
     return "https://%s.github.io/%s/" % (m.group(1).lower(), m.group(2)) if m else ""
 
 
-def git(outdir, *args, check=True):
+def git(root, *args, check=True):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    r = subprocess.run(["git", *args], cwd=outdir, capture_output=True, text=True, env=env,
+    r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, env=env,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if check and r.returncode:
-        raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout).strip()
-                           else "git %s failed" % args[0])
+        out = (r.stderr or r.stdout).strip()
+        raise RuntimeError(out.splitlines()[-1] if out else "git %s failed" % args[0])
     return r
 
 
-def publish(outdir, repo_url, message):
-    """Commit the exported folder and push it to the repository's main branch (keeps its history)."""
-    if not os.path.isdir(os.path.join(outdir, ".git")):
-        git(outdir, "init", "-q", "-b", "main")
-    if git(outdir, "remote", check=False).stdout.split().count("origin"):
-        git(outdir, "remote", "set-url", "origin", repo_url)
+def sync_repo(root, repo_url):
+    """Make `root` an exact copy of the repository (it is only a local mirror of what is online)."""
+    os.makedirs(root, exist_ok=True)
+    if not os.path.isdir(os.path.join(root, ".git")):
+        git(root, "init", "-q", "-b", "main")
+    if "origin" in git(root, "remote", check=False).stdout.split():
+        git(root, "remote", "set-url", "origin", repo_url)
     else:
-        git(outdir, "remote", "add", "origin", repo_url)
-    has_local = git(outdir, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0
-    fetched = git(outdir, "fetch", "-q", "origin", "main", check=False).returncode == 0
-    if fetched and not has_local:  # a new folder for an existing repository: continue its history
-        git(outdir, "reset", "-q", "--soft", "origin/main")
-    git(outdir, "add", "-A")
-    if git(outdir, "diff", "--cached", "--quiet", check=False).returncode:
-        ident = []
-        if not git(outdir, "config", "user.email", check=False).stdout.strip():
-            ident = ["-c", "user.name=Tour", "-c", "user.email=tour@localhost"]
-        git(outdir, *ident, "commit", "-q", "-m", message)
-    elif fetched and git(outdir, "rev-parse", "HEAD").stdout == git(outdir, "rev-parse", "origin/main").stdout:
+        git(root, "remote", "add", "origin", repo_url)
+    if git(root, "fetch", "-q", "origin", "main", check=False).returncode == 0:
+        git(root, "reset", "-q", "--hard", "origin/main")
+        git(root, "clean", "-q", "-f", "-d")
+        return True
+    return False
+
+
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual Tours</title>
+<style>
+body{margin:0;font:16px/1.4 system-ui,sans-serif;background:#111;color:#eee}
+h1{font-weight:500;margin:32px 24px 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:20px;padding:24px}
+a{color:inherit;text-decoration:none;background:#1c1c1c;border-radius:10px;overflow:hidden;display:block}
+a:hover{outline:2px solid #3a8dff}
+img{width:100%;aspect-ratio:2/1;object-fit:cover;display:block;background:#222}
+span{display:block;padding:12px 14px}
+</style></head><body><h1>Virtual Tours</h1><div class="grid">
+__CARDS__
+</div></body></html>
+"""
+
+
+def write_index(root):
+    """Home page of the repository: a card per tour folder."""
+    cards = []
+    for d in sorted(os.listdir(root)):
+        tj = os.path.join(root, d, "tour.json")
+        if d.startswith(".") or not os.path.isfile(tj):
+            continue
+        with open(tj, encoding="utf-8") as f:
+            t = json.load(f)
+        thumb = t["nodes"][0]["thumbnail"] if t.get("nodes") else ""
+        cards.append('<a href="%s/"><img src="%s/%s" alt="" loading="lazy"><span>%s</span></a>'
+                     % (d, d, thumb, esc(t.get("title") or d)))
+    with open(os.path.join(root, "index.html"), "w", encoding="utf-8") as f:
+        f.write(INDEX_HTML.replace("__CARDS__", "\n".join(cards)))
+    open(os.path.join(root, ".nojekyll"), "w").close()
+
+
+def commit_push(root, message):
+    git(root, "add", "-A")
+    if not git(root, "diff", "--cached", "--quiet", check=False).returncode:
+        return False
+    ident = []
+    if not git(root, "config", "user.email", check=False).stdout.strip():
+        ident = ["-c", "user.name=Tour", "-c", "user.email=tour@localhost"]
+    git(root, *ident, "commit", "-q", "-m", message)
+    git(root, "push", "-q", "-u", "origin", "main")
+    return True
+
+
+def publish(root, repo_url, staging, name, tour_uid, message, remove=False):
+    """Put one tour into its folder of the tours repository (or take it out) and push."""
+    sync_repo(root, repo_url)
+    dst = os.path.join(root, name)
+    tj = os.path.join(dst, "tour.json")
+    if os.path.isfile(tj):
+        with open(tj, encoding="utf-8") as f:
+            other = json.load(f).get("uid")
+        if other and other != tour_uid:
+            raise RuntimeError("Another tour is already online as '%s': choose another Web Name "
+                               "(Tour Settings)" % name)
+    if os.path.isdir(dst):
+        shutil.rmtree(dst)
+    if not remove:
+        shutil.copytree(staging, dst)
+    write_index(root)
+    if not commit_push(root, message):
         return "Nothing changed since the last publish"
-    if fetched and has_local:
-        git(outdir, "pull", "-q", "--rebase", "-X", "theirs", "origin", "main", check=False)
-    git(outdir, "push", "-q", "-u", "origin", "main")
-    return "Published"
+    return "Removed from the web" if remove else "Published"
 
 
 def github_token():
@@ -1173,98 +1236,131 @@ def github_api(token, method, path, body=None):
             return ex.code, {}
 
 
-def publish_github(outdir, name, title, message, status):
-    """Sign in, make the repository (public, as the web host needs), push, and turn on its website."""
+def github_repo(status):
+    """Sign in; find or make the user's tours repository (public: free web hosting needs it)."""
     status("Signing in to GitHub...")
     token, cred = github_token()
     code, me = github_api(token, "GET", "/user")
     if code != 200:
         raise RuntimeError("GitHub sign-in did not work (%s)" % me.get("message", code))
     owner = me["login"]
-    url = "https://%s.github.io/%s/" % (owner.lower(), name)
-    code, repo = github_api(token, "GET", "/repos/%s/%s" % (owner, name))
+    home = "https://%s.github.io/%s/" % (owner.lower(), REPO_NAME)
+    code, repo = github_api(token, "GET", "/repos/%s/%s" % (owner, REPO_NAME))
     if code == 404:
-        status("Making the web space...")
+        status("Making your web space...")
         code, repo = github_api(token, "POST", "/user/repos", {
-            "name": name, "description": title, "homepage": url, "private": False,
+            "name": REPO_NAME, "description": "Virtual tours", "homepage": home, "private": False,
             "has_issues": False, "has_wiki": False, "has_projects": False})
         if code not in (200, 201):
             raise RuntimeError("Could not make the repository (%s)" % repo.get("message", code))
     elif code != 200:
         raise RuntimeError("Could not check the repository (%s)" % repo.get("message", code))
-    elif (repo.get("homepage") or "").rstrip("/") != url.rstrip("/"):
-        # Never overwrite a repository this editor didn't make.
-        raise RuntimeError("You already have a repository called '%s': choose another Web Name "
-                           "(Tour Settings)" % name)
-    # Keep the sign-in for git (it may be new).
+    elif (repo.get("homepage") or "").rstrip("/") != home.rstrip("/"):
+        # Never write into a repository this editor didn't make.
+        raise RuntimeError("You already have a repository called '%s' that isn't a tours repository" % REPO_NAME)
     subprocess.run(["git", "credential", "approve"], input=cred, text=True, capture_output=True,
-                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    status("Uploading...")
-    result = publish(outdir, repo["clone_url"], message)
-    code, pages = github_api(token, "GET", "/repos/%s/%s/pages" % (owner, name))
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # keep a new sign-in
+    return token, owner, repo["clone_url"], home
+
+
+def github_pages_on(token, owner):
+    code, pages = github_api(token, "GET", "/repos/%s/%s/pages" % (owner, REPO_NAME))
     if code == 404:
-        code, pages = github_api(token, "POST", "/repos/%s/%s/pages" % (owner, name),
+        code, pages = github_api(token, "POST", "/repos/%s/%s/pages" % (owner, REPO_NAME),
                                  {"source": {"branch": "main", "path": "/"}})
         if code not in (200, 201, 409):
             raise RuntimeError("Uploaded, but could not turn on the website (%s)" % pages.get("message", code))
-        result = "Published. The first time takes a minute or two to appear"
-    elif code == 200:
-        result += ". Updates appear in about a minute" if result == "Published" else ""
-    return result, url
+        return True
+    return False
 
 
 def online_name(tree):
     return slug(tree.online_name or tree.title or tree.name)
 
 
+def run_publish(tree, remove):
+    """Upload (or remove) this tour in a background thread; the sidebar shows progress."""
+    if not tree.tour_uid:
+        tree.tour_uid = uuid.uuid4().hex
+    name = online_name(tree)
+    base = bpy.utils.user_resource('DATAFILES', path="tours", create=True)
+    staging = os.path.join(base, "staging", name)
+    if not remove:
+        if os.path.isdir(staging):
+            shutil.rmtree(staging)
+        if not export_tour(tree, staging, lambda t, m: None, uid=tree.tour_uid):
+            return False
+    own = tree.repo_url.strip()
+    root = os.path.join(base, "repo-" + (slug(own) if own else "github"))
+    tree.publish_status = "Starting..."
+    tree_name, uid = tree.name, tree.tour_uid
+    msg = ("Remove tour: %s" if remove else "Update tour: %s") % name
+    state = {"status": "Starting...", "url": "", "done": False}
+
+    def status(text):
+        state["status"] = text
+
+    def work():
+        try:
+            if own:
+                url, home = own, pages_url(own)
+            else:
+                token, owner, url, home = github_repo(status)
+            status("Removing..." if remove else "Uploading...")
+            result = publish(root, url, staging, name, uid, msg, remove)
+            if not own and not remove and github_pages_on(token, owner):
+                result = "Published. The first time takes a minute or two to appear"
+            elif result == "Published":
+                result += ". Updates appear in about a minute"
+            state["url"] = "" if remove or not home else home + name + "/"
+            state["status"] = result
+        except Exception as ex:
+            state["status"] = "Failed: %s" % ex
+        state["done"] = True
+
+    def poll():
+        t = bpy.data.node_groups.get(tree_name)
+        if t:
+            t.publish_status = state["status"]
+            if state["done"]:
+                t.publish_url = state["url"]
+        _redraw(None, bpy.context)
+        return None if state["done"] else 0.5
+
+    threading.Thread(target=work, daemon=True).start()
+    bpy.app.timers.register(poll, first_interval=0.5)
+    return True
+
+
 class VIZ_OT_tour_publish(Operator):
-    """Export the tour to the output folder and upload it to the git repository (GitHub Pages serves it)"""
+    """Upload the tour to your tours website (GitHub: one repository for all your tours, a folder each)"""
     bl_idname = "viz_tour.publish"
-    bl_label = "Publish"
+    bl_label = "Publish Online"
+    remove: BoolProperty(options={'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
         tree = active_pano(context)[0]
         return tree is not None and not tree.publish_status.endswith("...")
 
+    @classmethod
+    def description(cls, context, props):
+        return "Take this tour off the web (other tours stay)" if props.remove else cls.__doc__
+
+    def invoke(self, context, event):
+        if self.remove:
+            return context.window_manager.invoke_confirm(
+                self, event, title="Remove '%s' from the web?" % online_name(active_pano(context)[0]),
+                confirm_text="Remove")
+        return self.execute(context)
+
     def execute(self, context):
-        tree = active_pano(context)[0]
         if not shutil.which("git"):
             self.report({'ERROR'}, "Publishing needs Git: install it from git-scm.com, then try again")
             return {'CANCELLED'}
-        name = online_name(tree)
-        outdir = bpy.utils.user_resource('DATAFILES', path=os.path.join("tours", name), create=True)
-        if not export_tour(tree, outdir, self.report):
+        if not run_publish(active_pano(context)[0], self.remove):
+            self.report({'ERROR'}, "No panoramas with images")
             return {'CANCELLED'}
-        own = tree.repo_url.strip()
-        tree.publish_status = "Starting..."
-        tree.publish_url = pages_url(own) if own else ""
-        tree_name, title, msg = tree.name, tree.title, "Update tour: %s" % tree.title
-        state = {"status": "Starting...", "url": tree.publish_url, "done": False}
-
-        def status(text):
-            state["status"] = text
-
-        def work():
-            try:
-                if own:
-                    status("Uploading...")
-                    state["status"] = publish(outdir, own, msg)
-                else:
-                    state["status"], state["url"] = publish_github(outdir, name, title, msg, status)
-            except Exception as ex:
-                state["status"] = "Failed: %s" % ex
-            state["done"] = True
-
-        def poll():
-            t = bpy.data.node_groups.get(tree_name)
-            if t:
-                t.publish_status, t.publish_url = state["status"], state["url"]
-            _redraw(None, bpy.context)
-            return None if state["done"] else 0.5
-
-        threading.Thread(target=work, daemon=True).start()
-        bpy.app.timers.register(poll, first_interval=0.5)
         return {'FINISHED'}
 
 
@@ -1349,8 +1445,10 @@ class VIZ_PT_tour(_TourPanel, Panel):
         if tree.publish_status:
             box.label(text=tree.publish_status,
                       icon='ERROR' if tree.publish_status.startswith("Failed") else 'INFO')
-        if tree.publish_url and not tree.publish_status.startswith(("Failed", "Uploading")):
-            box.operator("viz_tour.open_url", text=tree.publish_url, icon='WORLD').url = tree.publish_url
+        if tree.publish_url and not tree.publish_status.endswith("..."):
+            row = box.row(align=True)
+            row.operator("viz_tour.open_url", text=tree.publish_url, icon='WORLD').url = tree.publish_url
+            row.operator("viz_tour.publish", text="", icon='TRASH').remove = True
 
 
 class VIZ_PT_tour_list(_TourPanel, Panel):

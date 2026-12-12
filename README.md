@@ -500,11 +500,12 @@ equirectangular images (renders from any renderer), independent of the scene. Co
 - **Preview** exports to a temporary folder and opens it in the browser (served on this
   computer). **Export** writes the static site (`index.html`, `tour.json`, `panos/`, `thumbs/`)
   to upload to any web host. The viewer library loads from a public CDN.
-- **Publish Online:** one click. The first time it asks you to sign in to GitHub (free account);
-  it then makes a public repository named after the tour, uploads it and turns on its website:
-  `https://<your name>.github.io/<tour name>/`. Publishing again uploads only the changes. Needs
-  Git installed. Tour Settings: Web Name (the end of the address) and Own Repository (any
-  other git host, set up by you). It never overwrites a repository it didn't make.
+- **Publish Online:** one click. The first time it asks you to sign in to GitHub (free account)
+  and makes one public repository, `tours`, for all your tours: each tour is a folder, with a home
+  page listing them (`https://<your name>.github.io/tours/`, a tour at `.../tours/<tour name>/`).
+  Publishing again uploads only the changes; the bin button takes a tour off the web. Needs Git
+  installed. Tour Settings: Web Name (the tour's folder) and Own Repository (any other git host).
+  It never writes into a repository it didn't make, or over another tour with the same name.
 - Test: `tests/python/bl_viz_tour_editor.py <panorama folder> <output folder>` (ends with
   `RESULT: ALL PASSED`).
 
