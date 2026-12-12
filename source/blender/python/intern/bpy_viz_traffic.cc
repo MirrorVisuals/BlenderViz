@@ -205,6 +205,10 @@ struct Track {
   /* Through a roundabout: on the ring from ring_in to ring_out along the path, starting at the ring
    * coordinate ring_x0 (metres round the ring, in the way cars circle). */
   double ring_in = -1.0, ring_out = -1.0, ring_x0 = 0.0;
+  /* A bike on a roundabout's cycle lane (ring_band 1): its own ring, of radius ring_r, apart from
+   * the cars'. */
+  double ring_r = 0.0;
+  int ring_band = 0;
   std::vector<V3> pts;
   std::vector<double> acc;
 
@@ -796,7 +800,7 @@ struct Sim {
       on[c.track].push_back(ci);
       double x_;
       if (ring_x(c, x_)) {
-        ring_on[tracks[c.track].junction].push_back(ci);
+        ring_on[ring_slot(tracks[c.track])].push_back(ci);
       }
       if (c.lc.active && c.lc.moving && c.lc.from != c.track) {
         on[c.lc.from].push_back(ci);
@@ -951,8 +955,9 @@ struct Sim {
       }
       bool in_way = false;
       const auto over = [&](const Car &b, double dist) {
-        /* b's centre dist before the crossing point: its body on it (or about to be, slowly). */
-        return dist > -(b.L / 2 + 2.0) && dist < b.L / 2 + 2.0;
+        /* b's centre dist before the crossing point: its body on it (or about to be, slowly); one
+         * standing still short of it, waiting for us, is not. */
+        return dist > -(b.L / 2 + 2.0) && dist < b.L / 2 + (b.v < 0.3 ? 0.6 : 2.0);
       };
       for (int bi : on[ot]) {
         if (over(cars[bi], so - cars[bi].s)) {
@@ -1021,6 +1026,17 @@ struct Sim {
 
   /** Where a car on a path through a roundabout is round its ring (metres, the way cars circle),
    * while it is on the ring or just entering or leaving it. */
+  /** Which ring a path through a roundabout is on: the cars' or the cycle lane's round them. */
+  int ring_slot(const Track &tr) const
+  {
+    return tr.junction * 2 + (tr.ring_band ? 1 : 0);
+  }
+  /** How far round the ring a path is on. */
+  double ring_len(const Track &tr) const
+  {
+    return 2.0 * M_PI_VIZ * (tr.ring_r > 0.0 ? tr.ring_r : juncs[tr.junction].ring_r);
+  }
+
   bool ring_x(const Car &c, double &x) const
   {
     const Track &tr = tracks[c.track];
@@ -1029,7 +1045,7 @@ struct Sim {
     }
     /* Coming in or going out it is at an angle to the ring: count it on less far, and for less
      * long on a small ring. */
-    const double C = 2.0 * M_PI_VIZ * juncs[tr.junction].ring_r;
+    const double C = ring_len(tr);
     if (c.s < tr.ring_in - std::min(7.0, 0.15 * C) || c.s > tr.ring_out + std::min(3.0, 0.1 * C)) {
       return false;
     }
@@ -1048,8 +1064,8 @@ struct Sim {
     if (!ring_x(c, x)) {
       return -1;
     }
-    const int j = tracks[c.track].junction;
-    const double C = 2.0 * M_PI_VIZ * juncs[j].ring_r;
+    const int j = ring_slot(tracks[c.track]);
+    const double C = ring_len(tracks[c.track]);
     int best = -1;
     double bd = std::min(40.0, 0.5 * C);
     for (int oi : ring_on[j]) {
@@ -1116,7 +1132,7 @@ struct Sim {
     if (tn.junction < 0 || tn.ring_in < 0.0) {
       return true;
     }
-    const double C = 2.0 * M_PI_VIZ * juncs[tn.junction].ring_r;
+    const double C = ring_len(tn);
     const Car &c = cars[ci];
     /* How long c takes to be on the ring, from where it is now (pulling away at about 2 m/s2). */
     const double dist = tracks[c.track].length - c.s + tn.ring_in + c.L / 2;
@@ -1126,7 +1142,9 @@ struct Sim {
     /* One at a time from each arm: a bike and a car side by side wait for each other. */
     for (size_t k = 0; k < tracks.size(); k++) {
       const Track &tk = tracks[k];
-      if (tk.lane || tk.junction != tn.junction || tk.arm_in != tn.arm_in || int(k) == c.track) {
+      if (tk.lane || tk.junction != tn.junction || tk.arm_in != tn.arm_in || int(k) == c.track ||
+          tk.ring_band != tn.ring_band)
+      {
         continue;
       }
       for (int oi : on[k]) {
@@ -1146,7 +1164,7 @@ struct Sim {
         }
       }
     }
-    for (int oi : ring_on[tn.junction]) {
+    for (int oi : ring_on[ring_slot(tn)]) {
       if (oi == ci) {
         continue;
       }
@@ -2505,7 +2523,7 @@ struct Sim {
     }
     on.assign(tracks.size(), {});
     merging.assign(tracks.size(), {});
-    ring_on.assign(juncs.size(), {});
+    ring_on.assign(juncs.size() * 2, {});
     for (int i = 0; i < int(tracks.size()); i++) {
       if (!tracks[i].lane) {
         merging[tracks[i].exit].push_back(i);
@@ -3370,6 +3388,8 @@ static bool read_sim(PyObject *desc, Sim &sim)
       t.ring_in = R.num(d, "ring_in", -1.0);
       t.ring_out = R.num(d, "ring_out", -1.0);
       t.ring_x0 = R.num(d, "ring_x0", 0.0);
+      t.ring_r = R.num(d, "ring_r", 0.0);
+      t.ring_band = int(R.num(d, "ring_band", 0.0));
       t.src = R.integer(d, "src", -1);
       {
         PyObject *bc = PyDict_GetItemString(d, "bike_conf");
