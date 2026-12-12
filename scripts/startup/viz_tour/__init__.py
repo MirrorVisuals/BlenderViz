@@ -297,6 +297,7 @@ class VizTourTree(NodeTree):
     use_existing: BoolProperty(name="Use Existing Repository", description="Allow publishing into a repository "
                                "this editor didn't make: the tour goes in its own folder, nothing else is touched")
     publish_home: StringProperty()
+    publish_clash: BoolProperty()
     publish_status: StringProperty()
     tour_uid: StringProperty()
     publish_url: StringProperty()
@@ -1197,8 +1198,12 @@ def commit_push(root, message, branch="main"):
     return True
 
 
+class TourClash(RuntimeError):
+    pass
+
+
 def publish(root, repo_url, staging, name, tour_uid, message, remove=False, title="Virtual Tours",
-            branch="main", subdir="", own_site=True):
+            branch="main", subdir="", own_site=True, replace=False):
     """Put one tour into its folder of the tours repository (or take it out) and push.
     own_site: the repository is a tours site (gets the home page); otherwise only the tour folder changes."""
     sync_repo(root, repo_url, branch)
@@ -1209,9 +1214,10 @@ def publish(root, repo_url, staging, name, tour_uid, message, remove=False, titl
     if os.path.isfile(tj):
         with open(tj, encoding="utf-8") as f:
             other = json.load(f).get("uid")
-        if other and other != tour_uid:
-            raise RuntimeError("Another tour is already online as '%s': choose another Web Name "
-                               "(Tour Settings)" % name)
+        if other and other != tour_uid and not replace:
+            raise TourClash("A tour called '%s' is already online. If it is this tour (published before "
+                            "from another file or before saving), press Replace Online Tour. Otherwise "
+                            "choose another Web Name (Tour Settings)" % name)
     if os.path.isdir(dst):
         shutil.rmtree(dst)
     if not remove:
@@ -1356,21 +1362,26 @@ def online_name(tree):
 _busy = set()
 
 
-def show_error(title, text):
+def show_error(title, text, replace_tree=""):
     import textwrap
 
     def draw(menu, context):
         for line in textwrap.wrap(text, 70):
             menu.layout.label(text=line)
+        if replace_tree:
+            menu.layout.separator()
+            op = menu.layout.operator("viz_tour.publish", text="Replace Online Tour", icon='FILE_REFRESH')
+            op.replace, op.tree_name = True, replace_tree
     try:
         bpy.context.window_manager.popup_menu(draw, title=title, icon='ERROR')
     except Exception:
         print(title + ": " + text)
 
 
-def run_publish(tree, remove):
+def run_publish(tree, remove, replace=False):
     """Upload (or remove) this tour in a background thread; the sidebar shows progress."""
-    if not tree.tour_uid:
+    new_uid = not tree.tour_uid
+    if new_uid:
         tree.tour_uid = uuid.uuid4().hex
     name = online_name(tree)
     base = bpy.utils.user_resource('DATAFILES', path="tours", create=True)
@@ -1402,14 +1413,19 @@ def run_publish(tree, remove):
             home = info["home"]
             status("Removing..." if remove else "Uploading...")
             result = publish(root, info["clone_url"], staging, name, uid, msg, remove, site_title(site),
-                             info["branch"], info["subdir"], info["own_site"])
+                             info["branch"], info["subdir"], info["own_site"], replace)
             if not own and not remove and github_pages_on(info):
                 result = "Published. The first time takes a minute or two to appear"
             elif result == "Published":
                 result += ". Updates appear in about a minute"
+            if new_uid and not remove:
+                result += ". Save the .blend file so later changes update this same tour"
             state["url"] = "" if remove or not home else home + name + "/"
             state["home"] = (home or "") if info["own_site"] else ""
             state["status"] = result
+        except TourClash as ex:
+            state["status"] = "Failed: %s" % ex
+            state["clash"] = True
         except Exception as ex:
             state["status"] = "Failed: %s" % ex
         state["done"] = True
@@ -1425,8 +1441,10 @@ def run_publish(tree, remove):
         _redraw(None, bpy.context)
         if state["done"]:
             _busy.discard(tree_name)
+            if t:
+                t.publish_clash = bool(state.get("clash"))
             if state["status"].startswith("Failed"):
-                show_error("Publish failed", state["status"][8:])
+                show_error("Publish failed", state["status"][8:], tree_name if state.get("clash") else "")
             return None
         return 0.5
 
@@ -1440,28 +1458,45 @@ class VIZ_OT_tour_publish(Operator):
     bl_idname = "viz_tour.publish"
     bl_label = "Publish Online"
     remove: BoolProperty(options={'SKIP_SAVE'})
+    replace: BoolProperty(options={'SKIP_SAVE'})
+    tree_name: StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
+
+    def tree(self, context):
+        t = bpy.data.node_groups.get(self.tree_name) if self.tree_name else active_pano(context)[0]
+        return t if t is not None and t.bl_idname == TREE else None
 
     @classmethod
     def poll(cls, context):
         tree = active_pano(context)[0]
-        return tree is not None and tree.name not in _busy
+        return tree is None or tree.name not in _busy
 
     @classmethod
     def description(cls, context, props):
+        if props.replace:
+            return "Overwrite the tour online with the same name with this one"
         return "Take this tour off the web (other tours stay)" if props.remove else cls.__doc__
 
     def invoke(self, context, event):
+        tree = self.tree(context)
+        if tree is None or tree.name in _busy:
+            return {'CANCELLED'}
         if self.remove:
             return context.window_manager.invoke_confirm(
-                self, event, title="Remove '%s' from the web?" % online_name(active_pano(context)[0]),
-                confirm_text="Remove")
+                self, event, title="Remove '%s' from the web?" % online_name(tree), confirm_text="Remove")
+        if self.replace:
+            return context.window_manager.invoke_confirm(
+                self, event, title="Replace the online tour '%s' with this one?" % online_name(tree),
+                confirm_text="Replace")
         return self.execute(context)
 
     def execute(self, context):
         if not shutil.which("git"):
             self.report({'ERROR'}, "Publishing needs Git: install it from git-scm.com, then try again")
             return {'CANCELLED'}
-        if not run_publish(active_pano(context)[0], self.remove):
+        tree = self.tree(context)
+        if tree is None or tree.name in _busy:
+            return {'CANCELLED'}
+        if not run_publish(tree, self.remove, self.replace):
             self.report({'ERROR'}, "No panoramas with images")
             return {'CANCELLED'}
         return {'FINISHED'}
@@ -1623,6 +1658,8 @@ class VIZ_PT_tour(_TourPanel, Panel):
         if tree.publish_status:
             draw_wrapped(box, tree.publish_status, context,
                          'ERROR' if tree.publish_status.startswith("Failed") else 'INFO')
+            if tree.publish_clash and tree.name not in _busy:
+                box.operator("viz_tour.publish", text="Replace Online Tour", icon='FILE_REFRESH').replace = True
         if tree.publish_url and tree.name not in _busy:
             row = box.row(align=True)
             row.operator("viz_tour.open_url", text=tree.publish_url, icon='WORLD').url = tree.publish_url
