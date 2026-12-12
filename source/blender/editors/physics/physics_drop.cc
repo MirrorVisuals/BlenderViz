@@ -1,0 +1,1067 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup editor_physics
+ * \brief Physics drop: let objects fall onto the scene and settle.
+ *
+ * Both operators run a temporary Bullet world that lives only while the operator runs. The
+ * scene's own rigid body world is not touched, nothing is cached or baked, and the result is
+ * just the new object transforms (one undo step).
+ *
+ * - #OBJECT_OT_physics_drop: the selected objects fall onto everything else that is visible.
+ * - #OBJECT_OT_physics_drop_spray: click and drag in the viewport to drop copies (linked
+ *   duplicates) of the selected objects at the cursor.
+ */
+
+#include <fmt/format.h>
+
+#include "MEM_guardedalloc.h"
+
+#include "DNA_mesh_types.h"
+#include "DNA_object_types.h"
+#include "DNA_scene_types.h"
+#include "DNA_screen_types.h"
+#include "DNA_space_types.h"
+#include "DNA_userdef_types.h"
+#include "DNA_view3d_types.h"
+
+#include "BLI_kdopbvh.hh"
+#include "BLI_math_geom.h"
+#include "BLI_math_matrix.h"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_rotation.h"
+#include "BLI_math_vector.h"
+#include "BLI_math_vector.hh"
+#include "BLI_rand.hh"
+#include "BLI_rect.h"
+#include "BLI_set.hh"
+#include "BLI_time.h"
+#include "BLI_vector.hh"
+
+#include "BLT_translation.hh"
+
+#include "BKE_context.hh"
+#include "BKE_layer.hh"
+#include "BKE_mesh.hh"
+#include "BKE_object.hh"
+#include "BKE_report.hh"
+#include "BKE_screen.hh"
+
+#include "DEG_depsgraph.hh"
+#include "DEG_depsgraph_build.hh"
+#include "DEG_depsgraph_query.hh"
+
+#include "RNA_access.hh"
+#include "RNA_define.hh"
+
+#include "WM_api.hh"
+#include "WM_types.hh"
+
+#include "ED_object.hh"
+#include "ED_screen.hh"
+#include "ED_transform_snap_object_context.hh"
+#include "ED_view3d.hh"
+
+#include "UI_resources.hh"
+
+#ifdef WITH_BULLET
+#  include "RBI_api.h"
+#endif
+
+#include "physics_intern.hh"
+
+namespace blender {
+
+/* -------------------------------------------------------------------- */
+/** \name Settings
+ * \{ */
+
+enum eDropShape {
+  DROP_SHAPE_CONVEX_HULL = 0,
+  DROP_SHAPE_BOX = 1,
+  DROP_SHAPE_SPHERE = 2,
+};
+
+static const EnumPropertyItem drop_shape_items[] = {
+    {DROP_SHAPE_CONVEX_HULL,
+     "CONVEX_HULL",
+     ICON_MESH_ICOSPHERE,
+     "Convex Hull",
+     "Collide with the convex hull of the object (good for most props)"},
+    {DROP_SHAPE_BOX, "BOX", ICON_MESH_CUBE, "Box", "Collide with the bounding box"},
+    {DROP_SHAPE_SPHERE, "SPHERE", ICON_MESH_UVSPHERE, "Sphere", "Collide as a sphere (rolls)"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+enum eDropRotation {
+  DROP_ROTATION_KEEP = 0,
+  DROP_ROTATION_YAW = 1,
+  DROP_ROTATION_FULL = 2,
+};
+
+static const EnumPropertyItem drop_rotation_items[] = {
+    {DROP_ROTATION_KEEP, "KEEP", 0, "Keep", "Copies start with the rotation of their source"},
+    {DROP_ROTATION_YAW, "YAW", 0, "Random Turn", "Copies start turned randomly around Z"},
+    {DROP_ROTATION_FULL, "FULL", 0, "Random", "Copies start at any rotation"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static void physics_drop_common_props(wmOperatorType *ot)
+{
+  RNA_def_enum(ot->srna,
+               "shape",
+               drop_shape_items,
+               DROP_SHAPE_CONVEX_HULL,
+               "Shape",
+               "Collision shape of the falling objects");
+  RNA_def_float(ot->srna,
+                "friction",
+                0.6f,
+                0.0f,
+                FLT_MAX,
+                "Friction",
+                "How much the objects resist sliding",
+                0.0f,
+                1.0f);
+  RNA_def_float(ot->srna,
+                "bounciness",
+                0.0f,
+                0.0f,
+                FLT_MAX,
+                "Bounciness",
+                "How much the objects bounce off surfaces",
+                0.0f,
+                1.0f);
+  RNA_def_float(ot->srna,
+                "time_limit",
+                10.0f,
+                0.1f,
+                120.0f,
+                "Time Limit",
+                "Stop the simulation after this many seconds",
+                0.5f,
+                30.0f);
+}
+
+/** \} */
+
+#ifdef WITH_BULLET
+
+/* -------------------------------------------------------------------- */
+/** \name Physics World
+ * \{ */
+
+/** Bullet works best with fixed sub-steps, small enough for thin surfaces. */
+static constexpr float DROP_SUB_STEP = 1.0f / 240.0f;
+/** Simulation step of the non-interactive (exec) drop. */
+static constexpr float DROP_EXEC_STEP = 1.0f / 60.0f;
+/** Hull input is sub-sampled to this many points, a hull never needs more. */
+static constexpr int DROP_HULL_POINTS_MAX = 4096;
+/** Velocities below these count as settled. */
+static constexpr float DROP_SETTLE_LINEAR = 0.02f;
+static constexpr float DROP_SETTLE_ANGULAR = 0.05f;
+/** Simulated seconds all bodies have to stay settled before the drop ends by itself. */
+static constexpr float DROP_SETTLE_TIME = 0.5f;
+
+struct DropBody {
+  /** Original object. */
+  Object *ob = nullptr;
+  rbCollisionShape *shape = nullptr;
+  rbRigidBody *body = nullptr;
+  /** Shape center in the object's scaled local space: the body sits there. */
+  float3 center = float3(0.0f);
+  float3 scale = float3(1.0f);
+  /** True for copies made by the spray, they are removed again on cancel. */
+  bool spawned = false;
+
+  /* Transform before the drop, restored on cancel. */
+  float3 orig_loc;
+  float3 orig_rot;
+  float4 orig_quat;
+  float3 orig_rot_axis;
+  float orig_rot_angle;
+  float3 orig_scale;
+};
+
+/** Source object of the spray. */
+struct DropTemplate {
+  Object *ob = nullptr;
+  /** Object space points of the evaluated geometry (unscaled, sub-sampled). */
+  Vector<float3> points;
+};
+
+struct PhysicsDrop {
+  rbDynamicsWorld *world = nullptr;
+  rbCollisionShape *ground_shape = nullptr;
+  rbRigidBody *ground_body = nullptr;
+  Vector<DropBody> bodies;
+
+  int shape_type = DROP_SHAPE_CONVEX_HULL;
+  float friction = 0.6f;
+  float bounciness = 0.0f;
+  float time_limit = 10.0f;
+
+  /** Simulated time, and how long all bodies have been settled. */
+  float time = 0.0f;
+  float settled_time = 0.0f;
+
+  /* Modal state. */
+  wmTimer *timer = nullptr;
+  ScrArea *area = nullptr;
+  ARegion *region = nullptr;
+
+  /* Spray. */
+  Vector<DropTemplate> templates;
+  ed::transform::SnapObjectContext *snap_context = nullptr;
+  RandomNumberGenerator rng;
+  bool spraying = false;
+  float2 mval = float2(0.0f);
+  float spray_accum = 0.0f;
+  float drop_height = 1.0f;
+  float radius = 0.5f;
+  float rate = 10.0f;
+  int rotation = DROP_ROTATION_FULL;
+  float random_scale = 0.0f;
+};
+
+static void drop_settings_from_op(PhysicsDrop &pd, wmOperator *op)
+{
+  pd.shape_type = RNA_enum_get(op->ptr, "shape");
+  pd.friction = RNA_float_get(op->ptr, "friction");
+  pd.bounciness = RNA_float_get(op->ptr, "bounciness");
+  pd.time_limit = RNA_float_get(op->ptr, "time_limit");
+}
+
+static void drop_world_create(PhysicsDrop &pd, const Scene *scene)
+{
+  float3 gravity(0.0f, 0.0f, -9.81f);
+  if (scene->physics_settings.flag & PHYS_GLOBAL_GRAVITY) {
+    gravity = float3(scene->physics_settings.gravity);
+  }
+  if (math::length_squared(gravity) < 1e-6f) {
+    gravity = float3(0.0f, 0.0f, -9.81f);
+  }
+  pd.world = RB_dworld_new(gravity);
+  RB_dworld_set_solver_iterations(pd.world, 10);
+  RB_dworld_set_split_impulse(pd.world, true);
+}
+
+/**
+ * Merge every visible mesh (instances included) that is not dropped into one static triangle
+ * mesh in world space. One shape keeps the broad-phase small, also for large scatters.
+ */
+static void drop_ground_create(PhysicsDrop &pd,
+                               Depsgraph *depsgraph,
+                               const Set<const Object *> &skip)
+{
+  Vector<float3> positions;
+  Vector<int3> tris;
+
+  DEGObjectIterSettings deg_iter_settings = {nullptr};
+  deg_iter_settings.depsgraph = depsgraph;
+  deg_iter_settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY |
+                            DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET | DEG_ITER_OBJECT_FLAG_VISIBLE |
+                            DEG_ITER_OBJECT_FLAG_DUPLI;
+  DEG_OBJECT_ITER_BEGIN (&deg_iter_settings, ob_eval) {
+    const bool is_dupli = data_.dupli_object_current != nullptr;
+    const Object *owner = is_dupli ? DEG_get_original(data_.dupli_parent) :
+                                     DEG_get_original(ob_eval);
+    if (skip.contains(owner)) {
+      continue;
+    }
+    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob_eval);
+    if (mesh == nullptr || mesh->faces_num == 0) {
+      continue;
+    }
+    const float4x4 &obmat = ob_eval->object_to_world();
+    const int offset = int(positions.size());
+    for (const float3 &co : mesh->vert_positions()) {
+      positions.append(math::transform_point(obmat, co));
+    }
+    const Span<int> corner_verts = mesh->corner_verts();
+    for (const int3 &tri : mesh->corner_tris()) {
+      tris.append(int3(corner_verts[tri[0]] + offset,
+                       corner_verts[tri[1]] + offset,
+                       corner_verts[tri[2]] + offset));
+    }
+  }
+  DEG_OBJECT_ITER_END;
+
+  if (tris.is_empty()) {
+    return;
+  }
+
+  rbMeshData *mesh_data = RB_trimesh_data_new(int(tris.size()), int(positions.size()));
+  RB_trimesh_add_vertices(mesh_data,
+                          reinterpret_cast<float *>(positions.data()),
+                          int(positions.size()),
+                          sizeof(float3));
+  for (const int i : tris.index_range()) {
+    RB_trimesh_add_triangle_indices(mesh_data, i, UNPACK3(tris[i]));
+  }
+  RB_trimesh_finish(mesh_data);
+
+  pd.ground_shape = RB_shape_new_trimesh(mesh_data);
+  RB_shape_set_margin(pd.ground_shape, 0.0f);
+
+  const float3 zero(0.0f);
+  const float4 unit_quat(1.0f, 0.0f, 0.0f, 0.0f);
+  pd.ground_body = RB_body_new(pd.ground_shape, zero, unit_quat);
+  RB_body_set_mass(pd.ground_body, 0.0f);
+  RB_body_set_friction(pd.ground_body, pd.friction);
+  RB_body_set_restitution(pd.ground_body, pd.bounciness);
+  RB_dworld_add_body(pd.world, pd.ground_body, 1);
+}
+
+/** Object space points that describe the shape of an object (for the hull and the bounds). */
+static Vector<float3> drop_object_points(const Depsgraph *depsgraph, Object *ob)
+{
+  Vector<float3> points;
+  const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+  if (ob_eval == nullptr) {
+    return points;
+  }
+  if (const Mesh *mesh = BKE_object_get_evaluated_mesh(ob_eval)) {
+    const Span<float3> positions = mesh->vert_positions();
+    const int step = std::max(1, int(positions.size()) / DROP_HULL_POINTS_MAX);
+    for (int i = 0; i < positions.size(); i += step) {
+      points.append(positions[i]);
+    }
+  }
+  if (points.is_empty()) {
+    if (const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_get(ob_eval)) {
+      for (int i = 0; i < 8; i++) {
+        points.append(float3((i & 1) ? bounds->max.x : bounds->min.x,
+                             (i & 2) ? bounds->max.y : bounds->min.y,
+                             (i & 4) ? bounds->max.z : bounds->min.z));
+      }
+    }
+  }
+  return points;
+}
+
+/**
+ * Add a falling body for \a ob, which is placed at \a obmat.
+ * \return false when the object has no shape to collide with.
+ */
+static bool drop_body_add(PhysicsDrop &pd,
+                          Object *ob,
+                          const Span<float3> points,
+                          const float4x4 &obmat,
+                          const bool spawned)
+{
+  if (points.is_empty()) {
+    return false;
+  }
+
+  float3 loc, size;
+  float rmat[3][3];
+  float4 quat;
+  mat4_to_loc_rot_size(loc, rmat, size, obmat.ptr());
+  mat3_normalized_to_quat(quat, rmat);
+
+  /* The scale goes into the shape, so the body itself is rigid. */
+  Vector<float3> scaled(points.size());
+  float3 min(FLT_MAX), max(-FLT_MAX);
+  for (const int i : points.index_range()) {
+    scaled[i] = points[i] * size;
+    math::min_max(scaled[i], min, max);
+  }
+  const float3 center = math::midpoint(min, max);
+  const float3 extent = math::max(max - min, float3(1e-4f));
+  for (float3 &co : scaled) {
+    co -= center;
+  }
+  const float margin = std::clamp(0.1f * math::reduce_min(extent), 0.001f, 0.04f);
+
+  rbCollisionShape *shape = nullptr;
+  switch (pd.shape_type) {
+    case DROP_SHAPE_BOX:
+      shape = RB_shape_new_box(extent.x * 0.5f, extent.y * 0.5f, extent.z * 0.5f);
+      break;
+    case DROP_SHAPE_SPHERE:
+      shape = RB_shape_new_sphere(math::reduce_add(extent) / 6.0f);
+      break;
+    case DROP_SHAPE_CONVEX_HULL:
+    default: {
+      bool can_embed = true;
+      shape = RB_shape_new_convex_hull(reinterpret_cast<const float *>(scaled.data()),
+                                       sizeof(float3),
+                                       int(scaled.size()),
+                                       margin,
+                                       &can_embed);
+      break;
+    }
+  }
+  RB_shape_set_margin(shape, margin);
+
+  float3 body_loc = center;
+  mul_qt_v3(quat, body_loc);
+  body_loc += loc;
+
+  DropBody db;
+  db.ob = ob;
+  db.shape = shape;
+  db.center = center;
+  db.scale = size;
+  db.spawned = spawned;
+  db.orig_loc = float3(ob->loc);
+  db.orig_rot = float3(ob->rot);
+  db.orig_quat = float4(ob->quat);
+  db.orig_rot_axis = float3(ob->rotAxis);
+  db.orig_rot_angle = ob->rotAngle;
+  db.orig_scale = float3(ob->scale);
+
+  db.body = RB_body_new(shape, body_loc, quat);
+  /* Mass from the volume, so big things push small things and not the other way round. */
+  RB_body_set_mass(db.body, std::max(extent.x * extent.y * extent.z * 100.0f, 0.001f));
+  RB_body_set_friction(db.body, pd.friction);
+  RB_body_set_restitution(db.body, pd.bounciness);
+  RB_body_set_damping(db.body, 0.04f, 0.1f);
+  RB_body_set_sleep_thresh(db.body, DROP_SETTLE_LINEAR, DROP_SETTLE_ANGULAR);
+  RB_dworld_add_body(pd.world, db.body, 1);
+
+  pd.bodies.append(db);
+  pd.settled_time = 0.0f;
+  return true;
+}
+
+/** Write the simulated transform back to the object. */
+static void drop_body_apply(const DropBody &db)
+{
+  float3 loc;
+  float4 quat;
+  RB_body_get_position(db.body, loc);
+  RB_body_get_orientation(db.body, quat);
+
+  float3 offset = db.center;
+  mul_qt_v3(quat, offset);
+  loc -= offset;
+
+  float mat[4][4];
+  loc_quat_size_to_mat4(mat, loc, quat, db.scale);
+  BKE_object_apply_mat4(db.ob, mat, true, true);
+  DEG_id_tag_update(&db.ob->id, ID_RECALC_TRANSFORM);
+}
+
+static void drop_body_restore(const DropBody &db)
+{
+  Object *ob = db.ob;
+  copy_v3_v3(ob->loc, db.orig_loc);
+  copy_v3_v3(ob->rot, db.orig_rot);
+  copy_v4_v4(ob->quat, db.orig_quat);
+  copy_v3_v3(ob->rotAxis, db.orig_rot_axis);
+  ob->rotAngle = db.orig_rot_angle;
+  copy_v3_v3(ob->scale, db.orig_scale);
+  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+}
+
+/** Step the world by \a dt seconds and write the transforms back. */
+static void drop_step(PhysicsDrop &pd, const float dt)
+{
+  RB_dworld_step_simulation(pd.world, dt, int(dt / DROP_SUB_STEP) + 2, DROP_SUB_STEP);
+  pd.time += dt;
+
+  bool settled = true;
+  for (const DropBody &db : pd.bodies) {
+    float3 lin, ang;
+    RB_body_get_linear_velocity(db.body, lin);
+    RB_body_get_angular_velocity(db.body, ang);
+    if (math::length(lin) > DROP_SETTLE_LINEAR || math::length(ang) > DROP_SETTLE_ANGULAR) {
+      settled = false;
+    }
+    drop_body_apply(db);
+  }
+  pd.settled_time = settled ? pd.settled_time + dt : 0.0f;
+}
+
+static bool drop_is_done(const PhysicsDrop &pd)
+{
+  return pd.settled_time >= DROP_SETTLE_TIME || pd.time >= pd.time_limit;
+}
+
+static void drop_world_free(PhysicsDrop &pd)
+{
+  for (DropBody &db : pd.bodies) {
+    RB_dworld_remove_body(pd.world, db.body);
+    RB_body_delete(db.body);
+    RB_shape_delete(db.shape);
+  }
+  pd.bodies.clear();
+  if (pd.ground_body) {
+    RB_dworld_remove_body(pd.world, pd.ground_body);
+    RB_body_delete(pd.ground_body);
+    RB_shape_delete(pd.ground_shape);
+    pd.ground_body = nullptr;
+    pd.ground_shape = nullptr;
+  }
+  if (pd.world) {
+    RB_dworld_delete(pd.world);
+    pd.world = nullptr;
+  }
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Modal Helpers (shared by both operators)
+ * \{ */
+
+static void drop_exit(bContext *C, wmOperator *op)
+{
+  PhysicsDrop *pd = static_cast<PhysicsDrop *>(op->customdata);
+  if (pd == nullptr) {
+    return;
+  }
+  if (pd->timer) {
+    WM_event_timer_remove(CTX_wm_manager(C), CTX_wm_window(C), pd->timer);
+  }
+  if (pd->snap_context) {
+    ed::transform::snap_object_context_destroy(pd->snap_context);
+  }
+  drop_world_free(*pd);
+  ED_workspace_status_text(C, nullptr);
+  if (pd->region) {
+    ED_region_tag_redraw(pd->region);
+  }
+  MEM_delete(pd);
+  op->customdata = nullptr;
+}
+
+static void drop_cancel(bContext *C, wmOperator *op)
+{
+  PhysicsDrop *pd = static_cast<PhysicsDrop *>(op->customdata);
+  if (pd) {
+    Main *bmain = CTX_data_main(C);
+    Scene *scene = CTX_data_scene(C);
+    Vector<Object *> spawned;
+    for (const DropBody &db : pd->bodies) {
+      if (db.spawned) {
+        spawned.append(db.ob);
+      }
+      else {
+        drop_body_restore(db);
+      }
+    }
+    /* Free the bodies before the objects they point to. */
+    drop_world_free(*pd);
+    for (Object *ob : spawned) {
+      ed::object::base_free_and_unlink(bmain, scene, ob);
+    }
+    if (!spawned.is_empty()) {
+      DEG_relations_tag_update(bmain);
+    }
+    WM_event_add_notifier(C, NC_SCENE | ND_OB_ACTIVE, scene);
+  }
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
+  drop_exit(C, op);
+}
+
+static wmOperatorStatus drop_finish(bContext *C, wmOperator *op)
+{
+  drop_exit(C, op);
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
+  return OPERATOR_FINISHED;
+}
+
+/**
+ * The operator can be started from the sidebar, then the event region is not the viewport.
+ * Find the main viewport region of the area.
+ */
+static bool drop_modal_begin(bContext *C, wmOperator *op, PhysicsDrop *pd)
+{
+  pd->area = CTX_wm_area(C);
+  if (pd->area == nullptr || pd->area->spacetype != SPACE_VIEW3D) {
+    BKE_report(op->reports, RPT_ERROR, "Run the physics drop from a 3D Viewport");
+    return false;
+  }
+  pd->region = BKE_area_find_region_type(pd->area, RGN_TYPE_WINDOW);
+  if (pd->region == nullptr) {
+    return false;
+  }
+  pd->timer = WM_event_timer_add(CTX_wm_manager(C), CTX_wm_window(C), TIMER, 1.0 / 60.0);
+  WM_event_add_modal_handler(C, op);
+  return true;
+}
+
+static bool drop_event_is_navigation(const wmEvent *event)
+{
+  return ISMOUSE_WHEEL(event->type) || event->type == MIDDLEMOUSE ||
+         ISNDOF(event->type) || ELEM(event->type, EVT_PAD0, EVT_PAD1, EVT_PAD3, EVT_PAD7);
+}
+
+static float drop_timer_delta(const PhysicsDrop &pd)
+{
+  /* Real time keeps the fall natural; clamp so a slow frame does not make a jump. */
+  return std::clamp(float(pd.timer->time_delta), 1.0f / 240.0f, 1.0f / 20.0f);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Drop Selected Operator
+ * \{ */
+
+/** Selected objects that should fall: children of dropped objects follow their parent. */
+static Vector<Object *> drop_selected_objects(bContext *C)
+{
+  Set<const Object *> selected;
+  CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
+    selected.add(ob);
+  }
+  CTX_DATA_END;
+
+  Vector<Object *> objects;
+  CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
+    bool parent_dropped = false;
+    for (const Object *parent = ob->parent; parent; parent = parent->parent) {
+      if (selected.contains(parent)) {
+        parent_dropped = true;
+        break;
+      }
+    }
+    if (!parent_dropped) {
+      objects.append(ob);
+    }
+  }
+  CTX_DATA_END;
+  return objects;
+}
+
+static PhysicsDrop *drop_selected_init(bContext *C, wmOperator *op)
+{
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+  const Scene *scene = CTX_data_scene(C);
+
+  const Vector<Object *> objects = drop_selected_objects(C);
+  Set<const Object *> skip;
+  for (const Object *ob : objects) {
+    skip.add(ob);
+  }
+
+  PhysicsDrop *pd = MEM_new<PhysicsDrop>(__func__);
+  drop_settings_from_op(*pd, op);
+  drop_world_create(*pd, scene);
+  drop_ground_create(*pd, depsgraph, skip);
+
+  for (Object *ob : objects) {
+    drop_body_add(*pd, ob, drop_object_points(depsgraph, ob), ob->object_to_world(), false);
+  }
+
+  if (pd->bodies.is_empty()) {
+    BKE_report(op->reports, RPT_WARNING, "No selected object with geometry to drop");
+    drop_world_free(*pd);
+    MEM_delete(pd);
+    return nullptr;
+  }
+  if (pd->ground_body == nullptr) {
+    BKE_report(op->reports, RPT_WARNING, "Nothing to land on, the objects fall freely");
+  }
+  return pd;
+}
+
+static bool physics_drop_poll(bContext *C)
+{
+  return ED_operator_objectmode(C) && CTX_data_active_object(C) != nullptr;
+}
+
+static wmOperatorStatus physics_drop_exec(bContext *C, wmOperator *op)
+{
+  PhysicsDrop *pd = drop_selected_init(C, op);
+  if (pd == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+  while (!drop_is_done(*pd)) {
+    drop_step(*pd, DROP_EXEC_STEP);
+  }
+  op->customdata = pd;
+  return drop_finish(C, op);
+}
+
+static void physics_drop_status(bContext *C)
+{
+  WorkspaceStatus status(C);
+  status.item(IFACE_("Confirm"), ICON_EVENT_RETURN, ICON_MOUSE_LMB);
+  status.item(IFACE_("Cancel"), ICON_EVENT_ESC, ICON_MOUSE_RMB);
+}
+
+static wmOperatorStatus physics_drop_invoke(bContext *C, wmOperator *op, const wmEvent * /*event*/)
+{
+  PhysicsDrop *pd = drop_selected_init(C, op);
+  if (pd == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+  op->customdata = pd;
+  if (!drop_modal_begin(C, op, pd)) {
+    drop_cancel(C, op);
+    return OPERATOR_CANCELLED;
+  }
+  physics_drop_status(C);
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus physics_drop_modal(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  PhysicsDrop *pd = static_cast<PhysicsDrop *>(op->customdata);
+
+  if (event->type == TIMER && event->customdata == pd->timer) {
+    drop_step(*pd, drop_timer_delta(*pd));
+    WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
+    if (drop_is_done(*pd)) {
+      return drop_finish(C, op);
+    }
+    return OPERATOR_RUNNING_MODAL;
+  }
+  if (drop_event_is_navigation(event)) {
+    return OPERATOR_PASS_THROUGH;
+  }
+  if (event->val == KM_PRESS) {
+    if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER, EVT_SPACEKEY, LEFTMOUSE)) {
+      return drop_finish(C, op);
+    }
+    if (ELEM(event->type, EVT_ESCKEY, RIGHTMOUSE)) {
+      drop_cancel(C, op);
+      return OPERATOR_CANCELLED;
+    }
+  }
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static void physics_drop_cancel(bContext *C, wmOperator *op)
+{
+  drop_cancel(C, op);
+}
+
+#endif /* WITH_BULLET */
+
+void OBJECT_OT_physics_drop(wmOperatorType *ot)
+{
+  ot->name = "Drop Selected";
+  ot->idname = "OBJECT_OT_physics_drop";
+  ot->description =
+      "Let the selected objects fall with physics until they rest on the surfaces below";
+
+#ifdef WITH_BULLET
+  ot->invoke = physics_drop_invoke;
+  ot->exec = physics_drop_exec;
+  ot->modal = physics_drop_modal;
+  ot->cancel = physics_drop_cancel;
+  ot->poll = physics_drop_poll;
+#endif
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_BLOCKING;
+
+  physics_drop_common_props(ot);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Spray Copies Operator
+ * \{ */
+
+#ifdef WITH_BULLET
+
+/** Surface under the cursor; falls back to the ground plane (Z = 0). */
+static bool drop_spray_hit(bContext *C, PhysicsDrop &pd, float3 &r_loc, float3 &r_normal)
+{
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+  const View3D *v3d = static_cast<const View3D *>(pd.area->spacedata.first);
+
+  float3 ray_start, ray_dir;
+  if (!ED_view3d_win_to_ray_clipped(depsgraph, pd.region, v3d, pd.mval, ray_start, ray_dir, true))
+  {
+    return false;
+  }
+
+  ed::transform::SnapObjectParams params = {};
+  params.snap_target_select = SCE_SNAP_TARGET_ALL;
+  params.edit_mode_type = ed::transform::SNAP_GEOM_FINAL;
+  params.occlusion_test = ed::transform::SNAP_OCCLUSION_ALWAYS;
+  float ray_depth = BVH_RAYCAST_DIST_MAX;
+  if (ed::transform::snap_object_project_ray(pd.snap_context,
+                                             depsgraph,
+                                             v3d,
+                                             &params,
+                                             ray_start,
+                                             ray_dir,
+                                             &ray_depth,
+                                             r_loc,
+                                             r_normal))
+  {
+    return true;
+  }
+
+  const float4 ground_plane(0.0f, 0.0f, 1.0f, 0.0f);
+  float lambda;
+  if (isect_ray_plane_v3(ray_start, ray_dir, ground_plane, &lambda, true) && lambda > 0.0f) {
+    r_loc = ray_start + ray_dir * lambda;
+    r_normal = float3(0.0f, 0.0f, 1.0f);
+    return true;
+  }
+  return false;
+}
+
+/** Drop one copy of a random source object above the surface under the cursor. */
+static void drop_spray_spawn(bContext *C, PhysicsDrop &pd)
+{
+  float3 hit, normal;
+  if (!drop_spray_hit(C, pd, hit, normal)) {
+    return;
+  }
+
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+
+  const DropTemplate &tmpl = pd.templates[pd.rng.get_int32(int(pd.templates.size()))];
+  Base *base = BKE_view_layer_base_find(view_layer, tmpl.ob);
+  if (base == nullptr) {
+    return;
+  }
+
+  /* Start transform: the source's rotation and scale, randomized. */
+  float3 src_loc, src_size;
+  float src_rmat[3][3];
+  float4 quat;
+  mat4_to_loc_rot_size(src_loc, src_rmat, src_size, tmpl.ob->object_to_world().ptr());
+  mat3_normalized_to_quat(quat, src_rmat);
+
+  if (pd.rotation == DROP_ROTATION_YAW) {
+    float4 yaw;
+    axis_angle_to_quat_single(yaw, 'Z', pd.rng.get_float() * float(M_PI * 2.0));
+    mul_qt_qtqt(quat, yaw, quat);
+  }
+  else if (pd.rotation == DROP_ROTATION_FULL) {
+    float4 turn;
+    axis_angle_to_quat(turn, pd.rng.get_unit_float3(), pd.rng.get_float() * float(M_PI * 2.0));
+    mul_qt_qtqt(quat, turn, quat);
+  }
+  const float size_factor = std::max(
+      1.0f + pd.random_scale * (pd.rng.get_float() * 2.0f - 1.0f), 0.01f);
+  const float3 size = src_size * size_factor;
+
+  /* Spread over a disc around the cursor, then lift. Off walls by the normal. */
+  const float angle = pd.rng.get_float() * float(M_PI * 2.0);
+  const float dist = pd.radius * std::sqrt(pd.rng.get_float());
+  float3 loc = hit + float3(std::cos(angle) * dist, std::sin(angle) * dist, 0.0f);
+  float3 min(FLT_MAX), max(-FLT_MAX);
+  for (const float3 &co : tmpl.points) {
+    math::min_max(co * size, min, max);
+  }
+  loc += normal * (math::reduce_max(max - min) * 0.5f);
+  loc.z += pd.drop_height;
+
+  float mat[4][4];
+  loc_quat_size_to_mat4(mat, loc, quat, size);
+
+  Base *new_base = ed::object::add_duplicate(bmain, scene, view_layer, base, eDupli_ID_Flags(0));
+  if (new_base == nullptr) {
+    return;
+  }
+  Object *ob = new_base->object;
+  BKE_object_apply_mat4(ob, mat, false, true);
+  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+  DEG_relations_tag_update(bmain);
+
+  /* Use the requested matrix: the object's own is evaluated later. */
+  drop_body_add(pd, ob, tmpl.points, float4x4(mat), true);
+}
+
+static void physics_drop_spray_status(bContext *C, const PhysicsDrop &pd)
+{
+  WorkspaceStatus status(C);
+  status.item(IFACE_("Spray"), ICON_MOUSE_LMB);
+  status.item(IFACE_("Confirm"), ICON_EVENT_RETURN);
+  status.item(IFACE_("Cancel"), ICON_EVENT_ESC, ICON_MOUSE_RMB);
+  int spawned = 0;
+  for (const DropBody &db : pd.bodies) {
+    spawned += db.spawned;
+  }
+  status.item(fmt::format("{}: {}", IFACE_("Copies"), spawned), ICON_NONE);
+}
+
+static bool physics_drop_spray_poll(bContext *C)
+{
+  return ED_operator_objectmode(C) && CTX_wm_area(C) &&
+         CTX_wm_area(C)->spacetype == SPACE_VIEW3D && CTX_data_active_object(C) != nullptr;
+}
+
+static wmOperatorStatus physics_drop_spray_invoke(bContext *C,
+                                                  wmOperator *op,
+                                                  const wmEvent *event)
+{
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+  const Scene *scene = CTX_data_scene(C);
+
+  PhysicsDrop *pd = MEM_new<PhysicsDrop>(__func__);
+  drop_settings_from_op(*pd, op);
+  pd->drop_height = RNA_float_get(op->ptr, "drop_height");
+  pd->radius = RNA_float_get(op->ptr, "radius");
+  pd->rate = RNA_float_get(op->ptr, "rate");
+  pd->rotation = RNA_enum_get(op->ptr, "rotation");
+  pd->random_scale = RNA_float_get(op->ptr, "random_scale");
+  pd->rng.seed(uint32_t(BLI_time_now_seconds() * 1000.0));
+
+  CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
+    DropTemplate tmpl;
+    tmpl.ob = ob;
+    tmpl.points = drop_object_points(depsgraph, ob);
+    if (!tmpl.points.is_empty()) {
+      pd->templates.append(std::move(tmpl));
+    }
+  }
+  CTX_DATA_END;
+  if (pd->templates.is_empty()) {
+    BKE_report(op->reports, RPT_WARNING, "Select the objects to spray (with geometry)");
+    MEM_delete(pd);
+    return OPERATOR_CANCELLED;
+  }
+
+  /* The sources stay where they are and are part of the ground. */
+  drop_world_create(*pd, scene);
+  drop_ground_create(*pd, depsgraph, {});
+  pd->snap_context = ed::transform::snap_object_context_create();
+
+  op->customdata = pd;
+  if (!drop_modal_begin(C, op, pd)) {
+    drop_cancel(C, op);
+    return OPERATOR_CANCELLED;
+  }
+  pd->mval = float2(event->xy[0] - pd->region->winrct.xmin,
+                    event->xy[1] - pd->region->winrct.ymin);
+  physics_drop_spray_status(C, *pd);
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus physics_drop_spray_modal(bContext *C,
+                                                 wmOperator *op,
+                                                 const wmEvent *event)
+{
+  PhysicsDrop *pd = static_cast<PhysicsDrop *>(op->customdata);
+
+  if (event->type == TIMER && event->customdata == pd->timer) {
+    const float dt = drop_timer_delta(*pd);
+    if (pd->spraying) {
+      pd->spray_accum += dt * pd->rate;
+      while (pd->spray_accum >= 1.0f) {
+        drop_spray_spawn(C, *pd);
+        pd->spray_accum -= 1.0f;
+      }
+      physics_drop_spray_status(C, *pd);
+    }
+    if (!pd->bodies.is_empty()) {
+      drop_step(*pd, dt);
+      WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
+    }
+    return OPERATOR_RUNNING_MODAL;
+  }
+
+  if (ISMOUSE_MOTION(event->type)) {
+    pd->mval = float2(event->xy[0] - pd->region->winrct.xmin,
+                      event->xy[1] - pd->region->winrct.ymin);
+    return OPERATOR_RUNNING_MODAL;
+  }
+  if (drop_event_is_navigation(event)) {
+    return OPERATOR_PASS_THROUGH;
+  }
+
+  if (event->type == LEFTMOUSE) {
+    if (event->val == KM_PRESS) {
+      /* Ignore clicks outside the viewport (sidebar, header). */
+      if (!BLI_rcti_isect_pt_v(&pd->region->winrct, event->xy)) {
+        return OPERATOR_RUNNING_MODAL;
+      }
+      pd->spraying = true;
+      pd->spray_accum = 0.0f;
+      drop_spray_spawn(C, *pd);
+      physics_drop_spray_status(C, *pd);
+    }
+    else if (event->val == KM_RELEASE) {
+      pd->spraying = false;
+    }
+    return OPERATOR_RUNNING_MODAL;
+  }
+
+  if (event->val == KM_PRESS) {
+    if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER, EVT_SPACEKEY)) {
+      return drop_finish(C, op);
+    }
+    if (ELEM(event->type, EVT_ESCKEY, RIGHTMOUSE)) {
+      drop_cancel(C, op);
+      return OPERATOR_CANCELLED;
+    }
+  }
+  return OPERATOR_RUNNING_MODAL;
+}
+
+#endif /* WITH_BULLET */
+
+void OBJECT_OT_physics_drop_spray(wmOperatorType *ot)
+{
+  ot->name = "Spray Copies";
+  ot->idname = "OBJECT_OT_physics_drop_spray";
+  ot->description =
+      "Click and drag in the viewport to drop copies of the selected objects, they fall with "
+      "physics and pile up on the surfaces";
+
+#ifdef WITH_BULLET
+  ot->invoke = physics_drop_spray_invoke;
+  ot->modal = physics_drop_spray_modal;
+  ot->cancel = physics_drop_cancel;
+  ot->poll = physics_drop_spray_poll;
+#endif
+
+  ot->flag = OPTYPE_UNDO | OPTYPE_BLOCKING;
+
+  physics_drop_common_props(ot);
+  RNA_def_float_distance(ot->srna,
+                         "drop_height",
+                         1.0f,
+                         0.0f,
+                         FLT_MAX,
+                         "Drop Height",
+                         "Height above the surface the copies start falling from",
+                         0.0f,
+                         10.0f);
+  RNA_def_float_distance(ot->srna,
+                         "radius",
+                         0.5f,
+                         0.0f,
+                         FLT_MAX,
+                         "Radius",
+                         "Copies are spread over a disc of this radius around the cursor",
+                         0.0f,
+                         10.0f);
+  RNA_def_float(ot->srna,
+                "rate",
+                10.0f,
+                0.1f,
+                200.0f,
+                "Rate",
+                "Copies per second while the mouse button is held",
+                1.0f,
+                50.0f);
+  RNA_def_enum(ot->srna,
+               "rotation",
+               drop_rotation_items,
+               DROP_ROTATION_FULL,
+               "Rotation",
+               "Start rotation of the copies");
+  RNA_def_float_factor(ot->srna,
+                       "random_scale",
+                       0.0f,
+                       0.0f,
+                       0.9f,
+                       "Random Scale",
+                       "Vary the size of the copies by up to this fraction",
+                       0.0f,
+                       0.9f);
+}
+
+/** \} */
+
+}  // namespace blender

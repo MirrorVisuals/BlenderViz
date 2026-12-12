@@ -137,6 +137,11 @@ void PTCACHE_OT_bake_from_cache(wmOperatorType *ot);
 void PTCACHE_OT_add(wmOperatorType *ot);
 void PTCACHE_OT_remove(wmOperatorType *ot);
 
+/* `physics_drop.cc` */
+
+void OBJECT_OT_physics_drop(wmOperatorType *ot);
+void OBJECT_OT_physics_drop_spray(wmOperatorType *ot);
+
 /* `rigidbody_object.cc` */
 
 void RIGIDBODY_OT_object_add(wmOperatorType *ot);
