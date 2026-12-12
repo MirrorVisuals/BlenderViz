@@ -1155,14 +1155,50 @@ INDEX_HTML = """<!DOCTYPE html>
 body{margin:0;font:16px/1.4 system-ui,sans-serif;background:#111;color:#eee}
 h1{font-weight:500;margin:32px 24px 8px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:20px;padding:24px}
-a{color:inherit;text-decoration:none;background:#1c1c1c;border-radius:10px;overflow:hidden;display:block}
-a:hover{outline:2px solid #3a8dff}
+.card{background:#1c1c1c;border-radius:10px;overflow:hidden}
+.card:hover{outline:2px solid #3a8dff}
+.card a{color:inherit;text-decoration:none;display:block}
 img{width:100%;aspect-ratio:2/1;object-fit:cover;display:block;background:#222}
-span{display:block;padding:12px 14px}
+.row{display:flex;align-items:center;gap:8px;padding:10px 10px 10px 14px}
+.row a{flex:1}
+button{font:inherit;font-size:13px;color:#ddd;background:#2a2a2a;border:0;border-radius:6px;padding:6px 10px;cursor:pointer}
+button:hover{background:#3a8dff;color:#fff}
+dialog{background:#1c1c1c;color:#eee;border:0;border-radius:10px;width:min(560px,90vw);padding:20px}
+dialog::backdrop{background:#000a}
+textarea{width:100%;box-sizing:border-box;height:110px;background:#111;color:#ddd;border:1px solid #333;border-radius:6px;font:13px monospace;padding:8px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#3a8dff;color:#fff;padding:8px 16px;border-radius:6px;opacity:0;transition:opacity .2s}
+.toast.on{opacity:1}
 </style></head><body><h1>__SITE__</h1><div class="grid">
 __CARDS__
-</div></body></html>
+</div>
+<dialog id="dlg"><h3 style="margin-top:0">Embed this tour</h3>
+<p style="color:#aaa;font-size:14px">Paste this code into a web page (website builders call it an HTML or embed block).</p>
+<textarea id="code" readonly></textarea>
+<p style="text-align:right;margin-bottom:0"><button id="close">Close</button> <button id="copy">Copy code</button></p></dialog>
+<div class="toast" id="toast"></div>
+<script>
+const toast = t => { const e = document.getElementById('toast'); e.textContent = t; e.classList.add('on'); setTimeout(() => e.classList.remove('on'), 1600); };
+const copy = async t => { try { await navigator.clipboard.writeText(t); } catch (e) { const a = document.createElement('textarea'); a.value = t; document.body.append(a); a.select(); document.execCommand('copy'); a.remove(); } };
+const full = u => new URL(u, location.href).href;
+document.querySelectorAll('.share').forEach(b => b.onclick = async () => {
+  const url = full(b.dataset.u);
+  if (navigator.share && matchMedia('(pointer:coarse)').matches) { try { await navigator.share({ title: b.dataset.t, url }); return; } catch (e) {} }
+  await copy(url); toast('Link copied');
+});
+const dlg = document.getElementById('dlg'), code = document.getElementById('code');
+document.querySelectorAll('.embed').forEach(b => b.onclick = () => {
+  code.value = '<iframe src="' + full(b.dataset.u) + '" width="100%" height="600" style="border:0" allow="fullscreen; gyroscope; accelerometer; xr-spatial-tracking" allowfullscreen></iframe>';
+  dlg.showModal(); code.select();
+});
+document.getElementById('copy').onclick = async () => { await copy(code.value); dlg.close(); toast('Embed code copied'); };
+document.getElementById('close').onclick = () => dlg.close();
+</script></body></html>
 """
+
+
+def embed_code(url):
+    return ('<iframe src="%s" width="100%%" height="600" style="border:0" '
+            'allow="fullscreen; gyroscope; accelerometer; xr-spatial-tracking" allowfullscreen></iframe>' % url)
 
 
 def site_title(repo_name):
@@ -1179,8 +1215,12 @@ def write_index(root, title="Virtual Tours"):
         with open(tj, encoding="utf-8") as f:
             t = json.load(f)
         thumb = t["nodes"][0]["thumbnail"] if t.get("nodes") else ""
-        cards.append('<a href="%s/"><img src="%s/%s" alt="" loading="lazy"><span>%s</span></a>'
-                     % (d, d, thumb, esc(t.get("title") or d)))
+        name = esc(t.get("title") or d)
+        cards.append('<div class="card"><a href="%s/"><img src="%s/%s" alt="" loading="lazy"></a>'
+                     '<div class="row"><a href="%s/">%s</a>'
+                     '<button class="share" data-u="%s/" data-t="%s">Share</button>'
+                     '<button class="embed" data-u="%s/">Embed</button></div></div>'
+                     % (d, d, thumb, d, name, d, name, d))
     with open(os.path.join(root, "index.html"), "w", encoding="utf-8") as f:
         f.write(INDEX_HTML.replace("__CARDS__", "\n".join(cards)).replace("__SITE__", esc(title)))
     open(os.path.join(root, ".nojekyll"), "w").close()
@@ -1551,6 +1591,24 @@ class VIZ_OT_tour_account(Operator):
         return {'FINISHED'}
 
 
+class VIZ_OT_tour_copy(Operator):
+    """Copy to the clipboard, to paste in an email, a chat or a web page"""
+    bl_idname = "viz_tour.copy"
+    bl_label = "Copy"
+    url: StringProperty()
+    embed: BoolProperty()
+
+    @classmethod
+    def description(cls, context, props):
+        return ("Copy the code to put this tour in a web page (website builders call it an HTML or embed block)"
+                if props.embed else "Copy the tour's link, to send to a client")
+
+    def execute(self, context):
+        context.window_manager.clipboard = embed_code(self.url) if self.embed else self.url
+        self.report({'INFO'}, "Embed code copied" if self.embed else "Link copied")
+        return {'FINISHED'}
+
+
 class VIZ_OT_tour_open_url(Operator):
     """Open the published tour (GitHub Pages can take a minute to update)"""
     bl_idname = "viz_tour.open_url"
@@ -1664,6 +1722,10 @@ class VIZ_PT_tour(_TourPanel, Panel):
             row = box.row(align=True)
             row.operator("viz_tour.open_url", text=tree.publish_url, icon='WORLD').url = tree.publish_url
             row.operator("viz_tour.publish", text="", icon='TRASH').remove = True
+            row = box.row(align=True)
+            row.operator("viz_tour.copy", text="Copy Link", icon='COPYDOWN').url = tree.publish_url
+            op = row.operator("viz_tour.copy", text="Copy Embed Code", icon='FILE_SCRIPT')
+            op.url, op.embed = tree.publish_url, True
         if tree.publish_home and tree.name not in _busy:
             box.operator("viz_tour.open_url", text="Client Home Page", icon='HOME').url = tree.publish_home
 
@@ -1789,6 +1851,7 @@ classes = (
     VIZ_OT_tour_preview,
     VIZ_OT_tour_publish,
     VIZ_OT_tour_open_url,
+    VIZ_OT_tour_copy,
     VIZ_OT_tour_account,
     VIZ_PT_tour,
     VIZ_PT_tour_list,
