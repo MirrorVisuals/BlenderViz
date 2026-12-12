@@ -497,6 +497,9 @@ equirectangular images (renders from any renderer), independent of the scene. Co
   Plan North from the current view.
 - **Floor Plan:** choose a plan image (Tour Settings), click to pin the active panorama. Shown as
   a minimap in the viewer, turned to each panorama's north.
+- **Style** (Tour Settings): Modern (glass rings, pulse), Classic (walking arrows, serif, solid
+  bars) or Minimal (thin rings, no boxes). Changes hotspots, info points, title and controls; the
+  360 View in Blender draws the same hotspots.
 - **Preview** exports to a temporary folder and opens it in the browser (served on this
   computer). **Export** writes the static site (`index.html`, `tour.json`, `panos/`, `thumbs/`)
   to upload to any web host. The viewer library loads from a public CDN.
