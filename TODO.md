@@ -33,6 +33,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `f0b5a6efa3d` 360 Tour (Tour tab): tour cameras rendered as panoramas and exported as a web tour (hotspots, info points, highlights, floor-plan minimap, VR). Later: comments, a hosted share link.
 - `d4a0b3cfd2b` Mesh Blend nodes: blend materials where meshes meet (Geometry Nodes: Add > Geometry > Sample; Shader: Add > Input, Cycles ray-traced, EEVEE screen-space). Later: test the OSL path.
 - `295d1f67b08` Physics drop (Scatter tab): selected objects fall and settle on the scene; Spray Copies drops linked copies under the cursor (C++ on a temporary Bullet world).
 - `f66c1dd2ed9` Trams in the middle of the street with platforms; through roundabouts (across the island or round the ring); the tram bends at its joints.
