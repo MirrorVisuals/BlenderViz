@@ -75,12 +75,31 @@ def _redraw(self, context):
                 area.tag_redraw()
 
 
+def _schedule_sync(self=None, context=None):
+    """Sync on the next event loop turn: tree updates come while links are still being edited."""
+    if not bpy.app.timers.is_registered(sync_all):
+        bpy.app.timers.register(sync_all, first_interval=0.0)
+
+
 class VizTourLinkSocket(NodeSocket):
     bl_idname = SOCKET
     bl_label = "Link"
 
+    two_way: BoolProperty(name="Return", default=True, update=_schedule_sync,
+                          description="Also put a hotspot in the connected panorama to come back here")
+
     def draw(self, context, layout, node, text):
-        layout.label(text=text)
+        if not self.is_linked:
+            layout.label(text="Connect" if self.is_output else "")
+            return
+        other = self.links[0].to_node if self.is_output else self.links[0].from_node
+        name = other.name_shown() if other.bl_idname == NODE else other.name
+        if self.is_output:
+            row = layout.row(align=True)
+            row.label(text="To " + name)
+            row.prop(self, "two_way", text="", icon='ARROW_LEFTRIGHT' if self.two_way else 'FORWARD')
+        else:
+            layout.label(text="From " + name)
 
     @classmethod
     def draw_color_simple(cls):
@@ -122,8 +141,7 @@ class VizTourPanoramaNode(VizTourTreeBase, Node):
 
     def init(self, context):
         self.uid = uuid.uuid4().hex[:10]
-        sock = self.inputs.new(SOCKET, "In")
-        sock.link_limit = 4095
+        self.inputs.new(SOCKET, "In")
         self.outputs.new(SOCKET, "Out")
 
     def copy(self, node):
@@ -174,9 +192,46 @@ def plan_direction(tree, a, b):
     return a.north + math.atan2(dx, -dy)
 
 
+def fix_sockets(node):
+    """One socket per connection, plus one free socket at the end of the inputs and the outputs."""
+    tree = node.id_data
+    for socks, name in ((node.inputs, "In"), (node.outputs, "Out")):
+        # Split sockets with several connections (files from before, or links made by scripts).
+        for sock in list(socks):
+            for l in list(sock.links)[1:]:
+                new = socks.new(SOCKET, name)
+                if sock.is_output:
+                    new.two_way = sock.two_way
+                    other = l.to_socket
+                    tree.links.remove(l)
+                    tree.links.new(new, other)
+                else:
+                    other = l.from_socket
+                    tree.links.remove(l)
+                    tree.links.new(other, new)
+        for i in reversed(range(len(socks) - 1)):
+            if not socks[i].is_linked:
+                socks.remove(socks[i])
+        if not socks or socks[-1].is_linked:
+            socks.new(SOCKET, name)
+        for s in socks:
+            if s.link_limit != 1:
+                s.link_limit = 1
+
+
+def sync_all():
+    for tree in bpy.data.node_groups:
+        if tree.bl_idname == TREE:
+            sync_hotspots(tree)
+    _redraw(None, bpy.context)
+    return None
+
+
 def sync_hotspots(tree):
-    """One hotspot per linked neighbour, in both panoramas of every link."""
+    """A hotspot in A to B for every connection A -> B; with Return on, also one in B back to A."""
     nodes = tour_nodes(tree)
+    for n in nodes:
+        fix_sockets(n)
     seen = set()
     for n in nodes:  # repair uids (appended or duplicated by other means)
         if not n.uid or n.uid in seen:
@@ -185,9 +240,10 @@ def sync_hotspots(tree):
     neigh = {n.uid: set() for n in nodes}
     for l in tree.links:
         a, b = l.from_node, l.to_node
-        if a.bl_idname == NODE and b.bl_idname == NODE and a != b and l.is_valid:
+        if a.bl_idname == NODE and b.bl_idname == NODE and a != b:
             neigh[a.uid].add(b.uid)
-            neigh[b.uid].add(a.uid)
+            if l.from_socket.two_way:
+                neigh[b.uid].add(a.uid)
     for n in nodes:
         want = neigh[n.uid]
         for i in reversed(range(len(n.hotspots))):
@@ -230,8 +286,7 @@ class VizTourTree(NodeTree):
     port: IntProperty(name="Preview Port", default=8765, min=1024, max=65535)
 
     def update(self):
-        sync_hotspots(self)
-        _redraw(self, bpy.context)
+        _schedule_sync()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -498,6 +553,13 @@ class VIZ_OT_tour_view(Operator):
         r = self.region
         return r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height
 
+    def over_panel(self, event):
+        for r in self.area.regions:
+            if r.type != 'WINDOW' and r.width > 1 and r.height > 1 and \
+                    r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height:
+                return True
+        return False
+
     def local(self, event):
         return event.mouse_x - self.region.x, event.mouse_y - self.region.y
 
@@ -528,7 +590,7 @@ class VIZ_OT_tour_view(Operator):
         if mode == 'NODES' or self.area.type != 'NODE_EDITOR' or self.area.spaces.active.edit_tree != tree:
             self.area.tag_redraw()
             return {'FINISHED'}
-        if self.drag is None and not self.inside(event):
+        if self.drag is None and (not self.inside(event) or self.over_panel(event)):
             return {'PASS_THROUGH'}
         mx, my = self.local(event)
         node = tree.nodes.active
@@ -752,6 +814,71 @@ class VIZ_OT_tour_info_select(Operator):
             if tree.view_mode == 'PANO':
                 f = node.infos[self.index]
                 tree.view_yaw, tree.view_pitch = f.yaw, f.pitch
+        _redraw(self, context)
+        return {'FINISHED'}
+
+
+def connect(tree, a, b):
+    sync_hotspots(tree)
+    tree.links.new(a.outputs[-1], b.inputs[-1])
+    sync_hotspots(tree)
+
+
+def _target_items(self, context):
+    tree, node = active_pano(context)
+    if not node:
+        return []
+    have = {h.target for h in node.hotspots}
+    return [(n.uid, n.name_shown(), "") for n in tour_nodes(tree) if n != node and n.uid not in have]
+
+
+class VIZ_OT_tour_hotspot_add(Operator):
+    """Add a hotspot in this panorama to another one (the same as connecting the nodes)"""
+    bl_idname = "viz_tour.hotspot_add"
+    bl_label = "Add Hotspot"
+    bl_options = {'REGISTER', 'UNDO'}
+    bl_property = "target"
+    target: EnumProperty(name="To", items=_target_items)
+
+    @classmethod
+    def poll(cls, context):
+        return active_pano(context)[1] is not None
+
+    def invoke(self, context, event):
+        context.window_manager.invoke_search_popup(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        tree, node = active_pano(context)
+        other = node_by_uid(tree, self.target)
+        if other is None:
+            return {'CANCELLED'}
+        connect(tree, node, other)
+        h = next((h for h in node.hotspots if h.target == other.uid), None)
+        if h and tree.view_mode == 'PANO':  # put it in the middle of the view, to drag into place
+            h.yaw, h.pitch = tree.view_yaw, tree.view_pitch
+        _redraw(self, context)
+        return {'FINISHED'}
+
+
+class VIZ_OT_tour_hotspot_remove(Operator):
+    """Remove this hotspot (and its connection)"""
+    bl_idname = "viz_tour.hotspot_remove"
+    bl_label = "Remove Hotspot"
+    bl_options = {'REGISTER', 'UNDO'}
+    index: IntProperty()
+
+    def execute(self, context):
+        tree, node = active_pano(context)
+        if not node or not 0 <= self.index < len(node.hotspots):
+            return {'CANCELLED'}
+        target = node.hotspots[self.index].target
+        for l in list(tree.links):
+            if l.from_node == node and getattr(l.to_node, "uid", None) == target:
+                tree.links.remove(l)
+            elif l.to_node == node and getattr(l.from_node, "uid", None) == target:
+                l.from_socket.two_way = False  # keep the way there, drop the way back
+        sync_hotspots(tree)
         _redraw(self, context)
         return {'FINISHED'}
 
@@ -1015,12 +1142,15 @@ class VIZ_PT_tour_pano(_TourPanel, Panel):
         row.operator("viz_tour.set_view", text="Set Plan North", icon='ORIENTATION_GIMBAL').what = 'NORTH'
 
         box = layout.box()
-        box.label(text="Hotspots (connect nodes to add)", icon='LINKED')
+        row = box.row()
+        row.label(text="Hotspots", icon='LINKED')
+        row.operator("viz_tour.hotspot_add", text="", icon='ADD')
         for i, h in enumerate(node.hotspots):
             t = node_by_uid(tree, h.target)
             row = box.row(align=True)
             row.label(text=t.name_shown() if t else "?")
             row.operator("viz_tour.look_at", text="", icon='HIDE_OFF').index = i
+            row.operator("viz_tour.hotspot_remove", text="", icon='X').index = i
 
         box = layout.box()
         row = box.row()
@@ -1088,6 +1218,8 @@ classes = (
     VIZ_OT_tour_info_remove,
     VIZ_OT_tour_info_select,
     VIZ_OT_tour_goto,
+    VIZ_OT_tour_hotspot_add,
+    VIZ_OT_tour_hotspot_remove,
     VIZ_OT_tour_export,
     VIZ_OT_tour_preview,
     VIZ_PT_tour,
