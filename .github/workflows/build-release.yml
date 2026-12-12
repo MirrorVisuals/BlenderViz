@@ -1,4 +1,4 @@
-# Build BlenderViz for Windows, Linux and macOS.
+﻿# Build BlenderViz for Windows, Linux and macOS.
 #
 # - Push a tag "v*" (for example v0.1.0): builds all three and makes a DRAFT release with the
 #   downloads. Check it on the Releases page and press Publish when it is good.
@@ -41,7 +41,7 @@ jobs:
             lib: linux_x64
             platform: linux-x64
           - name: macOS Apple Silicon
-            os: macos-14
+            os: macos-15
             lib: macos_arm64
             platform: macos-arm64
 
@@ -54,7 +54,7 @@ jobs:
           df -h /
 
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           lfs: false
           submodules: false
