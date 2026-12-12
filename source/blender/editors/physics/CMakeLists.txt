@@ -19,6 +19,7 @@ set(SRC
   particle_edit.cc
   particle_edit_undo.cc
   particle_object.cc
+  physics_drop.cc
   physics_fluid.cc
   physics_ops.cc
   physics_pointcache.cc

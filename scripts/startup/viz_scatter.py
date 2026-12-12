@@ -16,7 +16,7 @@ import math
 import bpy
 import gpu
 from bpy.props import EnumProperty, FloatProperty, PointerProperty, StringProperty
-from bpy.types import Operator, Panel, UIList
+from bpy.types import Operator, Panel, PropertyGroup, UIList
 from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
@@ -2097,6 +2097,90 @@ class VIEW3D_PT_scatter_display(_ScatterPanel, Panel):
         layout.operator("scatter.make_real", icon='DUPLICATE')
 
 
+# ---------------------------------------------------------------------------
+# Physics drop (the operators are C++: editors/physics/physics_drop.cc)
+# ---------------------------------------------------------------------------
+
+class PhysicsDropSettings(PropertyGroup):
+    shape: EnumProperty(
+        name="Shape", description="Collision shape of the falling objects",
+        items=[('CONVEX_HULL', "Convex Hull", "Collide with the convex hull of the object"),
+               ('BOX', "Box", "Collide with the bounding box"),
+               ('SPHERE', "Sphere", "Collide as a sphere (rolls)")])
+    friction: FloatProperty(
+        name="Friction", description="How much the objects resist sliding",
+        default=0.6, min=0.0, soft_max=1.0)
+    bounciness: FloatProperty(
+        name="Bounciness", description="How much the objects bounce off surfaces",
+        default=0.0, min=0.0, soft_max=1.0)
+    drop_height: FloatProperty(
+        name="Drop Height", description="Height above the surface the copies start falling from",
+        default=1.0, min=0.0, soft_max=10.0, subtype='DISTANCE')
+    radius: FloatProperty(
+        name="Radius", description="Copies are spread over a disc of this radius around the cursor",
+        default=0.5, min=0.0, soft_max=10.0, subtype='DISTANCE')
+    rate: FloatProperty(
+        name="Rate", description="Copies per second while the mouse button is held",
+        default=10.0, min=0.1, max=200.0, soft_max=50.0)
+    rotation: EnumProperty(
+        name="Rotation", description="Start rotation of the copies", default='FULL',
+        items=[('KEEP', "Keep", "Copies start with the rotation of their source"),
+               ('YAW', "Random Turn", "Copies start turned randomly around Z"),
+               ('FULL', "Random", "Copies start at any rotation")])
+    random_scale: FloatProperty(
+        name="Random Scale", description="Vary the size of the copies by up to this fraction",
+        default=0.0, min=0.0, max=0.9, subtype='FACTOR')
+
+
+def _drop_props(props, settings, spray):
+    props.shape = settings.shape
+    props.friction = settings.friction
+    props.bounciness = settings.bounciness
+    if spray:
+        props.drop_height = settings.drop_height
+        props.radius = settings.radius
+        props.rate = settings.rate
+        props.rotation = settings.rotation
+        props.random_scale = settings.random_scale
+
+
+class VIEW3D_PT_scatter_physics_drop(Panel):
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Scatter"
+    bl_label = "Physics Drop"
+    bl_parent_id = "VIEW3D_PT_scatter"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        settings = context.scene.physics_drop
+        col = layout.column(align=True)
+        _drop_props(col.operator("object.physics_drop", icon='SORT_ASC'), settings, False)
+        _drop_props(col.operator("object.physics_drop_spray", icon='BRUSH_DATA'), settings, True)
+        layout.label(text="Spray: hold LMB in the viewport, Enter to keep.", icon='INFO')
+
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        col = layout.column()
+        col.prop(settings, "shape")
+        col.prop(settings, "friction")
+        col.prop(settings, "bounciness")
+        col = layout.column(heading="Spray")
+        col.prop(settings, "drop_height")
+        col.prop(settings, "radius")
+        col.prop(settings, "rate")
+        col.prop(settings, "rotation")
+        col.prop(settings, "random_scale")
+
+
+def rigid_body_menu_func(self, context):
+    layout = self.layout
+    layout.separator()
+    layout.operator("object.physics_drop")
+    layout.operator("object.physics_drop_spray")
+
+
 def add_menu_func(self, context):
     self.layout.operator("object.scatter_new", text="Scatter", icon='OUTLINER_OB_POINTCLOUD')
 
@@ -2149,6 +2233,8 @@ classes = (
     VIEW3D_PT_scatter_animation,
     VIEW3D_PT_scatter_material,
     VIEW3D_PT_scatter_display,
+    PhysicsDropSettings,
+    VIEW3D_PT_scatter_physics_drop,
 )
 
 
@@ -2164,7 +2250,9 @@ def register():
     bpy.types.Scene.scatter_brush_radius = FloatProperty(
         name="Brush Size", description="Radius of the brush for painted scatter areas",
         default=2.0, min=0.01, soft_max=50.0, subtype='DISTANCE')
+    bpy.types.Scene.physics_drop = PointerProperty(type=PhysicsDropSettings)
     bpy.types.VIEW3D_MT_add.append(add_menu_func)
+    bpy.types.VIEW3D_MT_object_rigid_body.append(rigid_body_menu_func)
     bpy.app.handlers.load_pre.append(_clear_running)
     bpy.app.handlers.undo_post.append(_after_undo)
     bpy.app.handlers.redo_post.append(_after_undo)
@@ -2172,6 +2260,8 @@ def register():
 
 def unregister():
     bpy.types.VIEW3D_MT_add.remove(add_menu_func)
+    bpy.types.VIEW3D_MT_object_rigid_body.remove(rigid_body_menu_func)
+    del bpy.types.Scene.physics_drop
     if _clear_running in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_clear_running)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
