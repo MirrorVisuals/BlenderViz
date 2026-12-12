@@ -26,6 +26,7 @@ import json
 import math
 import uuid
 import shutil
+import subprocess
 import threading
 import functools
 import webbrowser
@@ -284,6 +285,10 @@ class VizTourTree(NodeTree):
         ('4096', "4K", ""), ('6144', "6K", ""), ('8192', "8K", ""), ('0', "Original", "")])
     quality: IntProperty(name="JPEG Quality", default=88, min=10, max=100, subtype='PERCENTAGE')
     port: IntProperty(name="Preview Port", default=8765, min=1024, max=65535)
+    repo_url: StringProperty(name="Repository", description="Web address of the git repository to publish to, "
+                             "for example https://github.com/name/my-tour.git (GitHub: turn on Pages for it once)")
+    publish_status: StringProperty()
+    publish_url: StringProperty()
 
     def update(self):
         _schedule_sync()
@@ -970,8 +975,15 @@ def export_tour(tree, outdir, report):
     if not nodes:
         report({'ERROR'}, "No panoramas with images")
         return False
+    for sub in ("panos", "thumbs"):
+        d = os.path.join(outdir, sub)
+        if os.path.isdir(d):
+            for f in os.listdir(d):
+                if f.lower().endswith(".jpg"):
+                    os.remove(os.path.join(d, f))
     for sub in ("", "panos", "thumbs"):
         os.makedirs(os.path.join(outdir, sub), exist_ok=True)
+    open(os.path.join(outdir, ".nojekyll"), "w").close()
     ids, seen = {}, set()
     for n in nodes:
         base = nid = slug(n.name_shown())
@@ -1086,6 +1098,106 @@ def serve(outdir, port):
         _server.update(httpd=httpd, dir=outdir)
 
 
+def pages_url(repo_url):
+    """https://github.com/owner/repo(.git) or git@github.com:owner/repo.git -> https://owner.github.io/repo/"""
+    m = re.match(r"(?:https://github\.com/|git@github\.com:)([^/]+)/([^/]+?)(?:\.git)?/?$", repo_url.strip())
+    return "https://%s.github.io/%s/" % (m.group(1).lower(), m.group(2)) if m else ""
+
+
+def git(outdir, *args, check=True):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    r = subprocess.run(["git", *args], cwd=outdir, capture_output=True, text=True, env=env,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if check and r.returncode:
+        raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout).strip()
+                           else "git %s failed" % args[0])
+    return r
+
+
+def publish(outdir, repo_url, message):
+    """Commit the exported folder and push it to the repository's main branch (keeps its history)."""
+    if not os.path.isdir(os.path.join(outdir, ".git")):
+        git(outdir, "init", "-q", "-b", "main")
+    if git(outdir, "remote", check=False).stdout.split().count("origin"):
+        git(outdir, "remote", "set-url", "origin", repo_url)
+    else:
+        git(outdir, "remote", "add", "origin", repo_url)
+    has_local = git(outdir, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0
+    fetched = git(outdir, "fetch", "-q", "origin", "main", check=False).returncode == 0
+    if fetched and not has_local:  # a new folder for an existing repository: continue its history
+        git(outdir, "reset", "-q", "--soft", "origin/main")
+    git(outdir, "add", "-A")
+    if git(outdir, "diff", "--cached", "--quiet", check=False).returncode:
+        ident = []
+        if not git(outdir, "config", "user.email", check=False).stdout.strip():
+            ident = ["-c", "user.name=Tour", "-c", "user.email=tour@localhost"]
+        git(outdir, *ident, "commit", "-q", "-m", message)
+    elif fetched and git(outdir, "rev-parse", "HEAD").stdout == git(outdir, "rev-parse", "origin/main").stdout:
+        return "Nothing changed since the last publish"
+    if fetched and has_local:
+        git(outdir, "pull", "-q", "--rebase", "-X", "theirs", "origin", "main", check=False)
+    git(outdir, "push", "-q", "-u", "origin", "main")
+    return "Published"
+
+
+class VIZ_OT_tour_publish(Operator):
+    """Export the tour to the output folder and upload it to the git repository (GitHub Pages serves it)"""
+    bl_idname = "viz_tour.publish"
+    bl_label = "Publish"
+
+    @classmethod
+    def poll(cls, context):
+        tree = active_pano(context)[0]
+        return tree is not None and tree.repo_url.strip() and not tree.publish_status.startswith("Uploading")
+
+    def execute(self, context):
+        tree = active_pano(context)[0]
+        if not shutil.which("git"):
+            self.report({'ERROR'}, "Git is not installed (git-scm.com)")
+            return {'CANCELLED'}
+        outdir = bpy.path.abspath(tree.output_dir)
+        if not outdir or (tree.output_dir.startswith("//") and not bpy.data.filepath):
+            self.report({'ERROR'}, "Choose an output folder (or save the file first for a relative one)")
+            return {'CANCELLED'}
+        if not export_tour(tree, outdir, self.report):
+            return {'CANCELLED'}
+        tree.publish_status = "Uploading..."
+        tree.publish_url = pages_url(tree.repo_url)
+        name, repo, msg = tree.name, tree.repo_url.strip(), "Update tour: %s" % tree.title
+        result = {}
+
+        def work():
+            try:
+                result["text"] = publish(outdir, repo, msg)
+            except Exception as ex:
+                result["text"] = "Failed: %s" % ex
+
+        def poll():
+            if thread.is_alive():
+                return 0.5
+            t = bpy.data.node_groups.get(name)
+            if t:
+                t.publish_status = result.get("text", "Failed")
+            _redraw(None, bpy.context)
+            return None
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        bpy.app.timers.register(poll, first_interval=0.5)
+        return {'FINISHED'}
+
+
+class VIZ_OT_tour_open_url(Operator):
+    """Open the published tour (GitHub Pages can take a minute to update)"""
+    bl_idname = "viz_tour.open_url"
+    bl_label = "Open Published Tour"
+    url: StringProperty()
+
+    def execute(self, context):
+        webbrowser.open(self.url)
+        return {'FINISHED'}
+
+
 class VIZ_OT_tour_preview(Operator):
     """Export the tour to a temporary folder and open it in the web browser"""
     bl_idname = "viz_tour.preview"
@@ -1149,6 +1261,14 @@ class VIZ_PT_tour(_TourPanel, Panel):
         row = layout.row(align=True)
         row.prop(tree, "output_dir", text="")
         row.operator("viz_tour.export", text="Export", icon='EXPORT')
+        box = layout.box()
+        box.prop(tree, "repo_url", text="", placeholder="https://github.com/name/my-tour.git")
+        box.operator("viz_tour.publish", icon='URL')
+        if tree.publish_status:
+            box.label(text=tree.publish_status,
+                      icon='ERROR' if tree.publish_status.startswith("Failed") else 'INFO')
+        if tree.publish_url and not tree.publish_status.startswith(("Failed", "Uploading")):
+            box.operator("viz_tour.open_url", text=tree.publish_url, icon='WORLD').url = tree.publish_url
 
 
 class VIZ_PT_tour_list(_TourPanel, Panel):
@@ -1267,6 +1387,8 @@ classes = (
     VIZ_OT_tour_hotspot_remove,
     VIZ_OT_tour_export,
     VIZ_OT_tour_preview,
+    VIZ_OT_tour_publish,
+    VIZ_OT_tour_open_url,
     VIZ_PT_tour,
     VIZ_PT_tour_list,
     VIZ_PT_tour_pano,
