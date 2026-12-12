@@ -70,6 +70,7 @@
 #include "../generic/bl_math_py_api.hh"
 #include "bpy_viz_ivy.hh"
 #include "bpy_viz_people.hh"
+#include "bpy_viz_tour.hh"
 #include "bpy_viz_traffic.hh"
 #include "../generic/blf_py_api.hh"
 #include "../generic/idprop_py_api.hh"
@@ -334,6 +335,7 @@ static _inittab bpy_internal_modules[] = {
     {"blf", BPyInit_blf},
     {"bl_math", BPyInit_bl_math},
     {"_viz_traffic", BPyInit__viz_traffic},
+    {"_viz_tour", BPyInit__viz_tour},
     {"_viz_people", BPyInit__viz_people},
     {"_viz_ivy", BPyInit__viz_ivy},
     {"imbuf", BPyInit_imbuf},
