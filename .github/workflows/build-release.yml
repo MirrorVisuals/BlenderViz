@@ -95,32 +95,48 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
+          set -o pipefail
           cmake -S . -B ../build -G "Visual Studio 17 2022" -A x64 \
             -DWITH_CYCLES_CUDA_BINARIES=ON -DCYCLES_CUDA_BINARIES_ARCH="$CUDA_ARCHS" \
             -DWITH_CYCLES_DEVICE_OPTIX=OFF -DWITH_CYCLES_DEVICE_HIP=OFF \
-            -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_BUILDINFO=OFF
+            -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_BUILDINFO=OFF 2>&1 | tee ../configure.log
 
       - name: Configure (Linux)
         if: runner.os == 'Linux'
         run: |
+          set -o pipefail
           cmake -S . -B ../build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DWITH_CYCLES_CUDA_BINARIES=ON -DCYCLES_CUDA_BINARIES_ARCH="$CUDA_ARCHS" \
             -DWITH_CYCLES_DEVICE_OPTIX=OFF -DWITH_CYCLES_DEVICE_HIP=OFF \
-            -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_BUILDINFO=OFF
+            -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_BUILDINFO=OFF 2>&1 | tee ../configure.log
 
       - name: Configure (macOS)
         if: runner.os == 'macOS'
         run: |
-          cmake -S . -B ../build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_BUILDINFO=OFF
+          set -o pipefail
+          cmake -S . -B ../build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_BUILDINFO=OFF 2>&1 | tee ../configure.log
 
       - name: Build
         shell: bash
         run: |
+          set -o pipefail
+          exec > >(tee ../build.log) 2>&1
           if [ "$RUNNER_OS" = "Windows" ]; then
             cmake --build ../build --config Release --target INSTALL -- /m /v:m
           else
             cmake --build ../build --config Release --target install -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
           fi
+
+      - name: Report errors as annotations
+        if: failure()
+        shell: bash
+        run: |
+          for f in ../configure.log ../build.log; do
+            [ -f "$f" ] || continue
+            msg=$( (grep -E -A4 "CMake Error|error C[0-9]+|error:|FAILED:|fatal error" "$f" | head -60; echo '--- last lines ---'; tail -25 "$f") | cut -c1-300)
+            msg="${msg//'%'/'%25'}"; msg="${msg//$'\r'/}"; msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=$(basename $f)::$msg"
+          done
 
       - name: Package
         id: pkg
