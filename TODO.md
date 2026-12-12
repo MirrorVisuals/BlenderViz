@@ -33,6 +33,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `295d1f67b08` Physics drop (Scatter tab): selected objects fall and settle on the scene; Spray Copies drops linked copies under the cursor (C++ on a temporary Bullet world).
 - `f66c1dd2ed9` Trams in the middle of the street with platforms; through roundabouts (across the island or round the ring); the tram bends at its joints.
 - `8816ba3f137` Unsignalled junctions: no touches (cars past stopping keep their right of way; 0 in 46 seeded runs).
 - `341797080cf` Trams: tram lines per street, rails, tram stops, 30 m stand-in tram or the user's model.
