@@ -289,6 +289,9 @@ class VizTourTree(NodeTree):
                                 "its web address (defaults to the tour title)")
     repo_url: StringProperty(name="Own Repository", description="Optional: publish to this git repository "
                              "instead of one made for you on GitHub (you set up its web hosting yourself)")
+    site_name: StringProperty(name="Client Site", description="Website the tour is published to: one per "
+                              "client, with a home page listing its tours (empty: 'tours')")
+    publish_home: StringProperty()
     publish_status: StringProperty()
     tour_uid: StringProperty()
     publish_url: StringProperty()
@@ -1140,7 +1143,7 @@ def sync_repo(root, repo_url):
 
 INDEX_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Virtual Tours</title>
+<title>__SITE__</title>
 <style>
 body{margin:0;font:16px/1.4 system-ui,sans-serif;background:#111;color:#eee}
 h1{font-weight:500;margin:32px 24px 8px}
@@ -1149,13 +1152,17 @@ a{color:inherit;text-decoration:none;background:#1c1c1c;border-radius:10px;overf
 a:hover{outline:2px solid #3a8dff}
 img{width:100%;aspect-ratio:2/1;object-fit:cover;display:block;background:#222}
 span{display:block;padding:12px 14px}
-</style></head><body><h1>Virtual Tours</h1><div class="grid">
+</style></head><body><h1>__SITE__</h1><div class="grid">
 __CARDS__
 </div></body></html>
 """
 
 
-def write_index(root):
+def site_title(repo_name):
+    return "Virtual Tours" if repo_name == REPO_NAME else repo_name.replace("-", " ").replace("_", " ").title()
+
+
+def write_index(root, title="Virtual Tours"):
     """Home page of the repository: a card per tour folder."""
     cards = []
     for d in sorted(os.listdir(root)):
@@ -1168,7 +1175,7 @@ def write_index(root):
         cards.append('<a href="%s/"><img src="%s/%s" alt="" loading="lazy"><span>%s</span></a>'
                      % (d, d, thumb, esc(t.get("title") or d)))
     with open(os.path.join(root, "index.html"), "w", encoding="utf-8") as f:
-        f.write(INDEX_HTML.replace("__CARDS__", "\n".join(cards)))
+        f.write(INDEX_HTML.replace("__CARDS__", "\n".join(cards)).replace("__SITE__", esc(title)))
     open(os.path.join(root, ".nojekyll"), "w").close()
 
 
@@ -1184,7 +1191,7 @@ def commit_push(root, message):
     return True
 
 
-def publish(root, repo_url, staging, name, tour_uid, message, remove=False):
+def publish(root, repo_url, staging, name, tour_uid, message, remove=False, title="Virtual Tours"):
     """Put one tour into its folder of the tours repository (or take it out) and push."""
     sync_repo(root, repo_url)
     dst = os.path.join(root, name)
@@ -1199,7 +1206,7 @@ def publish(root, repo_url, staging, name, tour_uid, message, remove=False):
         shutil.rmtree(dst)
     if not remove:
         shutil.copytree(staging, dst)
-    write_index(root)
+    write_index(root, title)
     if not commit_push(root, message):
         return "Online and up to date"
     return "Removed from the web" if remove else "Published"
@@ -1236,7 +1243,7 @@ def github_api(token, method, path, body=None):
             return ex.code, {}
 
 
-def github_repo(status):
+def github_repo(status, repo_name=REPO_NAME):
     """Sign in; find or make the user's tours repository (public: free web hosting needs it)."""
     status("Signing in to GitHub...")
     token, cred = github_token()
@@ -1244,12 +1251,12 @@ def github_repo(status):
     if code != 200:
         raise RuntimeError("GitHub sign-in did not work (%s)" % me.get("message", code))
     owner = me["login"]
-    home = "https://%s.github.io/%s/" % (owner.lower(), REPO_NAME)
-    code, repo = github_api(token, "GET", "/repos/%s/%s" % (owner, REPO_NAME))
+    home = "https://%s.github.io/%s/" % (owner.lower(), repo_name)
+    code, repo = github_api(token, "GET", "/repos/%s/%s" % (owner, repo_name))
     if code == 404:
         status("Making your web space...")
         code, repo = github_api(token, "POST", "/user/repos", {
-            "name": REPO_NAME, "description": "Virtual tours", "homepage": home, "private": False,
+            "name": repo_name, "description": site_title(repo_name), "homepage": home, "private": False,
             "has_issues": False, "has_wiki": False, "has_projects": False})
         if code not in (200, 201):
             raise RuntimeError("Could not make the repository (%s)" % repo.get("message", code))
@@ -1257,16 +1264,16 @@ def github_repo(status):
         raise RuntimeError("Could not check the repository (%s)" % repo.get("message", code))
     elif (repo.get("homepage") or "").rstrip("/") != home.rstrip("/"):
         # Never write into a repository this editor didn't make.
-        raise RuntimeError("You already have a repository called '%s' that isn't a tours repository" % REPO_NAME)
+        raise RuntimeError("You already have a repository called '%s' that isn't a tours repository" % repo_name)
     subprocess.run(["git", "credential", "approve"], input=cred, text=True, capture_output=True,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # keep a new sign-in
     return token, owner, repo["clone_url"], home
 
 
-def github_pages_on(token, owner):
-    code, pages = github_api(token, "GET", "/repos/%s/%s/pages" % (owner, REPO_NAME))
+def github_pages_on(token, owner, repo_name=REPO_NAME):
+    code, pages = github_api(token, "GET", "/repos/%s/%s/pages" % (owner, repo_name))
     if code == 404:
-        code, pages = github_api(token, "POST", "/repos/%s/%s/pages" % (owner, REPO_NAME),
+        code, pages = github_api(token, "POST", "/repos/%s/%s/pages" % (owner, repo_name),
                                  {"source": {"branch": "main", "path": "/"}})
         if code not in (200, 201, 409):
             raise RuntimeError("Uploaded, but could not turn on the website (%s)" % pages.get("message", code))
@@ -1291,11 +1298,12 @@ def run_publish(tree, remove):
         if not export_tour(tree, staging, lambda t, m: None, uid=tree.tour_uid):
             return False
     own = tree.repo_url.strip()
-    root = os.path.join(base, "repo-" + (slug(own) if own else "github"))
+    site = slug(tree.site_name) if tree.site_name.strip() else REPO_NAME
+    root = os.path.join(base, "repo-" + (slug(own) if own else "github-" + site))
     tree.publish_status = "Starting..."
     tree_name, uid = tree.name, tree.tour_uid
     msg = ("Remove tour: %s" if remove else "Update tour: %s") % name
-    state = {"status": "Starting...", "url": "", "done": False}
+    state = {"status": "Starting...", "url": "", "home": "", "done": False}
 
     def status(text):
         state["status"] = text
@@ -1305,14 +1313,15 @@ def run_publish(tree, remove):
             if own:
                 url, home = own, pages_url(own)
             else:
-                token, owner, url, home = github_repo(status)
+                token, owner, url, home = github_repo(status, site)
             status("Removing..." if remove else "Uploading...")
-            result = publish(root, url, staging, name, uid, msg, remove)
-            if not own and not remove and github_pages_on(token, owner):
+            result = publish(root, url, staging, name, uid, msg, remove, site_title(site))
+            if not own and not remove and github_pages_on(token, owner, site):
                 result = "Published. The first time takes a minute or two to appear"
             elif result == "Published":
                 result += ". Updates appear in about a minute"
             state["url"] = "" if remove or not home else home + name + "/"
+            state["home"] = home or ""
             state["status"] = result
         except Exception as ex:
             state["status"] = "Failed: %s" % ex
@@ -1324,6 +1333,8 @@ def run_publish(tree, remove):
             t.publish_status = state["status"]
             if state["done"]:
                 t.publish_url = state["url"]
+                if state["home"]:
+                    t.publish_home = state["home"]
         _redraw(None, bpy.context)
         return None if state["done"] else 0.5
 
@@ -1439,6 +1450,8 @@ class VIZ_PT_tour(_TourPanel, Panel):
         row.prop(tree, "output_dir", text="")
         row.operator("viz_tour.export", text="Export", icon='EXPORT')
         box = layout.box()
+        box.label(text="Client Site", icon='HOME')
+        box.prop(tree, "site_name", text="", placeholder="tours")
         col = box.column()
         col.scale_y = 1.3
         col.operator("viz_tour.publish", text="Publish Online", icon='URL')
@@ -1449,6 +1462,8 @@ class VIZ_PT_tour(_TourPanel, Panel):
             row = box.row(align=True)
             row.operator("viz_tour.open_url", text=tree.publish_url, icon='WORLD').url = tree.publish_url
             row.operator("viz_tour.publish", text="", icon='TRASH').remove = True
+        if tree.publish_home and not tree.publish_status.endswith("..."):
+            box.operator("viz_tour.open_url", text="Client Home Page", icon='HOME').url = tree.publish_home
 
 
 class VIZ_PT_tour_list(_TourPanel, Panel):
