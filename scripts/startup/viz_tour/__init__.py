@@ -238,7 +238,13 @@ def render_floorplan(context, cams, tris, tri_obj, outdir, props):
     """Top-down orthographic section. Returns (file, w, h, minx, miny, maxx, maxy)."""
     scene = context.scene
     hl = set(coll_objects(HL_COLL))
-    xy = tris.reshape(-1, 3)[:, :2] if len(tris) else np.zeros((0, 2), np.float32)
+    cut = sum(c.matrix_world.translation.z for c in cams) / len(cams) + props.plan_cut
+    # Frame the plan on what the cut passes through (walls), so ground planes and terrain
+    # around the building don't shrink it; everything if nothing is cut.
+    z = tris[:, 2::3]
+    crossing = tris[(z.min(1) < cut) & (z.max(1) > cut)] if len(tris) else tris
+    src = crossing if len(crossing) else tris
+    xy = src.reshape(-1, 3)[:, :2] if len(src) else np.zeros((0, 2), np.float32)
     eyes = np.array([c.matrix_world.translation[:2] for c in cams], np.float32)
     xy = np.concatenate([xy, eyes])
     minx, miny = xy.min(0)
@@ -250,7 +256,6 @@ def render_floorplan(context, cams, tris, tri_obj, outdir, props):
         W, H = props.plan_size, max(16, round(props.plan_size * hh / ww))
     else:
         W, H = max(16, round(props.plan_size * ww / hh)), props.plan_size
-    cut = sum(c.matrix_world.translation.z for c in cams) / len(cams) + props.plan_cut
 
     # Cut walls: filled section from the C++ module, just under the camera's clip plane.
     fill = np.frombuffer(_viz_tour.section(tris, tri_obj, cut), np.float32).reshape(-1, 2)
