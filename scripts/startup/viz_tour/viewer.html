@@ -21,16 +21,45 @@
   #brand img { height: 28px; }
   #brand .t { font-weight: 600; font-size: 15px; }
   #brand .n { font-size: 13px; opacity: .75; }
-  .tm-info { width: 30px; height: 30px; border-radius: 50%; background: var(--tm-accent); color: #fff;
-             font: italic 700 17px/30px Georgia, serif; text-align: center; cursor: pointer;
-             box-shadow: 0 0 0 4px rgba(255,255,255,.35), 0 2px 8px rgba(0,0,0,.5); }
-  .tm-link { width: 46px; height: 46px; border-radius: 50%; cursor: pointer; position: relative;
-             background: rgba(255,255,255,.25); border: 3px solid #fff; box-sizing: border-box;
-             box-shadow: 0 2px 10px rgba(0,0,0,.5); transition: transform .15s; }
-  .tm-link::after { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: var(--tm-accent); }
-  .tm-link:hover { transform: scale(1.15); }
-  .psv-navbar { background: rgba(20,20,20,.6); }
+  .tm-info, .tm-link { cursor: pointer; box-sizing: border-box; position: relative; }
   .psv-panel-content h2 { margin-top: 0; }
+
+  /* Modern: glass rings with an accent core, soft pulse. */
+  .tm-modern .tm-link { width: 46px; height: 46px; border-radius: 50%; background: rgba(255,255,255,.22);
+    border: 3px solid #fff; backdrop-filter: blur(3px); box-shadow: 0 2px 12px rgba(0,0,0,.45); transition: transform .15s; }
+  .tm-modern .tm-link::after { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: var(--tm-accent); }
+  .tm-modern .tm-link::before { content: ""; position: absolute; inset: -3px; border-radius: 50%; border: 2px solid #fff;
+    animation: tm-pulse 2.4s ease-out infinite; }
+  @keyframes tm-pulse { from { transform: scale(1); opacity: .8; } to { transform: scale(1.7); opacity: 0; } }
+  .tm-modern .tm-link:hover { transform: scale(1.15); }
+  .tm-modern .tm-info { width: 30px; height: 30px; border-radius: 50%; background: var(--tm-accent); color: #fff;
+    font: 700 16px/30px system-ui, sans-serif; text-align: center; box-shadow: 0 0 0 4px rgba(255,255,255,.35), 0 2px 8px rgba(0,0,0,.5); }
+  .tm-modern .psv-navbar { background: rgba(20,20,20,.55); backdrop-filter: blur(8px); }
+
+  /* Classic: walking arrows on dark discs, serif type, solid bars. */
+  .tm-classic, .tm-classic .psv-container { font-family: Georgia, 'Times New Roman', serif; }
+  .tm-classic .tm-link { width: 54px; height: 54px; border-radius: 50%; background: rgba(15,15,15,.65);
+    border: 2px solid #fff; box-shadow: 0 3px 10px rgba(0,0,0,.6); transition: transform .15s, background .15s; }
+  .tm-classic .tm-link::after { content: ""; position: absolute; left: 50%; top: 56%; width: 16px; height: 16px;
+    border-top: 4px solid #fff; border-left: 4px solid #fff; transform: translate(-50%, -50%) rotate(45deg); }
+  .tm-classic .tm-link:hover { background: var(--tm-accent); transform: scale(1.1); }
+  .tm-classic .tm-info { width: 32px; height: 32px; border-radius: 4px; background: rgba(15,15,15,.7); color: #fff;
+    border: 2px solid var(--tm-accent); font: italic 700 18px/28px Georgia, serif; text-align: center; }
+  .tm-classic #brand { border-radius: 2px; background: rgba(12,12,12,.8); border-left: 4px solid var(--tm-accent); backdrop-filter: none; }
+  .tm-classic #brand .t { font-weight: 400; font-size: 17px; letter-spacing: .03em; }
+  .tm-classic .psv-navbar { background: rgba(12,12,12,.85); border-top: 1px solid var(--tm-accent); }
+
+  /* Minimal: thin rings, no boxes, quiet controls. */
+  .tm-minimal .tm-link { width: 28px; height: 28px; border-radius: 50%; border: 2px solid #fff;
+    box-shadow: 0 0 6px rgba(0,0,0,.6), inset 0 0 6px rgba(0,0,0,.3); transition: background .15s, transform .15s; }
+  .tm-minimal .tm-link:hover { background: rgba(255,255,255,.9); transform: scale(1.2); }
+  .tm-minimal .tm-info { width: 14px; height: 14px; border-radius: 50%; background: #fff; color: transparent; font-size: 0;
+    box-shadow: 0 0 0 5px rgba(255,255,255,.25), 0 0 6px rgba(0,0,0,.6); }
+  .tm-minimal .tm-info:hover { background: var(--tm-accent); }
+  .tm-minimal #brand { background: none; backdrop-filter: none; padding: 4px 6px; text-shadow: 0 1px 4px rgba(0,0,0,.8); }
+  .tm-minimal #brand .t { font-weight: 300; font-size: 18px; letter-spacing: .08em; text-transform: uppercase; }
+  .tm-minimal .psv-navbar { background: linear-gradient(transparent, rgba(0,0,0,.45)); }
+  .tm-minimal .psv-caption-content { font-weight: 300; letter-spacing: .05em; }
   body.tm-hide #brand { display: none; }
 </style>
 </head>
@@ -61,6 +90,9 @@ import { GyroscopePlugin } from '@photo-sphere-viewer/gyroscope-plugin';
 import { StereoPlugin } from '@photo-sphere-viewer/stereo-plugin';
 
 const tour = await (await fetch('tour.json')).json();
+const style = ['modern', 'classic', 'minimal'].includes(tour.style) ? tour.style : 'modern';
+document.body.classList.add('tm-' + style);
+const linkSize = { modern: 46, classic: 54, minimal: 28 }[style];
 document.getElementById('ttl').textContent = tour.title;
 if (tour.logo) { const l = document.getElementById('logo'); l.src = tour.logo; l.hidden = false; }
 const params = new URLSearchParams(location.search);
@@ -79,7 +111,7 @@ if (tour.vr) plugins.push(GyroscopePlugin, StereoPlugin);
 plugins.push([VirtualTourPlugin, {
   positionMode: 'manual', renderMode: '2d', nodes: tour.nodes, startNodeId: start.id, preload: true,
   showLinkTooltip: false,
-  arrowStyle: { element: linkEl, size: { width: 46, height: 46 } },
+  arrowStyle: { element: linkEl, size: { width: linkSize, height: linkSize } },
   map: tour.map || undefined,
   transitionOptions: { showLoader: true, speed: '20rpm', effect: 'fade', rotation: true },
 }]);

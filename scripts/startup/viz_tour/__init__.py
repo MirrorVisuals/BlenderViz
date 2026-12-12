@@ -275,6 +275,10 @@ class VizTourTree(NodeTree):
     view_fov: FloatProperty(default=math.radians(90), min=math.radians(20), max=math.radians(130), subtype='ANGLE')
 
     title: StringProperty(name="Tour Title", default="Virtual Tour")
+    style: EnumProperty(name="Style", default='MODERN', update=_redraw, items=[
+        ('MODERN', "Modern", "Glass rings with an accent core and a soft pulse, blurred bars"),
+        ('CLASSIC', "Classic", "Walking arrows on dark discs, serif type, solid bars"),
+        ('MINIMAL', "Minimal", "Thin rings and small dots, no boxes, quiet controls")])
     accent: FloatVectorProperty(name="Accent", subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(0.13, 0.55, 1.0))
     logo: StringProperty(name="Logo", subtype='FILE_PATH')
     autorotate: BoolProperty(name="Autorotate", default=False)
@@ -393,6 +397,36 @@ def draw_disc(x, y, radius, color, segments=24):
     batch.draw(sh)
 
 
+def draw_ring(x, y, r_in, r_out, color, segments=32):
+    sh = flat_shader()
+    pts = []
+    for a in range(segments + 1):
+        c, s = math.cos(a * 2 * math.pi / segments), math.sin(a * 2 * math.pi / segments)
+        pts += [(x + r_in * c, y + r_in * s), (x + r_out * c, y + r_out * s)]
+    batch = batch_for_shader(sh, 'TRI_STRIP', {"pos": pts})
+    sh.uniform_float("color", color)
+    batch.draw(sh)
+
+
+def draw_hotspot(style, x, y, accent):
+    """The hotspot as the chosen viewer style draws it."""
+    if style == 'CLASSIC':
+        draw_disc(x, y, 27, (0.06, 0.06, 0.06, 0.65))
+        draw_ring(x, y, 25, 27, (1, 1, 1, 1))
+        sh = flat_shader()  # chevron pointing up
+        pts = [(x - 9, y - 3), (x, y + 6), (x + 9, y - 3), (x + 9, y - 9), (x, y), (x - 9, y - 9)]
+        batch = batch_for_shader(sh, 'TRIS', {"pos": [pts[0], pts[1], pts[5], pts[1], pts[4], pts[5],
+                                                      pts[1], pts[2], pts[4], pts[2], pts[3], pts[4]]})
+        sh.uniform_float("color", (1, 1, 1, 1))
+        batch.draw(sh)
+    elif style == 'MINIMAL':
+        draw_ring(x, y, 12, 14, (1, 1, 1, 1))
+    else:
+        draw_disc(x, y, 23, (1, 1, 1, 0.22))
+        draw_ring(x, y, 20, 23, (1, 1, 1, 1))
+        draw_disc(x, y, 14, accent)
+
+
 def draw_rect(x0, y0, x1, y1, color):
     sh = flat_shader()
     batch = batch_for_shader(sh, 'TRI_FAN', {"pos": ((x0, y0), (x1, y0), (x1, y1), (x0, y1))})
@@ -477,10 +511,8 @@ def draw_pano(tree, region, node):
         target = node_by_uid(tree, h.target)
         if p is None or target is None:
             continue
-        draw_disc(p[0], p[1], 17, (1, 1, 1, 0.9))
-        draw_disc(p[0], p[1], 13, (0.15, 0.15, 0.15, 0.5))
-        draw_disc(p[0], p[1], 9, accent)
-        draw_text(p[0], p[1] - 34, target.name_shown(), 13, center=True)
+        draw_hotspot(tree.style, p[0], p[1], accent)
+        draw_text(p[0], p[1] - 36, target.name_shown(), 13, center=True)
     for k, inf in enumerate(node.infos):
         p = project(tree, region, inf.yaw, inf.pitch)
         if p is None:
@@ -1037,7 +1069,7 @@ def export_tour(tree, outdir, report, uid=None):
                             "color": accent, "tooltip": esc(n.name_shown())} if n.pin else False)
         out_nodes.append(node)
 
-    tour = {"title": tree.title, "accent": accent, "autorotate": tree.autorotate, "vr": tree.vr,
+    tour = {"title": tree.title, "style": tree.style.lower(), "accent": accent, "autorotate": tree.autorotate, "vr": tree.vr,
             "logo": None, "nodes": out_nodes, "map": plan}
     if uid:
         tour["uid"] = uid
@@ -1826,6 +1858,7 @@ class VIZ_PT_tour_settings(_TourPanel, Panel):
         if tree is None or tree.bl_idname != TREE:
             return
         layout.prop(tree, "title")
+        layout.prop(tree, "style", expand=True)
         layout.template_ID(tree, "plan_image", open="image.open", text="Plan")
         layout.prop(tree, "accent")
         layout.prop(tree, "logo")
