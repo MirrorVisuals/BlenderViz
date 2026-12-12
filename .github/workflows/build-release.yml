@@ -1,0 +1,190 @@
+# Build BlenderViz for Windows, Linux and macOS.
+#
+# - Push a tag "v*" (for example v0.1.0): builds all three and makes a DRAFT release with the
+#   downloads. Check it on the Releases page and press Publish when it is good.
+# - Push to the branch "ci-build", or run it by hand (Actions > Build and release > Run workflow):
+#   builds all three; the downloads are under the run's Artifacts, no release.
+#
+# Libraries come from projects.blender.org (as with "make update"); large source files
+# (startup.blend, icons, fonts) from Blender's LFS server. Test data is skipped.
+
+name: Build and release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["ci-build"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # NVIDIA GPUs from the RTX 20 series to the RTX 50 series, plus PTX for newer cards.
+  CUDA_ARCHS: "sm_75;sm_86;sm_89;sm_120;compute_75"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-2022
+            lib: windows_x64
+            platform: windows-x64
+          - name: Linux x64
+            os: ubuntu-24.04
+            lib: linux_x64
+            platform: linux-x64
+          - name: macOS Apple Silicon
+            os: macos-14
+            lib: macos_arm64
+            platform: macos-arm64
+
+    steps:
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+          submodules: false
+          fetch-depth: 1
+
+      - name: Large source files (LFS) and prebuilt libraries
+        shell: bash
+        run: |
+          git lfs install
+          git config lfs.url https://projects.blender.org/blender/blender.git/info/lfs
+          git lfs pull --exclude="tests/**"
+          git config "submodule.lib/${{ matrix.lib }}.update" checkout
+          git submodule update --init "lib/${{ matrix.lib }}"
+          du -sh "lib/${{ matrix.lib }}" || true
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build libx11-dev libxxf86vm-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libxinerama-dev libegl-dev libwayland-dev wayland-protocols \
+            libxkbcommon-dev libdbus-1-dev linux-libc-dev
+
+      - name: macOS tools
+        if: runner.os == 'macOS'
+        run: brew install ninja || true
+
+      - name: CUDA toolkit (Windows, Linux)
+        if: runner.os != 'macOS'
+        uses: Jimver/cuda-toolkit@v0.2.24
+        with:
+          cuda: "12.8.0"
+          method: network
+          sub-packages: ${{ runner.os == 'Windows' && '["nvcc", "cudart", "visual_studio_integration"]' || '["nvcc", "cudart"]' }}
+          linux-local-args: '["--toolkit"]'
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cmake -S . -B ../build -G "Visual Studio 17 2022" -A x64 \
+            -DWITH_CYCLES_CUDA_BINARIES=ON -DCYCLES_CUDA_BINARIES_ARCH="$CUDA_ARCHS" \
+            -DWITH_CYCLES_DEVICE_OPTIX=OFF -DWITH_CYCLES_DEVICE_HIP=OFF \
+            -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_BUILDINFO=OFF
+
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S . -B ../build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DWITH_CYCLES_CUDA_BINARIES=ON -DCYCLES_CUDA_BINARIES_ARCH="$CUDA_ARCHS" \
+            -DWITH_CYCLES_DEVICE_OPTIX=OFF -DWITH_CYCLES_DEVICE_HIP=OFF \
+            -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_BUILDINFO=OFF
+
+      - name: Configure (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cmake -S . -B ../build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_BUILDINFO=OFF
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cmake --build ../build --config Release --target INSTALL -- /m /v:m
+          else
+            cmake --build ../build --config Release --target install -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
+          fi
+
+      - name: Package
+        id: pkg
+        shell: bash
+        run: |
+          ver="${GITHUB_REF_NAME//\//-}"
+          name="BlenderViz-${ver}-${{ matrix.platform }}"
+          mkdir -p ../dist
+          case "$RUNNER_OS" in
+            Windows)
+              mv ../build/bin/Release "../dist/$name"
+              "../dist/$name/blender.exe" -b --factory-startup --python-expr "import bpy; print('SMOKE OK', bpy.app.version_string)"
+              (cd ../dist && 7z a -tzip -mx=5 "$name.zip" "$name" > /dev/null)
+              echo "file=$name.zip" >> "$GITHUB_OUTPUT" ;;
+            Linux)
+              mv ../build/bin "../dist/$name"
+              "../dist/$name/blender" -b --factory-startup --python-expr "import bpy; print('SMOKE OK', bpy.app.version_string)"
+              (cd ../dist && tar -cJf "$name.tar.xz" "$name")
+              echo "file=$name.tar.xz" >> "$GITHUB_OUTPUT" ;;
+            macOS)
+              app="../build/bin/Blender.app"
+              "$app/Contents/MacOS/Blender" -b --factory-startup --python-expr "import bpy; print('SMOKE OK', bpy.app.version_string)"
+              ditto -c -k --keepParent "$app" "../dist/$name.zip"
+              echo "file=$name.zip" >> "$GITHUB_OUTPUT" ;;
+          esac
+          ls -la ../dist
+
+      - name: Move package into the workspace
+        shell: bash
+        run: mkdir -p dist && mv "../dist/${{ steps.pkg.outputs.file }}" dist/
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/${{ steps.pkg.outputs.file }}
+          compression-level: 0
+          retention-days: 14
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Make a draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          name: BlenderViz ${{ github.ref_name }}
+          files: dist/*
+          body: |
+            BlenderViz ${{ github.ref_name }}: an experimental fork of Blender 5.2.5 LTS for archviz.
+
+            Downloads:
+            - **Windows** (x64): unzip and run `blender.exe`.
+            - **Linux** (x64): unpack and run `./blender`.
+            - **macOS** (Apple Silicon): unzip and move Blender.app to Applications. The app is not signed: the first time, right-click it and choose Open, or run `xattr -cr /Applications/Blender.app`.
+
+            GPU rendering in Cycles: NVIDIA CUDA on Windows and Linux (RTX 20 to RTX 50 series), Metal on macOS. OptiX, AMD HIP and Intel oneAPI are not included.
+            Built and tested mainly on Windows; Linux and macOS are less tested.
+            Licence: GNU GPL v3, like Blender. Not affiliated with the Blender Foundation.
