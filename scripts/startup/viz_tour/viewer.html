@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>__TITLE__</title>
+<meta property="og:title" content="__TITLE__">
+<meta property="og:image" content="__OGIMAGE__">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/core@__PSV__/index.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/markers-plugin@__PSV__/index.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/virtual-tour-plugin@__PSV__/index.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/gallery-plugin@__PSV__/index.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/map-plugin@__PSV__/index.min.css">
+<style>
+  :root { --tm-accent: __ACCENT__; --tm-accent-a: __ACCENT__55; }
+  html, body { margin: 0; height: 100%; background: #111; font-family: system-ui, sans-serif; }
+  #viewer { position: fixed; inset: 0; }
+  #brand { position: fixed; top: 14px; left: 14px; z-index: 200; display: flex; align-items: center; gap: 10px;
+           padding: 8px 14px; border-radius: 10px; background: rgba(20,20,20,.55); backdrop-filter: blur(6px);
+           color: #fff; pointer-events: none; }
+  #brand img { height: 28px; }
+  #brand .t { font-weight: 600; font-size: 15px; }
+  #brand .n { font-size: 13px; opacity: .75; }
+  .tm-info { width: 30px; height: 30px; border-radius: 50%; background: var(--tm-accent); color: #fff;
+             font: italic 700 17px/30px Georgia, serif; text-align: center; cursor: pointer;
+             box-shadow: 0 0 0 4px rgba(255,255,255,.35), 0 2px 8px rgba(0,0,0,.5); }
+  .tm-link { width: 46px; height: 46px; border-radius: 50%; cursor: pointer; position: relative;
+             background: rgba(255,255,255,.25); border: 3px solid #fff; box-sizing: border-box;
+             box-shadow: 0 2px 10px rgba(0,0,0,.5); transition: transform .15s; }
+  .tm-link::after { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: var(--tm-accent); }
+  .tm-link:hover { transform: scale(1.15); }
+  .psv-navbar { background: rgba(20,20,20,.6); }
+  .psv-panel-content h2 { margin-top: 0; }
+  body.tm-hide #brand { display: none; }
+</style>
+</head>
+<body>
+<div id="viewer"></div>
+<div id="brand"><img id="logo" hidden alt=""><div><div class="t" id="ttl"></div><div class="n" id="nodename"></div></div></div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@__THREE__/build/three.module.js",
+  "@photo-sphere-viewer/core": "https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/core@__PSV__/index.module.js",
+  "@photo-sphere-viewer/markers-plugin": "https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/markers-plugin@__PSV__/index.module.js",
+  "@photo-sphere-viewer/virtual-tour-plugin": "https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/virtual-tour-plugin@__PSV__/index.module.js",
+  "@photo-sphere-viewer/gallery-plugin": "https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/gallery-plugin@__PSV__/index.module.js",
+  "@photo-sphere-viewer/map-plugin": "https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/map-plugin@__PSV__/index.module.js",
+  "@photo-sphere-viewer/autorotate-plugin": "https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/autorotate-plugin@__PSV__/index.module.js",
+  "@photo-sphere-viewer/gyroscope-plugin": "https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/gyroscope-plugin@__PSV__/index.module.js",
+  "@photo-sphere-viewer/stereo-plugin": "https://cdn.jsdelivr.net/npm/@photo-sphere-viewer/stereo-plugin@__PSV__/index.module.js"
+} }
+</script>
+<script type="module">
+import { Viewer } from '@photo-sphere-viewer/core';
+import { MarkersPlugin } from '@photo-sphere-viewer/markers-plugin';
+import { VirtualTourPlugin } from '@photo-sphere-viewer/virtual-tour-plugin';
+import { GalleryPlugin } from '@photo-sphere-viewer/gallery-plugin';
+import { MapPlugin } from '@photo-sphere-viewer/map-plugin';
+import { AutorotatePlugin } from '@photo-sphere-viewer/autorotate-plugin';
+import { GyroscopePlugin } from '@photo-sphere-viewer/gyroscope-plugin';
+import { StereoPlugin } from '@photo-sphere-viewer/stereo-plugin';
+
+const tour = await (await fetch('tour.json')).json();
+document.getElementById('ttl').textContent = tour.title;
+if (tour.logo) { const l = document.getElementById('logo'); l.src = tour.logo; l.hidden = false; }
+const params = new URLSearchParams(location.search);
+const start = tour.nodes.find(n => n.id === params.get('node')) || tour.nodes[0];
+
+const linkEl = () => { const d = document.createElement('div'); d.className = 'tm-link'; return d; };
+const plugins = [
+  MarkersPlugin,
+  [GalleryPlugin, { thumbnailSize: { width: 160, height: 80 }, visibleOnLoad: false }],
+];
+if (tour.map) plugins.push([MapPlugin, { static: true, size: '240px', position: 'bottom right',
+  defaultZoom: Math.round(100 * 260 / Math.max(tour.map.size.width, tour.map.size.height) * 2), minZoom: 5, maxZoom: 200, coneColor: '#ffffff', coneSize: 50,
+  spotStyle: { size: 14, color: tour.accent, hoverColor: '#ffffff', borderSize: 3, borderColor: '#ffffff' } }]);
+if (tour.autorotate) plugins.push([AutorotatePlugin, { autostartDelay: 4000, autorotatePitch: 0 }]);
+if (tour.vr) plugins.push(GyroscopePlugin, StereoPlugin);
+plugins.push([VirtualTourPlugin, {
+  positionMode: 'manual', renderMode: '2d', nodes: tour.nodes, startNodeId: start.id, preload: true,
+  arrowStyle: { element: linkEl, size: { width: 46, height: 46 } },
+  map: tour.map || undefined,
+  transitionOptions: { showLoader: true, speed: '20rpm', effect: 'fade', rotation: true },
+}]);
+
+const navbar = ['zoom', 'move', 'gallery', 'markers', 'markersList', 'description', 'caption'];
+if (tour.autorotate) navbar.unshift('autorotate');
+if (tour.vr) navbar.push('gyroscope', 'stereo');
+navbar.push('fullscreen');
+
+const viewer = new Viewer({
+  container: 'viewer', defaultYaw: start.data.startYaw, defaultPitch: start.data.startPitch,
+  navbar, plugins, loadingTxt: 'Loading…', touchmoveTwoFingers: false, mousewheelCtrlKey: false,
+});
+const vt = viewer.getPlugin(VirtualTourPlugin);
+vt.addEventListener('node-changed', ({ node, data }) => {
+  document.getElementById('nodename').textContent = node.name;
+  if (!data.fromLink) viewer.rotate({ yaw: node.data.startYaw, pitch: node.data.startPitch });
+  const u = new URL(location); u.searchParams.set('node', node.id); history.replaceState(null, '', u);
+});
+const markers = viewer.getPlugin(MarkersPlugin);
+markers.addEventListener('select-marker', ({ marker }) => {
+  if (marker.config.content) markers.showMarkerPanel(marker.id);
+});
+window.tourViewer = viewer;
+</script>
+</body>
+</html>

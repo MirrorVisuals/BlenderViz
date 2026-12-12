@@ -484,6 +484,25 @@ the material.
   be baked or exported, but the edge is only as fine as the mesh. Also outputs the Distance and
   the closest Position on the target.
 
+### 360 Tour: panoramas as a web virtual tour
+
+3D Viewport sidebar, **Tour** tab. Add cameras, press **Render & Export Tour**: each camera is
+rendered as a level, world-aligned 360 panorama (Cycles), and the output folder becomes a static
+website (`index.html`, `tour.json`, `panos/`, `thumbs/`) to upload to any web host.
+Built in: geometry in C++ (`_viz_tour`, `bpy_viz_tour.cc`), UI in `scripts/startup/viz_tour`.
+
+- **Hotspots:** cameras closer than the Link Distance that can see each other are linked, with
+  the hotspot on the floor under the target camera. A camera with no link gets its nearest one.
+- **Info points and highlights:** objects in the "Tour Info" collection become (i) markers, and
+  meshes in "Tour Highlights" become outlined areas. Title and description open in a side panel.
+- **Floor plan:** a top-down section with the cut walls filled (cut 0.4 m under the cameras by
+  default), or your own image. Shown as a minimap with the view direction, and full size.
+- **Viewer:** gallery, fullscreen, hide markers, autorotate, gyroscope / VR, accent colour, logo,
+  link to one view (`index.html?node=...`). **Update Tour** rebuilds it without rendering.
+- **Preview in Browser** serves the folder on this computer (opening index.html from disk does
+  not load the panoramas). The viewer library loads from a public CDN.
+- Test: `tests/python/bl_viz_tour.py` (ends with `RESULT: ALL PASSED`).
+
 ### Import: AutoCAD DWG
 
 File > Import > **AutoCAD DWG** (.dwg, .dxf), or drag a file into the 3D Viewport. Built in
