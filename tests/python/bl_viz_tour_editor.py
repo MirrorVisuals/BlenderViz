@@ -42,17 +42,25 @@ check("nodes", len(nodes) >= 3, [n.title for n in nodes])
 check("unique uids", len({n.uid for n in nodes}) == len(nodes))
 
 a, b, c = nodes[:3]
-tree.links.new(a.outputs[0], b.inputs[0])
-tree.links.new(c.outputs[0], a.inputs[0])
-vt.sync_hotspots(tree)
+vt.connect(tree, a, b)
+vt.connect(tree, a, c)
 check("hotspots both ways", sorted(h.target for h in a.hotspots) == sorted([b.uid, c.uid])
       and [h.target for h in b.hotspots] == [a.uid] and [h.target for h in c.hotspots] == [a.uid])
+check("socket per connection", len(a.outputs) == 3 and not a.outputs[-1].is_linked
+      and len(b.inputs) == 2 and len(c.inputs) == 2, (len(a.outputs), len(b.inputs)))
 
-tree.links.remove(next(l for l in tree.links if l.from_node == c))
+lc = next(l for l in tree.links if l.to_node == c)
+lc.from_socket.two_way = False
 vt.sync_hotspots(tree)
-check("unlink removes hotspots", [h.target for h in a.hotspots] == [b.uid] and len(c.hotspots) == 0)
-tree.links.new(c.outputs[0], a.inputs[0])
+check("one-way connection", len(c.hotspots) == 0 and c.uid in [h.target for h in a.hotspots])
+lc.from_socket.two_way = True
+
+tree.links.remove(next(l for l in tree.links if l.to_node == c))
 vt.sync_hotspots(tree)
+check("unlink removes hotspots", [h.target for h in a.hotspots] == [b.uid] and len(c.hotspots) == 0
+      and len(a.outputs) == 2)
+vt.connect(tree, c, a)
+check("reverse connection", c.uid in [h.target for h in a.hotspots] and [h.target for h in c.hotspots] == [a.uid])
 
 # Place a hotspot and an info point, a start view, plan pins and north.
 a.hotspots[0].yaw, a.hotspots[0].pitch = 1.0, -0.3
