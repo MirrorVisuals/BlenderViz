@@ -70,7 +70,6 @@ set(SRC
   bpy_utils_units.cc
   bpy_viz_ivy.cc
   bpy_viz_people.cc
-  bpy_viz_tour.cc
   bpy_viz_traffic.cc
 
   bpy.hh
@@ -122,7 +121,6 @@ set(SRC
   bpy_utils_units.hh
   bpy_viz_ivy.hh
   bpy_viz_people.hh
-  bpy_viz_tour.hh
   bpy_viz_traffic.hh
   ../BPY_extern.hh
   ../BPY_extern_clog.hh
