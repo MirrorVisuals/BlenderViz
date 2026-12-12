@@ -289,9 +289,11 @@ class JunctionTest(unittest.TestCase):
         self.assertGreater(turns.get("L", 0), 2)
         self.assertGreater(turns.get("R", 0), 2)
 
-    def bikes(self, kind, signals, ring=0.0, tee=False):
-        cross_roads(signals=signals, frames=2400, ring=ring, tee=tee)
+    def bikes(self, kind, signals, ring=0.0, tee=False, band=False):
+        j = cross_roads(signals=signals, frames=2400, ring=ring, tee=tee)
         TR._BUSY = True
+        if band:
+            j.traffic_junction.ring_bikes = 'LANE'
         for n in ("A", "B"):
             r = bpy.data.objects[n].traffic_road
             r.bike, r.bikes = kind, 4.0
@@ -329,6 +331,22 @@ class JunctionTest(unittest.TestCase):
 
     def test_cycle_lanes_roundabout(self):
         self.bikes('LANE', False, ring=14.0)
+
+    def test_cycle_lane_round_the_ring(self):
+        turns = self.bikes('LANE', False, ring=14.0, band=True)
+        tracks = TR.LAST["tracks"]
+        band = [t for t in tracks if t.kind == "turn" and t.band]
+        self.assertTrue(band)
+        used = sum(1 for c in TR.LAST["cars"] if c.kind == "bike"
+                   and any(tracks[f[8]].band for f in c.frames))
+        self.assertGreater(used, 5)
+        # cars coming in and going out give way to the bikes on it
+        self.assertTrue(any(t.bike_conf for t in tracks if t.kind == "turn" and not t.bike and t.junction is band[0].junction))
+        # the red lane round the ring: more cycle lane paint on the roundabout than without it
+        surf = next(o for o in bpy.data.objects if o.name.endswith(" Surface") and o.data.polygons
+                    and any(m and m.name == "Traffic Cycle Lane" for m in o.data.materials))
+        red = sum(1 for p in surf.data.polygons if surf.data.materials[p.material_index].name == "Traffic Cycle Lane")
+        self.assertGreater(red, 100)
 
     def buses(self, signals, lanes):
         cross_roads(signals=signals, frames=3600, lanes=lanes)

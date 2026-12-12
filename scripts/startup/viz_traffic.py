@@ -1260,6 +1260,10 @@ class TrafficJunction(bpy.types.PropertyGroup):
         ('ACROSS', "Across the Island", "Trams go straight on through a gap in the island; the cars on the "
                                         "ring give way to them"),
         ('ROUND', "Round the Ring", "Trams go round the ring with the cars, giving way as they come in")))
+    ring_bikes: EnumProperty(name="Bikes", update=_upd, default='MIXED', items=(
+        ('MIXED', "With the Cars", "Bikes ride round the ring in the cars' lane"),
+        ('LANE', "Cycle Lane Round", "A red cycle lane round the outside of the ring, along the kerb, "
+                                     "a dashed line inside it; cars coming in and going out give way to the bikes")))
     tram_lights: BoolProperty(name="Tram Warning Lights", default=True, update=_upd,
                               description="Two red lamps flashing in turn on the island, before each place the "
                                           "trams cross the ring, while a tram comes")
@@ -1403,6 +1407,7 @@ class Junction:
         self.ring = self.jp.kind == 'ROUNDABOUT'
         self.signals = self.jp.signals and not self.ring
         self.Ro = self.Ri = self.rc = 0.0
+        self.band = self.rb = 0.0
         self.dir = 1
         self.corners = []
 
@@ -1535,10 +1540,14 @@ def _ring_size(J, curves):
     """A roundabout's carriageway (island Ri to Ro), the lane centre cars circle on, which way they
     go round, and how far out the arms start (past the ring, plus the corner)."""
     jp = J.jp
-    J.Ro = jp.radius
     lw = max(c.traffic_road.lane_width for c in curves)
-    J.Ri = max(1.0, J.Ro - min(lw + 1.75, J.Ro - 1.0))
-    J.rc = (J.Ro + J.Ri) / 2
+    # A cycle lane round the outside (its width more, the island as it was), the cars inside it.
+    bws = [c.traffic_road.bike_width for c in curves if c.traffic_road.bike != 'NONE']
+    J.band = max(bws) if bws and jp.ring_bikes == 'LANE' else 0.0
+    J.Ri = max(1.0, jp.radius - min(lw + 1.75, jp.radius - 1.0))
+    J.rc = (jp.radius + J.Ri) / 2
+    J.Ro = jp.radius + J.band
+    J.rb = J.Ro - J.band / 2
     J.dir = -1 if curves[0].traffic_road.drive == 'LEFT' else 1
     edge = 0.0
     for c in curves:
@@ -1725,6 +1734,117 @@ def _ring_turns(J, tracks, incoming, outgoing):
                 tin.turns.append(t)
 
 
+def _band_corner(J, i, off, r):
+    """The way round the outside of a roundabout between arm i and the next one anticlockwise, off
+    in from the kerb, on a circle of radius r: (in along arm i to the circle, the angles it is on the
+    circle between, out from the circle along arm i+1); the circle part None where the corners meet."""
+    c0 = J.at.copy()
+    a, b = J.arms[i], J.arms[(i + 1) % len(J.arms)]
+
+    def kerb(arm, side):
+        u = arm["u"]
+        right = Vector((u.y, -u.x, 0.0))
+        h = half_width(arm["road"].traffic_road) - off
+        p = arm["p"].copy(); p.z = c0.z
+        return p + right * h * side
+
+    def ang(v):
+        return math.atan2(v.y - c0.y, v.x - c0.x)
+
+    def on_circle(t):
+        return c0 + Vector((math.cos(t), math.sin(t), 0.0)) * r
+    ka, kb = kerb(a, -1), kerb(b, 1)
+    A, B = _ring_hit(ka, a["u"], c0, r), _ring_hit(kb, b["u"], c0, r)
+    rf = J.jp.corner + off
+    if A is None or B is None:
+        return [ka], None, [kb]
+    fa, fb = min(rf, (ka - A).length), min(rf, (kb - B).length)
+    La, Lb = A + a["u"] * fa, B + b["u"] * fb
+    ta, tb = ang(A) + fa / r, ang(B) - fb / r
+    span = (tb - ta) % (2 * math.pi)
+    sep = (ang(b["p"]) - ang(a["p"])) % (2 * math.pi)
+    first = [ka] + ([La] if (ka - La).length > 0.05 else [])
+    if span > sep:
+        mid = _bez(La, (A + B) / 2, Lb, 12)
+        return first + mid[1:7], None, mid[6:-1] + [Lb] + ([kb] if (kb - Lb).length > 0.05 else [])
+    first += _bez(La, A, on_circle(ta), 8)[1:]
+    last = _bez(on_circle(tb), B, Lb, 8) + ([kb] if (kb - Lb).length > 0.05 else [])
+    for q in first + last:
+        q.z = c0.z
+    return first, (ta, tb), last
+
+
+def _ring_band_turns(J, tracks, bike_in, bike_out):
+    """Bikes on a roundabout's cycle lane: from each arm's cycle lane along the kerb onto the lane
+    round the outside, round it and out along the kerb to the cycle lane of every other arm."""
+    c0 = J.at
+    rb, dr, tau = J.rb, J.dir, 2 * math.pi
+    m = len(J.arms)
+    if m < 2:
+        return
+
+    def on_circle(t, z):
+        return Vector((c0.x + rb * math.cos(t), c0.y + rb * math.sin(t), z))
+    off = J.band / 2
+    cor = [_band_corner(J, i, off, rb) for i in range(m)]
+    for ia, a in enumerate(J.arms):
+        for tin in bike_in.get((id(J), a["index"]), []):
+            p0, d0 = tin.pos(tin.length)
+            for ib, b in enumerate(J.arms):
+                if b is a:
+                    continue
+                for tout in bike_out.get((id(J), b["index"]), []):
+                    p3, d3 = tout.pos(0.0)
+                    # the cycle lane on the same side of the road as the bike, round the way the cars go
+                    side_in = (p0 - a["p"]).xy.cross(d0.xy)
+                    side_out = (p3 - b["p"]).xy.cross(d3.xy)
+                    if side_in * side_out < 0:
+                        continue
+                    if dr > 0:
+                        cin, cout = cor[ia], cor[(ib - 1) % m]
+                        lead, ta = cin[0], cin[1][0] if cin[1] else None
+                        tail, tb = cout[2], cout[1][1] if cout[1] else None
+                    else:
+                        cin, cout = cor[(ia - 1) % m], cor[ib]
+                        lead, ta = cin[2][::-1], cin[1][1] if cin[1] else None
+                        tail, tb = cout[0][::-1], cout[1][0] if cout[1] else None
+                    if ta is None or tb is None:
+                        if (ib - ia) % m != (1 if dr > 0 else m - 1):
+                            continue
+                        arc = []                         # corners that meet: straight round to the next arm
+                    else:
+                        span = (dr * (tb - ta)) % tau
+                        if span > tau - 0.05:
+                            span = 0.0
+                        n = max(2, int(span * rb / 0.5))
+                        arc = [on_circle(ta + dr * span * k / n, p0.z) for k in range(1, n)]
+                    pts = [p0] + [q.copy() for q in lead[1:]] + arc + [q.copy() for q in tail[:-1]] + [p3]
+                    for q in pts:
+                        q.z = p0.z
+                    clean = [pts[0]]
+                    for q in pts[1:]:
+                        if (q - clean[-1]).length > 0.05:
+                            clean.append(q)
+                    pts = clean
+                    acc = [0.0]
+                    for x, y in zip(pts, pts[1:]):
+                        acc.append(acc[-1] + (y - x).length)
+                    t = _new_track(tracks, "turn")
+                    t.pts, t.acc, t.length = pts, acc, acc[-1]
+                    turn_ang = math.atan2(d0.x * d3.y - d0.y * d3.x, d0.dot(d3))
+                    t.turn = "S" if abs(turn_ang) < 0.6 else ("L" if turn_ang > 0 else "R")
+                    t.junction, t.arm_in, t.exit, t.src = J, a["index"], tout, tin
+                    t.bike = True
+                    t.band = True
+                    # on the band's own ring, from where it is on the circle until it leaves it
+                    t.ring_in = acc[max(0, len(lead) - 1)]
+                    t.ring_out = acc[max(0, len(pts) - len(tail))]
+                    t0 = ta if ta is not None else math.atan2(p0.y - c0.y, p0.x - c0.x)
+                    t.ring_x0 = rb * ((dr * t0) % tau)
+                    t.vmax = _path_vmax(pts, tin.vmax)
+                    tin.turns.append(t)
+
+
 def _untangle(pts):
     """An offset line where it would fold over itself (round a tight inside bend) cut short: the
     points of the fold all go to where it crosses itself."""
@@ -1769,6 +1889,82 @@ def _clip_convex(poly, n, d):
         if (da >= 0.0) != (db >= 0.0):
             out.append(a.lerp(b, da / (da - db)))
     return out
+
+
+def _ring_band_paint(J, bm, dense):
+    """A roundabout's cycle lane: red along the kerb all round (round the corners and across the
+    mouths of the arms), a dashed white line on its inner edge, and its outer edge across the mouths."""
+    c0 = J.at
+    Ro, w, tau = J.Ro, J.band, 2 * math.pi
+    red, paint = Vector((0, 0, 0.003)), Vector((0, 0, 0.005))
+
+    def ang(p):
+        return math.atan2(p.y - c0.y, p.x - c0.x)
+
+    def circle(t, r):
+        return Vector((c0.x + r * math.cos(t), c0.y + r * math.sin(t), c0.z))
+
+    def strip(outer, inner, mat, lift):
+        lo = [bm.verts.new(p + lift) for p in outer]
+        li = [bm.verts.new(p + lift) for p in inner]
+        for k in range(len(outer) - 1):
+            try:
+                bm.faces.new((lo[k], lo[k + 1], li[k + 1], li[k])).material_index = mat
+            except ValueError:
+                pass
+
+    def dashes(pts, on=1.0, off=1.0, half=0.06):
+        """A dashed line along pts (in order)."""
+        acc = [0.0]
+        for x, y in zip(pts, pts[1:]):
+            acc.append(acc[-1] + (y - x).length)
+        s = 0.3
+        while s + on <= acc[-1]:
+            seg = [p for p, a in zip(pts, acc) if s < a < s + on]
+            ends = []
+            for x in (s, s + on):
+                k = max(0, min(len(acc) - 2, bisect.bisect_right(acc, x) - 1))
+                f = (x - acc[k]) / max(1e-9, acc[k + 1] - acc[k])
+                ends.append(pts[k].lerp(pts[k + 1], min(1.0, max(0.0, f))))
+            line = [ends[0]] + seg + [ends[1]]
+            nrm = []
+            for k in range(len(line)):
+                d = line[min(len(line) - 1, k + 1)] - line[max(0, k - 1)]
+                d = Vector((-d.y, d.x, 0.0))
+                nrm.append(d.normalized() * half if d.length > 1e-9 else Vector((0, 0, 0)))
+            strip([p + n for p, n in zip(line, nrm)], [p - n for p, n in zip(line, nrm)], 3, paint)
+            s += on + off
+    m = len(J.arms)
+    spans = []
+    for i in range(m):
+        cor = J.corners[i] if i < len(J.corners) else []
+        if len(cor) < 2:
+            continue
+        pts = dense(cor, 0.4)
+        inner = []
+        for k in range(len(pts)):
+            d = pts[min(len(pts) - 1, k + 1)] - pts[max(0, k - 1)]
+            d = Vector((-d.y, d.x, 0.0))                 # (to the left going round: into the carriageway)
+            inner.append(pts[k] + (d.normalized() * w if d.length > 1e-9 else Vector()))
+        inner = _untangle(inner)
+        strip(pts, inner, 4, red)
+        dashes(inner)
+        _, tt, _ = _band_corner(J, i, 0.0, Ro)
+        if tt is not None:
+            spans.append(tt)
+    # across the mouths: from where one corner comes onto the ring to where the next leaves it
+    for i, (ta, tb) in enumerate(spans):
+        t0 = tb
+        t1 = spans[(i + 1) % len(spans)][0]
+        span = (t1 - t0) % tau
+        if span > math.pi or len(spans) < 2:
+            continue
+        n = max(2, int(span * Ro / 0.4))
+        outer = [circle(t0 + span * k / n, Ro) for k in range(n + 1)]
+        inner = [circle(t0 + span * k / n, Ro - w) for k in range(n + 1)]
+        strip(outer, inner, 4, red)
+        dashes(inner)
+        dashes(outer)
 
 
 def build_roundabout(J):
@@ -1865,6 +2061,8 @@ def build_roundabout(J):
                     bm.faces.new((x[k], x[k + 1], y[k + 1], y[k])).material_index = mat
                 except ValueError:
                     pass
+    if J.band:
+        _ring_band_paint(J, bm, dense)
     # Give way: shark teeth across the lanes coming in, where the arm meets the ring, pointing at the
     # drivers who have to wait.
     lift = Z * 0.004
@@ -2426,7 +2624,7 @@ class Track:
     """Something a car drives along: a lane of a road stretch, or a turn through a junction."""
     __slots__ = ("id", "kind", "length", "cyclic", "line", "a", "b", "d", "k", "off", "road", "start", "end",
                  "turns", "stops", "exit", "turn", "junction", "arm_in", "vmax", "pts", "acc", "siblings", "src",
-                 "yield_to", "clear", "ring_in", "ring_out", "ring_x0", "bike", "bike_conf", "bus", "tram", "occ_conf")
+                 "yield_to", "clear", "ring_in", "ring_out", "ring_x0", "bike", "bike_conf", "bus", "tram", "occ_conf", "band")
 
     def pos(self, s):
         """(point, direction of travel) at s."""
@@ -2452,6 +2650,7 @@ def _new_track(tracks, kind):
     t.cyclic, t.start, t.end, t.turns, t.stops, t.exit, t.turn, t.junction, t.arm_in = False, None, None, [], [], None, None, None, None
     t.siblings = {}
     t.yield_to = t.clear = t.ring_in = t.ring_out = t.ring_x0 = None
+    t.band = False
     t.bike, t.bike_conf, t.src, t.bus, t.tram, t.occ_conf = False, [], None, False, False, []
     t.vmax = 99.0
     tracks.append(t)
@@ -2541,7 +2740,10 @@ def make_tracks(roads, juncs, cuts):
     for J in juncs:
         if J.ring:
             _ring_turns(J, tracks, incoming, outgoing)
-            _ring_turns(J, tracks, bike_in, bike_out)
+            if J.band:
+                _ring_band_turns(J, tracks, bike_in, bike_out)
+            else:
+                _ring_turns(J, tracks, bike_in, bike_out)
             if J.jp.tram_way == 'ROUND':
                 _ring_turns(J, tracks, tram_in, tram_out)
             else:
@@ -2636,6 +2838,17 @@ def make_tracks(roads, juncs, cuts):
             hit = _paths_cross(t, u)
             if hit is not None:
                 t.bike_conf.append((u, hit[0], hit[1]))
+    # A roundabout's cycle lane: cars coming in and going out cross it, and give way to the bikes on
+    # it (at each place they cross); a bike does not ride into a car still standing across it.
+    for t in tracks:
+        if t.kind != "turn" or not t.band:
+            continue
+        for u in tracks:
+            if u.kind != "turn" or u.junction is not t.junction or u.bike or u.tram:
+                continue
+            for hu, ht in _paths_cross_all(u, t):
+                u.bike_conf.append((t, hu, ht))
+                t.occ_conf.append((u, ht, hu))
     # Trams on their own track: whoever's path cuts across a tram's lets the tram go first (at a
     # junction: the cars and bikes turning across from the same arm; at a roundabout: all of them, the
     # ring gives way to trams, crossing the island or coming round with them), and
@@ -2684,6 +2897,24 @@ def _tram_turns(J, tracks, tram_in, tram_out):
             t.tram = True
             t.vmax = _path_vmax(pts, tin.vmax)
             tin.turns.append(t)
+
+
+def _paths_cross_all(t, u, near=1.6):
+    """Every place two paths cross (or come within near of each other): [(s along t, s along u)],
+    one for each stretch where they are near."""
+    out = []
+    inside = False
+    for i in range(0, len(t.pts), 2):
+        p = t.pts[i]
+        hit = None
+        for j in range(0, len(u.pts), 2):
+            if (p - u.pts[j]).xy.length < near:
+                hit = (t.acc[i], u.acc[j])
+                break
+        if hit is not None and not inside:
+            out.append(hit)
+        inside = hit is not None
+    return out
 
 
 def _paths_cross(t, u, near=1.6):
@@ -2841,6 +3072,8 @@ def _native_description(scene, tracks, juncs, peds=None):
                      clear=t.clear if t.clear is not None else -1.0)
             if t.ring_in is not None:
                 d.update(ring_in=t.ring_in, ring_out=t.ring_out, ring_x0=t.ring_x0)
+                if t.band:
+                    d.update(ring_r=t.junction.rb, ring_band=1)
             d["src"] = t.src.id if t.src is not None else -1
             d["bike_conf"] = [x for u, sc, sb in t.bike_conf for x in (u.id, sc, sb)]
             d["occ_conf"] = [x for u, sc, sb in t.occ_conf for x in (u.id, sc, sb)]
@@ -4248,6 +4481,7 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             col = lay.column(align=True)
             if j.kind == 'ROUNDABOUT':
                 col.prop(j, "radius")
+                col.prop(j, "ring_bikes")
                 col.prop(j, "tram_way")
                 if j.tram_way == 'ACROSS':
                     col.prop(j, "tram_lights")
