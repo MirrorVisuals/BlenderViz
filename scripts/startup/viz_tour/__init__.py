@@ -290,7 +290,8 @@ class VizTourTree(NodeTree):
     repo_url: StringProperty(name="Own Repository", description="Optional: publish to this git repository "
                              "instead of one made for you on GitHub (you set up its web hosting yourself)")
     site_name: StringProperty(name="Client Site", description="Website the tour is published to: one per "
-                              "client, with a home page listing its tours (empty: 'tours')")
+                              "client, with a home page listing its tours (empty: 'tours'). Pick one or type a "
+                              "new name", search=lambda self, context, text: site_names(self, text))
     site_owner: StringProperty(name="Account", description="GitHub account or organisation the client site "
                                "belongs to (empty: the account you are signed in with)",
                                search=lambda self, context, text: [n for n in account_names() if text.lower() in n.lower()])
@@ -1302,7 +1303,7 @@ def github_api(token, method, path, body=None):
             return ex.code, {}
 
 
-_account = {"login": "", "orgs": [], "checking": False, "error": "", "checked": False}
+_account = {"login": "", "orgs": [], "repos": [], "checking": False, "error": "", "checked": False}
 
 
 def check_account_quietly():
@@ -1327,7 +1328,19 @@ def check_account_quietly():
 
 
 def account_names():
-    return [n for n in [_account["login"]] + _account["orgs"] if n]
+    names = [n for n in [_account["login"]] + _account["orgs"] if n]
+    for owner, name, tour in _account["repos"]:  # also accounts that invited you to a repository
+        if owner not in names:
+            names.append(owner)
+    return names
+
+
+def site_names(tree, text):
+    """Site suggestions for the chosen account: tour sites first, then its other repositories."""
+    owner = (tree.site_owner.strip() or _account["login"]).lower()
+    repos = [(n, t) for o, n, t in _account["repos"] if o.lower() == owner and text.lower() in n.lower()]
+    repos.sort(key=lambda r: (not r[1], r[0].lower()))
+    return [(n, "Tour site" if t else "Other repository (tick Use Existing Repository)") for n, t in repos]
 
 
 def github_signin(quiet=False):
@@ -1336,7 +1349,20 @@ def github_signin(quiet=False):
     if code != 200:
         raise RuntimeError("GitHub sign-in did not work (%s)" % me.get("message", code))
     code, orgs = github_api(token, "GET", "/user/orgs")
-    _account.update(login=me["login"], orgs=[o["login"] for o in orgs] if code == 200 else [], error="")
+    repos = []
+    for page in range(1, 6):
+        code_r, items = github_api(token, "GET", "/user/repos?per_page=100&page=%d"
+                                   "&affiliation=owner,collaborator,organization_member" % page)
+        if code_r != 200 or not items:
+            break
+        for r in items:
+            owner = r["owner"]["login"]
+            tour = (r.get("homepage") or "").rstrip("/") == site_home(owner, r["name"]).rstrip("/")
+            repos.append((owner, r["name"], tour))
+        if len(items) < 100:
+            break
+    _account.update(login=me["login"], orgs=[o["login"] for o in orgs] if code == 200 else [],
+                    repos=repos, error="")
     subprocess.run(["git", "credential", "approve"], input=cred, text=True, capture_output=True,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # keep a new sign-in
     return token, me["login"]
@@ -1365,6 +1391,7 @@ def github_repo(status, repo_name=REPO_NAME, owner="", use_existing=False):
             "has_issues": False, "has_wiki": False, "has_projects": False})
         if code not in (200, 201):
             raise RuntimeError("Could not make %s/%s (%s)" % (owner, repo_name, repo.get("message", code)))
+        _account["repos"].append((owner, repo_name, True))
     elif code != 200:
         raise RuntimeError("Could not open %s/%s (%s)" % (owner, repo_name, repo.get("message", code)))
     elif (repo.get("homepage") or "").rstrip("/") != home.rstrip("/"):
@@ -1576,7 +1603,7 @@ class VIZ_OT_tour_account(Operator):
                     subprocess.run(["git", "credential", "reject"], input="protocol=https\nhost=github.com\n\n",
                                    text=True, capture_output=True,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    _account.update(login="", orgs=[])
+                    _account.update(login="", orgs=[], repos=[])
                 github_signin()
             except Exception as ex:
                 _account["error"] = str(ex)
