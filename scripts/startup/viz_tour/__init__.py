@@ -610,11 +610,7 @@ class VIZ_OT_tour_view(Operator):
             if h and h[0] == "HOT" and node:
                 target = node_by_uid(tree, node.hotspots[h[1]].target)
                 if target:
-                    back = next((x for x in target.hotspots if x.target == node.uid), None)
-                    tree.nodes.active = target
-                    # Arrive looking the same way we walked (away from the way back).
-                    tree.view_yaw = (back.yaw + math.pi) if back else target.start_yaw
-                    tree.view_pitch = 0.0
+                    open_pano(tree, target, node)
                     self.area.tag_redraw()
             return {'RUNNING_MODAL'}
 
@@ -883,6 +879,37 @@ class VIZ_OT_tour_hotspot_remove(Operator):
         return {'FINISHED'}
 
 
+def open_pano(tree, node, came_from=None):
+    """Make a panorama active; in the 360 view, look the way you would arrive."""
+    tree.nodes.active = node
+    for n in tree.nodes:
+        n.select = n == node
+    back = next((h for h in node.hotspots if h.target == came_from.uid), None) if came_from else None
+    if back:
+        tree.view_yaw, tree.view_pitch = back.yaw + math.pi, 0.0
+    else:
+        tree.view_yaw, tree.view_pitch = node.start_yaw, node.start_pitch
+
+
+class VIZ_OT_tour_open(Operator):
+    """Edit this panorama (stays in the 360 view)"""
+    bl_idname = "viz_tour.open"
+    bl_label = "Open Panorama"
+    uid: StringProperty()
+    walk: BoolProperty(description="Arrive as if walking through the hotspot")
+
+    def execute(self, context):
+        tree, node = active_pano(context)
+        if tree is None:
+            return {'CANCELLED'}
+        target = node_by_uid(tree, self.uid)
+        if target is None:
+            return {'CANCELLED'}
+        open_pano(tree, target, node if self.walk else None)
+        _redraw(self, context)
+        return {'FINISHED'}
+
+
 class VIZ_OT_tour_goto(Operator):
     """Look at this hotspot in the 360 view"""
     bl_idname = "viz_tour.look_at"
@@ -1124,6 +1151,20 @@ class VIZ_PT_tour(_TourPanel, Panel):
         row.operator("viz_tour.export", text="Export", icon='EXPORT')
 
 
+class VIZ_PT_tour_list(_TourPanel, Panel):
+    bl_label = "Panoramas"
+
+    def draw(self, context):
+        tree = context.space_data.edit_tree
+        if tree is None or tree.bl_idname != TREE:
+            return
+        col = self.layout.column(align=True)
+        active = tree.nodes.active
+        for n in sorted(tour_nodes(tree), key=lambda n: n.name_shown().lower()):
+            col.operator("viz_tour.open", text=n.name_shown(), icon='IMAGE_DATA' if n.image else 'ERROR',
+                         depress=n == active).uid = n.uid
+
+
 class VIZ_PT_tour_pano(_TourPanel, Panel):
     bl_label = "Panorama"
 
@@ -1150,6 +1191,9 @@ class VIZ_PT_tour_pano(_TourPanel, Panel):
             row = box.row(align=True)
             row.label(text=t.name_shown() if t else "?")
             row.operator("viz_tour.look_at", text="", icon='HIDE_OFF').index = i
+            if t:
+                op = row.operator("viz_tour.open", text="", icon='FORWARD')
+                op.uid, op.walk = t.uid, True
             row.operator("viz_tour.hotspot_remove", text="", icon='X').index = i
 
         box = layout.box()
@@ -1218,11 +1262,13 @@ classes = (
     VIZ_OT_tour_info_remove,
     VIZ_OT_tour_info_select,
     VIZ_OT_tour_goto,
+    VIZ_OT_tour_open,
     VIZ_OT_tour_hotspot_add,
     VIZ_OT_tour_hotspot_remove,
     VIZ_OT_tour_export,
     VIZ_OT_tour_preview,
     VIZ_PT_tour,
+    VIZ_PT_tour_list,
     VIZ_PT_tour_pano,
     VIZ_PT_tour_settings,
 )
