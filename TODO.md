@@ -1,4 +1,4 @@
-# BlenderViz TODO
+﻿# BlenderViz TODO
 
 Keep this short. Move items to "Done" with the commit id when finished.
 
@@ -34,6 +34,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- `d897624f64e` CI builds (`.github/workflows/build-release.yml`): Windows x64 + Linux x64 with CUDA (sm_75-sm_120), macOS arm64; push to `ci-build` or run by hand = artifacts, push a `v*` tag = draft release. Fork LFS files moved to normal git (GitHub takes no LFS uploads to a public fork). Later: OptiX/HIP, signed macOS app, ccache.
 - `f0b5a6efa3d` 360 Tour (Tour tab): camera-based first version, since replaced by the 360 Tour Editor.
 - `4fb46ba8f6a`..`24504a6ad38` 360 Tour Editor (Editor Type menu), replacing the camera-based Tour tab and `_viz_tour`:
   - Node-based tours from a folder of panoramas; a socket per connection, two-way or one-way; hotspots and info points placed in a 360 view; panorama switching from the sidebar; floor-plan pins with north.
