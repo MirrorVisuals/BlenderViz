@@ -467,6 +467,23 @@ stains, cracks. Add > Decal (Cylindrical, Spherical), or the Decals tab of the 3
   the sidebar lists only the selected ones.
 - Cycles only for now, without displacement.
 
+### Mesh Blend: blend materials where meshes meet
+
+A soft transition between two materials where objects touch or cut into each other: a rock
+sunk into the ground, a wall meeting the floor, a log on sand. Two nodes, with the same
+controls: **Distance**, **Falloff** (0 is a hard edge, 1 fades over the whole distance) and
+**Falloff Type** (Linear, Smooth, Sphere, Sharp). They output a 0..1 **Factor** for a Mix in
+the material.
+
+- **Shader node** (Add > Input > Mesh Blend): no modifier and no dense mesh needed. Cycles
+  traces a few short rays around each shading point (**Samples**) and ignores the object's own
+  surface. EEVEE ray-casts in screen space, so it only finds objects visible on screen.
+- **Geometry Nodes node** (Add > Geometry > Sample > Mesh Blend): the distance to a Target mesh
+  (Object Info, Relative) per vertex. Store the Factor as an attribute and read it with an
+  Attribute node in the material. Exact, the same from every view, works in every engine and can
+  be baked or exported, but the edge is only as fine as the mesh. Also outputs the Distance and
+  the closest Position on the target.
+
 ### Import: AutoCAD DWG
 
 File > Import > **AutoCAD DWG** (.dwg, .dxf), or drag a file into the 3D Viewport. Built in
