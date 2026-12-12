@@ -125,7 +125,7 @@ jobs:
           set -o pipefail
           exec > >(tee ../build.log) 2>&1
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cmake --build ../build --config Release --target INSTALL -- /m /v:m
+            cmake --build ../build --config Release --target INSTALL --parallel 4
           else
             cmake --build ../build --config Release --target install -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
           fi
