@@ -57,6 +57,7 @@
 #include "ED_screen.hh"
 #include "ED_view3d.hh"
 
+#include "UI_interface_c.hh"
 #include "UI_interface_icons.hh"
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
@@ -569,6 +570,50 @@ static wmOperatorStatus clone_align_invoke(bContext *C, wmOperator *op, const wm
   return OPERATOR_RUNNING_MODAL;
 }
 
+/**
+ * Object under the cursor. Lights, cameras and empties are small on screen, so the object whose
+ * origin is nearest to the cursor (within a few pixels) wins over the geometry pick.
+ */
+static Base *clone_align_pick_base(bContext *C, const int mval[2])
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  const View3D *v3d = CTX_wm_view3d(C);
+  const ARegion *region = CTX_wm_region(C);
+
+  const float radius = 20.0f * UI_SCALE_FAC;
+  float best_dist = radius;
+  Base *best = nullptr;
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if (!(base.flag & BASE_SELECTABLE) || !BKE_base_is_visible(v3d, &base)) {
+      continue;
+    }
+    if (ELEM(base.object->type, OB_MESH, OB_CURVES_LEGACY, OB_SURF, OB_FONT, OB_CURVES)) {
+      /* Geometry is picked by its surface below. */
+      continue;
+    }
+    float2 co;
+    if (ED_view3d_project_float_global(region,
+                                       base.object->object_to_world().location(),
+                                       co,
+                                       V3D_PROJ_TEST_CLIP_DEFAULT) != V3D_PROJ_RET_OK)
+    {
+      continue;
+    }
+    const float dist = math::distance(co, float2(mval[0], mval[1]));
+    if (dist < best_dist) {
+      best_dist = dist;
+      best = &base;
+    }
+  }
+  if (best) {
+    return best;
+  }
+  return ED_view3d_give_base_under_cursor(C, mval);
+}
+
 static wmOperatorStatus clone_align_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
   CloneAlignPick *pick = static_cast<CloneAlignPick *>(op->customdata);
@@ -578,7 +623,7 @@ static wmOperatorStatus clone_align_modal(bContext *C, wmOperator *op, const wmE
       if (event->val != KM_PRESS) {
         return OPERATOR_RUNNING_MODAL;
       }
-      Base *base = ED_view3d_give_base_under_cursor(C, event->mval);
+      Base *base = clone_align_pick_base(C, event->mval);
       if (base == nullptr || pick->sources.contains(base->object)) {
         return OPERATOR_RUNNING_MODAL;
       }
