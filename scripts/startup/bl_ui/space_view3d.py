@@ -2976,6 +2976,7 @@ class VIEW3D_MT_object(Menu):
 
         layout.operator("object.duplicate_move", icon='DUPLICATE')
         layout.operator("object.duplicate_move_linked")
+        layout.operator("object.clone_align")
         layout.operator("object.join")
 
         layout.separator()
