@@ -17,6 +17,7 @@ set(SRC
   render_opengl.cc
   render_ops.cc
   render_preview.cc
+  render_material_presets.cc
   render_shading.cc
   render_texture_cache.cc
   render_update.cc
