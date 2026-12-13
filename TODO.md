@@ -3,6 +3,7 @@
 Keep this short. Move items to "Done" with the commit id when finished.
 
 ## Next
+- **Dome light (HDRI), next step of the lighting toolbar:** a Dome button that sets up the World from an HDRI, with a dome gizmo in the viewport. Relevant from the other DCCs' dome light: texture, intensity, rotation (gizmo), visible to camera on/off, affects diffuse / specular / reflections (Blender's World ray visibility already does this), **Ground Projection** (a flat ground under the HDRI at a height, with a radius: needs the ray origin in the Cycles background, so C++ kernel work) and **Finite Dome** (a dome of a given radius, so lighting has parallax; same kernel work). Not needed: light portals (Blender has them), MIS / resolution options (Cycles handles importance maps itself).
 - **Roundabouts, later:** two-lane rings; option for a grass island; faster paths on large rings (now about 15 km/h on every size).
 - **Cycle lanes, later:** a separate cycle ring round roundabouts (bikes now share the car ring, slow under heavy traffic); red bike crossings with block markings through junctions; two-stage left turns for bikes; pedalling; riders from the user's library if they get some (now a built-in stand-in).
 - **Trams, later:** trams waiting for people still getting on; turning trams; a tram model of the user's bending at its joints (only the built-in tram bends now).

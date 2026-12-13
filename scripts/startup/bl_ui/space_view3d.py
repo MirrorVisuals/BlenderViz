@@ -1040,6 +1040,10 @@ class VIEW3D_HT_header(Header):
             # Transform settings depending on tool header visibility
             VIEW3D_HT_header.draw_xform_template(layout, context)
 
+        # BlenderViz: camera from view, lights and the listers.
+        from bl_ui.space_view3d_lighting import draw_header_toolbar
+        draw_header_toolbar(layout, context)
+
         layout.separator_spacer()
 
         # Viewport Settings
@@ -1460,6 +1464,7 @@ class VIEW3D_MT_view(Menu):
         layout.prop(view, "show_region_toolbar")
         layout.prop(view, "show_region_ui")
         layout.prop(view, "show_region_tool_header")
+        layout.prop(context.screen, "show_lighting_toolbar")
         layout.prop(view, "show_region_asset_shelf")
         layout.prop(view, "show_region_hud")
 

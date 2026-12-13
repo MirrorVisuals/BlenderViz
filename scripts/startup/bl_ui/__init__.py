@@ -89,6 +89,7 @@ _modules = [
     "space_topbar",
     "space_userpref",
     "space_view3d",
+    "space_view3d_lighting",
     "space_view3d_sidebar",
     "space_view3d_toolbar",
 
@@ -123,6 +124,7 @@ def register():
             register_class(cls)
 
     space_filebrowser.register_props()
+    space_view3d_lighting.register_props()
     properties_paint_common.register()
 
     from bpy.props import (
