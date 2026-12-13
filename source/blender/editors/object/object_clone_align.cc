@@ -1,0 +1,769 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup edobj
+ *
+ * Clone and Align: copy the source objects onto each destination object, aligning position,
+ * orientation and scale to it (one clone set per destination).
+ *
+ * Interactive use: select the sources, run the operator, click the destinations in the viewport
+ * (click again to remove one), then Enter to apply. The redo panel holds the align options.
+ * Scripted use: pass `sources` and `destinations` as newline separated object names. With
+ * neither given, the active object is the source and the other selected objects the destinations.
+ */
+
+#include <string>
+
+#include <fmt/format.h>
+
+#include "DNA_object_types.h"
+#include "DNA_scene_types.h"
+#include "DNA_userdef_types.h"
+
+#include "BLI_listbase.h"
+#include "BLI_map.hh"
+#include "BLI_math_matrix.h"
+#include "BLI_math_euler.hh"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_rotation.hh"
+#include "BLI_set.hh"
+#include "BLI_string_ref.hh"
+#include "BLI_vector.hh"
+
+#include "BLT_translation.hh"
+
+#include "BKE_context.hh"
+#include "BKE_layer.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_lib_remap.hh"
+#include "BKE_main.hh"
+#include "BKE_object.hh"
+#include "BKE_report.hh"
+
+#include "DEG_depsgraph.hh"
+#include "DEG_depsgraph_build.hh"
+#include "DEG_depsgraph_query.hh"
+
+#include "RNA_access.hh"
+#include "RNA_define.hh"
+
+#include "WM_api.hh"
+#include "WM_types.hh"
+
+#include "ED_object.hh"
+#include "ED_outliner.hh"
+#include "ED_screen.hh"
+#include "ED_view3d.hh"
+
+#include "UI_interface_icons.hh"
+#include "UI_interface_layout.hh"
+#include "UI_resources.hh"
+
+#include "object_intern.hh"
+
+namespace blender::ed::object {
+
+/* -------------------------------------------------------------------- */
+/** \name Options
+ * \{ */
+
+enum {
+  CLONE_ALIGN_COPY = 0,
+  CLONE_ALIGN_INSTANCE = 1,
+};
+
+enum {
+  CLONE_ALIGN_POINT_PIVOT = 0,
+  CLONE_ALIGN_POINT_CENTER = 1,
+};
+
+enum {
+  CLONE_ALIGN_DEST_KEEP = 0,
+  CLONE_ALIGN_DEST_HIDE = 1,
+  CLONE_ALIGN_DEST_DELETE = 2,
+};
+
+static const EnumPropertyItem clone_type_items[] = {
+    {CLONE_ALIGN_COPY,
+     "COPY",
+     0,
+     "Copy",
+     "Independent copies (object data copied as set in the Duplicate Data preferences)"},
+    {CLONE_ALIGN_INSTANCE,
+     "INSTANCE",
+     0,
+     "Instance",
+     "Linked copies that share the object data of the source"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem point_items[] = {
+    {CLONE_ALIGN_POINT_PIVOT, "PIVOT", 0, "Pivot Point", "Object origin"},
+    {CLONE_ALIGN_POINT_CENTER, "CENTER", 0, "Center", "Center of the bounding box"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem destination_action_items[] = {
+    {CLONE_ALIGN_DEST_KEEP, "KEEP", 0, "Keep", "Leave the destination objects as they are"},
+    {CLONE_ALIGN_DEST_HIDE, "HIDE", 0, "Hide", "Hide the destination objects in the viewport"},
+    {CLONE_ALIGN_DEST_DELETE,
+     "DELETE",
+     0,
+     "Delete",
+     "Delete the destination objects (replace them with the clones)"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+struct CloneAlignSettings {
+  int clone_type;
+  bool with_children;
+  bool link_to_destination;
+  int source_point;
+  int destination_point;
+  bool align_position[3];
+  float3 position_offset;
+  bool align_orientation[3];
+  float3 rotation_offset;
+  bool match_scale[3];
+  int destination_action;
+};
+
+static CloneAlignSettings clone_align_settings_get(wmOperator *op)
+{
+  CloneAlignSettings s;
+  s.clone_type = RNA_enum_get(op->ptr, "clone_type");
+  s.with_children = RNA_boolean_get(op->ptr, "with_children");
+  s.link_to_destination = RNA_boolean_get(op->ptr, "link_to_destination");
+  s.source_point = RNA_enum_get(op->ptr, "source_point");
+  s.destination_point = RNA_enum_get(op->ptr, "destination_point");
+  RNA_boolean_get_array(op->ptr, "align_position", s.align_position);
+  RNA_float_get_array(op->ptr, "position_offset", s.position_offset);
+  RNA_boolean_get_array(op->ptr, "align_orientation", s.align_orientation);
+  RNA_float_get_array(op->ptr, "rotation_offset", s.rotation_offset);
+  RNA_boolean_get_array(op->ptr, "match_scale", s.match_scale);
+  s.destination_action = RNA_enum_get(op->ptr, "destination_action");
+  return s;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Helpers
+ * \{ */
+
+static Vector<std::string> names_split(const std::string &text)
+{
+  Vector<std::string> names;
+  size_t start = 0;
+  while (start <= text.size()) {
+    size_t end = text.find('\n', start);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    if (end > start) {
+      names.append(text.substr(start, end - start));
+    }
+    start = end + 1;
+  }
+  return names;
+}
+
+static std::string names_join(const Span<Object *> objects)
+{
+  std::string text;
+  for (const Object *ob : objects) {
+    if (!text.empty()) {
+      text += '\n';
+    }
+    text += ob->id.name + 2;
+  }
+  return text;
+}
+
+static Vector<Object *> objects_from_names(Main *bmain, const std::string &text)
+{
+  Vector<Object *> objects;
+  for (const std::string &name : names_split(text)) {
+    Object *ob = reinterpret_cast<Object *>(BKE_libblock_find_name(bmain, ID_OB, name.c_str()));
+    if (ob && !objects.contains(ob)) {
+      objects.append(ob);
+    }
+  }
+  return objects;
+}
+
+/** World space bounding box center, or the origin when the object has no geometry. */
+static float3 object_world_center(const Depsgraph *depsgraph, Object *ob)
+{
+  const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+  const Object *ob_use = ob_eval ? ob_eval : ob;
+  if (const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_get(ob_use)) {
+    return math::transform_point(ob->object_to_world(), math::midpoint(bounds->min, bounds->max));
+  }
+  return ob->object_to_world().location();
+}
+
+static void world_bounds_extend(const Depsgraph *depsgraph,
+                                Object *ob,
+                                float3 &r_min,
+                                float3 &r_max)
+{
+  const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+  const Object *ob_use = ob_eval ? ob_eval : ob;
+  const float4x4 &mat = ob->object_to_world();
+  if (const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_get(ob_use)) {
+    for (int i = 0; i < 8; i++) {
+      const float3 corner((i & 1) ? bounds->max.x : bounds->min.x,
+                          (i & 2) ? bounds->max.y : bounds->min.y,
+                          (i & 4) ? bounds->max.z : bounds->min.z);
+      const float3 p = math::transform_point(mat, corner);
+      r_min = math::min(r_min, p);
+      r_max = math::max(r_max, p);
+    }
+  }
+  else {
+    r_min = math::min(r_min, mat.location());
+    r_max = math::max(r_max, mat.location());
+  }
+}
+
+static bool object_in_set(const Object *ob, const Set<Object *> &set)
+{
+  return set.contains(const_cast<Object *>(ob));
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Exec
+ * \{ */
+
+static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+  const CloneAlignSettings s = clone_align_settings_get(op);
+
+  Vector<Object *> sources = objects_from_names(bmain, RNA_string_get(op->ptr, "sources"));
+  Vector<Object *> destinations = objects_from_names(bmain,
+                                                     RNA_string_get(op->ptr, "destinations"));
+
+  /* Without names: the active object onto the other selected objects. */
+  if (sources.is_empty() && destinations.is_empty()) {
+    Object *active = CTX_data_active_object(C);
+    if (active) {
+      sources.append(active);
+      CTX_DATA_BEGIN (C, Object *, ob, selected_objects) {
+        if (ob != active) {
+          destinations.append(ob);
+        }
+      }
+      CTX_DATA_END;
+    }
+  }
+
+  if (sources.is_empty()) {
+    BKE_report(op->reports, RPT_ERROR, "No source objects");
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Everything that gets cloned: the sources and (optionally) their children. */
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  Set<Object *> clone_set;
+  Vector<Object *> clone_list;
+  for (Object *ob : sources) {
+    if (clone_set.add(ob)) {
+      clone_list.append(ob);
+    }
+  }
+  if (s.with_children) {
+    for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+      if (clone_set.contains(base.object)) {
+        continue;
+      }
+      for (Object *src : sources) {
+        if (BKE_object_is_child_recursive(src, base.object)) {
+          clone_set.add(base.object);
+          clone_list.append(base.object);
+          break;
+        }
+      }
+    }
+  }
+
+  /* Roots are placed; the others follow their cloned parent. */
+  Vector<Object *> roots;
+  for (Object *ob : clone_list) {
+    if (!(ob->parent && object_in_set(ob->parent, clone_set))) {
+      roots.append(ob);
+    }
+  }
+
+  destinations.remove_if([&](Object *ob) { return clone_set.contains(ob); });
+  if (destinations.is_empty()) {
+    BKE_report(op->reports, RPT_ERROR, "No destination objects (sources can't be destinations)");
+    return OPERATOR_CANCELLED;
+  }
+
+  /* The source frame: its center, rotated like the active source (or the first root). */
+  Object *ref_ob = roots.first();
+  if (Object *active = CTX_data_active_object(C)) {
+    if (roots.contains(active)) {
+      ref_ob = active;
+    }
+  }
+  float3 center(0.0f);
+  if (s.source_point == CLONE_ALIGN_POINT_CENTER) {
+    float3 min(FLT_MAX), max(-FLT_MAX);
+    for (Object *ob : clone_list) {
+      world_bounds_extend(depsgraph, ob, min, max);
+    }
+    center = math::midpoint(min, max);
+  }
+  else {
+    for (Object *ob : roots) {
+      center += ob->object_to_world().location();
+    }
+    center /= float(roots.size());
+  }
+
+  float3 ref_loc, ref_scale;
+  math::EulerXYZ ref_eul;
+  math::to_loc_rot_scale_safe<true>(ref_ob->object_to_world(), ref_loc, ref_eul, ref_scale);
+  const float4x4 source_frame = math::from_loc_rot<float4x4>(center, ref_eul);
+  const float4x4 source_frame_inv = math::invert(source_frame);
+
+  const bool orient_all = s.align_orientation[0] && s.align_orientation[1] &&
+                          s.align_orientation[2];
+  float3 rot_offset = s.rotation_offset;
+  float3 pos_offset = s.position_offset;
+  for (int i = 0; i < 3; i++) {
+    if (!s.align_orientation[i]) {
+      rot_offset[i] = 0.0f;
+    }
+    if (!s.align_position[i]) {
+      pos_offset[i] = 0.0f;
+    }
+  }
+  const float3x3 rot_offset_mat = math::from_rotation<float3x3>(math::EulerXYZ(rot_offset));
+
+  const eDupli_ID_Flags dupflag = (s.clone_type == CLONE_ALIGN_INSTANCE) ?
+                                      eDupli_ID_Flags(0) :
+                                      eDupli_ID_Flags(U.dupflag);
+
+  Vector<Object *> new_roots;
+  for (Object *dest : destinations) {
+    /* Destination frame. */
+    float3 dest_loc, dest_scale;
+    math::EulerXYZ dest_eul;
+    math::to_loc_rot_scale_safe<true>(dest->object_to_world(), dest_loc, dest_eul, dest_scale);
+    const float3x3 dest_rot = math::from_rotation<float3x3>(dest_eul);
+    const float3 dest_point = (s.destination_point == CLONE_ALIGN_POINT_CENTER) ?
+                                  object_world_center(depsgraph, dest) :
+                                  dest_loc;
+
+    float3x3 new_rot;
+    if (orient_all) {
+      new_rot = dest_rot * rot_offset_mat;
+    }
+    else {
+      const float3 dest_eul_v = float3(dest_eul);
+      const float3 ref_eul_v = float3(ref_eul);
+      float3 eul;
+      for (int i = 0; i < 3; i++) {
+        eul[i] = s.align_orientation[i] ? dest_eul_v[i] + rot_offset[i] : ref_eul_v[i];
+      }
+      new_rot = math::from_rotation<float3x3>(math::EulerXYZ(eul));
+    }
+
+    /* Offsets are in the destination's local axes. */
+    float3 target = dest_point + dest_rot * pos_offset;
+    for (int i = 0; i < 3; i++) {
+      if (!s.align_position[i]) {
+        target[i] = center[i];
+      }
+    }
+    float4x4 new_frame = float4x4(new_rot);
+    new_frame.location() = target;
+    const float4x4 delta = new_frame * source_frame_inv;
+
+    /* Duplicate the whole set, then point the copies at each other. */
+    Map<Object *, Object *> old_to_new;
+    for (Object *ob : clone_list) {
+      BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+      Base *base = BKE_view_layer_base_find(view_layer, ob);
+      if (base == nullptr) {
+        continue;
+      }
+      Base *base_new = add_duplicate(bmain, scene, view_layer, base, dupflag);
+      if (base_new) {
+        old_to_new.add(ob, base_new->object);
+      }
+    }
+    for (const auto item : old_to_new.items()) {
+      item.key->id.newid = &item.value->id;
+    }
+    for (Object *ob_new : old_to_new.values()) {
+      BKE_libblock_relink_to_newid(bmain, &ob_new->id, 0);
+    }
+    BKE_main_id_newptr_and_tag_clear(bmain);
+
+    for (Object *ob : roots) {
+      Object *ob_new = old_to_new.lookup_default(ob, nullptr);
+      if (ob_new == nullptr) {
+        continue;
+      }
+      float4x4 world = delta * ob->object_to_world();
+
+      /* Match scale per axis. */
+      if (s.match_scale[0] || s.match_scale[1] || s.match_scale[2]) {
+        float3 loc, scale;
+        math::Quaternion rot;
+        math::to_loc_rot_scale_safe<true>(world, loc, rot, scale);
+        for (int i = 0; i < 3; i++) {
+          if (s.match_scale[i]) {
+            scale[i] = dest_scale[i];
+          }
+        }
+        world = math::from_loc_rot_scale<float4x4>(loc, rot, scale);
+      }
+
+      if (s.link_to_destination && s.destination_action != CLONE_ALIGN_DEST_DELETE) {
+        ob_new->parent = dest;
+        ob_new->partype = PAROBJECT;
+        ob_new->parsubstr[0] = '\0';
+        invert_m4_m4(ob_new->parentinv, dest->object_to_world().ptr());
+      }
+      BKE_object_apply_mat4(ob_new, world.ptr(), false, true);
+      DEG_id_tag_update(&ob_new->id, ID_RECALC_TRANSFORM);
+      new_roots.append(ob_new);
+    }
+  }
+
+  if (new_roots.is_empty()) {
+    BKE_report(op->reports, RPT_ERROR, "Nothing could be cloned (sources not in this view layer)");
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Destinations. */
+  if (s.destination_action == CLONE_ALIGN_DEST_DELETE) {
+    for (Object *dest : destinations) {
+      base_free_and_unlink(bmain, scene, dest);
+    }
+  }
+
+  /* Select the new clones. */
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    base_select(&base, BA_DESELECT);
+    if (s.destination_action == CLONE_ALIGN_DEST_HIDE && destinations.contains(base.object)) {
+      base.flag |= BASE_HIDDEN;
+    }
+  }
+  if (s.destination_action == CLONE_ALIGN_DEST_HIDE) {
+    BKE_view_layer_need_resync_tag(view_layer);
+    BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  }
+  Base *last = nullptr;
+  for (Object *ob : new_roots) {
+    if (Base *base = BKE_view_layer_base_find(view_layer, ob)) {
+      base_select(base, BA_SELECT);
+      last = base;
+    }
+  }
+  if (last) {
+    base_activate(C, last);
+  }
+
+  BKE_reportf(op->reports,
+              RPT_INFO,
+              "Cloned %d object(s) onto %d destination(s)",
+              int(roots.size()),
+              int(destinations.size()));
+
+  ED_outliner_select_sync_from_object_tag(C);
+  DEG_relations_tag_update(bmain);
+  DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SELECT | ID_RECALC_BASE_FLAGS);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_VISIBLE, scene);
+  WM_event_add_notifier(C, NC_SCENE | ND_LAYER_CONTENT, scene);
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
+  return OPERATOR_FINISHED;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Interactive Destination Picking
+ * \{ */
+
+struct CloneAlignPick {
+  Vector<Object *> sources;
+  Vector<Object *> destinations;
+};
+
+static void clone_align_status(bContext *C, const CloneAlignPick &pick)
+{
+  const std::string text = fmt::format(
+      fmt::runtime(IFACE_("Clone and Align: {} source(s), {} destination(s). Click objects to "
+                          "pick destinations, Enter: apply, Esc: cancel")),
+      pick.sources.size(),
+      pick.destinations.size());
+  ED_area_status_text(CTX_wm_area(C), text.c_str());
+}
+
+static void clone_align_pick_exit(bContext *C, wmOperator *op)
+{
+  ED_area_status_text(CTX_wm_area(C), nullptr);
+  MEM_delete(static_cast<CloneAlignPick *>(op->customdata));
+  op->customdata = nullptr;
+}
+
+static void clone_align_cancel(bContext *C, wmOperator *op)
+{
+  CloneAlignPick *pick = static_cast<CloneAlignPick *>(op->customdata);
+  if (pick) {
+    /* Back to the source selection. */
+    Scene *scene = CTX_data_scene(C);
+    ViewLayer *view_layer = CTX_data_view_layer(C);
+    BKE_view_layer_synced_ensure(*CTX_data_main(C), scene, view_layer);
+    for (Object *ob : pick->destinations) {
+      if (Base *base = BKE_view_layer_base_find(view_layer, ob)) {
+        base_select(base, BA_DESELECT);
+      }
+    }
+    DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
+    WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+  }
+  clone_align_pick_exit(C, op);
+}
+
+static wmOperatorStatus clone_align_invoke(bContext *C, wmOperator *op, const wmEvent * /*event*/)
+{
+  /* Destinations given (script or a pick list): no picking. */
+  if (!RNA_string_get(op->ptr, "destinations").empty()) {
+    return clone_align_exec(C, op);
+  }
+  if (CTX_wm_region_view3d(C) == nullptr) {
+    return clone_align_exec(C, op);
+  }
+
+  CloneAlignPick *pick = MEM_new<CloneAlignPick>(__func__);
+  CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
+    pick->sources.append(ob);
+  }
+  CTX_DATA_END;
+  if (pick->sources.is_empty()) {
+    MEM_delete(pick);
+    BKE_report(op->reports, RPT_ERROR, "Select the source objects first");
+    return OPERATOR_CANCELLED;
+  }
+
+  op->customdata = pick;
+  clone_align_status(C, *pick);
+  WM_event_add_modal_handler(C, op);
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus clone_align_modal(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  CloneAlignPick *pick = static_cast<CloneAlignPick *>(op->customdata);
+
+  switch (event->type) {
+    case LEFTMOUSE: {
+      if (event->val != KM_PRESS) {
+        return OPERATOR_RUNNING_MODAL;
+      }
+      Base *base = ED_view3d_give_base_under_cursor(C, event->mval);
+      if (base == nullptr || pick->sources.contains(base->object)) {
+        return OPERATOR_RUNNING_MODAL;
+      }
+      if (pick->destinations.contains(base->object)) {
+        pick->destinations.remove_first_occurrence_and_reorder(base->object);
+        base_select(base, BA_DESELECT);
+      }
+      else {
+        pick->destinations.append(base->object);
+        base_select(base, BA_SELECT);
+      }
+      Scene *scene = CTX_data_scene(C);
+      DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
+      WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+      clone_align_status(C, *pick);
+      return OPERATOR_RUNNING_MODAL;
+    }
+    case EVT_RETKEY:
+    case EVT_PADENTER:
+    case EVT_SPACEKEY:
+    case RIGHTMOUSE: {
+      if (event->val != KM_PRESS) {
+        return OPERATOR_RUNNING_MODAL;
+      }
+      if (pick->destinations.is_empty()) {
+        clone_align_cancel(C, op);
+        return OPERATOR_CANCELLED;
+      }
+      RNA_string_set(op->ptr, "sources", names_join(pick->sources).c_str());
+      RNA_string_set(op->ptr, "destinations", names_join(pick->destinations).c_str());
+      clone_align_pick_exit(C, op);
+      return clone_align_exec(C, op);
+    }
+    case EVT_ESCKEY: {
+      clone_align_cancel(C, op);
+      return OPERATOR_CANCELLED;
+    }
+    default:
+      /* Navigation and everything else. */
+      return OPERATOR_PASS_THROUGH;
+  }
+}
+
+static bool clone_align_poll(bContext *C)
+{
+  return ED_operator_objectmode(C);
+}
+
+static void clone_align_ui(bContext * /*C*/, wmOperator *op)
+{
+  ui::Layout &layout = *op->layout;
+  layout.use_property_split_set(true);
+  layout.use_property_decorate_set(false);
+  PointerRNA *ptr = op->ptr;
+
+  ui::Layout &col = layout.column(false);
+  col.prop(ptr, "clone_type", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  col.prop(ptr, "with_children", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  col.prop(ptr, "link_to_destination", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  col.prop(ptr, "destination_action", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+
+  layout.separator();
+  ui::Layout &pos = layout.column(false);
+  pos.prop(ptr, "align_position", ui::ITEM_R_TOGGLE, std::nullopt, ICON_NONE);
+  pos.prop(ptr, "source_point", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  pos.prop(ptr, "destination_point", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  pos.prop(ptr, "position_offset", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+
+  layout.separator();
+  ui::Layout &rot = layout.column(false);
+  rot.prop(ptr, "align_orientation", ui::ITEM_R_TOGGLE, std::nullopt, ICON_NONE);
+  rot.prop(ptr, "rotation_offset", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+
+  layout.separator();
+  layout.prop(ptr, "match_scale", ui::ITEM_R_TOGGLE, std::nullopt, ICON_NONE);
+}
+
+void OBJECT_OT_clone_align(wmOperatorType *ot)
+{
+  ot->name = "Clone and Align";
+  ot->description =
+      "Clone the selected objects onto destination objects you click, aligning position, "
+      "orientation and scale to each destination";
+  ot->idname = "OBJECT_OT_clone_align";
+
+  ot->invoke = clone_align_invoke;
+  ot->modal = clone_align_modal;
+  ot->exec = clone_align_exec;
+  ot->cancel = clone_align_cancel;
+  ot->poll = clone_align_poll;
+  ot->ui = clone_align_ui;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  PropertyRNA *prop;
+  prop = RNA_def_string(
+      ot->srna, "sources", nullptr, 0, "Sources", "Source object names, one per line");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+  prop = RNA_def_string(ot->srna,
+                        "destinations",
+                        nullptr,
+                        0,
+                        "Destinations",
+                        "Destination object names, one per line");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+
+  RNA_def_enum(ot->srna, "clone_type", clone_type_items, CLONE_ALIGN_COPY, "Clone", "");
+  RNA_def_boolean(ot->srna,
+                  "with_children",
+                  true,
+                  "With Children",
+                  "Clone the children of the sources too (groups clone with their members)");
+  RNA_def_boolean(ot->srna,
+                  "link_to_destination",
+                  false,
+                  "Link to Destination",
+                  "Parent each clone to its destination");
+  RNA_def_enum(ot->srna,
+               "destination_action",
+               destination_action_items,
+               CLONE_ALIGN_DEST_KEEP,
+               "Destinations",
+               "What to do with the destination objects afterwards");
+
+  static const bool all_true[3] = {true, true, true};
+  static const bool all_false[3] = {false, false, false};
+
+  prop = RNA_def_boolean_array(ot->srna,
+                               "align_position",
+                               3,
+                               all_true,
+                               "Align Position",
+                               "World axes on which the clones move to the destination");
+  RNA_def_property_subtype(prop, PROP_XYZ);
+  RNA_def_enum(ot->srna,
+               "source_point",
+               point_items,
+               CLONE_ALIGN_POINT_PIVOT,
+               "Source Point",
+               "Point of the sources that goes onto the destination (the center of all sources "
+               "when there are several)");
+  RNA_def_enum(ot->srna,
+               "destination_point",
+               point_items,
+               CLONE_ALIGN_POINT_PIVOT,
+               "Destination Point",
+               "Point of the destination the clones go to");
+  RNA_def_float_translation(ot->srna,
+                            "position_offset",
+                            3,
+                            nullptr,
+                            -FLT_MAX,
+                            FLT_MAX,
+                            "Position Offset",
+                            "Offset from the destination point, in the destination's local axes",
+                            -1000.0f,
+                            1000.0f);
+
+  prop = RNA_def_boolean_array(ot->srna,
+                               "align_orientation",
+                               3,
+                               all_true,
+                               "Align Orientation",
+                               "Axes on which the clones take the destination's rotation");
+  RNA_def_property_subtype(prop, PROP_XYZ);
+  RNA_def_float_rotation(ot->srna,
+                         "rotation_offset",
+                         3,
+                         nullptr,
+                         -FLT_MAX,
+                         FLT_MAX,
+                         "Rotation Offset",
+                         "Rotation away from the destination's orientation, about its local axes",
+                         -M_PI * 2,
+                         M_PI * 2);
+
+  prop = RNA_def_boolean_array(ot->srna,
+                               "match_scale",
+                               3,
+                               all_false,
+                               "Match Scale",
+                               "Axes on which the clones take the destination's scale");
+  RNA_def_property_subtype(prop, PROP_XYZ);
+}
+
+/** \} */
+
+}  // namespace blender::ed::object

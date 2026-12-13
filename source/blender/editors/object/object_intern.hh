@@ -157,6 +157,10 @@ void OBJECT_OT_data_instance_add(wmOperatorType *ot);
 
 void OBJECT_OT_duplicates_make_real(wmOperatorType *ot);
 void OBJECT_OT_duplicate(wmOperatorType *ot);
+
+/* `object_clone_align.cc` */
+
+void OBJECT_OT_clone_align(wmOperatorType *ot);
 void OBJECT_OT_delete(wmOperatorType *ot);
 void OBJECT_OT_join(wmOperatorType *ot);
 void OBJECT_OT_join_shapes(wmOperatorType *ot);
