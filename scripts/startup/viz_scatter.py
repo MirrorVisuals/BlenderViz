@@ -2113,12 +2113,17 @@ class PhysicsDropSettings(PropertyGroup):
     bounciness: FloatProperty(
         name="Bounciness", description="How much the objects bounce off surfaces",
         default=0.0, min=0.0, soft_max=1.0)
-    drop_height: FloatProperty(
-        name="Drop Height", description="Height above the surface the copies start falling from",
-        default=1.0, min=0.0, soft_max=10.0, subtype='DISTANCE')
-    radius: FloatProperty(
-        name="Radius", description="Copies are spread over a disc of this radius around the cursor",
-        default=0.5, min=0.0, soft_max=10.0, subtype='DISTANCE')
+    method: EnumProperty(
+        name="Method", description="Spray over the brush, or place one copy per click (Tab switches)",
+        items=[('SPRAY', "Spray", "Hold the mouse button to spray copies over the brush circle"),
+               ('CLICK', "Click", "One copy per click")])
+    brush_size: FloatProperty(
+        name="Brush Size",
+        description="Radius of the spray brush in pixels (F, Ctrl Wheel or [ ] change it while spraying)",
+        default=60.0, min=2.0, max=2000.0, soft_max=500.0, subtype='PIXEL')
+    lift: FloatProperty(
+        name="Lift", description="Start the copies this far above the surface, 0 places them on it",
+        default=0.0, min=0.0, soft_max=2.0, subtype='DISTANCE')
     rate: FloatProperty(
         name="Rate", description="Copies per second while the mouse button is held",
         default=10.0, min=0.1, max=200.0, soft_max=50.0)
@@ -2137,8 +2142,9 @@ def _drop_props(props, settings, spray):
     props.friction = settings.friction
     props.bounciness = settings.bounciness
     if spray:
-        props.drop_height = settings.drop_height
-        props.radius = settings.radius
+        props.method = settings.method
+        props.brush_size = settings.brush_size
+        props.lift = settings.lift
         props.rate = settings.rate
         props.rotation = settings.rotation
         props.random_scale = settings.random_scale
@@ -2158,7 +2164,7 @@ class VIEW3D_PT_scatter_physics_drop(Panel):
         col = layout.column(align=True)
         _drop_props(col.operator("object.physics_drop", icon='SORT_ASC'), settings, False)
         _drop_props(col.operator("object.physics_drop_spray", icon='BRUSH_DATA'), settings, True)
-        layout.label(text="Spray: hold LMB in the viewport, Enter to keep.", icon='INFO')
+        layout.label(text="Spray: hold LMB, F resizes the brush, Enter keeps.", icon='INFO')
 
         layout.use_property_split = True
         layout.use_property_decorate = False
@@ -2167,9 +2173,12 @@ class VIEW3D_PT_scatter_physics_drop(Panel):
         col.prop(settings, "friction")
         col.prop(settings, "bounciness")
         col = layout.column(heading="Spray")
-        col.prop(settings, "drop_height")
-        col.prop(settings, "radius")
-        col.prop(settings, "rate")
+        col.prop(settings, "method", expand=True)
+        sub = col.column()
+        sub.active = settings.method == 'SPRAY'
+        sub.prop(settings, "brush_size")
+        sub.prop(settings, "rate")
+        col.prop(settings, "lift")
         col.prop(settings, "rotation")
         col.prop(settings, "random_scale")
 

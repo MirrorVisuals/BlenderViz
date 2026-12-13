@@ -61,8 +61,13 @@
 
 #include "ED_object.hh"
 #include "ED_screen.hh"
+#include "ED_space_api.hh"
 #include "ED_transform_snap_object_context.hh"
 #include "ED_view3d.hh"
+
+#include "GPU_immediate.hh"
+#include "GPU_immediate_util.hh"
+#include "GPU_state.hh"
 
 #include "UI_resources.hh"
 
@@ -105,6 +110,21 @@ static const EnumPropertyItem drop_rotation_items[] = {
     {DROP_ROTATION_KEEP, "KEEP", 0, "Keep", "Copies start with the rotation of their source"},
     {DROP_ROTATION_YAW, "YAW", 0, "Random Turn", "Copies start turned randomly around Z"},
     {DROP_ROTATION_FULL, "FULL", 0, "Random", "Copies start at any rotation"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+enum eDropMethod {
+  DROP_METHOD_SPRAY = 0,
+  DROP_METHOD_CLICK = 1,
+};
+
+static const EnumPropertyItem drop_method_items[] = {
+    {DROP_METHOD_SPRAY,
+     "SPRAY",
+     ICON_BRUSH_DATA,
+     "Spray",
+     "Hold the mouse button to spray copies over the brush circle"},
+    {DROP_METHOD_CLICK, "CLICK", ICON_RESTRICT_SELECT_OFF, "Click", "One copy per click"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -216,14 +236,22 @@ struct PhysicsDrop {
   Vector<DropTemplate> templates;
   ed::transform::SnapObjectContext *snap_context = nullptr;
   RandomNumberGenerator rng;
+  void *draw_handle = nullptr;
+  int method = DROP_METHOD_SPRAY;
   bool spraying = false;
   float2 mval = float2(0.0f);
   float spray_accum = 0.0f;
-  float drop_height = 1.0f;
-  float radius = 0.5f;
+  float lift = 0.0f;
+  /** Brush radius in pixels. */
+  float brush_size = 60.0f;
   float rate = 10.0f;
   int rotation = DROP_ROTATION_FULL;
   float random_scale = 0.0f;
+
+  /* Brush resize (F key). */
+  bool resizing = false;
+  float resize_start_size = 0.0f;
+  float resize_start_x = 0.0f;
 };
 
 static void drop_settings_from_op(PhysicsDrop &pd, wmOperator *op)
@@ -521,6 +549,9 @@ static void drop_exit(bContext *C, wmOperator *op)
   if (pd->snap_context) {
     ed::transform::snap_object_context_destroy(pd->snap_context);
   }
+  if (pd->draw_handle) {
+    ED_region_draw_cb_exit(pd->region->runtime->type, pd->draw_handle);
+  }
   drop_world_free(*pd);
   ED_workspace_status_text(C, nullptr);
   if (pd->region) {
@@ -764,15 +795,15 @@ void OBJECT_OT_physics_drop(wmOperatorType *ot)
 
 #ifdef WITH_BULLET
 
-/** Surface under the cursor; falls back to the ground plane (Z = 0). */
-static bool drop_spray_hit(bContext *C, PhysicsDrop &pd, float3 &r_loc, float3 &r_normal)
+/** Surface under \a mval; falls back to the ground plane (Z = 0). */
+static bool drop_spray_hit(
+    bContext *C, PhysicsDrop &pd, const float2 &mval, float3 &r_loc, float3 &r_normal)
 {
   Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
   const View3D *v3d = static_cast<const View3D *>(pd.area->spacedata.first);
 
   float3 ray_start, ray_dir;
-  if (!ED_view3d_win_to_ray_clipped(depsgraph, pd.region, v3d, pd.mval, ray_start, ray_dir, true))
-  {
+  if (!ED_view3d_win_to_ray_clipped(depsgraph, pd.region, v3d, mval, ray_start, ray_dir, true)) {
     return false;
   }
 
@@ -791,6 +822,10 @@ static bool drop_spray_hit(bContext *C, PhysicsDrop &pd, float3 &r_loc, float3 &
                                              r_loc,
                                              r_normal))
   {
+    /* Always place on the side facing the view. */
+    if (math::dot(r_normal, ray_dir) > 0.0f) {
+      r_normal = -r_normal;
+    }
     return true;
   }
 
@@ -804,24 +839,22 @@ static bool drop_spray_hit(bContext *C, PhysicsDrop &pd, float3 &r_loc, float3 &
   return false;
 }
 
-/** Drop one copy of a random source object above the surface under the cursor. */
-static void drop_spray_spawn(bContext *C, PhysicsDrop &pd)
+/**
+ * Place one copy of a random source object on the surface under \a mval: its lowest point
+ * (along the surface normal) touches the surface, then physics lets it settle.
+ * \param check_spacing: Skip the copy when it would start inside an earlier one.
+ */
+static bool drop_spray_spawn_at(bContext *C,
+                                PhysicsDrop &pd,
+                                const float2 &mval,
+                                const bool check_spacing)
 {
   float3 hit, normal;
-  if (!drop_spray_hit(C, pd, hit, normal)) {
-    return;
+  if (!drop_spray_hit(C, pd, mval, hit, normal)) {
+    return false;
   }
-
-  Main *bmain = CTX_data_main(C);
-  Scene *scene = CTX_data_scene(C);
-  ViewLayer *view_layer = CTX_data_view_layer(C);
-  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
 
   const DropTemplate &tmpl = pd.templates[pd.rng.get_int32(int(pd.templates.size()))];
-  Base *base = BKE_view_layer_base_find(view_layer, tmpl.ob);
-  if (base == nullptr) {
-    return;
-  }
 
   /* Start transform: the source's rotation and scale, randomized. */
   float3 src_loc, src_size;
@@ -832,7 +865,7 @@ static void drop_spray_spawn(bContext *C, PhysicsDrop &pd)
 
   if (pd.rotation == DROP_ROTATION_YAW) {
     float4 yaw;
-    axis_angle_to_quat_single(yaw, 'Z', pd.rng.get_float() * float(M_PI * 2.0));
+    axis_angle_to_quat(yaw, normal, pd.rng.get_float() * float(M_PI * 2.0));
     mul_qt_qtqt(quat, yaw, quat);
   }
   else if (pd.rotation == DROP_ROTATION_FULL) {
@@ -844,23 +877,50 @@ static void drop_spray_spawn(bContext *C, PhysicsDrop &pd)
       1.0f + pd.random_scale * (pd.rng.get_float() * 2.0f - 1.0f), 0.01f);
   const float3 size = src_size * size_factor;
 
-  /* Spread over a disc around the cursor, then lift. Off walls by the normal. */
-  const float angle = pd.rng.get_float() * float(M_PI * 2.0);
-  const float dist = pd.radius * std::sqrt(pd.rng.get_float());
-  float3 loc = hit + float3(std::cos(angle) * dist, std::sin(angle) * dist, 0.0f);
+  /* Lowest point along the normal and the center, of the rotated and scaled shape. */
+  float lowest = FLT_MAX;
   float3 min(FLT_MAX), max(-FLT_MAX);
   for (const float3 &co : tmpl.points) {
-    math::min_max(co * size, min, max);
+    float3 p = co * size;
+    mul_qt_v3(quat, p);
+    lowest = std::min(lowest, math::dot(p, normal));
+    math::min_max(p, min, max);
   }
-  loc += normal * (math::reduce_max(max - min) * 0.5f);
-  loc.z += pd.drop_height;
+  const float3 center = math::midpoint(min, max);
+  const float body_radius = math::length(max - min) * 0.5f;
+
+  const float gap = 0.002f + pd.lift;
+  const float3 loc = hit + normal * (gap - lowest);
+
+  if (check_spacing) {
+    const float3 new_center = loc + center;
+    for (const DropBody &db : pd.bodies) {
+      if (!db.spawned) {
+        continue;
+      }
+      float3 other;
+      RB_body_get_position(db.body, other);
+      if (math::distance(other, new_center) < body_radius * 0.9f) {
+        return false;
+      }
+    }
+  }
+
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  Base *base = BKE_view_layer_base_find(view_layer, tmpl.ob);
+  if (base == nullptr) {
+    return false;
+  }
 
   float mat[4][4];
   loc_quat_size_to_mat4(mat, loc, quat, size);
 
   Base *new_base = ed::object::add_duplicate(bmain, scene, view_layer, base, eDupli_ID_Flags(0));
   if (new_base == nullptr) {
-    return;
+    return false;
   }
   Object *ob = new_base->object;
   BKE_object_apply_mat4(ob, mat, false, true);
@@ -869,12 +929,69 @@ static void drop_spray_spawn(bContext *C, PhysicsDrop &pd)
 
   /* Use the requested matrix: the object's own is evaluated later. */
   drop_body_add(pd, ob, tmpl.points, float4x4(mat), true);
+  return true;
+}
+
+/** One copy somewhere in the brush circle. A few tries in case a spot is taken. */
+static void drop_spray_spawn(bContext *C, PhysicsDrop &pd)
+{
+  for (int attempt = 0; attempt < 6; attempt++) {
+    const float angle = pd.rng.get_float() * float(M_PI * 2.0);
+    const float dist = pd.brush_size * std::sqrt(pd.rng.get_float());
+    const float2 mval = pd.mval + float2(std::cos(angle), std::sin(angle)) * dist;
+    if (drop_spray_spawn_at(C, pd, mval, true)) {
+      return;
+    }
+  }
+}
+
+static float drop_brush_draw_size(const PhysicsDrop &pd)
+{
+  return pd.method == DROP_METHOD_SPRAY ? pd.brush_size : 6.0f;
+}
+
+static void drop_spray_draw(const bContext * /*C*/, ARegion * /*region*/, void *arg)
+{
+  const PhysicsDrop &pd = *static_cast<const PhysicsDrop *>(arg);
+  const float radius = drop_brush_draw_size(pd);
+
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  GPU_blend(GPU_BLEND_ALPHA);
+  GPU_line_smooth(true);
+
+  /* Dark outline under a light line, readable on any background. */
+  immUniformColor4f(0.0f, 0.0f, 0.0f, 0.5f);
+  imm_draw_circle_wire_2d(pos, pd.mval.x, pd.mval.y, radius + 1.0f, 64);
+  immUniformColor4f(1.0f, 1.0f, 1.0f, pd.spraying ? 1.0f : 0.8f);
+  imm_draw_circle_wire_2d(pos, pd.mval.x, pd.mval.y, radius, 64);
+  if (pd.method == DROP_METHOD_SPRAY) {
+    imm_draw_circle_wire_2d(pos, pd.mval.x, pd.mval.y, 2.0f, 12);
+  }
+
+  GPU_line_smooth(false);
+  GPU_blend(GPU_BLEND_NONE);
+  immUnbindProgram();
 }
 
 static void physics_drop_spray_status(bContext *C, const PhysicsDrop &pd)
 {
   WorkspaceStatus status(C);
-  status.item(IFACE_("Spray"), ICON_MOUSE_LMB);
+  if (pd.resizing) {
+    status.item(IFACE_("Confirm Size"), ICON_MOUSE_LMB, ICON_EVENT_F);
+    status.item(IFACE_("Cancel Size"), ICON_EVENT_ESC, ICON_MOUSE_RMB);
+    return;
+  }
+  status.item(pd.method == DROP_METHOD_SPRAY ? IFACE_("Spray") : IFACE_("Place"),
+              ICON_MOUSE_LMB);
+  status.item(pd.method == DROP_METHOD_SPRAY ? IFACE_("Switch to Click") :
+                                               IFACE_("Switch to Spray"),
+              ICON_EVENT_TAB);
+  if (pd.method == DROP_METHOD_SPRAY) {
+    status.item(IFACE_("Brush Size"), ICON_EVENT_F);
+    status.item(IFACE_("Brush Size"), ICON_EVENT_CTRL, ICON_MOUSE_MMB_SCROLL);
+  }
   status.item(IFACE_("Confirm"), ICON_EVENT_RETURN);
   status.item(IFACE_("Cancel"), ICON_EVENT_ESC, ICON_MOUSE_RMB);
   int spawned = 0;
@@ -882,6 +999,29 @@ static void physics_drop_spray_status(bContext *C, const PhysicsDrop &pd)
     spawned += db.spawned;
   }
   status.item(fmt::format("{}: {}", IFACE_("Copies"), spawned), ICON_NONE);
+}
+
+/** Keep brush size and method for the next time (the panel reads the scene settings). */
+static void drop_spray_store_settings(bContext *C, wmOperator *op, const PhysicsDrop &pd)
+{
+  RNA_float_set(op->ptr, "brush_size", pd.brush_size);
+  RNA_enum_set(op->ptr, "method", pd.method);
+
+  Scene *scene = CTX_data_scene(C);
+  PointerRNA scene_ptr = RNA_id_pointer_create(&scene->id);
+  if (RNA_struct_find_property(&scene_ptr, "physics_drop") == nullptr) {
+    return;
+  }
+  PointerRNA settings = RNA_pointer_get(&scene_ptr, "physics_drop");
+  if (settings.data == nullptr) {
+    return;
+  }
+  if (RNA_struct_find_property(&settings, "brush_size")) {
+    RNA_float_set(&settings, "brush_size", pd.brush_size);
+  }
+  if (RNA_struct_find_property(&settings, "method")) {
+    RNA_enum_set(&settings, "method", pd.method);
+  }
 }
 
 static bool physics_drop_spray_poll(bContext *C)
@@ -899,8 +1039,9 @@ static wmOperatorStatus physics_drop_spray_invoke(bContext *C,
 
   PhysicsDrop *pd = MEM_new<PhysicsDrop>(__func__);
   drop_settings_from_op(*pd, op);
-  pd->drop_height = RNA_float_get(op->ptr, "drop_height");
-  pd->radius = RNA_float_get(op->ptr, "radius");
+  pd->method = RNA_enum_get(op->ptr, "method");
+  pd->lift = RNA_float_get(op->ptr, "lift");
+  pd->brush_size = RNA_float_get(op->ptr, "brush_size");
   pd->rate = RNA_float_get(op->ptr, "rate");
   pd->rotation = RNA_enum_get(op->ptr, "rotation");
   pd->random_scale = RNA_float_get(op->ptr, "random_scale");
@@ -933,7 +1074,33 @@ static wmOperatorStatus physics_drop_spray_invoke(bContext *C,
   }
   pd->mval = float2(event->xy[0] - pd->region->winrct.xmin,
                     event->xy[1] - pd->region->winrct.ymin);
+  pd->draw_handle = ED_region_draw_cb_activate(
+      pd->region->runtime->type, drop_spray_draw, pd, REGION_DRAW_POST_PIXEL);
+  ED_region_tag_redraw(pd->region);
   physics_drop_spray_status(C, *pd);
+  return OPERATOR_RUNNING_MODAL;
+}
+
+/** Brush resize with the F key: horizontal mouse movement changes the size. */
+static wmOperatorStatus drop_spray_modal_resize(bContext *C,
+                                                PhysicsDrop &pd,
+                                                const wmEvent *event)
+{
+  if (ISMOUSE_MOTION(event->type)) {
+    const float x = float(event->xy[0] - pd.region->winrct.xmin);
+    pd.brush_size = std::clamp(pd.resize_start_size + (x - pd.resize_start_x), 2.0f, 2000.0f);
+  }
+  else if (event->val == KM_PRESS) {
+    if (ELEM(event->type, LEFTMOUSE, EVT_FKEY, EVT_RETKEY, EVT_PADENTER, EVT_SPACEKEY)) {
+      pd.resizing = false;
+    }
+    else if (ELEM(event->type, EVT_ESCKEY, RIGHTMOUSE)) {
+      pd.brush_size = pd.resize_start_size;
+      pd.resizing = false;
+    }
+  }
+  ED_region_tag_redraw(pd.region);
+  physics_drop_spray_status(C, pd);
   return OPERATOR_RUNNING_MODAL;
 }
 
@@ -960,11 +1127,28 @@ static wmOperatorStatus physics_drop_spray_modal(bContext *C,
     return OPERATOR_RUNNING_MODAL;
   }
 
+  if (pd->resizing) {
+    return drop_spray_modal_resize(C, *pd, event);
+  }
+
   if (ISMOUSE_MOTION(event->type)) {
     pd->mval = float2(event->xy[0] - pd->region->winrct.xmin,
                       event->xy[1] - pd->region->winrct.ymin);
+    ED_region_tag_redraw(pd->region);
     return OPERATOR_RUNNING_MODAL;
   }
+
+  /* Ctrl + wheel and the bracket keys change the brush size, like the paint brushes. */
+  const bool size_up = (event->type == WHEELUPMOUSE && (event->modifier & KM_CTRL)) ||
+                       (event->type == EVT_RIGHTBRACKETKEY && event->val == KM_PRESS);
+  const bool size_down = (event->type == WHEELDOWNMOUSE && (event->modifier & KM_CTRL)) ||
+                         (event->type == EVT_LEFTBRACKETKEY && event->val == KM_PRESS);
+  if (size_up || size_down) {
+    pd->brush_size = std::clamp(pd->brush_size * (size_up ? 1.15f : 1.0f / 1.15f), 2.0f, 2000.0f);
+    ED_region_tag_redraw(pd->region);
+    return OPERATOR_RUNNING_MODAL;
+  }
+
   if (drop_event_is_navigation(event)) {
     return OPERATOR_PASS_THROUGH;
   }
@@ -975,24 +1159,53 @@ static wmOperatorStatus physics_drop_spray_modal(bContext *C,
       if (!BLI_rcti_isect_pt_v(&pd->region->winrct, event->xy)) {
         return OPERATOR_RUNNING_MODAL;
       }
-      pd->spraying = true;
-      pd->spray_accum = 0.0f;
-      drop_spray_spawn(C, *pd);
+      if (pd->method == DROP_METHOD_CLICK) {
+        drop_spray_spawn_at(C, *pd, pd->mval, false);
+      }
+      else {
+        pd->spraying = true;
+        pd->spray_accum = 0.0f;
+        drop_spray_spawn(C, *pd);
+      }
+      ED_region_tag_redraw(pd->region);
       physics_drop_spray_status(C, *pd);
     }
     else if (event->val == KM_RELEASE) {
       pd->spraying = false;
+      ED_region_tag_redraw(pd->region);
     }
     return OPERATOR_RUNNING_MODAL;
   }
 
   if (event->val == KM_PRESS) {
-    if (ELEM(event->type, EVT_RETKEY, EVT_PADENTER, EVT_SPACEKEY)) {
-      return drop_finish(C, op);
-    }
-    if (ELEM(event->type, EVT_ESCKEY, RIGHTMOUSE)) {
-      drop_cancel(C, op);
-      return OPERATOR_CANCELLED;
+    switch (event->type) {
+      case EVT_TABKEY:
+        pd->method = pd->method == DROP_METHOD_SPRAY ? DROP_METHOD_CLICK : DROP_METHOD_SPRAY;
+        pd->spraying = false;
+        ED_region_tag_redraw(pd->region);
+        physics_drop_spray_status(C, *pd);
+        return OPERATOR_RUNNING_MODAL;
+      case EVT_FKEY:
+        if (pd->method == DROP_METHOD_SPRAY) {
+          pd->resizing = true;
+          pd->spraying = false;
+          pd->resize_start_size = pd->brush_size;
+          pd->resize_start_x = pd->mval.x;
+          physics_drop_spray_status(C, *pd);
+        }
+        return OPERATOR_RUNNING_MODAL;
+      case EVT_RETKEY:
+      case EVT_PADENTER:
+      case EVT_SPACEKEY:
+        drop_spray_store_settings(C, op, *pd);
+        return drop_finish(C, op);
+      case EVT_ESCKEY:
+      case RIGHTMOUSE:
+        drop_spray_store_settings(C, op, *pd);
+        drop_cancel(C, op);
+        return OPERATOR_CANCELLED;
+      default:
+        break;
     }
   }
   return OPERATOR_RUNNING_MODAL;
@@ -1005,8 +1218,8 @@ void OBJECT_OT_physics_drop_spray(wmOperatorType *ot)
   ot->name = "Spray Copies";
   ot->idname = "OBJECT_OT_physics_drop_spray";
   ot->description =
-      "Click and drag in the viewport to drop copies of the selected objects, they fall with "
-      "physics and pile up on the surfaces";
+      "Spray copies of the selected objects onto the surface under the brush (or place one per "
+      "click), they settle with physics";
 
 #ifdef WITH_BULLET
   ot->invoke = physics_drop_spray_invoke;
@@ -1018,24 +1231,30 @@ void OBJECT_OT_physics_drop_spray(wmOperatorType *ot)
   ot->flag = OPTYPE_UNDO | OPTYPE_BLOCKING;
 
   physics_drop_common_props(ot);
+  RNA_def_enum(ot->srna,
+               "method",
+               drop_method_items,
+               DROP_METHOD_SPRAY,
+               "Method",
+               "Spray copies over the brush, or place one per click (Tab switches)");
+  RNA_def_float(ot->srna,
+                "brush_size",
+                60.0f,
+                2.0f,
+                2000.0f,
+                "Brush Size",
+                "Radius of the spray brush in pixels (F, Ctrl Wheel or [ ] change it)",
+                5.0f,
+                500.0f);
   RNA_def_float_distance(ot->srna,
-                         "drop_height",
-                         1.0f,
+                         "lift",
+                         0.0f,
                          0.0f,
                          FLT_MAX,
-                         "Drop Height",
-                         "Height above the surface the copies start falling from",
+                         "Lift",
+                         "Start the copies this far above the surface, 0 places them on it",
                          0.0f,
-                         10.0f);
-  RNA_def_float_distance(ot->srna,
-                         "radius",
-                         0.5f,
-                         0.0f,
-                         FLT_MAX,
-                         "Radius",
-                         "Copies are spread over a disc of this radius around the cursor",
-                         0.0f,
-                         10.0f);
+                         2.0f);
   RNA_def_float(ot->srna,
                 "rate",
                 10.0f,
