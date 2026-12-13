@@ -18,11 +18,13 @@
 
 #include <fmt/format.h>
 
+#include "DNA_collection_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_userdef_types.h"
 
 #include "BLI_listbase.h"
+#include "BLI_rect.h"
 #include "BLI_map.hh"
 #include "BLI_math_matrix.h"
 #include "BLI_math_euler.hh"
@@ -34,6 +36,7 @@
 
 #include "BLT_translation.hh"
 
+#include "BKE_collection.hh"
 #include "BKE_context.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -41,6 +44,7 @@
 #include "BKE_main.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
+#include "BKE_screen.hh"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
@@ -55,7 +59,12 @@
 #include "ED_object.hh"
 #include "ED_outliner.hh"
 #include "ED_screen.hh"
+#include "ED_space_api.hh"
 #include "ED_view3d.hh"
+
+#include "GPU_immediate.hh"
+#include "GPU_immediate_util.hh"
+#include "GPU_state.hh"
 
 #include "UI_interface_c.hh"
 #include "UI_interface_icons.hh"
@@ -254,7 +263,9 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
                                                      RNA_string_get(op->ptr, "destinations"));
 
   /* Without names: the active object onto the other selected objects. */
-  if (sources.is_empty() && destinations.is_empty()) {
+  if (sources.is_empty() && destinations.is_empty() &&
+      RNA_string_get(op->ptr, "destination_collection").empty())
+  {
     Object *active = CTX_data_active_object(C);
     if (active) {
       sources.append(active);
@@ -265,6 +276,23 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
       }
       CTX_DATA_END;
     }
+  }
+
+  /* Every object in the destination collection (and its children). */
+  const std::string collection_name = RNA_string_get(op->ptr, "destination_collection");
+  if (!collection_name.empty()) {
+    Collection *collection = reinterpret_cast<Collection *>(
+        BKE_libblock_find_name(bmain, ID_GR, collection_name.c_str()));
+    if (collection == nullptr) {
+      BKE_reportf(op->reports, RPT_ERROR, "No collection \"%s\"", collection_name.c_str());
+      return OPERATOR_CANCELLED;
+    }
+    FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (collection, ob) {
+      if (!destinations.contains(ob)) {
+        destinations.append(ob);
+      }
+    }
+    FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
   }
 
   if (sources.is_empty()) {
@@ -504,24 +532,97 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
 
 struct CloneAlignPick {
   Vector<Object *> sources;
-  Vector<Object *> destinations;
+  ARegion *region = nullptr;
+  void *draw_handle = nullptr;
+  /** Left button held in the viewport. */
+  bool pressed = false;
+  bool dragging = false;
+  int2 press_mval;
+  int2 mval;
 };
+
+/** The destinations are the selected objects other than the sources. */
+static Vector<Object *> clone_align_pick_destinations(bContext *C, const CloneAlignPick &pick)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  Vector<Object *> destinations;
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if ((base.flag & BASE_SELECTED) && !pick.sources.contains(base.object)) {
+      destinations.append(base.object);
+    }
+  }
+  return destinations;
+}
 
 static void clone_align_status(bContext *C, const CloneAlignPick &pick)
 {
   const std::string text = fmt::format(
-      fmt::runtime(IFACE_("Clone and Align: {} source(s), {} destination(s). Click objects to "
-                          "pick destinations, Enter: apply, Esc: cancel")),
+      fmt::runtime(IFACE_("Clone and Align: {} source(s), {} destination(s). Click or drag a box "
+                          "to pick (Ctrl: remove), Outliner works too. Enter: apply, Esc: "
+                          "cancel")),
       pick.sources.size(),
-      pick.destinations.size());
+      clone_align_pick_destinations(C, pick).size());
   ED_area_status_text(CTX_wm_area(C), text.c_str());
+}
+
+static void clone_align_draw(const bContext * /*C*/, ARegion * /*region*/, void *arg)
+{
+  const CloneAlignPick &pick = *static_cast<const CloneAlignPick *>(arg);
+  if (!pick.dragging) {
+    return;
+  }
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  GPU_blend(GPU_BLEND_ALPHA);
+  const float x1 = pick.press_mval.x, y1 = pick.press_mval.y;
+  const float x2 = pick.mval.x, y2 = pick.mval.y;
+  immUniformColor4f(1.0f, 1.0f, 1.0f, 0.08f);
+  immRectf(pos, min_ff(x1, x2), min_ff(y1, y2), max_ff(x1, x2), max_ff(y1, y2));
+  immUniformColor4f(0.0f, 0.0f, 0.0f, 0.6f);
+  imm_draw_box_wire_2d(pos, x1 - 1.0f, y1 - 1.0f, x2 + 1.0f, y2 + 1.0f);
+  immUniformColor4f(1.0f, 1.0f, 1.0f, 0.9f);
+  imm_draw_box_wire_2d(pos, x1, y1, x2, y2);
+  GPU_blend(GPU_BLEND_NONE);
+  immUnbindProgram();
 }
 
 static void clone_align_pick_exit(bContext *C, wmOperator *op)
 {
+  CloneAlignPick *pick = static_cast<CloneAlignPick *>(op->customdata);
   ED_area_status_text(CTX_wm_area(C), nullptr);
-  MEM_delete(static_cast<CloneAlignPick *>(op->customdata));
+  if (pick) {
+    if (pick->draw_handle) {
+      ED_region_draw_cb_exit(pick->region->runtime->type, pick->draw_handle);
+    }
+    ED_region_tag_redraw(pick->region);
+  }
+  MEM_delete(pick);
   op->customdata = nullptr;
+}
+
+static void clone_align_selection_changed(bContext *C)
+{
+  Scene *scene = CTX_data_scene(C);
+  ED_outliner_select_sync_from_object_tag(C);
+  DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+}
+
+/** Select only \a objects. */
+static void clone_align_select_only(bContext *C, const Span<Object *> objects)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    base_select(&base, objects.contains(base.object) ? BA_SELECT : BA_DESELECT);
+  }
+  clone_align_selection_changed(C);
 }
 
 static void clone_align_cancel(bContext *C, wmOperator *op)
@@ -529,40 +630,55 @@ static void clone_align_cancel(bContext *C, wmOperator *op)
   CloneAlignPick *pick = static_cast<CloneAlignPick *>(op->customdata);
   if (pick) {
     /* Back to the source selection. */
-    Scene *scene = CTX_data_scene(C);
-    ViewLayer *view_layer = CTX_data_view_layer(C);
-    BKE_view_layer_synced_ensure(*CTX_data_main(C), scene, view_layer);
-    for (Object *ob : pick->destinations) {
-      if (Base *base = BKE_view_layer_base_find(view_layer, ob)) {
-        base_select(base, BA_DESELECT);
-      }
-    }
-    DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
-    WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+    clone_align_select_only(C, pick->sources);
   }
   clone_align_pick_exit(C, op);
 }
 
+static Vector<Object *> clone_align_selected_sources(bContext *C)
+{
+  Vector<Object *> sources;
+  CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
+    sources.append(ob);
+  }
+  CTX_DATA_END;
+  return sources;
+}
+
 static wmOperatorStatus clone_align_invoke(bContext *C, wmOperator *op, const wmEvent * /*event*/)
 {
-  /* Destinations given (script or a pick list): no picking. */
-  if (!RNA_string_get(op->ptr, "destinations").empty()) {
+  /* Destinations given (script or a collection): no picking. */
+  if (!RNA_string_get(op->ptr, "destinations").empty() ||
+      !RNA_string_get(op->ptr, "destination_collection").empty())
+  {
     return clone_align_exec(C, op);
   }
-  if (CTX_wm_region_view3d(C) == nullptr) {
+
+  const Vector<Object *> sources = clone_align_selected_sources(C);
+  if (sources.is_empty()) {
+    BKE_report(op->reports, RPT_ERROR, "Select the source objects first");
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Destinations from a collection: ask for it. */
+  if (RNA_boolean_get(op->ptr, "use_collection_dialog")) {
+    RNA_string_set(op->ptr, "sources", names_join(sources).c_str());
+    return WM_operator_props_dialog_popup(C, op, 360, IFACE_("Clone and Align to Collection"));
+  }
+
+  ARegion *region = CTX_wm_region(C);
+  if (CTX_wm_region_view3d(C) == nullptr || region == nullptr) {
     return clone_align_exec(C, op);
   }
 
   CloneAlignPick *pick = MEM_new<CloneAlignPick>(__func__);
-  CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
-    pick->sources.append(ob);
-  }
-  CTX_DATA_END;
-  if (pick->sources.is_empty()) {
-    MEM_delete(pick);
-    BKE_report(op->reports, RPT_ERROR, "Select the source objects first");
-    return OPERATOR_CANCELLED;
-  }
+  pick->sources = sources;
+  pick->region = region;
+  pick->draw_handle = ED_region_draw_cb_activate(
+      region->runtime->type, clone_align_draw, pick, REGION_DRAW_POST_PIXEL);
+
+  /* The selection shows the destinations while picking. */
+  clone_align_select_only(C, {});
 
   op->customdata = pick;
   clone_align_status(C, *pick);
@@ -574,13 +690,12 @@ static wmOperatorStatus clone_align_invoke(bContext *C, wmOperator *op, const wm
  * Object under the cursor. Lights, cameras and empties are small on screen, so the object whose
  * origin is nearest to the cursor (within a few pixels) wins over the geometry pick.
  */
-static Base *clone_align_pick_base(bContext *C, const int mval[2])
+static Base *clone_align_pick_base(bContext *C, const ARegion *region, const int2 mval)
 {
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
   const View3D *v3d = CTX_wm_view3d(C);
-  const ARegion *region = CTX_wm_region(C);
 
   const float radius = 20.0f * UI_SCALE_FAC;
   float best_dist = radius;
@@ -602,7 +717,7 @@ static Base *clone_align_pick_base(bContext *C, const int mval[2])
     {
       continue;
     }
-    const float dist = math::distance(co, float2(mval[0], mval[1]));
+    const float dist = math::distance(co, float2(mval));
     if (dist < best_dist) {
       best_dist = dist;
       best = &base;
@@ -611,51 +726,132 @@ static Base *clone_align_pick_base(bContext *C, const int mval[2])
   if (best) {
     return best;
   }
-  return ED_view3d_give_base_under_cursor(C, mval);
+  const int mval_i[2] = {mval.x, mval.y};
+  return ED_view3d_give_base_under_cursor(C, mval_i);
+}
+
+/** Objects whose origin or bounding box center falls inside the box. */
+static void clone_align_pick_box(bContext *C, const CloneAlignPick &pick, const bool deselect)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  const View3D *v3d = CTX_wm_view3d(C);
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+
+  rctf rect;
+  BLI_rctf_init(&rect,
+                min_ff(pick.press_mval.x, pick.mval.x),
+                max_ff(pick.press_mval.x, pick.mval.x),
+                min_ff(pick.press_mval.y, pick.mval.y),
+                max_ff(pick.press_mval.y, pick.mval.y));
+
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if (!(base.flag & BASE_SELECTABLE) || !BKE_base_is_visible(v3d, &base) ||
+        pick.sources.contains(base.object))
+    {
+      continue;
+    }
+    const float3 points[2] = {base.object->object_to_world().location(),
+                              object_world_center(depsgraph, base.object)};
+    for (const float3 &p : points) {
+      float2 co;
+      if (ED_view3d_project_float_global(pick.region, p, co, V3D_PROJ_TEST_CLIP_DEFAULT) ==
+              V3D_PROJ_RET_OK &&
+          BLI_rctf_isect_pt_v(&rect, co))
+      {
+        base_select(&base, deselect ? BA_DESELECT : BA_SELECT);
+        break;
+      }
+    }
+  }
+}
+
+static wmOperatorStatus clone_align_apply(bContext *C, wmOperator *op)
+{
+  CloneAlignPick *pick = static_cast<CloneAlignPick *>(op->customdata);
+  const Vector<Object *> destinations = clone_align_pick_destinations(C, *pick);
+  if (destinations.is_empty()) {
+    BKE_report(op->reports,
+               RPT_WARNING,
+               "No destinations picked (or use Clone and Align to Collection)");
+    return OPERATOR_RUNNING_MODAL;
+  }
+  RNA_string_set(op->ptr, "sources", names_join(pick->sources).c_str());
+  RNA_string_set(op->ptr, "destinations", names_join(destinations).c_str());
+  clone_align_pick_exit(C, op);
+  return clone_align_exec(C, op);
 }
 
 static wmOperatorStatus clone_align_modal(bContext *C, wmOperator *op, const wmEvent *event)
 {
   CloneAlignPick *pick = static_cast<CloneAlignPick *>(op->customdata);
+  const rcti &winrct = pick->region->winrct;
+  const bool in_region = BLI_rcti_isect_pt_v(&winrct, event->xy);
+  const int2 mval(event->xy[0] - winrct.xmin, event->xy[1] - winrct.ymin);
 
   switch (event->type) {
+    case MOUSEMOVE: {
+      if (!pick->pressed) {
+        /* The Outliner and other editors change the selection: keep the count current. */
+        clone_align_status(C, *pick);
+        return OPERATOR_PASS_THROUGH;
+      }
+      pick->mval = mval;
+      if (!pick->dragging &&
+          math::distance(float2(pick->mval), float2(pick->press_mval)) >
+              float(WM_event_drag_threshold(event)))
+      {
+        pick->dragging = true;
+      }
+      ED_region_tag_redraw(pick->region);
+      return OPERATOR_RUNNING_MODAL;
+    }
     case LEFTMOUSE: {
-      if (event->val != KM_PRESS) {
+      if (event->val == KM_PRESS) {
+        if (!in_region) {
+          /* Outliner, properties, header: let them handle it. */
+          return OPERATOR_PASS_THROUGH;
+        }
+        pick->pressed = true;
+        pick->dragging = false;
+        pick->press_mval = pick->mval = mval;
         return OPERATOR_RUNNING_MODAL;
       }
-      Base *base = clone_align_pick_base(C, event->mval);
-      if (base == nullptr || pick->sources.contains(base->object)) {
-        return OPERATOR_RUNNING_MODAL;
+      if (event->val != KM_RELEASE || !pick->pressed) {
+        return OPERATOR_PASS_THROUGH;
       }
-      if (pick->destinations.contains(base->object)) {
-        pick->destinations.remove_first_occurrence_and_reorder(base->object);
-        base_select(base, BA_DESELECT);
+      pick->pressed = false;
+      pick->mval = mval;
+      if (pick->dragging) {
+        pick->dragging = false;
+        clone_align_pick_box(C, *pick, event->modifier & KM_CTRL);
       }
-      else {
-        pick->destinations.append(base->object);
-        base_select(base, BA_SELECT);
+      else if (Base *base = clone_align_pick_base(C, pick->region, mval)) {
+        if (!pick->sources.contains(base->object)) {
+          const bool selected = base->flag & BASE_SELECTED;
+          base_select(base, (selected || (event->modifier & KM_CTRL)) ? BA_DESELECT : BA_SELECT);
+        }
       }
-      Scene *scene = CTX_data_scene(C);
-      DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
-      WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+      ED_region_tag_redraw(pick->region);
+      clone_align_selection_changed(C);
       clone_align_status(C, *pick);
       return OPERATOR_RUNNING_MODAL;
     }
     case EVT_RETKEY:
     case EVT_PADENTER:
-    case EVT_SPACEKEY:
-    case RIGHTMOUSE: {
+    case EVT_SPACEKEY: {
       if (event->val != KM_PRESS) {
         return OPERATOR_RUNNING_MODAL;
       }
-      if (pick->destinations.is_empty()) {
-        clone_align_cancel(C, op);
-        return OPERATOR_CANCELLED;
+      return clone_align_apply(C, op);
+    }
+    case RIGHTMOUSE: {
+      if (event->val != KM_PRESS || !in_region) {
+        return OPERATOR_PASS_THROUGH;
       }
-      RNA_string_set(op->ptr, "sources", names_join(pick->sources).c_str());
-      RNA_string_set(op->ptr, "destinations", names_join(pick->destinations).c_str());
-      clone_align_pick_exit(C, op);
-      return clone_align_exec(C, op);
+      return clone_align_apply(C, op);
     }
     case EVT_ESCKEY: {
       clone_align_cancel(C, op);
@@ -672,12 +868,21 @@ static bool clone_align_poll(bContext *C)
   return ED_operator_objectmode(C);
 }
 
-static void clone_align_ui(bContext * /*C*/, wmOperator *op)
+static void clone_align_ui(bContext *C, wmOperator *op)
 {
   ui::Layout &layout = *op->layout;
   layout.use_property_split_set(true);
   layout.use_property_decorate_set(false);
   PointerRNA *ptr = op->ptr;
+
+  PointerRNA main_ptr = RNA_main_pointer_create(CTX_data_main(C));
+  layout.prop_search(ptr,
+                     "destination_collection",
+                     &main_ptr,
+                     "collections",
+                     IFACE_("Destination Collection"),
+                     ICON_OUTLINER_COLLECTION);
+  layout.separator();
 
   ui::Layout &col = layout.column(false);
   col.prop(ptr, "clone_type", UI_ITEM_NONE, std::nullopt, ICON_NONE);
@@ -705,7 +910,8 @@ void OBJECT_OT_clone_align(wmOperatorType *ot)
 {
   ot->name = "Clone and Align";
   ot->description =
-      "Clone the selected objects onto destination objects you click, aligning position, "
+      "Clone the selected objects onto destination objects (click, box, Outliner or a "
+      "collection), aligning position, "
       "orientation and scale to each destination";
   ot->idname = "OBJECT_OT_clone_align";
 
@@ -728,6 +934,20 @@ void OBJECT_OT_clone_align(wmOperatorType *ot)
                         0,
                         "Destinations",
                         "Destination object names, one per line");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+
+  prop = RNA_def_string(ot->srna,
+                        "destination_collection",
+                        nullptr,
+                        MAX_ID_NAME - 2,
+                        "Destination Collection",
+                        "Every object in this collection is a destination too");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  prop = RNA_def_boolean(ot->srna,
+                         "use_collection_dialog",
+                         false,
+                         "Collection Dialog",
+                         "Ask for the destination collection instead of picking objects");
   RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
 
   RNA_def_enum(ot->srna, "clone_type", clone_type_items, CLONE_ALIGN_COPY, "Clone", "");
