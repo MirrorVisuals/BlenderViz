@@ -80,7 +80,8 @@ ccl_device void kernel_background_evaluate(KernelGlobals kg,
 
   /* Setup shader data. */
   ShaderData sd;
-  shader_setup_from_background(kg, &sd, ray_P, ray_D, ray_dD, ray_time);
+  shader_setup_from_background(
+      kg, &sd, ray_P, background_dome_direction(kg, ray_P, ray_D, false), ray_dD, ray_time);
 
   /* Evaluate shader.
    * This is being evaluated for all BSDFs, so path flag does not contain a specific type.

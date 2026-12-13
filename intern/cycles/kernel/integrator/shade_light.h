@@ -178,7 +178,12 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
 #else
       const float ray_dD = 0.0f;
 #endif
-      shader_setup_from_background(kg, emission_sd, ray.P, ray.D, ray_dD, ray.time);
+      shader_setup_from_background(kg,
+                                   emission_sd,
+                                   ray.P,
+                                   background_dome_direction(kg, ray.P, ray.D, true),
+                                   ray_dD,
+                                   ray.time);
       is_background = true;
     }
     else {

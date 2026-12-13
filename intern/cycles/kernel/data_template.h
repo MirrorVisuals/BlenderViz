@@ -21,6 +21,15 @@ KERNEL_STRUCT_BEGIN(KernelBackground, background)
 /* xyz store direction, w the angle. float4 instead of float3 is used
  * to ensure consistent padding/alignment across devices. */
 KERNEL_STRUCT_MEMBER(background, float4, sun)
+/* BlenderViz Dome Light: xyz the projection center, w the dome radius. */
+KERNEL_STRUCT_MEMBER(background, float4, dome_center)
+/* Rows of the world-to-dome rotation (rotates the environment with the dome object); w of the
+ * first row is the ground height of Ground Projection. */
+KERNEL_STRUCT_MEMBER(background, float4, dome_rot_x)
+KERNEL_STRUCT_MEMBER(background, float4, dome_rot_y)
+KERNEL_STRUCT_MEMBER(background, float4, dome_rot_z)
+/* 0: no dome, 1: infinite (rotation only), 2: finite sphere, 3: ground projection. */
+KERNEL_STRUCT_MEMBER(background, int, dome_mode)
 KERNEL_STRUCT_MEMBER(background, int, use_sun_guiding)
 /* Only shader index. */
 KERNEL_STRUCT_MEMBER(background, int, surface_shader)

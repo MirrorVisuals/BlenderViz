@@ -1426,6 +1426,34 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
 class CyclesWorldSettings(bpy.types.PropertyGroup):
     __slots__ = ()
 
+    # BlenderViz Dome Light (read by the C++ sync, used by the Cycles kernel).
+    dome_object: PointerProperty(
+        name="Dome Light",
+        description="Object that places the environment: its position is the projection center, "
+        "its rotation rotates the environment and its empty size (times its scale) is the dome radius",
+        type=bpy.types.Object,
+        poll=lambda _self, ob: ob.type == 'EMPTY',
+    )
+    dome_projection: EnumProperty(
+        name="Projection",
+        description="How the environment surrounds the scene",
+        items=(
+            ('INFINITE', "Infinite", "Infinitely far away, as a normal World (the dome object only rotates it)"),
+            ('FINITE', "Finite", "On a sphere of the dome radius: the environment and its light shift "
+             "with the position, as inside a real dome"),
+            ('GROUND', "Ground Projection", "A flat ground at the ground height under a hemisphere of the "
+             "dome radius, as if the photo was taken from the dome object's position"),
+        ),
+        default='GROUND',
+    )
+    dome_ground_height: FloatProperty(
+        name="Ground Height",
+        description="Height of the projected ground (the dome object stands above it at the height "
+        "the photo was taken from)",
+        default=0.0,
+        subtype='DISTANCE',
+    )
+
     is_caustics_light: BoolProperty(
         name="Shadow Caustics",
         description="Generate approximate caustics in shadows of refractive surfaces. "

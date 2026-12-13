@@ -2070,6 +2070,46 @@ void BlenderSync::sync_world(blender::Depsgraph &b_depsgraph,
   background->set_lightgroup(
       ustring((b_world && b_world->lightgroup) ? b_world->lightgroup->name : ""));
 
+  /* BlenderViz Dome Light: the dome object sets the projection center, the radius (its empty
+   * display size times its scale) and the rotation of the environment. */
+  {
+    int dome_mode = 0;
+    float3 dome_center = zero_float3();
+    float dome_radius = 0.0f;
+    float dome_ground_height = 0.0f;
+    Transform dome_rotation = transform_identity();
+    if (b_world && new_viewport_parameters.use_scene_world) {
+      blender::PointerRNA world_rna_ptr = RNA_id_pointer_create(&b_world->id);
+      blender::PointerRNA cworld = RNA_pointer_get(&world_rna_ptr, "cycles");
+      blender::PointerRNA dome_ptr = RNA_pointer_get(&cworld, "dome_object");
+      const blender::Object *b_dome = static_cast<const blender::Object *>(dome_ptr.data);
+      if (b_dome) {
+        enum { DOME_INFINITE = 0, DOME_FINITE = 1, DOME_GROUND = 2, DOME_NUM };
+        const int projection = get_enum(cworld, "dome_projection", DOME_NUM, DOME_INFINITE);
+        dome_mode = projection + 1;
+        const Transform tfm = get_transform(b_dome->object_to_world());
+        dome_center = transform_get_column(&tfm, 3);
+        const float3 sx = transform_get_column(&tfm, 0);
+        const float3 sy = transform_get_column(&tfm, 1);
+        const float3 sz = transform_get_column(&tfm, 2);
+        const float lx = len(sx), ly = len(sy), lz = len(sz);
+        dome_radius = b_dome->empty_drawsize * max(lx, max(ly, lz));
+        dome_ground_height = get_float(cworld, "dome_ground_height");
+        if (lx > 0.0f && ly > 0.0f && lz > 0.0f) {
+          /* Rows of the inverse rotation are the normalized axes. */
+          const float3 ax = sx / lx, ay = sy / ly, az = sz / lz;
+          dome_rotation = make_transform(
+              ax.x, ax.y, ax.z, 0.0f, ay.x, ay.y, ay.z, 0.0f, az.x, az.y, az.z, 0.0f);
+        }
+      }
+    }
+    background->set_dome_mode(dome_mode);
+    background->set_dome_center(dome_center);
+    background->set_dome_radius(dome_radius);
+    background->set_dome_ground_height(dome_ground_height);
+    background->set_dome_rotation(dome_rotation);
+  }
+
   background->tag_update(scene);
 }
 

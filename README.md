@@ -337,6 +337,19 @@ One-click buttons in the 3D Viewport header (Object Mode), like the lighting too
   shadow. Clicking a row selects the light.
 - **Camera Lister:** every camera: active camera, name, type, focal length (or orthographic
   scale), sensor, clipping and depth of field. **Look Through** views the selected camera.
+- **Dome Light** (Cycles): an HDRI World placed by a sphere empty, like the dome lights of
+  other DCCs. The button asks for the HDRI and makes a World of its own (the previous World is
+  kept). Move the dome to set the projection center, rotate it to turn the HDRI, scale it (or
+  set Radius) for the dome size. Settings in World Properties > Dome Light and the Lighting tab.
+  - **Infinite:** a normal World that turns with the dome.
+  - **Finite:** the HDRI is on a sphere of the dome radius, so the view and the light shift
+    with the position, as inside a real dome.
+  - **Ground Projection:** a flat ground at the Ground Height under a hemisphere of the dome
+    radius, as if the photo was taken from the dome's position (put the dome at the height the
+    photo was shot from, 1.7 m by default). Objects stand on the photo's ground instead of
+    floating over it. They do not cast shadows on it (add a shadow catcher for that).
+  - The projection is done in the Cycles kernel for camera rays, reflections and lighting.
+    EEVEE shows a normal World.
 
 ### Camera: Tilt Correction
 

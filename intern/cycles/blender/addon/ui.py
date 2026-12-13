@@ -2325,6 +2325,19 @@ class CYCLES_WORLD_PT_mist(CyclesButtonsPanel, Panel):
         col.prop(world.mist_settings, "falloff")
 
 
+class CYCLES_WORLD_PT_dome_light(CyclesButtonsPanel, Panel):
+    bl_label = "Dome Light"
+    bl_context = "world"
+
+    @classmethod
+    def poll(cls, context):
+        return CyclesButtonsPanel.poll(context) and context.world
+
+    def draw(self, context):
+        from bl_ui.space_view3d_lighting import draw_dome_settings
+        draw_dome_settings(self.layout, context, context.world)
+
+
 class CYCLES_WORLD_PT_ray_visibility(CyclesButtonsPanel, Panel):
     bl_label = "Ray Visibility"
     bl_context = "world"
@@ -3214,6 +3227,7 @@ classes = (
     CYCLES_WORLD_PT_cumulus,
     CYCLES_WORLD_PT_volume,
     CYCLES_WORLD_PT_mist,
+    CYCLES_WORLD_PT_dome_light,
     CYCLES_WORLD_PT_ray_visibility,
     CYCLES_WORLD_PT_settings,
     CYCLES_WORLD_PT_settings_surface,

@@ -3,7 +3,7 @@
 Keep this short. Move items to "Done" with the commit id when finished.
 
 ## Next
-- **Dome light (HDRI), next step of the lighting toolbar:** a Dome button that sets up the World from an HDRI, with a dome gizmo in the viewport. Relevant from the other DCCs' dome light: texture, intensity, rotation (gizmo), visible to camera on/off, affects diffuse / specular / reflections (Blender's World ray visibility already does this), **Ground Projection** (a flat ground under the HDRI at a height, with a radius: needs the ray origin in the Cycles background, so C++ kernel work) and **Finite Dome** (a dome of a given radius, so lighting has parallax; same kernel work). Not needed: light portals (Blender has them), MIS / resolution options (Cycles handles importance maps itself).
+- **Dome light, later:** a shadow catcher on the projected ground (one button), EEVEE support for the projection, a viewport preview of the hemisphere and ground disc instead of the sphere empty.
 - **Roundabouts, later:** two-lane rings; option for a grass island; faster paths on large rings (now about 15 km/h on every size).
 - **Cycle lanes, later:** a separate cycle ring round roundabouts (bikes now share the car ring, slow under heavy traffic); red bike crossings with block markings through junctions; two-stage left turns for bikes; pedalling; riders from the user's library if they get some (now a built-in stand-in).
 - **Trams, later:** trams waiting for people still getting on; turning trams; a tram model of the user's bending at its joints (only the built-in tram bends now).
@@ -35,6 +35,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- Lighting toolbar (header + Lighting tab): Camera from View, a button per light and area shape, Light Lister, Camera Lister (`30bc2f23207`); Dome Light with Infinite / Finite / Ground Projection in the Cycles kernel.
 - `d897624f64e` CI builds (`.github/workflows/build-release.yml`): Windows x64 + Linux x64 with CUDA (sm_75-sm_120), macOS arm64; push to `ci-build` or run by hand = artifacts, push a `v*` tag = draft release. Fork LFS files moved to normal git (GitHub takes no LFS uploads to a public fork). Later: OptiX/HIP, signed macOS app, ccache.
 - `f0b5a6efa3d` 360 Tour (Tour tab): camera-based first version, since replaced by the 360 Tour Editor.
 - `4fb46ba8f6a`..`24504a6ad38` 360 Tour Editor (Editor Type menu), replacing the camera-based Tour tab and `_viz_tour`:

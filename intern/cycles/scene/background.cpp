@@ -32,6 +32,12 @@ NODE_DEFINE(Background)
 
   SOCKET_STRING(lightgroup, "Light Group", ustring());
 
+  SOCKET_INT(dome_mode, "Dome Mode", 0);
+  SOCKET_POINT(dome_center, "Dome Center", zero_float3());
+  SOCKET_FLOAT(dome_radius, "Dome Radius", 0.0f);
+  SOCKET_FLOAT(dome_ground_height, "Dome Ground Height", 0.0f);
+  SOCKET_TRANSFORM(dome_rotation, "Dome Rotation", transform_identity());
+
   return type;
 }
 
@@ -105,6 +111,21 @@ void Background::device_update(Device *device, DeviceScene *dscene, Scene *scene
     if (!(visibility & PATH_RAY_VISIBILITY_CAMERA)) {
       kbackground->surface_shader |= SHADER_EXCLUDE_CAMERA;
     }
+  }
+
+  /* Dome light. */
+  kbackground->dome_mode = dome_mode;
+  kbackground->dome_center = make_float4(dome_center.x, dome_center.y, dome_center.z, dome_radius);
+  kbackground->dome_rot_x = make_float4(
+      dome_rotation.x.x, dome_rotation.x.y, dome_rotation.x.z, dome_ground_height);
+  kbackground->dome_rot_y = make_float4(
+      dome_rotation.y.x, dome_rotation.y.y, dome_rotation.y.z, 0.0f);
+  kbackground->dome_rot_z = make_float4(
+      dome_rotation.z.x, dome_rotation.z.y, dome_rotation.z.z, 0.0f);
+  if (dome_mode_is_modified() || dome_rotation_is_modified()) {
+    /* The importance map follows the rotation of the environment. */
+    scene->light_manager->need_update_background = true;
+    scene->light_manager->tag_update(scene, LightManager::UPDATE_ALL);
   }
 
   /* Light group. */

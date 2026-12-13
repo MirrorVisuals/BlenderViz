@@ -19,6 +19,7 @@
 #include "DNA_key_types.h"
 #include "DNA_lattice_types.h"
 #include "DNA_light_types.h"
+#include "DNA_world_types.h"
 #include "DNA_lightprobe_types.h"
 #include "DNA_material_types.h"
 #include "DNA_mesh_types.h"
@@ -91,6 +92,10 @@
 #include "BKE_modifier.hh"
 #include "BKE_nla.hh"
 #include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_tree_update.hh"
+#include "BKE_image.hh"
+#include "BKE_world.h"
 #include "BKE_object.hh"
 #include "BKE_object_types.hh"
 #include "BKE_paint.hh"
@@ -111,6 +116,8 @@
 #include "RNA_access.hh"
 #include "RNA_define.hh"
 #include "RNA_enum_types.hh"
+
+#include "NOD_defaults.hh"
 
 #include "UI_interface_icons.hh"
 #include "UI_interface_layout.hh"
@@ -2117,6 +2124,200 @@ static wmOperatorStatus object_camera_add_from_view_exec(bContext *C, wmOperator
   DEG_id_tag_update(&cam->id, ID_RECALC_PARAMETERS);
   WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
   return OPERATOR_FINISHED;
+}
+
+/* Dome Light: an HDRI World placed by an empty. The Cycles kernel projects the environment from
+ * the empty (Infinite, Finite or Ground Projection, see `background_dome_direction`). */
+
+static const EnumPropertyItem viz_dome_projection_items[] = {
+    {0, "INFINITE", 0, "Infinite", "Infinitely far away (the dome only rotates the environment)"},
+    {1, "FINITE", 0, "Finite", "On a sphere of the dome radius"},
+    {2, "GROUND", 0, "Ground Projection", "A flat ground under a hemisphere of the dome radius"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+/** `world.cycles`, or an empty pointer when Cycles is not loaded. */
+static PointerRNA viz_world_cycles_ptr(World *wo)
+{
+  PointerRNA wptr = RNA_id_pointer_create(&wo->id);
+  PropertyRNA *prop = RNA_struct_find_property(&wptr, "cycles");
+  if (prop == nullptr || RNA_property_type(prop) != PROP_POINTER) {
+    return PointerRNA_NULL;
+  }
+  return RNA_property_pointer_get(&wptr, prop);
+}
+
+static Object *viz_world_dome_object(World *wo)
+{
+  if (wo == nullptr) {
+    return nullptr;
+  }
+  PointerRNA cw = viz_world_cycles_ptr(wo);
+  if (cw.data == nullptr || !RNA_struct_find_property(&cw, "dome_object")) {
+    return nullptr;
+  }
+  return static_cast<Object *>(RNA_pointer_get(&cw, "dome_object").data);
+}
+
+static bNode *viz_find_node(bNodeTree *ntree, const int type)
+{
+  for (bNode *node = static_cast<bNode *>(ntree->nodes.first); node; node = node->next) {
+    if (node->type_legacy == type) {
+      return node;
+    }
+  }
+  return nullptr;
+}
+
+static wmOperatorStatus object_dome_light_add_exec(bContext *C, wmOperator *op);
+
+static wmOperatorStatus object_dome_light_add_invoke(bContext *C,
+                                                     wmOperator *op,
+                                                     const wmEvent * /*event*/)
+{
+  if (RNA_struct_property_is_set(op->ptr, "filepath")) {
+    return object_dome_light_add_exec(C, op);
+  }
+  WM_event_add_fileselect(C, op);
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus object_dome_light_add_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  View3D *v3d = CTX_wm_view3d(C);
+
+  char filepath[FILE_MAX];
+  RNA_string_get(op->ptr, "filepath", filepath);
+  const int projection = RNA_enum_get(op->ptr, "projection");
+  const float radius = RNA_float_get(op->ptr, "radius");
+  const float height = RNA_float_get(op->ptr, "height");
+
+  Image *ima = nullptr;
+  if (filepath[0]) {
+    ima = BKE_image_load_exists(bmain, filepath);
+    if (ima == nullptr) {
+      BKE_reportf(op->reports, RPT_ERROR, "Cannot read '%s'", filepath);
+      return OPERATOR_CANCELLED;
+    }
+  }
+
+  /* A World of its own, unless the scene's World already is a dome (then only its image changes),
+   * so the World that was there is kept. */
+  World *wo = scene->world;
+  Object *dome = viz_world_dome_object(wo);
+  if (dome == nullptr) {
+    wo = BKE_world_add(bmain, CTX_DATA_(BLT_I18NCONTEXT_ID_WORLD, "Dome Light"));
+    nodes::node_tree_shader_default(C, bmain, &wo->id);
+    PointerRNA scene_ptr = RNA_id_pointer_create(&scene->id);
+    RNA_pointer_set(&scene_ptr, "world", RNA_id_pointer_create(&wo->id));
+    id_us_min(&wo->id);
+  }
+  if (wo->nodetree == nullptr) {
+    nodes::node_tree_shader_default(C, bmain, &wo->id);
+  }
+  bNodeTree *ntree = wo->nodetree;
+
+  bNode *background = viz_find_node(ntree, SH_NODE_BACKGROUND);
+  bNode *output = viz_find_node(ntree, SH_NODE_OUTPUT_WORLD);
+  if (background == nullptr || output == nullptr) {
+    BKE_report(op->reports, RPT_ERROR, "The World has no Background node");
+    return OPERATOR_CANCELLED;
+  }
+  bNode *env = viz_find_node(ntree, SH_NODE_TEX_ENVIRONMENT);
+  if (env == nullptr) {
+    env = bke::node_add_static_node(C, *ntree, SH_NODE_TEX_ENVIRONMENT);
+    env->location[0] = background->location[0] - 300.0f;
+    env->location[1] = background->location[1];
+    bNodeSocket *bg_color = bke::node_find_socket(*background, SOCK_IN, "Color"_ustr);
+    bke::node_remove_socket_links(*ntree, *bg_color);
+    bke::node_add_link(
+        *ntree, *env, *bke::node_find_socket(*env, SOCK_OUT, "Color"_ustr), *background, *bg_color);
+  }
+  if (ima) {
+    if (env->id) {
+      id_us_min(env->id);
+    }
+    /* #BKE_image_load_exists already counted this user. */
+    env->id = &ima->id;
+  }
+  BKE_ntree_update_after_single_tree_change(*bmain, *ntree);
+
+  /* The dome object: its position is the projection center, its size the radius. */
+  if (dome == nullptr) {
+    float loc[3];
+    copy_v3_v3(loc, scene->cursor.location);
+    const float ground = loc[2];
+    loc[2] += height;
+    const float rot[3] = {0.0f, 0.0f, 0.0f};
+    dome = add_type(C,
+                    OB_EMPTY,
+                    CTX_DATA_(BLT_I18NCONTEXT_ID_ID, "Dome Light"),
+                    loc,
+                    rot,
+                    false,
+                    (v3d && v3d->localvd) ? v3d->local_view_uid : 0);
+    dome->empty_drawtype = OB_EMPTY_SPHERE;
+    dome->empty_drawsize = radius;
+
+    PointerRNA cw = viz_world_cycles_ptr(wo);
+    if (cw.data && RNA_struct_find_property(&cw, "dome_object")) {
+      RNA_pointer_set(&cw, "dome_object", RNA_id_pointer_create(&dome->id));
+      RNA_enum_set(&cw, "dome_projection", projection);
+      RNA_float_set(&cw, "dome_ground_height", ground);
+    }
+    else {
+      BKE_report(op->reports, RPT_WARNING, "The dome projection needs Cycles");
+    }
+  }
+
+  DEG_id_tag_update(&wo->id, ID_RECALC_SHADING);
+  DEG_id_tag_update(&dome->id, ID_RECALC_TRANSFORM);
+  DEG_relations_tag_update(bmain);
+  WM_event_add_notifier(C, NC_WORLD | ND_WORLD, wo);
+  WM_event_add_notifier(C, NC_SCENE | ND_WORLD, scene);
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, dome);
+  return OPERATOR_FINISHED;
+}
+
+void OBJECT_OT_dome_light_add(wmOperatorType *ot)
+{
+  PropertyRNA *prop;
+
+  ot->name = "Dome Light";
+  ot->description =
+      "Light the scene with an HDRI placed by a dome object: infinite, finite or projected on a "
+      "ground (Cycles)";
+  ot->idname = "OBJECT_OT_dome_light_add";
+
+  ot->invoke = object_dome_light_add_invoke;
+  ot->exec = object_dome_light_add_exec;
+  ot->poll = ED_operator_objectmode;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  WM_operator_properties_filesel(ot,
+                                 FILE_TYPE_FOLDER | FILE_TYPE_IMAGE,
+                                 FILE_SPECIAL,
+                                 FILE_OPENFILE,
+                                 WM_FILESEL_FILEPATH | WM_FILESEL_RELPATH,
+                                 FILE_DEFAULTDISPLAY,
+                                 FILE_SORT_DEFAULT);
+  RNA_def_enum(ot->srna, "projection", viz_dome_projection_items, 2, "Projection", "");
+  prop = RNA_def_float_distance(
+      ot->srna, "radius", 30.0f, 0.01f, FLT_MAX, "Radius", "Dome radius", 1.0f, 1000.0f);
+  prop = RNA_def_float_distance(ot->srna,
+                                "height",
+                                1.7f,
+                                0.0f,
+                                FLT_MAX,
+                                "Height",
+                                "Height of the projection center above the ground (the height "
+                                "the photo was taken from)",
+                                0.0f,
+                                100.0f);
+  UNUSED_VARS(prop);
 }
 
 void OBJECT_OT_camera_add_from_view(wmOperatorType *ot)
