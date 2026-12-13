@@ -39,6 +39,7 @@
 #include "BLI_math_color.h"
 #include "BLI_math_matrix.h"
 #include "BLI_math_matrix_types.hh"
+#include "BLI_math_matrix.hh"
 #include "BLI_math_rotation.h"
 #include "BLI_math_vector_types.hh"
 #include "BLI_rand.hh"
@@ -86,6 +87,7 @@
 #include "BKE_main.hh"
 #include "BKE_material.hh"
 #include "BKE_mball.hh"
+#include "BKE_mesh.h"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_runtime.hh"
 #include "BKE_mesh_wrapper.hh"
@@ -2170,6 +2172,7 @@ static bNode *viz_find_node(bNodeTree *ntree, const int type)
 }
 
 static wmOperatorStatus object_dome_light_add_exec(bContext *C, wmOperator *op);
+static Object *viz_dome_shadow_catcher_add(bContext *C, Object *dome, float ground_z);
 
 static wmOperatorStatus object_dome_light_add_invoke(bContext *C,
                                                      wmOperator *op,
@@ -2245,6 +2248,7 @@ static wmOperatorStatus object_dome_light_add_exec(bContext *C, wmOperator *op)
   BKE_ntree_update_after_single_tree_change(*bmain, *ntree);
 
   /* The dome object: its position is the projection center, its size the radius. */
+  const bool created_dome = (dome == nullptr);
   if (dome == nullptr) {
     float loc[3];
     copy_v3_v3(loc, scene->cursor.location);
@@ -2271,6 +2275,15 @@ static wmOperatorStatus object_dome_light_add_exec(bContext *C, wmOperator *op)
       BKE_report(op->reports, RPT_WARNING, "The dome projection needs Cycles");
     }
   }
+  if (created_dome && RNA_boolean_get(op->ptr, "shadow_catcher") && projection == 2) {
+    viz_dome_shadow_catcher_add(C, dome, scene->cursor.location[2]);
+    /* Keep the dome active, as after any Add. */
+    BKE_view_layer_synced_ensure(*bmain, scene, CTX_data_view_layer(C));
+    Base *base = BKE_view_layer_base_find(CTX_data_view_layer(C), dome);
+    if (base) {
+      base_activate(C, base);
+    }
+  }
 
   DEG_id_tag_update(&wo->id, ID_RECALC_SHADING);
   DEG_id_tag_update(&dome->id, ID_RECALC_TRANSFORM);
@@ -2279,6 +2292,78 @@ static wmOperatorStatus object_dome_light_add_exec(bContext *C, wmOperator *op)
   WM_event_add_notifier(C, NC_SCENE | ND_WORLD, scene);
   WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, dome);
   return OPERATOR_FINISHED;
+}
+
+/** A disc at the dome's ground height that catches shadows, so objects sit on the projected
+ * ground. Returns the new object. */
+static Object *viz_dome_shadow_catcher_add(bContext *C, Object *dome, const float ground_z)
+{
+  View3D *v3d = CTX_wm_view3d(C);
+  const float3 dome_loc = dome->object_to_world().location();
+  const float3 scale = math::to_scale(dome->object_to_world());
+  const float radius = dome->empty_drawsize * math::reduce_max(scale);
+  const float loc[3] = {dome_loc.x, dome_loc.y, ground_z};
+  const float rot[3] = {0.0f, 0.0f, 0.0f};
+
+  Object *ob = add_type(C,
+                        OB_MESH,
+                        CTX_DATA_(BLT_I18NCONTEXT_ID_ID, "Dome Ground"),
+                        loc,
+                        rot,
+                        false,
+                        (v3d && v3d->localvd) ? v3d->local_view_uid : 0);
+
+  constexpr int segments = 64;
+  Mesh *disc = BKE_mesh_new_nomain(segments, 0, 1, segments);
+  MutableSpan<float3> positions = disc->vert_positions_for_write();
+  MutableSpan<int> corner_verts = disc->corner_verts_for_write();
+  for (int i = 0; i < segments; i++) {
+    const float a = 2.0f * float(M_PI) * float(i) / float(segments);
+    positions[i] = float3(radius * cosf(a), radius * sinf(a), 0.0f);
+    corner_verts[i] = i;
+  }
+  MutableSpan<int> face_offsets = disc->face_offsets_for_write();
+  face_offsets[0] = 0;
+  face_offsets[1] = segments;
+  bke::mesh_calc_edges(*disc, false, false);
+  BKE_mesh_nomain_to_mesh(disc, id_cast<Mesh *>(ob->data), ob);
+
+  /* Seen by the camera only (where it catches shadows); reflections, refractions and bounce
+   * light see the projected ground behind it. */
+  ob->visibility_flag |= OB_SHADOW_CATCHER | OB_HIDE_DIFFUSE | OB_HIDE_GLOSSY |
+                         OB_HIDE_TRANSMISSION;
+  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
+  return ob;
+}
+
+static wmOperatorStatus object_dome_shadow_catcher_add_exec(bContext *C, wmOperator *op)
+{
+  Scene *scene = CTX_data_scene(C);
+  World *wo = scene->world;
+  Object *dome = viz_world_dome_object(wo);
+  if (dome == nullptr) {
+    BKE_report(op->reports, RPT_ERROR, "The scene has no Dome Light");
+    return OPERATOR_CANCELLED;
+  }
+  PointerRNA cw = viz_world_cycles_ptr(wo);
+  const float ground_z = RNA_float_get(&cw, "dome_ground_height");
+  Object *ob = viz_dome_shadow_catcher_add(C, dome, ground_z);
+  WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, ob);
+  return OPERATOR_FINISHED;
+}
+
+void OBJECT_OT_dome_shadow_catcher_add(wmOperatorType *ot)
+{
+  ot->name = "Dome Ground Shadow Catcher";
+  ot->description =
+      "Add a disc at the dome's ground height that catches shadows, so objects sit on the "
+      "projected ground (Cycles)";
+  ot->idname = "OBJECT_OT_dome_shadow_catcher_add";
+
+  ot->exec = object_dome_shadow_catcher_add_exec;
+  ot->poll = ED_operator_objectmode;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 }
 
 void OBJECT_OT_dome_light_add(wmOperatorType *ot)
@@ -2305,6 +2390,11 @@ void OBJECT_OT_dome_light_add(wmOperatorType *ot)
                                  FILE_DEFAULTDISPLAY,
                                  FILE_SORT_DEFAULT);
   RNA_def_enum(ot->srna, "projection", viz_dome_projection_items, 2, "Projection", "");
+  RNA_def_boolean(ot->srna,
+                  "shadow_catcher",
+                  true,
+                  "Shadow Catcher Ground",
+                  "With Ground Projection, also add a disc on the ground that catches shadows");
   prop = RNA_def_float_distance(
       ot->srna, "radius", 30.0f, 0.01f, FLT_MAX, "Radius", "Dome radius", 1.0f, 1000.0f);
   prop = RNA_def_float_distance(ot->srna,

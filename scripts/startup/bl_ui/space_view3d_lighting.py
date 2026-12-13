@@ -250,6 +250,15 @@ def draw_dome_settings(layout, context, world):
     sub = col.column()
     sub.active = cworld.dome_projection == 'GROUND'
     sub.prop(cworld, "dome_ground_height")
+    if cworld.dome_projection == 'GROUND':
+        has_catcher = any(
+            ob.type == 'MESH' and ob.is_shadow_catcher for ob in context.scene.objects
+        )
+        sub.operator(
+            "object.dome_shadow_catcher_add",
+            text="Add Shadow Catcher" if not has_catcher else "Add Another Catcher",
+            icon='MESH_CIRCLE',
+        )
     col.prop(dome, "rotation_euler", index=2, text="Rotation")
     vis = world.cycles_visibility
     col = layout.column(heading="Visible to")
