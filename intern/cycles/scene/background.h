@@ -5,6 +5,7 @@
 #pragma once
 
 #include "graph/node.h"
+#include "util/transform.h"
 
 #include "util/types.h"
 
@@ -29,6 +30,14 @@ class Background : public Node {
   NODE_SOCKET_API(float, transparent_roughness_threshold)
 
   NODE_SOCKET_API(ustring, lightgroup)
+
+  /* BlenderViz Dome Light: 0 none, 1 infinite, 2 finite, 3 ground projection. */
+  NODE_SOCKET_API(int, dome_mode)
+  NODE_SOCKET_API(float3, dome_center)
+  NODE_SOCKET_API(float, dome_radius)
+  NODE_SOCKET_API(float, dome_ground_height)
+  /* World to dome rotation (no translation or scale). */
+  NODE_SOCKET_API(Transform, dome_rotation)
 
   Background();
   ~Background() override;

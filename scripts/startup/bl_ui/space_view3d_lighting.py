@@ -52,6 +52,10 @@ def draw_lighting_buttons(layout, context, show_text=False):
         props.type = 'AREA'
         props.shape = shape
 
+    row = layout.row(align=True)
+    row.operator_context = 'INVOKE_REGION_WIN'
+    row.operator("object.dome_light_add", text="Dome Light" if show_text else "", icon='WORLD')
+
     ob = context.active_object
     cob = getattr(ob, "cycles", None) if ob else None
     if cob is not None and ob.type in MESH_LIGHT_TYPES and hasattr(cob, "is_mesh_light"):
@@ -206,6 +210,56 @@ class VIEW3D_UL_camera_lister(_ListerUIList):
         sub.prop(cam.dof, "aperture_fstop", text="")
 
 
+def _environment_node(world):
+    if world is None or world.node_tree is None:
+        return None, None
+    nodes = world.node_tree.nodes
+    env = next((n for n in nodes if n.type == 'TEX_ENVIRONMENT'), None)
+    bg = next((n for n in nodes if n.type == 'BACKGROUND'), None)
+    return env, bg
+
+
+def draw_dome_settings(layout, context, world):
+    """Dome Light settings of a World (the projection is done by the Cycles kernel)."""
+    layout.use_property_split = True
+    layout.use_property_decorate = False
+    cworld = getattr(world, "cycles", None) if world else None
+    if cworld is None or not hasattr(cworld, "dome_object"):
+        layout.label(text="Needs Cycles", icon='INFO')
+        return
+    dome = cworld.dome_object
+    if dome is None:
+        col = layout.column()
+        col.prop(cworld, "dome_object", text="Dome Object")
+        sub = col.row()
+        sub.operator_context = 'INVOKE_REGION_WIN'
+        sub.operator("object.dome_light_add", text="Add Dome Light", icon='WORLD')
+        return
+
+    env, bg = _environment_node(world)
+    col = layout.column()
+    if env is not None:
+        col.template_ID(env, "image", open="image.open")
+    if bg is not None:
+        col.prop(bg.inputs["Strength"], "default_value", text="Intensity")
+    col.prop(cworld, "dome_object", text="Dome Object")
+    col.prop(cworld, "dome_projection")
+    sub = col.column()
+    sub.active = cworld.dome_projection != 'INFINITE'
+    sub.prop(dome, "empty_display_size", text="Radius")
+    sub = col.column()
+    sub.active = cworld.dome_projection == 'GROUND'
+    sub.prop(cworld, "dome_ground_height")
+    col.prop(dome, "rotation_euler", index=2, text="Rotation")
+    vis = world.cycles_visibility
+    col = layout.column(heading="Visible to")
+    col.prop(vis, "camera")
+    col.prop(vis, "diffuse")
+    col.prop(vis, "glossy")
+    if context.engine != 'CYCLES':
+        layout.label(text="The projection renders in Cycles only", icon='INFO')
+
+
 class _LightingPanel:
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -223,6 +277,13 @@ class VIEW3D_PT_lighting_create(_LightingPanel, Panel):
         col = layout.column(align=True)
         draw_lighting_buttons(col, context, show_text=True)
         layout.prop(context.screen, "show_lighting_toolbar")
+
+
+class VIEW3D_PT_lighting_dome(_LightingPanel, Panel):
+    bl_label = "Dome Light"
+
+    def draw(self, context):
+        draw_dome_settings(self.layout, context, context.scene.world)
 
 
 def _draw_lister_header(layout, labels, factors):
@@ -281,6 +342,7 @@ classes = (
     VIEW3D_UL_light_lister,
     VIEW3D_UL_camera_lister,
     VIEW3D_PT_lighting_create,
+    VIEW3D_PT_lighting_dome,
     VIEW3D_PT_light_lister,
     VIEW3D_PT_camera_lister,
 )

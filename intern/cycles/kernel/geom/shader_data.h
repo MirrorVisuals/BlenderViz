@@ -382,6 +382,78 @@ ccl_device void shader_setup_from_curve(KernelGlobals kg,
 }
 #endif /* __HAIR__ */
 
+/* BlenderViz Dome Light: the direction the environment is looked up in, for a ray from `ray_P`
+ * along `ray_D` that leaves the scene.
+ * - Finite: the environment is on a sphere of the dome radius around the projection center,
+ *   so what is seen (and the light) shifts with the position, as with a real dome.
+ * - Ground projection: as Finite, but the lower half is a flat ground at the ground height
+ *   (a hemisphere standing on a ground disc of the dome radius), as if the photo was taken
+ *   from the projection center.
+ * The result is rotated with the dome object. With `project` false (importance map baking)
+ * only the rotation is applied. */
+ccl_device_inline float3 background_dome_direction(KernelGlobals kg,
+                                                   const float3 ray_P,
+                                                   const float3 ray_D,
+                                                   const bool project)
+{
+  const int mode = kernel_data.background.dome_mode;
+  if (mode == 0) {
+    return ray_D;
+  }
+
+  float3 dir = ray_D;
+  const float4 center = kernel_data.background.dome_center;
+  const float radius = center.w;
+  if (project && mode >= 2 && radius > 0.0f) {
+    const float3 C = make_float3(center.x, center.y, center.z);
+    float3 sphere_center = C;
+    bool hit = false;
+    float3 H = zero_float3();
+
+    if (mode == 3) {
+      const float ground_z = kernel_data.background.dome_rot_x.w;
+      sphere_center.z = ground_z;
+      if (ray_D.z < 0.0f && ray_P.z > ground_z) {
+        const float t = (ground_z - ray_P.z) / ray_D.z;
+        const float3 G = ray_P + t * ray_D;
+        const float dx = G.x - C.x, dy = G.y - C.y;
+        if (dx * dx + dy * dy <= radius * radius) {
+          H = G;
+          hit = true;
+        }
+      }
+    }
+    if (!hit) {
+      /* Where the ray leaves the dome sphere. */
+      const float3 oc = ray_P - sphere_center;
+      const float b = dot(oc, ray_D);
+      const float c = dot(oc, oc) - radius * radius;
+      const float disc = b * b - c;
+      if (disc >= 0.0f) {
+        const float t = -b + sqrtf(disc);
+        if (t > 0.0f) {
+          H = ray_P + t * ray_D;
+          hit = true;
+        }
+      }
+    }
+    if (hit) {
+      const float3 v = H - C;
+      const float l = len(v);
+      if (l > 1e-6f) {
+        dir = v / l;
+      }
+    }
+  }
+
+  const float4 rx = kernel_data.background.dome_rot_x;
+  const float4 ry = kernel_data.background.dome_rot_y;
+  const float4 rz = kernel_data.background.dome_rot_z;
+  return make_float3(rx.x * dir.x + rx.y * dir.y + rx.z * dir.z,
+                     ry.x * dir.x + ry.y * dir.y + ry.z * dir.z,
+                     rz.x * dir.x + rz.y * dir.y + rz.z * dir.z);
+}
+
 /* ShaderData setup from ray into background */
 
 ccl_device_inline void shader_setup_from_background(KernelGlobals kg,

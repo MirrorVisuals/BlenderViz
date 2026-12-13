@@ -140,6 +140,7 @@ void OBJECT_OT_grease_pencil_add(wmOperatorType *ot);
 void OBJECT_OT_light_add(wmOperatorType *ot);
 void OBJECT_OT_light_place(wmOperatorType *ot);
 void OBJECT_OT_camera_add_from_view(wmOperatorType *ot);
+void OBJECT_OT_dome_light_add(wmOperatorType *ot);
 void OBJECT_OT_effector_add(wmOperatorType *ot);
 void OBJECT_OT_camera_add(wmOperatorType *ot);
 void OBJECT_OT_speaker_add(wmOperatorType *ot);

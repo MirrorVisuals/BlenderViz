@@ -77,7 +77,10 @@ ccl_device Spectrum integrator_eval_background_shader(KernelGlobals kg,
   shader_setup_from_background(kg,
                                emission_sd,
                                INTEGRATOR_STATE(state, ray, P),
-                               INTEGRATOR_STATE(state, ray, D),
+                               background_dome_direction(kg,
+                                                         INTEGRATOR_STATE(state, ray, P),
+                                                         INTEGRATOR_STATE(state, ray, D),
+                                                         true),
                                ray_dD,
                                INTEGRATOR_STATE(state, ray, time));
 
