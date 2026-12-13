@@ -347,7 +347,10 @@ One-click buttons in the 3D Viewport header (Object Mode), like the lighting too
   - **Ground Projection:** a flat ground at the Ground Height under a hemisphere of the dome
     radius, as if the photo was taken from the dome's position (put the dome at the height the
     photo was shot from, 1.7 m by default). Objects stand on the photo's ground instead of
-    floating over it. They do not cast shadows on it (add a shadow catcher for that).
+    floating over it.
+  - **Shadow Catcher Ground:** with Ground Projection, the dome comes with a disc on the ground
+    (Add Shadow Catcher adds one later) that catches the objects' shadows. Only the camera sees
+    it: reflections and bounce light still see the projected ground.
   - The projection is done in the Cycles kernel for camera rays, reflections and lighting.
     EEVEE shows a normal World.
 
