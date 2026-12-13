@@ -332,6 +332,13 @@ One-click buttons in the 3D Viewport header (Object Mode), like the lighting too
   Rectangle, Disk, Ellipse and Cylinder (a tube, like a fluorescent tube). Lights go to the
   3D cursor; **Place: From View** (in the Adjust Last Operation panel) puts the light at the
   viewpoint, pointing where you look. **Mesh Light** turns the active mesh into a light.
+- **Material Preset** dropdown: a new material with a ready node setup for the selected
+  objects (into their active slot), in four columns: General (Principled, Blend, Emission,
+  Hair, Two-Sided, Subsurface, Curvature Wear, Random Color), Glass & Water (Glass, Tinted,
+  Frosted, Diamond, Ice, Water, Ocean), Metal (Metal, Chrome, Gold, Copper, Aluminium, Bronze,
+  Brushed Bronze, Rusted Metal, Car Paint) and Surfaces (Plastic, Rubber, Ceramic, Wall Paint,
+  Concrete, Marble, Wood, Carpet, Velvet, Leather). Textures are procedural and sized in meters
+  (Object coordinates). Curvature Wear finds the edges with ambient occlusion (Cycles).
 - **Light Lister:** every light of the scene in one table: viewport and render visibility,
   name, color (or temperature), power, exposure, size (or radius, sun angle, spot angle) and
   shadow. Clicking a row selects the light.

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Lighting toolbar, Light Lister and Camera Lister of the 3D Viewport.
+Lighting toolbar (with material presets), Light Lister and Camera Lister of the 3D Viewport.
 
 A row of one-click buttons in the 3D Viewport header (camera from the view, every light type and
 every area light shape), as the lighting toolbars of other DCCs have, and two listers to edit all
@@ -55,6 +55,11 @@ def draw_lighting_buttons(layout, context, show_text=False):
     row = layout.row(align=True)
     row.operator_context = 'INVOKE_REGION_WIN'
     row.operator("object.dome_light_add", text="Dome Light" if show_text else "", icon='WORLD')
+
+    row = layout.row(align=True)
+    row.operator_context = 'EXEC_REGION_WIN'
+    row.operator_menu_enum("material.preset_add", "preset",
+                           text="Material Preset" if show_text else "", icon='MATERIAL')
 
     ob = context.active_object
     cob = getattr(ob, "cycles", None) if ob else None
