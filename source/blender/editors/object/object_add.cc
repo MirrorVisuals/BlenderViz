@@ -1913,6 +1913,231 @@ void OBJECT_OT_light_add(wmOperatorType *ot)
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name BlenderViz: Lighting Toolbar Operators
+ *
+ * Camera from the viewport and one-click lights (every area light shape gets its own button),
+ * as the lighting toolbars of other DCCs do.
+ * \{ */
+
+enum {
+  VIZ_LIGHT_PLACE_CURSOR = 0,
+  VIZ_LIGHT_PLACE_VIEW = 1,
+};
+
+static const EnumPropertyItem viz_light_place_items[] = {
+    {VIZ_LIGHT_PLACE_CURSOR,
+     "CURSOR",
+     0,
+     "3D Cursor",
+     "Place the light at the 3D cursor, pointing down"},
+    {VIZ_LIGHT_PLACE_VIEW,
+     "VIEW",
+     0,
+     "From View",
+     "Place the light at the viewpoint, pointing where the view looks"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem viz_area_shape_items[] = {
+    {LA_AREA_SQUARE, "SQUARE", ICON_MESH_PLANE, "Square", ""},
+    {LA_AREA_RECT, "RECTANGLE", ICON_MESH_PLANE, "Rectangle", ""},
+    {LA_AREA_DISK, "DISK", ICON_MESH_CIRCLE, "Disk", ""},
+    {LA_AREA_ELLIPSE, "ELLIPSE", ICON_MESH_CIRCLE, "Ellipse", ""},
+    {LA_AREA_CYLINDER, "CYLINDER", ICON_MESH_CYLINDER, "Cylinder", ""},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const char *viz_area_defname(int shape)
+{
+  switch (shape) {
+    case LA_AREA_RECT:
+      return CTX_DATA_(BLT_I18NCONTEXT_ID_LIGHT, "Rectangle Light");
+    case LA_AREA_DISK:
+      return CTX_DATA_(BLT_I18NCONTEXT_ID_LIGHT, "Disk Light");
+    case LA_AREA_ELLIPSE:
+      return CTX_DATA_(BLT_I18NCONTEXT_ID_LIGHT, "Ellipse Light");
+    case LA_AREA_CYLINDER:
+      return CTX_DATA_(BLT_I18NCONTEXT_ID_LIGHT, "Cylinder Light");
+    default:
+      return CTX_DATA_(BLT_I18NCONTEXT_ID_LIGHT, "Square Light");
+  }
+}
+
+static wmOperatorStatus object_light_place_exec(bContext *C, wmOperator *op)
+{
+  const eLightType type = eLightType(RNA_enum_get(op->ptr, "type"));
+  const int shape = RNA_enum_get(op->ptr, "shape");
+  const int place = RNA_enum_get(op->ptr, "placement");
+  const float size = RNA_float_get(op->ptr, "size");
+  RegionView3D *rv3d = CTX_wm_region_view3d(C);
+
+  ushort local_view_bits;
+  float loc[3], rot[3];
+  add_generic_get_opts(C, op, 'Z', loc, rot, nullptr, nullptr, &local_view_bits, nullptr);
+
+  const char *name = (type == LA_AREA) ? viz_area_defname(shape) : get_light_defname(type);
+  Object *ob = add_type(C, OB_LAMP, name, loc, rot, false, local_view_bits);
+  Light *la = id_cast<Light *>(ob->data);
+  la->type = type;
+
+  switch (type) {
+    case LA_SUN:
+      la->energy = 3.0f;
+      break;
+    case LA_AREA:
+      la->area_shape = eLightAreaShape(shape);
+      la->area_size = size;
+      la->area_sizey = size;
+      la->energy = 100.0f;
+      if (ELEM(shape, LA_AREA_RECT, LA_AREA_ELLIPSE)) {
+        la->area_sizey = size * 0.5f;
+      }
+      else if (shape == LA_AREA_CYLINDER) {
+        /* A tube: Size is its length, Radius its thickness (a fluorescent tube by default). */
+        la->radius = 0.013f;
+        la->energy = 40.0f;
+      }
+      break;
+    default:
+      la->radius = size * 0.05f;
+      la->energy = 100.0f;
+      break;
+  }
+
+  if (place == VIZ_LIGHT_PLACE_VIEW && rv3d) {
+    Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+    ED_view3d_to_object(depsgraph, ob, rv3d->ofs, rv3d->viewquat, rv3d->dist);
+  }
+
+  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+  DEG_id_tag_update(&la->id, ID_RECALC_PARAMETERS);
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
+  return OPERATOR_FINISHED;
+}
+
+void OBJECT_OT_light_place(wmOperatorType *ot)
+{
+  PropertyRNA *prop;
+
+  ot->name = "Place Light";
+  ot->description =
+      "Add a light of the given type (and area shape) at the 3D cursor or from the view";
+  ot->idname = "OBJECT_OT_light_place";
+
+  ot->exec = object_light_place_exec;
+  ot->poll = ED_operator_objectmode;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  ot->prop = RNA_def_enum(ot->srna, "type", rna_enum_light_type_items, LA_LOCAL, "Type", "");
+  RNA_def_property_translation_context(ot->prop, BLT_I18NCONTEXT_ID_LIGHT);
+  RNA_def_enum(ot->srna, "shape", viz_area_shape_items, LA_AREA_RECT, "Shape", "Area light shape");
+  RNA_def_enum(ot->srna, "placement", viz_light_place_items, VIZ_LIGHT_PLACE_CURSOR, "Place", "");
+  prop = RNA_def_float_distance(
+      ot->srna, "size", 1.0f, 0.0f, FLT_MAX, "Size", "Size (or length) of the light", 0.0f, 100.0f);
+  RNA_def_property_subtype(prop, PROP_DISTANCE);
+
+  add_generic_props(ot, false);
+}
+
+static wmOperatorStatus object_camera_add_from_view_exec(bContext *C, wmOperator *op)
+{
+  Scene *scene = CTX_data_scene(C);
+  View3D *v3d = CTX_wm_view3d(C);
+  RegionView3D *rv3d = CTX_wm_region_view3d(C);
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+
+  if (v3d == nullptr || rv3d == nullptr) {
+    BKE_report(op->reports, RPT_ERROR, "Needs a 3D Viewport");
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Looking through a camera: copy that camera. */
+  Object *src_ob = (rv3d->persp == RV3D_CAMOB) ? v3d->camera : nullptr;
+  if (src_ob && src_ob->type != OB_CAMERA) {
+    src_ob = nullptr;
+  }
+
+  const float zero[3] = {0.0f, 0.0f, 0.0f};
+  Object *ob = add_type(
+      C,
+      OB_CAMERA,
+      CTX_DATA_(BLT_I18NCONTEXT_ID_CAMERA, "Camera"),
+      zero,
+      zero,
+      false,
+      v3d->localvd ? v3d->local_view_uid : 0);
+  Camera *cam = id_cast<Camera *>(ob->data);
+  cam->drawsize = ED_view3d_grid_scale(scene, v3d, nullptr);
+
+  if (src_ob) {
+    const Camera *src = id_cast<const Camera *>(src_ob->data);
+    cam->type = src->type;
+    cam->lens = src->lens;
+    cam->ortho_scale = src->ortho_scale;
+    cam->sensor_x = src->sensor_x;
+    cam->sensor_y = src->sensor_y;
+    cam->sensor_fit = src->sensor_fit;
+    cam->shiftx = src->shiftx;
+    cam->shifty = src->shifty;
+    cam->clip_start = src->clip_start;
+    cam->clip_end = src->clip_end;
+    BKE_object_apply_mat4(ob, src_ob->object_to_world().ptr(), false, false);
+  }
+  else {
+    cam->lens = v3d->lens;
+    cam->clip_start = v3d->clip_start;
+    cam->clip_end = v3d->clip_end;
+    float dist = rv3d->dist;
+    if (rv3d->persp == RV3D_ORTHO) {
+      cam->type = CAM_ORTHO;
+      cam->ortho_scale = rv3d->dist * BKE_camera_sensor_size(cam->sensor_fit,
+                                                             cam->sensor_x,
+                                                             cam->sensor_y) /
+                         v3d->lens;
+      /* An orthographic view sees both ways along the view axis: step back so nothing in front
+       * of the view is cut off. */
+      dist += v3d->clip_end * 0.5f;
+      cam->clip_start = 0.01f;
+      cam->clip_end = v3d->clip_end;
+    }
+    ED_view3d_to_object(depsgraph, ob, rv3d->ofs, rv3d->viewquat, dist);
+  }
+
+  if (RNA_boolean_get(op->ptr, "set_active")) {
+    scene->camera = ob;
+    if (v3d->scenelock || v3d->camera == nullptr) {
+      v3d->camera = ob;
+    }
+    DEG_relations_tag_update(CTX_data_main(C));
+    WM_event_add_notifier(C, NC_SCENE | ND_RENDER_OPTIONS, scene);
+  }
+
+  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+  DEG_id_tag_update(&cam->id, ID_RECALC_PARAMETERS);
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, ob);
+  return OPERATOR_FINISHED;
+}
+
+void OBJECT_OT_camera_add_from_view(wmOperatorType *ot)
+{
+  ot->name = "Camera from View";
+  ot->description =
+      "Add a camera that sees what the viewport sees (position, direction, focal length)";
+  ot->idname = "OBJECT_OT_camera_add_from_view";
+
+  ot->exec = object_camera_add_from_view_exec;
+  ot->poll = ED_operator_objectmode;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  RNA_def_boolean(
+      ot->srna, "set_active", true, "Set Active", "Make it the scene's active camera");
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name Add Collection Instance Operator
  * \{ */
 

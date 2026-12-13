@@ -319,6 +319,25 @@ takes one back.
   cut edges are selected afterwards, as with Bisect. Mode, Fill and threshold can be changed
   in the Adjust Last Operation panel.
 
+### Lighting toolbar, Light Lister and Camera Lister, as in other DCCs
+
+One-click buttons in the 3D Viewport header (Object Mode), like the lighting toolbars of
+3ds Max, Maya and Cinema 4D renderers. They are also in the sidebar's **Lighting** tab, and
+**View > Lighting Toolbar** hides them.
+
+- **Camera from View:** a camera that sees what the viewport sees: position, direction and
+  focal length (an orthographic view gives an orthographic camera). It becomes the active
+  camera. Looking through a camera copies that camera.
+- **A button per light:** Point, Spot, Sun, and a button per area light shape: Square,
+  Rectangle, Disk, Ellipse and Cylinder (a tube, like a fluorescent tube). Lights go to the
+  3D cursor; **Place: From View** (in the Adjust Last Operation panel) puts the light at the
+  viewpoint, pointing where you look. **Mesh Light** turns the active mesh into a light.
+- **Light Lister:** every light of the scene in one table: viewport and render visibility,
+  name, color (or temperature), power, exposure, size (or radius, sun angle, spot angle) and
+  shadow. Clicking a row selects the light.
+- **Camera Lister:** every camera: active camera, name, type, focal length (or orthographic
+  scale), sensor, clipping and depth of field. **Look Through** views the selected camera.
+
 ### Camera: Tilt Correction
 
 Keeps lines parallel when the camera is tilted (two-point perspective), like a shift lens or
