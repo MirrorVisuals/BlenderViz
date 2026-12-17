@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<!-- Real-time web viewer (WebGPU, WebGL 2 fallback), written by File > Export > Web. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>__WEB_TITLE__</title>
+<style>
+  :root {
+    --bg: rgba(18, 18, 22, 0.72);
+    --bg-hover: rgba(255, 255, 255, 0.12);
+    --fg: #ececf1;
+    --fg-dim: #9a9aa6;
+    --accent: #4c9dff;
+    --radius: 12px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #111; color: var(--fg); }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  .glass {
+    background: var(--bg);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: var(--radius);
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+  }
+  #title { position: fixed; top: 16px; left: 16px; padding: 10px 14px; display: flex; gap: 10px; align-items: center; }
+  #title h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  .badge { font-size: 11px; color: var(--fg-dim); padding: 2px 8px; border-radius: 99px; border: 1px solid rgba(255,255,255,0.15); }
+  #fps { position: fixed; top: 16px; right: 16px; padding: 6px 10px; font-size: 12px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+  #toolbar { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); display: flex; gap: 4px; padding: 6px; }
+  #toolbar button {
+    all: unset; cursor: pointer; width: 40px; height: 40px; border-radius: 9px;
+    display: grid; place-items: center; color: var(--fg); position: relative;
+  }
+  #toolbar button:hover { background: var(--bg-hover); }
+  #toolbar button.active { background: var(--accent); color: #fff; }
+  #toolbar button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  #toolbar button[data-tip]:hover::after {
+    content: attr(data-tip); position: absolute; bottom: 50px; white-space: nowrap;
+    background: #000; color: #fff; font-size: 12px; padding: 4px 8px; border-radius: 6px; pointer-events: none;
+  }
+  .sep { width: 1px; margin: 8px 4px; background: rgba(255,255,255,0.15); }
+  #info { position: fixed; top: 70px; right: 16px; width: 260px; padding: 14px 16px; display: none; }
+  #info h2 { margin: 0 0 6px; font-size: 14px; }
+  #info p { margin: 0; font-size: 13px; color: var(--fg-dim); white-space: pre-wrap; }
+  #info .close { position: absolute; top: 8px; right: 10px; cursor: pointer; color: var(--fg-dim); }
+  #help { position: fixed; inset: 0; display: none; place-items: center; background: rgba(0,0,0,0.4); }
+  #help .glass { padding: 20px 24px; min-width: 300px; }
+  #help h2 { margin: 0 0 12px; font-size: 16px; }
+  #help table { font-size: 13px; border-spacing: 0 6px; }
+  #help td:first-child { color: var(--fg-dim); padding-right: 18px; }
+  kbd { font-family: inherit; font-size: 12px; padding: 1px 6px; border-radius: 5px; border: 1px solid rgba(255,255,255,0.25); }
+  #crosshair { position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: #fff; opacity: 0.8; display: none; pointer-events: none; }
+  #loader { position: fixed; inset: 0; display: grid; place-items: center; background: #111; transition: opacity .4s; }
+  #loader .box { width: 260px; text-align: center; font-size: 13px; color: var(--fg-dim); }
+  #loader .bar { height: 4px; margin-top: 12px; background: rgba(255,255,255,0.1); border-radius: 4px; overflow: hidden; }
+  #loader .bar div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  #toast { position: fixed; bottom: 80px; left: 50%; transform: translateX(-50%); padding: 8px 14px; font-size: 13px; opacity: 0; transition: opacity .3s; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="title" class="glass"><h1></h1><span class="badge" id="backend">…</span></div>
+<div id="fps" class="glass">– fps</div>
+<div id="crosshair"></div>
+
+<div id="toolbar" class="glass">
+  <button id="btn-orbit" class="active" data-tip="Orbit (1)"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="9" ry="4"/><circle cx="12" cy="12" r="2"/></svg></button>
+  <button id="btn-walk" data-tip="Walk (2)"><svg viewBox="0 0 24 24"><circle cx="13" cy="4" r="2"/><path d="M10 21l2-6 3 3v3M8 12l3-4 3 2 3 1M11 8l-1 6"/></svg></button>
+  <div class="sep"></div>
+  <button id="btn-reset" data-tip="Reset view (R)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4"/></svg></button>
+  <button id="btn-shadows" class="active" data-tip="Shadows"><svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="4"/><path d="M13 20h8M15 16h6"/></svg></button>
+  <button id="btn-shot" data-tip="Screenshot (P)"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><circle cx="12" cy="13.5" r="3.5"/><path d="M8 7l2-3h4l2 3"/></svg></button>
+  <button id="btn-full" data-tip="Fullscreen (F)"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+  <button id="btn-help" data-tip="Controls (H)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.6M12 17h.01"/></svg></button>
+</div>
+
+<div id="info" class="glass"><span class="close">✕</span><h2></h2><p></p></div>
+
+<div id="help"><div class="glass">
+  <h2>Controls</h2>
+  <table>
+    <tr><td>Orbit</td><td>Left drag · Right drag to pan · Wheel to zoom</td></tr>
+    <tr><td>Walk</td><td>Click to look · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move · <kbd>Q</kbd>/<kbd>E</kbd> down/up · <kbd>Shift</kbd> run · <kbd>Esc</kbd> release</td></tr>
+    <tr><td>Select</td><td>Click an object to see its info</td></tr>
+    <tr><td>Keys</td><td><kbd>1</kbd> orbit · <kbd>2</kbd> walk · <kbd>R</kbd> reset · <kbd>F</kbd> fullscreen · <kbd>P</kbd> screenshot</td></tr>
+  </table>
+</div></div>
+
+<div id="loader"><div class="box"><div id="loader-text">Loading scene…</div><div class="bar"><div></div></div></div></div>
+<div id="toast" class="glass"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@__WEB_THREE_VERSION__/build/three.webgpu.js",
+    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@__WEB_THREE_VERSION__/build/three.webgpu.js",
+    "three/tsl": "https://cdn.jsdelivr.net/npm/three@__WEB_THREE_VERSION__/build/three.tsl.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@__WEB_THREE_VERSION__/examples/jsm/"
+  }
+}
+</script>
+<script id="web-config" type="application/json">__WEB_CONFIG__</script>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
+
+const config = JSON.parse(document.getElementById('web-config').textContent);
+const $ = (id) => document.getElementById(id);
+
+document.title = config.title;
+$('title').querySelector('h1').textContent = config.title;
+
+/* ---------------------------------------------------------------- Renderer */
+
+const renderer = new THREE.WebGPURenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = config.shadows;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+/* Closest real-time match for the scene's view transform (an ACES OCIO view maps to ACES). */
+renderer.toneMapping = /aces|filmic/i.test(config.viewTransform) ? THREE.ACESFilmicToneMapping
+                     : /agx/i.test(config.viewTransform) ? THREE.AgXToneMapping
+                     : THREE.NoToneMapping;
+renderer.toneMappingExposure = Math.pow(2, config.exposure);
+document.body.prepend(renderer.domElement);
+await renderer.init();
+$('backend').textContent = renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGL 2';
+THREE.RectAreaLightNode.setLTC(RectAreaLightTexturesLib.init());
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.05, 2000);
+
+/* ---------------------------------------------------------------- World */
+
+function linearColor(c) { return new THREE.Color().setRGB(c[0], c[1], c[2], THREE.LinearSRGBColorSpace); }
+
+/* Blender's equirectangular mapping is rotated half a turn relative to three.js. */
+const worldRotation = new THREE.Euler(0, Math.PI + (config.world.rotation ?? 0), 0);
+scene.backgroundRotation.copy(worldRotation);
+scene.environmentRotation.copy(worldRotation);
+
+function uniformEnvironment(color) {
+  /* Half float: the WebGPU environment filtering skips full-float data textures. */
+  const w = 64, h = 32, data = new Uint16Array(w * h * 4);
+  const px = [color[0], color[1], color[2], 1].map((v) => THREE.DataUtils.toHalfFloat(v));
+  for (let i = 0; i < w * h; i++) data.set(px, i * 4);
+  const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.HalfFloatType);
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.colorSpace = THREE.LinearSRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+async function loadWorld() {
+  const world = config.world;
+  if (world.image) {
+    const loader = world.format === 'hdr' ? new RGBELoader()
+                 : world.format === 'exr' ? new EXRLoader()
+                 : new THREE.TextureLoader();
+    const tex = await loader.loadAsync(world.image);
+    tex.mapping = THREE.EquirectangularReflectionMapping;
+    if (world.format === 'png' || world.format === 'jpg') tex.colorSpace = THREE.SRGBColorSpace;
+    scene.background = tex;
+    scene.environment = tex;
+    scene.backgroundIntensity = world.strength;
+    scene.environmentIntensity = world.strength;
+  } else {
+    const c = world.color.map((v) => v * world.strength);
+    scene.environment = uniformEnvironment(c);
+    scene.background = linearColor(c);
+  }
+}
+
+/* ---------------------------------------------------------------- Scene */
+
+const progressBar = $('loader').querySelector('.bar div');
+const gltf = await new GLTFLoader().loadAsync(config.scene, (e) => {
+  if (e.total) progressBar.style.width = `${(e.loaded / e.total) * 100}%`;
+});
+await loadWorld();
+scene.add(gltf.scene);
+
+const box = new THREE.Box3().setFromObject(gltf.scene);
+if (box.isEmpty()) box.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
+const sceneCenter = box.getCenter(new THREE.Vector3());
+const sceneSize = box.getSize(new THREE.Vector3()).length();
+
+const shadowLights = [];
+gltf.scene.traverse((obj) => {
+  const extras = obj.userData ?? {};
+  if (obj.isMesh) {
+    obj.castShadow = extras.castShadow !== false;
+    obj.receiveShadow = true;
+  }
+  if (obj.isLight) {
+    /* The loader makes a light-only node the light itself, else the light is its child. */
+    const nodeExtras = 'castShadow' in extras ? extras : (obj.parent?.userData ?? {});
+    if (nodeExtras.castShadow && (obj.isDirectionalLight || obj.isSpotLight || obj.isPointLight)) {
+      obj.castShadow = true;
+      obj.shadow.bias = -0.0005;
+      obj.shadow.normalBias = 0.02;
+      obj.shadow.mapSize.set(obj.isPointLight ? 1024 : 2048, obj.isPointLight ? 1024 : 2048);
+      if (obj.isDirectionalLight) {
+        /* Fit the sun's shadow frustum around the whole scene. */
+        const half = sceneSize * 0.6;
+        Object.assign(obj.shadow.camera, { left: -half, right: half, top: half, bottom: -half, near: 0.1, far: sceneSize * 4 });
+        /* Only the direction of a sun matters: put it behind the scene centre. */
+        obj.updateWorldMatrix(true, false);
+        const dir = new THREE.Vector3(0, 0, -1).transformDirection(obj.matrixWorld);
+        const worldPos = sceneCenter.clone().addScaledVector(dir, -sceneSize * 1.5);
+        obj.position.copy(obj.parent.worldToLocal(worldPos));
+        obj.target.position.set(0, 0, -1);
+        obj.add(obj.target);
+        obj.shadow.camera.updateProjectionMatrix();
+      }
+      shadowLights.push(obj);
+    }
+  }
+});
+
+/* Area lights are not part of glTF; they come through as node extras. */
+gltf.scene.traverse((obj) => {
+  const area = obj.userData?.areaLight;
+  if (!area) return;
+  const light = new THREE.RectAreaLight(linearColor(area.color), area.intensity, area.width, area.height);
+  /* RectAreaLight emits along its local -Z, the same as Blender's area light. */
+  obj.add(light);
+});
+
+/* ---------------------------------------------------------------- Camera */
+
+const home = { position: new THREE.Vector3(), target: new THREE.Vector3(), fov: 50, aspect: 16 / 9 };
+const gltfCamera = gltf.cameras.find((c) => c.isPerspectiveCamera);
+if (gltfCamera) {
+  gltfCamera.updateWorldMatrix(true, false);
+  const pos = new THREE.Vector3(), quat = new THREE.Quaternion();
+  gltfCamera.matrixWorld.decompose(pos, quat, new THREE.Vector3());
+  const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
+  const dist = Math.max(pos.distanceTo(sceneCenter), 0.5);
+  home.position.copy(pos);
+  home.target.copy(pos).addScaledVector(forward, dist);
+  home.fov = gltfCamera.fov;
+  home.aspect = gltfCamera.aspect || home.aspect;
+} else {
+  home.target.copy(sceneCenter);
+  home.position.copy(sceneCenter).add(new THREE.Vector3(1, 0.6, 1).normalize().multiplyScalar(sceneSize * 0.9));
+}
+camera.near = Math.max(sceneSize / 5000, 0.01);
+camera.far = sceneSize * 20;
+
+/* ---------------------------------------------------------------- Controls */
+
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.enableDamping = true;
+orbit.dampingFactor = 0.08;
+
+const walk = new PointerLockControls(camera, renderer.domElement);
+const keys = new Set();
+const velocity = new THREE.Vector3();
+const walkSpeed = Math.max(sceneSize * 0.15, 1.5);
+let mode = 'orbit';
+
+/* Keep the camera's horizontal framing when the window is narrower than its frame. */
+function fitFov() {
+  const aspect = innerWidth / innerHeight;
+  camera.aspect = aspect;
+  camera.fov = aspect >= home.aspect ? home.fov
+    : THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(home.fov) / 2) * home.aspect / aspect));
+  camera.updateProjectionMatrix();
+}
+
+function resetView() {
+  camera.position.copy(home.position);
+  fitFov();
+  camera.lookAt(home.target);
+  orbit.target.copy(home.target);
+  orbit.update();
+}
+
+function setMode(next) {
+  if (mode === next) return;
+  mode = next;
+  $('btn-orbit').classList.toggle('active', mode === 'orbit');
+  $('btn-walk').classList.toggle('active', mode === 'walk');
+  orbit.enabled = mode === 'orbit';
+  $('crosshair').style.display = mode === 'walk' ? 'block' : 'none';
+  if (mode === 'orbit') {
+    walk.unlock();
+    /* Keep looking where the walker was looking. */
+    const forward = camera.getWorldDirection(new THREE.Vector3());
+    orbit.target.copy(camera.position).addScaledVector(forward, Math.max(camera.position.distanceTo(sceneCenter), 1));
+    orbit.update();
+  } else {
+    toast('Click the view to look around · WASD to move');
+  }
+}
+
+renderer.domElement.addEventListener('click', () => {
+  if (mode === 'walk' && !walk.isLocked) walk.lock();
+});
+
+function updateWalk(dt) {
+  if (mode !== 'walk') return;
+  const speed = walkSpeed * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 3 : 1);
+  const wish = new THREE.Vector3(
+    (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0),
+    (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0),
+    (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0));
+  velocity.lerp(wish.multiplyScalar(speed), 1 - Math.exp(-10 * dt));
+  walk.moveRight(velocity.x * dt);
+  walk.moveForward(velocity.z * dt);
+  camera.position.y += velocity.y * dt;
+}
+
+/* ---------------------------------------------------------------- Picking */
+
+const raycaster = new THREE.Raycaster();
+const pointerDown = new THREE.Vector2();
+renderer.domElement.addEventListener('pointerdown', (e) => pointerDown.set(e.clientX, e.clientY));
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (mode !== 'orbit' || pointerDown.distanceTo(new THREE.Vector2(e.clientX, e.clientY)) > 4) return;
+  const ndc = new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hit = raycaster.intersectObjects(gltf.scene.children, true)[0];
+  if (!hit) { $('info').style.display = 'none'; return; }
+  /* Walk up to the exported node, which carries the Blender object name and extras. */
+  let node = hit.object;
+  while (node.parent && node.parent !== gltf.scene && !node.userData?.blenderName) node = node.parent;
+  showInfo(node.userData?.blenderName ?? node.name, node.userData?.info ?? '');
+});
+
+function showInfo(name, text) {
+  $('info').querySelector('h2').textContent = name;
+  $('info').querySelector('p').textContent = text || 'No description. Give the object a "web_info" custom property to show text here.';
+  $('info').style.display = 'block';
+}
+$('info').querySelector('.close').onclick = () => ($('info').style.display = 'none');
+
+/* ---------------------------------------------------------------- UI */
+
+let toastTimer;
+function toast(text) {
+  $('toast').textContent = text;
+  $('toast').style.opacity = 1;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($('toast').style.opacity = 0), 2200);
+}
+
+function screenshot() {
+  renderer.render(scene, camera);
+  const a = document.createElement('a');
+  a.href = renderer.domElement.toDataURL('image/png');
+  a.download = `${config.title}.png`;
+  a.click();
+}
+
+function toggleShadows() {
+  const on = !shadowLights[0]?.castShadow;
+  shadowLights.forEach((l) => (l.castShadow = on));
+  $('btn-shadows').classList.toggle('active', on);
+  toast(on ? 'Shadows on' : 'Shadows off');
+}
+$('btn-shadows').classList.toggle('active', config.shadows && shadowLights.length > 0);
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen();
+}
+
+function toggleHelp(show) {
+  $('help').style.display = (show ?? $('help').style.display !== 'grid') ? 'grid' : 'none';
+}
+$('help').onclick = () => toggleHelp(false);
+
+$('btn-orbit').onclick = () => setMode('orbit');
+$('btn-walk').onclick = () => setMode('walk');
+$('btn-reset').onclick = resetView;
+$('btn-shadows').onclick = toggleShadows;
+$('btn-shot').onclick = screenshot;
+$('btn-full').onclick = toggleFullscreen;
+$('btn-help').onclick = () => toggleHelp();
+
+addEventListener('keydown', (e) => {
+  keys.add(e.code);
+  if (e.repeat) return;
+  switch (e.code) {
+    case 'Digit1': setMode('orbit'); break;
+    case 'Digit2': setMode('walk'); break;
+    case 'KeyR': if (mode === 'orbit') resetView(); break;
+    case 'KeyF': if (mode === 'orbit') toggleFullscreen(); break;
+    case 'KeyP': screenshot(); break;
+    case 'KeyH': toggleHelp(); break;
+    case 'Escape': toggleHelp(false); break;
+  }
+});
+addEventListener('keyup', (e) => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+
+addEventListener('resize', () => {
+  fitFov();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+/* ---------------------------------------------------------------- Loop */
+
+resetView();
+if (config.controls === 'walk') setMode('walk');
+
+const clock = new THREE.Clock();
+let frames = 0, fpsTime = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (mode === 'orbit') orbit.update();
+  updateWalk(dt);
+  renderer.render(scene, camera);
+  frames++; fpsTime += dt;
+  if (fpsTime > 0.5) { $('fps').textContent = `${Math.round(frames / fpsTime)} fps`; frames = 0; fpsTime = 0; }
+});
+
+$('loader').style.opacity = 0;
+setTimeout(() => $('loader').remove(), 450);
+</script>
+</body>
+</html>

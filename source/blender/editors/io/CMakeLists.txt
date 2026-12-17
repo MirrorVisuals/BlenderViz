@@ -13,6 +13,7 @@ set(INC
   ../../io/spz
   ../../io/stl
   ../../io/usd
+  ../../io/web
   ../../io/wavefront_obj
   ../../makesrna
   ${CMAKE_BINARY_DIR}/source/blender/makesrna
@@ -35,6 +36,7 @@ set(SRC
   io_stl_ops.cc
   io_usd.cc
   io_utils.cc
+  io_web_ops.cc
 
   io_alembic.hh
   io_cache.hh
@@ -49,6 +51,7 @@ set(SRC
   io_stl_ops.hh
   io_usd.hh
   io_utils.hh
+  io_web_ops.hh
 )
 
 set(LIB
@@ -62,6 +65,7 @@ set(LIB
   PRIVATE bf::intern::clog
   PRIVATE bf::sequencer
   PRIVATE bf::windowmanager
+  bf_io_web
 )
 
 if(WITH_IO_WAVEFRONT_OBJ)

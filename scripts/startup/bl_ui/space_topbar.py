@@ -523,6 +523,7 @@ class TOPBAR_MT_file_export(Menu):
                 text=FileHandler.label_with_extensions("IO_FH_otio"),
                 translate=False,
             )
+        self.layout.operator("wm.web_export", text="Web Page (.html)")
 
 
 class TOPBAR_MT_file_external_data(Menu):

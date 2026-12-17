@@ -33,6 +33,7 @@
 #include "io_ply_ops.hh"
 #include "io_spz_ops.hh"
 #include "io_stl_ops.hh"
+#include "io_web_ops.hh"
 
 namespace blender {
 
@@ -93,6 +94,8 @@ void ED_operatortypes_io()
   WM_operatortype_append(WM_OT_fbx_import);
   ed::io::fbx_file_handler_add();
 #endif
+
+  WM_operatortype_append(WM_OT_web_export);
 
 #ifdef WITH_OPENTIMELINEIO
   WM_operatortype_append(WM_OT_otio_export);

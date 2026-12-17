@@ -1,0 +1,161 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup editor/io
+ */
+
+#include "BKE_context.hh"
+#include "BKE_report.hh"
+
+#include "BLI_path_utils.hh"
+
+#include "WM_api.hh"
+#include "WM_types.hh"
+
+#include "DNA_space_types.h"
+
+#include "ED_fileselect.hh"
+
+#include "RNA_access.hh"
+#include "RNA_define.hh"
+
+#include "BLT_translation.hh"
+
+#include "UI_interface.hh"
+#include "UI_interface_layout.hh"
+#include "UI_resources.hh"
+
+#include "IO_web.hh"
+#include "io_web_ops.hh"
+
+namespace blender {
+
+static const EnumPropertyItem web_controls_items[] = {
+    {int(eWebControls::Orbit),
+     "ORBIT",
+     0,
+     "Orbit",
+     "Start by turning around the scene with the mouse"},
+    {int(eWebControls::Walk),
+     "WALK",
+     0,
+     "Walk",
+     "Start walking through the scene with the mouse and W, A, S, D"},
+    {0, nullptr, 0, nullptr, nullptr}};
+
+static wmOperatorStatus wm_web_export_invoke(bContext *C, wmOperator *op, const wmEvent * /*event*/)
+{
+  ED_fileselect_ensure_default_filepath(C, op, ".html");
+  WM_event_add_fileselect(C, op);
+  return OPERATOR_RUNNING_MODAL;
+}
+
+static wmOperatorStatus wm_web_export_exec(bContext *C, wmOperator *op)
+{
+  if (!RNA_struct_property_is_set_ex(op->ptr, "filepath", false)) {
+    BKE_report(op->reports, RPT_ERROR, "No filename given");
+    return OPERATOR_CANCELLED;
+  }
+  WebExportParams params;
+  RNA_string_get(op->ptr, "filepath", params.filepath);
+  params.export_selected_objects = RNA_boolean_get(op->ptr, "export_selected_objects");
+  params.single_file = RNA_boolean_get(op->ptr, "single_file");
+  params.use_shadows = RNA_boolean_get(op->ptr, "use_shadows");
+  params.controls = eWebControls(RNA_enum_get(op->ptr, "controls"));
+  params.open_in_browser = RNA_boolean_get(op->ptr, "open_in_browser");
+  params.reports = op->reports;
+
+  if (!WEB_export(C, &params)) {
+    return OPERATOR_CANCELLED;
+  }
+  return OPERATOR_FINISHED;
+}
+
+static bool wm_web_export_check(bContext * /*C*/, wmOperator *op)
+{
+  char filepath[FILE_MAX];
+  RNA_string_get(op->ptr, "filepath", filepath);
+  if (!BLI_path_extension_check(filepath, ".html")) {
+    BLI_path_extension_ensure(filepath, FILE_MAX, ".html");
+    RNA_string_set(op->ptr, "filepath", filepath);
+    return true;
+  }
+  return false;
+}
+
+static void wm_web_export_draw(bContext *C, wmOperator *op)
+{
+  ui::Layout &layout = *op->layout;
+  PointerRNA *ptr = op->ptr;
+  layout.use_property_split_set(true);
+  layout.use_property_decorate_set(false);
+
+  if (ui::Layout *panel = layout.panel(C, "WEB_export_general", false, IFACE_("General"))) {
+    ui::Layout &col = panel->column(false);
+    col.prop(ptr, "single_file", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "export_selected_objects", UI_ITEM_NONE, IFACE_("Selection Only"), ICON_NONE);
+    col.prop(ptr, "open_in_browser", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  }
+  if (ui::Layout *panel = layout.panel(C, "WEB_export_viewer", false, IFACE_("Viewer"))) {
+    ui::Layout &col = panel->column(false);
+    col.prop(ptr, "controls", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "use_shadows", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  }
+}
+
+void WM_OT_web_export(wmOperatorType *ot)
+{
+  PropertyRNA *prop;
+
+  ot->name = "Export Web Page";
+  ot->description =
+      "Save the scene as a real-time web page with lights, shadows, controls and a toolbar";
+  ot->idname = "WM_OT_web_export";
+
+  ot->invoke = wm_web_export_invoke;
+  ot->exec = wm_web_export_exec;
+  ot->poll = WM_operator_winactive;
+  ot->check = wm_web_export_check;
+  ot->ui = wm_web_export_draw;
+  ot->flag = OPTYPE_PRESET;
+
+  WM_operator_properties_filesel(ot,
+                                 FILE_TYPE_FOLDER,
+                                 FILE_BLENDER,
+                                 FILE_SAVE,
+                                 WM_FILESEL_FILEPATH | WM_FILESEL_SHOW_PROPS,
+                                 FILE_DEFAULTDISPLAY,
+                                 FILE_SORT_DEFAULT);
+
+  RNA_def_boolean(ot->srna,
+                  "single_file",
+                  true,
+                  "Single File",
+                  "Put the scene inside the page so it opens straight from disk. When off, the "
+                  "scene is written next to the page and needs a web server");
+  RNA_def_boolean(ot->srna,
+                  "export_selected_objects",
+                  false,
+                  "Export Selected Objects",
+                  "Export only the selected objects");
+  RNA_def_boolean(ot->srna,
+                  "open_in_browser",
+                  true,
+                  "Open in Browser",
+                  "Open the page in the default browser after exporting");
+  RNA_def_enum(ot->srna,
+               "controls",
+               web_controls_items,
+               int(eWebControls::Orbit),
+               "Start Controls",
+               "How the viewer starts (both can be switched in the page)");
+  RNA_def_boolean(
+      ot->srna, "use_shadows", true, "Shadows", "Real-time shadows from lights that cast them");
+
+  prop = RNA_def_string(ot->srna, "filter_glob", "*.html", 0, "Extension Filter", "");
+  RNA_def_property_flag(prop, PROP_HIDDEN);
+}
+
+}  // namespace blender
