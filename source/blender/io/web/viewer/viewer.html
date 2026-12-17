@@ -54,6 +54,9 @@
   #help td:first-child { color: var(--fg-dim); padding-right: 18px; }
   kbd { font-family: inherit; font-size: 12px; padding: 1px 6px; border-radius: 5px; border: 1px solid rgba(255,255,255,0.25); }
   #crosshair { position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: #fff; opacity: 0.8; display: none; pointer-events: none; }
+  #stick { position: fixed; left: 28px; bottom: 90px; width: 120px; height: 120px; border-radius: 50%; display: none;
+    background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.2); touch-action: none; }
+  #stick div { position: absolute; left: 35px; top: 35px; width: 50px; height: 50px; border-radius: 50%; background: rgba(255,255,255,0.35); pointer-events: none; }
   #loader { position: fixed; inset: 0; display: grid; place-items: center; background: #111; transition: opacity .4s; }
   #loader .box { width: 260px; text-align: center; font-size: 13px; color: var(--fg-dim); }
   #loader .bar { height: 4px; margin-top: 12px; background: rgba(255,255,255,0.1); border-radius: 4px; overflow: hidden; }
@@ -65,13 +68,17 @@
 <div id="title" class="glass"><h1></h1><span class="badge" id="backend">…</span></div>
 <div id="fps" class="glass">– fps</div>
 <div id="crosshair"></div>
+<div id="stick"><div></div></div>
 
 <div id="toolbar" class="glass">
   <button id="btn-orbit" class="active" data-tip="Orbit (1)"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="9" ry="4"/><circle cx="12" cy="12" r="2"/></svg></button>
   <button id="btn-walk" data-tip="Walk (2)"><svg viewBox="0 0 24 24"><circle cx="13" cy="4" r="2"/><path d="M10 21l2-6 3 3v3M8 12l3-4 3 2 3 1M11 8l-1 6"/></svg></button>
+  <button id="btn-fly" data-tip="Fly (3)"><svg viewBox="0 0 24 24"><path d="M3 11l18-7-7 18-2.5-8.5z"/><path d="M11.5 13.5L21 4"/></svg></button>
   <div class="sep"></div>
+  <button id="btn-play" data-tip="Play / pause animation (K)" style="display:none"><svg viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></svg></button>
   <button id="btn-reset" data-tip="Reset view (R)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4"/></svg></button>
   <button id="btn-shadows" class="active" data-tip="Shadows"><svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="4"/><path d="M13 20h8M15 16h6"/></svg></button>
+  <button id="btn-ao" class="active" data-tip="Ambient occlusion (O)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor"/></svg></button>
   <button id="btn-shot" data-tip="Screenshot (P)"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><circle cx="12" cy="13.5" r="3.5"/><path d="M8 7l2-3h4l2 3"/></svg></button>
   <button id="btn-full" data-tip="Fullscreen (F)"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
   <button id="btn-help" data-tip="Controls (H)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.6M12 17h.01"/></svg></button>
@@ -83,9 +90,11 @@
   <h2>Controls</h2>
   <table>
     <tr><td>Orbit</td><td>Left drag · Right drag to pan · Wheel to zoom</td></tr>
-    <tr><td>Walk</td><td>Click to look · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move · <kbd>Q</kbd>/<kbd>E</kbd> down/up · <kbd>Shift</kbd> run · <kbd>Esc</kbd> release</td></tr>
+    <tr><td>Walk</td><td>Drag to look · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or arrows move · <kbd>Shift</kbd> run · <kbd>Space</kbd> jump</td></tr>
+    <tr><td>Fly</td><td>Like walking, without walls or gravity · <kbd>E</kbd> or <kbd>Space</kbd> up · <kbd>Q</kbd> down</td></tr>
+    <tr><td>Touch</td><td>One finger looks (walk) or orbits · stick at bottom left moves</td></tr>
     <tr><td>Select</td><td>Click an object to see its info</td></tr>
-    <tr><td>Keys</td><td><kbd>1</kbd> orbit · <kbd>2</kbd> walk · <kbd>R</kbd> reset · <kbd>F</kbd> fullscreen · <kbd>P</kbd> screenshot</td></tr>
+    <tr><td>Keys</td><td><kbd>1</kbd> orbit · <kbd>2</kbd> walk · <kbd>3</kbd> fly · <kbd>R</kbd> reset · <kbd>F</kbd> fullscreen · <kbd>P</kbd> screenshot · <kbd>O</kbd> ambient occlusion</td></tr>
   </table>
 </div></div>
 
@@ -109,8 +118,10 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
+import { ao } from 'three/addons/tsl/display/GTAONode.js';
+import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
+import { pass, mrt, output, normalView } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -256,17 +267,221 @@ if (gltfCamera) {
 camera.near = Math.max(sceneSize / 5000, 0.01);
 camera.far = sceneSize * 20;
 
+/* ---------------------------------------------------------------- Ambient occlusion */
+
+/* Screen-space AO (GTAO) darkens creases and contact areas, like EEVEE's horizon scan. */
+const postProcessing = new THREE.PostProcessing(renderer);
+const scenePass = pass(scene, camera, { samples: 4 });
+scenePass.setMRT(mrt({ output, normal: normalView }));
+const sceneColor = scenePass.getTextureNode('output');
+const aoPass = ao(scenePass.getTextureNode('depth'), scenePass.getTextureNode('normal'), camera);
+aoPass.resolutionScale = 0.5;
+aoPass.radius.value = config.ao.distance;
+/* GTAO samples with a noise pattern; the depth-aware denoise smooths it like EEVEE's filtering. */
+const scenePassDepth = scenePass.getTextureNode('depth'), scenePassNormal = scenePass.getTextureNode('normal');
+const aoDenoised = denoise(aoPass.getTextureNode(), scenePassDepth, scenePassNormal, camera);
+const sceneWithAO = aoDenoised.r.mul(sceneColor);
+let aoOn = config.ao.enabled;
+function applyAO() {
+  postProcessing.outputNode = aoOn ? sceneWithAO : sceneColor;
+  postProcessing.needsUpdate = true;
+  $('btn-ao').classList.toggle('active', aoOn);
+}
+applyAO();
+function toggleAO() {
+  aoOn = !aoOn;
+  applyAO();
+  toast(aoOn ? 'Ambient occlusion on' : 'Ambient occlusion off');
+}
+
 /* ---------------------------------------------------------------- Controls */
 
 const orbit = new OrbitControls(camera, renderer.domElement);
 orbit.enableDamping = true;
 orbit.dampingFactor = 0.08;
 
-const walk = new PointerLockControls(camera, renderer.domElement);
 const keys = new Set();
-const velocity = new THREE.Vector3();
-const walkSpeed = Math.max(sceneSize * 0.15, 1.5);
 let mode = 'orbit';
+
+/* Walk mode: a person of `eyeHeight` that drags to look, keys or the touch stick to move, falls
+ * with gravity, stands on what is below and slides along walls. Scene units are metres. */
+const person = { eyeHeight: 1.65, radius: 0.3, step: 0.45, speed: 1.6, vy: 0, onGround: false };
+const look = { yaw: 0, pitch: 0, dragging: false, last: new THREE.Vector2() };
+const velocity = new THREE.Vector3();
+const stick = new THREE.Vector2();
+const collidables = [];
+gltf.scene.traverse((obj) => { if (obj.isMesh) collidables.push(obj); });
+const walkRay = new THREE.Raycaster();
+
+function syncLook() {
+  const e = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+  look.yaw = e.y;
+  look.pitch = e.x;
+}
+function applyLook() {
+  look.pitch = THREE.MathUtils.clamp(look.pitch, -1.45, 1.45);
+  camera.quaternion.setFromEuler(new THREE.Euler(look.pitch, look.yaw, 0, 'YXZ'));
+}
+
+const dom = renderer.domElement;
+dom.addEventListener('pointerdown', (e) => {
+  if (mode === 'orbit') return;
+  look.dragging = true;
+  look.last.set(e.clientX, e.clientY);
+  dom.setPointerCapture(e.pointerId);
+});
+dom.addEventListener('pointermove', (e) => {
+  if (mode === 'orbit' || !look.dragging) return;
+  const sensitivity = e.pointerType === 'touch' ? 0.005 : 0.0035;
+  look.yaw -= (e.clientX - look.last.x) * sensitivity;
+  look.pitch -= (e.clientY - look.last.y) * sensitivity;
+  look.last.set(e.clientX, e.clientY);
+  applyLook();
+});
+const endDrag = () => (look.dragging = false);
+dom.addEventListener('pointerup', endDrag);
+dom.addEventListener('pointercancel', endDrag);
+
+/* Touch stick, bottom left, for phones and tablets. */
+const stickEl = $('stick'), knobEl = stickEl.querySelector('div');
+stickEl.addEventListener('pointerdown', (e) => { stickEl.setPointerCapture(e.pointerId); moveStick(e); });
+stickEl.addEventListener('pointermove', (e) => { if (stickEl.hasPointerCapture(e.pointerId)) moveStick(e); });
+stickEl.addEventListener('pointerup', () => { stick.set(0, 0); knobEl.style.transform = ''; });
+function moveStick(e) {
+  const r = stickEl.getBoundingClientRect(), half = r.width / 2;
+  const v = new THREE.Vector2(e.clientX - r.left - half, e.clientY - r.top - half);
+  if (v.length() > half) v.setLength(half);
+  knobEl.style.transform = `translate(${v.x}px, ${v.y}px)`;
+  stick.set(v.x / half, -v.y / half);
+}
+
+/** First hit along a ray against the scene meshes, or null. */
+function castRay(origin, dir, far) {
+  walkRay.set(origin, dir);
+  walkRay.far = far;
+  return walkRay.intersectObjects(collidables, false)[0] ?? null;
+}
+
+/** Ground height under the person, searched from knee height down. */
+function groundBelow(pos) {
+  const feet = pos.y - person.eyeHeight;
+  const hit = castRay(new THREE.Vector3(pos.x, feet + person.step, pos.z), new THREE.Vector3(0, -1, 0), sceneSize * 2);
+  return hit ? hit.point.y : null;
+}
+
+/** Shorten a horizontal move so the body keeps `radius` away from walls, sliding along them. */
+function slideMove(pos, move) {
+  const feet = pos.y - person.eyeHeight;
+  const heights = [feet + person.step + 0.05, feet + person.eyeHeight * 0.55, pos.y];
+  for (let pass = 0; pass < 2 && move.lengthSq() > 1e-10; pass++) {
+    const dir = move.clone().normalize(), len = move.length();
+    let nearest = null;
+    for (const h of heights) {
+      const hit = castRay(new THREE.Vector3(pos.x, h, pos.z), dir, len + person.radius);
+      if (hit && hit.face && (!nearest || hit.distance < nearest.distance)) nearest = hit;
+    }
+    if (!nearest) break;
+    const n = nearest.face.normal.clone().transformDirection(nearest.object.matrixWorld);
+    n.y = 0;
+    if (n.lengthSq() < 1e-6) break;
+    n.normalize();
+    if (n.dot(dir) > 0) n.negate();
+    /* Remove the part of the move going into the wall, and back off to the body radius. */
+    move.addScaledVector(n, -move.dot(n));
+    const gap = nearest.distance - person.radius;
+    if (gap < 0) move.addScaledVector(n, -gap);
+  }
+  return move;
+}
+
+function updateWalk(dt) {
+  if (mode === 'orbit') return;
+  const turn = (keys.has('ArrowLeft') ? 1 : 0) - (keys.has('ArrowRight') ? 1 : 0);
+  if (turn) { look.yaw += turn * 2 * dt; applyLook(); }
+
+  const run = keys.has('ShiftLeft') || keys.has('ShiftRight') ? 2.5 : 1;
+  const forwardIn = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) + stick.y;
+  const sideIn = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0) + stick.x;
+  const forward = new THREE.Vector3(-Math.sin(look.yaw), 0, -Math.cos(look.yaw));
+  const right = new THREE.Vector3(-forward.z, 0, forward.x);
+  const wish = forward.multiplyScalar(forwardIn).addScaledVector(right, sideIn);
+  if (wish.lengthSq() > 1) wish.normalize();
+  const speed = mode === 'fly' ? flySpeed : person.speed;
+  wish.multiplyScalar(speed * run);
+  velocity.lerp(wish, 1 - Math.exp(-12 * dt));
+
+  const pos = camera.position;
+  const move = velocity.clone().multiplyScalar(dt);
+
+  if (mode === 'fly') {
+    /* No walls, no gravity: E or Space up, Q down. */
+    pos.add(move);
+    const up = (keys.has('KeyE') || keys.has('Space') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0);
+    pos.y += up * speed * run * dt;
+    return;
+  }
+
+  pos.add(slideMove(pos, move));
+
+  const ground = groundBelow(pos);
+  person.vy -= 9.81 * dt;
+  let feet = pos.y - person.eyeHeight + person.vy * dt;
+  if (ground === null) {
+    /* Nothing below (outside the model): hover instead of falling for ever. */
+    person.vy = 0;
+    feet = pos.y - person.eyeHeight;
+  } else if (feet <= ground) {
+    feet = ground;
+    person.vy = 0;
+    person.onGround = true;
+  } else {
+    person.onGround = false;
+  }
+  pos.y = feet + person.eyeHeight;
+}
+
+function jump() {
+  if (mode === 'walk' && person.onGround) { person.vy = 3.5; person.onGround = false; }
+}
+
+const flySpeed = Math.max(3, sceneSize * 0.04);
+
+/**
+ * Put the walker on the ground at eye height. From orbit, land in front of what the view looks
+ * at (outside a wall, on a floor); from fly, land below where you are.
+ */
+function standOnGround(preferBelow) {
+  const pos = camera.position;
+  const down = new THREE.Vector3(0, -1, 0);
+  const below = () => castRay(pos, down, sceneSize * 4);
+  const ahead = () => {
+    const hit = castRay(pos, camera.getWorldDirection(new THREE.Vector3()), sceneSize * 4);
+    if (!hit) return null;
+    /* Step back from the surface towards the camera, then look for the ground there. */
+    const back = pos.clone().sub(hit.point).setY(0);
+
+    const room = Math.min(4, hit.distance * 0.6); /* Up to 4 m, on the clear line back to the camera. */
+    const spot = hit.point.clone().addScaledVector(back.lengthSq() > 1e-6 ? back.normalize() : back, room);
+    spot.y = hit.point.y + 0.05;
+    const ground = castRay(spot, down, sceneSize * 4);
+    return ground ? { x: spot.x, z: spot.z, y: ground.point.y } : null;
+  };
+  let spot = null;
+  for (const find of preferBelow ? [below, ahead] : [ahead, below]) {
+    const r = find();
+    spot = r && r.point ? { x: pos.x, z: pos.z, y: r.point.y } : r;
+    if (spot) break;
+  }
+  if (!spot) {
+    /* Outside everything: stand on whatever is under the middle of the scene. */
+    const top = new THREE.Vector3(sceneCenter.x, box.max.y + 1, sceneCenter.z);
+    const hit = castRay(top, down, sceneSize * 4);
+    spot = { x: sceneCenter.x, z: sceneCenter.z, y: hit ? hit.point.y : box.min.y };
+  }
+  pos.set(spot.x, spot.y + person.eyeHeight, spot.z);
+  look.pitch = 0;
+  applyLook();
+}
 
 /* Keep the camera's horizontal framing when the window is narrower than its frame. */
 function fitFov() {
@@ -287,37 +502,29 @@ function resetView() {
 
 function setMode(next) {
   if (mode === next) return;
+  const previous = mode;
   mode = next;
   $('btn-orbit').classList.toggle('active', mode === 'orbit');
   $('btn-walk').classList.toggle('active', mode === 'walk');
+  $('btn-fly').classList.toggle('active', mode === 'fly');
+  $('stick').style.display = mode !== 'orbit' && matchMedia('(pointer: coarse)').matches ? 'block' : 'none';
   orbit.enabled = mode === 'orbit';
-  $('crosshair').style.display = mode === 'walk' ? 'block' : 'none';
+  $('crosshair').style.display = mode !== 'orbit' ? 'block' : 'none';
+  velocity.set(0, 0, 0);
+  person.vy = 0;
   if (mode === 'orbit') {
-    walk.unlock();
     /* Keep looking where the walker was looking. */
     const forward = camera.getWorldDirection(new THREE.Vector3());
     orbit.target.copy(camera.position).addScaledVector(forward, Math.max(camera.position.distanceTo(sceneCenter), 1));
     orbit.update();
+  } else if (mode === 'walk') {
+    syncLook();
+    standOnGround(previous === 'fly');
+    toast('Walk: drag to look · W A S D to move · Space to jump');
   } else {
-    toast('Click the view to look around · WASD to move');
+    syncLook();
+    toast('Fly: drag to look · W A S D to move · E / Q up and down');
   }
-}
-
-renderer.domElement.addEventListener('click', () => {
-  if (mode === 'walk' && !walk.isLocked) walk.lock();
-});
-
-function updateWalk(dt) {
-  if (mode !== 'walk') return;
-  const speed = walkSpeed * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 3 : 1);
-  const wish = new THREE.Vector3(
-    (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0),
-    (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0),
-    (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0));
-  velocity.lerp(wish.multiplyScalar(speed), 1 - Math.exp(-10 * dt));
-  walk.moveRight(velocity.x * dt);
-  walk.moveForward(velocity.z * dt);
-  camera.position.y += velocity.y * dt;
 }
 
 /* ---------------------------------------------------------------- Picking */
@@ -326,7 +533,7 @@ const raycaster = new THREE.Raycaster();
 const pointerDown = new THREE.Vector2();
 renderer.domElement.addEventListener('pointerdown', (e) => pointerDown.set(e.clientX, e.clientY));
 renderer.domElement.addEventListener('pointerup', (e) => {
-  if (mode !== 'orbit' || pointerDown.distanceTo(new THREE.Vector2(e.clientX, e.clientY)) > 4) return;
+  if (pointerDown.distanceTo(new THREE.Vector2(e.clientX, e.clientY)) > 4) return;
   const ndc = new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   const hit = raycaster.intersectObjects(gltf.scene.children, true)[0];
@@ -355,20 +562,23 @@ function toast(text) {
 }
 
 function screenshot() {
-  renderer.render(scene, camera);
+  postProcessing.render();
   const a = document.createElement('a');
   a.href = renderer.domElement.toDataURL('image/png');
   a.download = `${config.title}.png`;
   a.click();
 }
 
+/* Shadow intensity is a uniform, so this switches at once (castShadow would need a recompile). */
+let shadowsOn = true;
 function toggleShadows() {
-  const on = !shadowLights[0]?.castShadow;
-  shadowLights.forEach((l) => (l.castShadow = on));
-  $('btn-shadows').classList.toggle('active', on);
-  toast(on ? 'Shadows on' : 'Shadows off');
+  if (!shadowLights.length) { toast('No lights cast shadows in this scene'); return; }
+  shadowsOn = !shadowsOn;
+  shadowLights.forEach((l) => (l.shadow.intensity = shadowsOn ? 1 : 0));
+  $('btn-shadows').classList.toggle('active', shadowsOn);
+  toast(shadowsOn ? 'Shadows on' : 'Shadows off');
 }
-$('btn-shadows').classList.toggle('active', config.shadows && shadowLights.length > 0);
+$('btn-shadows').classList.toggle('active', shadowLights.length > 0);
 
 function toggleFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen();
@@ -387,6 +597,8 @@ $('btn-shadows').onclick = toggleShadows;
 $('btn-shot').onclick = screenshot;
 $('btn-full').onclick = toggleFullscreen;
 $('btn-help').onclick = () => toggleHelp();
+$('btn-fly').onclick = () => setMode('fly');
+$('btn-ao').onclick = toggleAO;
 
 addEventListener('keydown', (e) => {
   keys.add(e.code);
@@ -397,7 +609,11 @@ addEventListener('keydown', (e) => {
     case 'KeyR': if (mode === 'orbit') resetView(); break;
     case 'KeyF': if (mode === 'orbit') toggleFullscreen(); break;
     case 'KeyP': screenshot(); break;
+    case 'KeyO': toggleAO(); break;
+    case 'KeyK': togglePlay(); break;
     case 'KeyH': toggleHelp(); break;
+    case 'Digit3': setMode('fly'); break;
+    case 'Space': jump(); e.preventDefault(); break;
     case 'Escape': toggleHelp(false); break;
   }
 });
@@ -409,21 +625,45 @@ addEventListener('resize', () => {
   renderer.setSize(innerWidth, innerHeight);
 });
 
+/* ---------------------------------------------------------------- Animation */
+
+const mixer = new THREE.AnimationMixer(gltf.scene);
+gltf.animations.forEach((clip) => mixer.clipAction(clip).play());
+let playing = gltf.animations.length > 0;
+const PLAY_ICON = '<svg viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></svg>';
+const PAUSE_ICON = '<svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>';
+function togglePlay() {
+  if (!gltf.animations.length) return;
+  playing = !playing;
+  $('btn-play').innerHTML = playing ? PAUSE_ICON : PLAY_ICON;
+  $('btn-play').classList.toggle('active', playing);
+}
+if (gltf.animations.length) {
+  $('btn-play').style.display = 'grid';
+  $('btn-play').innerHTML = PAUSE_ICON;
+  $('btn-play').classList.add('active');
+  $('btn-play').onclick = togglePlay;
+}
+
 /* ---------------------------------------------------------------- Loop */
 
 resetView();
-if (config.controls === 'walk') setMode('walk');
+if (config.controls === 'walk' || config.controls === 'fly') setMode(config.controls);
 
 const clock = new THREE.Clock();
 let frames = 0, fpsTime = 0;
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);
+  if (playing) mixer.update(dt);
   if (mode === 'orbit') orbit.update();
   updateWalk(dt);
-  renderer.render(scene, camera);
+  postProcessing.render();
   frames++; fpsTime += dt;
   if (fpsTime > 0.5) { $('fps').textContent = `${Math.round(frames / fpsTime)} fps`; frames = 0; fpsTime = 0; }
 });
+
+/* For page scripts and debugging. */
+window.webViewer = { scene, camera, renderer, gltf, mixer, setMode, person };
 
 $('loader').style.opacity = 0;
 setTimeout(() => $('loader').remove(), 450);

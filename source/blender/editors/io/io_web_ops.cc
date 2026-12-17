@@ -42,7 +42,12 @@ static const EnumPropertyItem web_controls_items[] = {
      "WALK",
      0,
      "Walk",
-     "Start walking through the scene with the mouse and W, A, S, D"},
+     "Start walking at eye height, with collision and gravity (drag to look, W, A, S, D)"},
+    {int(eWebControls::Fly),
+     "FLY",
+     0,
+     "Fly",
+     "Start flying freely through the scene, without collision"},
     {0, nullptr, 0, nullptr, nullptr}};
 
 static wmOperatorStatus wm_web_export_invoke(bContext *C, wmOperator *op, const wmEvent * /*event*/)
@@ -63,6 +68,8 @@ static wmOperatorStatus wm_web_export_exec(bContext *C, wmOperator *op)
   params.export_selected_objects = RNA_boolean_get(op->ptr, "export_selected_objects");
   params.single_file = RNA_boolean_get(op->ptr, "single_file");
   params.use_shadows = RNA_boolean_get(op->ptr, "use_shadows");
+  params.use_ambient_occlusion = RNA_boolean_get(op->ptr, "use_ambient_occlusion");
+  params.export_animation = RNA_boolean_get(op->ptr, "export_animation");
   params.controls = eWebControls(RNA_enum_get(op->ptr, "controls"));
   params.open_in_browser = RNA_boolean_get(op->ptr, "open_in_browser");
   params.reports = op->reports;
@@ -96,12 +103,14 @@ static void wm_web_export_draw(bContext *C, wmOperator *op)
     ui::Layout &col = panel->column(false);
     col.prop(ptr, "single_file", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "export_selected_objects", UI_ITEM_NONE, IFACE_("Selection Only"), ICON_NONE);
+    col.prop(ptr, "export_animation", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "open_in_browser", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   }
   if (ui::Layout *panel = layout.panel(C, "WEB_export_viewer", false, IFACE_("Viewer"))) {
     ui::Layout &col = panel->column(false);
     col.prop(ptr, "controls", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "use_shadows", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "use_ambient_occlusion", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   }
 }
 
@@ -153,6 +162,18 @@ void WM_OT_web_export(wmOperatorType *ot)
                "How the viewer starts (both can be switched in the page)");
   RNA_def_boolean(
       ot->srna, "use_shadows", true, "Shadows", "Real-time shadows from lights that cast them");
+
+  RNA_def_boolean(ot->srna,
+                  "use_ambient_occlusion",
+                  true,
+                  "Ambient Occlusion",
+                  "Darken creases and contact areas (screen-space), like EEVEE's horizon scan");
+  RNA_def_boolean(ot->srna,
+                  "export_animation",
+                  true,
+                  "Animation",
+                  "Sample moving objects, lights and the camera over the scene's frame range and "
+                  "play them in a loop");
 
   prop = RNA_def_string(ot->srna, "filter_glob", "*.html", 0, "Extension Filter", "");
   RNA_def_property_flag(prop, PROP_HIDDEN);

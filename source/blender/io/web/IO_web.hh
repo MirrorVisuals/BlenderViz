@@ -23,6 +23,7 @@ struct ReportList;
 enum class eWebControls : int {
   Orbit = 0,
   Walk = 1,
+  Fly = 2,
 };
 
 struct WebExportParams {
@@ -32,6 +33,10 @@ struct WebExportParams {
   /** Put the scene and the world image inside the page, so it opens straight from disk. */
   bool single_file = true;
   bool use_shadows = true;
+  /** Screen-space ambient occlusion in the viewer. */
+  bool use_ambient_occlusion = true;
+  /** Sample object movement over the scene's frame range and play it in the viewer. */
+  bool export_animation = true;
   eWebControls controls = eWebControls::Orbit;
   bool open_in_browser = true;
   eEvaluationMode evaluation_mode = DAG_EVAL_VIEWPORT;
