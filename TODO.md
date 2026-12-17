@@ -11,6 +11,8 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **360 Tour Editor, later:** comments on tours for clients; private tours (password or a private host); hotspot icons per hotspot; drag hotspots straight from a node link onto the 360 view; a tour-wide music / narration track; test the Publish and Switch buttons end to end with a second GitHub account.
 - **Waiting pedestrians:** in shot 4 of the traffic video, the couple at the zebra crossing still stand very close. Maybe make them a walking pair.
 
+- **Web Page export, later:** ambient occlusion / contact shadows (EEVEE has them, the page not yet); animation; roughness/metal textures; an offline option that ships the renderer library inside the page (it loads from a CDN now).
+
 ## Later
 - **Cirrus overhead looks soft.** The cloud-map photos have little detail at the zenith.
   - Already tried and reverted: noise wisps, and fibres generated in code ("Sharp Detail"). Both looked fake.
@@ -35,6 +37,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- (not committed yet) Web Page export (File > Export > Web Page, `wm.web_export`, C++ in `source/blender/io/web`): glTF scene + real-time WebGPU page (WebGL 2 fallback); lights and shadows, Principled materials, HDRI world, scene camera; orbit and walk, toolbar, click-for-info (`web_info` property). Test: `check_logs\web_export_check.py`.
 - Clone and Align (Object menu, `object.clone_align`, C++): select sources, click destinations, Enter; redo panel aligns position (pivot/center, local offset), orientation (per axis, offset), scale, Copy/Instance, link to destination, keep/hide/delete destinations. Test: `clone_align_check.py`. Later: try the click-to-pick mode in the GUI more, a pick-by-name list.
 - Lighting toolbar (header + Lighting tab): Camera from View, a button per light and area shape, Light Lister, Camera Lister (`30bc2f23207`); Dome Light with Infinite / Finite / Ground Projection in the Cycles kernel (`f605aa3aa5c`), Shadow Catcher Ground (`b0f9791a83b`); Material Preset dropdown (34 presets, C++ node setups).
 - `d897624f64e` CI builds (`.github/workflows/build-release.yml`): Windows x64 + Linux x64 with CUDA (sm_75-sm_120), macOS arm64; push to `ci-build` or run by hand = artifacts, push a `v*` tag = draft release. Fork LFS files moved to normal git (GitHub takes no LFS uploads to a public fork). Later: OptiX/HIP, signed macOS app, ccache.

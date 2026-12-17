@@ -1,0 +1,45 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup web
+ *
+ * Export the scene as a real-time web page: a glTF 2.0 binary scene plus a WebGPU viewer page
+ * (with a WebGL 2 fallback), orbit and walk controls and an on-screen toolbar.
+ */
+
+#pragma once
+
+#include "BLI_path_utils.hh"
+
+#include "DEG_depsgraph.hh"
+
+namespace blender {
+
+struct bContext;
+struct ReportList;
+
+enum class eWebControls : int {
+  Orbit = 0,
+  Walk = 1,
+};
+
+struct WebExportParams {
+  /** Full path of the `.html` page to write. The scene files are written next to it. */
+  char filepath[FILE_MAX] = "";
+  bool export_selected_objects = false;
+  /** Put the scene and the world image inside the page, so it opens straight from disk. */
+  bool single_file = true;
+  bool use_shadows = true;
+  eWebControls controls = eWebControls::Orbit;
+  bool open_in_browser = true;
+  eEvaluationMode evaluation_mode = DAG_EVAL_VIEWPORT;
+
+  ReportList *reports = nullptr;
+};
+
+/** \return True when the page was written. */
+bool WEB_export(bContext *C, const WebExportParams *params);
+
+}  // namespace blender
