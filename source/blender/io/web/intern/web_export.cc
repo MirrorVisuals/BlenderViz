@@ -15,6 +15,7 @@
 
 #include <cfloat>
 #include <cmath>
+#include <optional>
 #include <sstream>
 
 #include "BKE_attribute.hh"
@@ -39,7 +40,9 @@
 #include "BLI_fileops.hh"
 #include "BLI_listbase_iterator.hh"
 #include "BLI_map.hh"
+#include "BLI_math_color.h"
 #include "BLI_math_matrix.hh"
+#include "BLI_math_quaternion.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_string.h"
@@ -62,6 +65,10 @@
 #include "DNA_world_types.h"
 
 #include "ED_util.hh"
+
+#include "IMB_colormanagement.hh"
+#include "IMB_imbuf.hh"
+#include "IMB_imbuf_types.hh"
 
 #include "IO_web.hh"
 #include "web_export.hh"
@@ -136,6 +143,29 @@ static ImageKind sniff_image(const Span<uint8_t> data)
   return ImageKind::Unknown;
 }
 
+/** Encode an image buffer as PNG (or Radiance HDR) bytes, through a temporary file. */
+static ImageKind save_ibuf(ImBuf *ibuf, const bool hdr, Vector<uint8_t> &r_data)
+{
+  char temp_path[FILE_MAX];
+  BLI_path_join(
+      temp_path, sizeof(temp_path), BKE_tempdir_session(), hdr ? "web_tmp.hdr" : "web_tmp.png");
+
+  ImageFormatData imf;
+  BKE_image_format_init(&imf);
+  imf.imtype = hdr ? R_IMF_IMTYPE_RADHDR : R_IMF_IMTYPE_PNG;
+  imf.depth = hdr ? R_IMF_CHAN_DEPTH_32 : R_IMF_CHAN_DEPTH_8;
+  imf.color_mode = hdr ? ImColorMode::RGB : ImColorMode::RGBA;
+  const bool saved = BKE_imbuf_write_as(ibuf, temp_path, &imf, true);
+  BKE_image_format_free(&imf);
+
+  ImageKind kind = ImageKind::Unknown;
+  if (saved && read_file(temp_path, r_data)) {
+    kind = sniff_image(r_data);
+  }
+  BLI_delete(temp_path, false, false);
+  return kind;
+}
+
 /**
  * Get the bytes of an image in a format the browser can load: the packed or original file when it
  * already is one, otherwise the pixels saved again (PNG, or Radiance HDR for `want_hdr`).
@@ -171,28 +201,8 @@ static ImageKind image_file_bytes(Main *bmain,
   /* Save the pixels again. */
   void *lock;
   ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
-  if (ibuf == nullptr) {
-    BKE_image_release_ibuf(image, ibuf, lock);
-    return ImageKind::Unknown;
-  }
-  char temp_path[FILE_MAX];
-  BLI_path_join(
-      temp_path, sizeof(temp_path), BKE_tempdir_session(), want_hdr ? "web_tmp.hdr" : "web_tmp.png");
-
-  ImageFormatData imf;
-  BKE_image_format_init(&imf);
-  imf.imtype = want_hdr ? R_IMF_IMTYPE_RADHDR : R_IMF_IMTYPE_PNG;
-  imf.depth = want_hdr ? R_IMF_CHAN_DEPTH_32 : R_IMF_CHAN_DEPTH_8;
-  imf.color_mode = want_hdr ? ImColorMode::RGB : ImColorMode::RGBA;
-  const bool saved = BKE_imbuf_write_as(ibuf, temp_path, &imf, true);
-  BKE_image_format_free(&imf);
+  const ImageKind kind = ibuf ? save_ibuf(ibuf, want_hdr, r_data) : ImageKind::Unknown;
   BKE_image_release_ibuf(image, ibuf, lock);
-
-  ImageKind kind = ImageKind::Unknown;
-  if (saved && read_file(temp_path, r_data)) {
-    kind = sniff_image(r_data);
-  }
-  BLI_delete(temp_path, false, false);
   return kind;
 }
 
@@ -212,21 +222,24 @@ static const bNodeSocket *find_input(const bNode &node, const StringRef name)
   return nullptr;
 }
 
+/** The link feeding an input, looking through reroutes. Null when unlinked or muted. */
+static const bNodeLink *resolve_link(const bNodeSocket *socket)
+{
+  while (socket && socket->link && !(socket->link->flag & NODE_LINK_MUTED)) {
+    const bNodeLink *link = socket->link;
+    if (link->fromnode->type_legacy != NODE_REROUTE) {
+      return link;
+    }
+    socket = static_cast<const bNodeSocket *>(link->fromnode->inputs.first);
+  }
+  return nullptr;
+}
+
 /** The node feeding an input, looking through reroutes. Null when unlinked or muted. */
 static const bNode *linked_node(const bNodeSocket *socket)
 {
-  if (socket == nullptr || socket->link == nullptr || (socket->link->flag & NODE_LINK_MUTED)) {
-    return nullptr;
-  }
-  const bNode *node = socket->link->fromnode;
-  while (node && node->type_legacy == NODE_REROUTE) {
-    const bNodeSocket *in = static_cast<const bNodeSocket *>(node->inputs.first);
-    if (in == nullptr || in->link == nullptr) {
-      return nullptr;
-    }
-    node = in->link->fromnode;
-  }
-  return node;
+  const bNodeLink *link = resolve_link(socket);
+  return link ? link->fromnode : nullptr;
 }
 
 static float input_float(const bNode &node, const StringRef name, const float fallback)
@@ -255,6 +268,76 @@ static Image *input_image(const bNode &node, const StringRef name)
     return reinterpret_cast<Image *>(from->id);
   }
   return nullptr;
+}
+
+/** One channel of an image, feeding a float input. */
+struct ChannelSource {
+  Image *image = nullptr;
+  int channel = 0;
+};
+
+/**
+ * The image channel feeding a float input: an Image Texture's Color (its red channel) or Alpha,
+ * or one output of a Separate Color (or old Separate RGB) node fed by an Image Texture.
+ */
+static std::optional<ChannelSource> input_channel(const bNode &node, const StringRef name)
+{
+  const bNodeLink *link = resolve_link(find_input(node, name));
+  if (link == nullptr) {
+    return std::nullopt;
+  }
+  const bNode *from = link->fromnode;
+  if (from->type_legacy == SH_NODE_TEX_IMAGE && from->id) {
+    return ChannelSource{reinterpret_cast<Image *>(from->id),
+                         STREQ(link->fromsock->name, "Alpha") ? 3 : 0};
+  }
+  if (ELEM(from->type_legacy, SH_NODE_SEPARATE_COLOR, SH_NODE_SEPRGB_LEGACY)) {
+    int index = 0;
+    for (const bNodeSocket &out : from->outputs) {
+      if (&out == link->fromsock) {
+        break;
+      }
+      index++;
+    }
+    const char *input = from->type_legacy == SH_NODE_SEPRGB_LEGACY ? "Image" : "Color";
+    if (Image *image = input_image(*from, input)) {
+      return ChannelSource{image, std::min(index, 2)};
+    }
+  }
+  return std::nullopt;
+}
+
+/**
+ * Read one channel of an image as linear 0..1 values. Colour (non-data) byte images are turned
+ * from sRGB to linear, the way the renderer reads them.
+ */
+static bool read_channel(Image *image, const int channel, int2 &r_size, Array<float> &r_values)
+{
+  void *lock;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+  if (ibuf == nullptr || (!ibuf->float_buffer.data && !ibuf->byte_buffer.data)) {
+    BKE_image_release_ibuf(image, ibuf, lock);
+    return false;
+  }
+  r_size = int2(ibuf->x, ibuf->y);
+  const int64_t count = int64_t(ibuf->x) * ibuf->y;
+  r_values.reinitialize(count);
+  if (ibuf->float_buffer.data) {
+    const int channels = ibuf->channels ? ibuf->channels : 4;
+    const int ch = std::min(channel, channels - 1);
+    for (int64_t i = 0; i < count; i++) {
+      r_values[i] = std::clamp(ibuf->float_buffer.data[i * channels + ch], 0.0f, 1.0f);
+    }
+  }
+  else {
+    const bool is_data = IMB_colormanagement_space_name_is_data(image->colorspace_settings.name);
+    for (int64_t i = 0; i < count; i++) {
+      const float v = ibuf->byte_buffer.data[i * 4 + channel] / 255.0f;
+      r_values[i] = (is_data || channel == 3) ? v : srgb_to_linearrgb(v);
+    }
+  }
+  BKE_image_release_ibuf(image, ibuf, lock);
+  return true;
 }
 
 static const bNode *find_node(const bNodeTree &tree, const int type)
@@ -304,6 +387,25 @@ static float4x4 without_scale(float4x4 m)
   return m;
 }
 
+/** glTF node transform as translation, rotation and scale (animated nodes must not use a matrix). */
+static void append_trs(DictionaryValue &node, const float4x4 &m)
+{
+  float3 loc, scale;
+  math::Quaternion rot;
+  math::to_loc_rot_scale<true>(m, loc, rot, scale);
+  const float4 r(rot.x, rot.y, rot.z, rot.w);
+  append_floats(node, "translation", Span<float>(&loc.x, 3));
+  append_floats(node, "rotation", Span<float>(&r.x, 4));
+  append_floats(node, "scale", Span<float>(&scale.x, 3));
+}
+
+/** An exported object whose transform is sampled over the frame range. */
+struct AnimTrack {
+  int node;
+  bool unscaled;
+  Vector<float4x4> samples;
+};
+
 struct CornerKey {
   int vert;
   float3 normal;
@@ -330,24 +432,33 @@ class SceneExporter {
   Map<std::string, int> mesh_cache_;
   Map<const Material *, int> material_cache_;
   Map<const Image *, int> texture_cache_;
+  Map<std::string, int> packed_cache_;
+  Map<const Object *, AnimTrack> tracks_;
   int default_material_ = -1;
 
  public:
   int mesh_count = 0;
   int light_count = 0;
   bool has_camera = false;
+  int animated_count = 0;
 
   SceneExporter(Main *bmain, Scene *scene, Depsgraph *depsgraph, const WebExportParams &params)
       : bmain_(bmain), scene_(scene), depsgraph_(depsgraph), params_(params)
   {
   }
 
-  Vector<uint8_t> export_scene()
+  DEGObjectIterSettings iter_settings() const
   {
     DEGObjectIterSettings settings{};
     settings.depsgraph = depsgraph_;
     settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY | DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET |
                      DEG_ITER_OBJECT_FLAG_VISIBLE | DEG_ITER_OBJECT_FLAG_DUPLI;
+    return settings;
+  }
+
+  Vector<uint8_t> export_scene()
+  {
+    DEGObjectIterSettings settings = this->iter_settings();
 
     DEG_OBJECT_ITER_BEGIN (&settings, object) {
       if (params_.export_selected_objects && !(object->base_flag & BASE_SELECTED)) {
@@ -367,17 +478,131 @@ class SceneExporter {
     }
     DEG_OBJECT_ITER_END;
 
+    if (params_.export_animation) {
+      this->sample_animation();
+    }
     return glb_.finish();
   }
 
  private:
-  std::shared_ptr<DictionaryValue> add_node(const Object &object, const float4x4 &world)
+  /** \param unscaled: for lights and cameras, whose scale means nothing in glTF. */
+  float4x4 node_matrix(const Object &object, const bool unscaled) const
+  {
+    const float4x4 &world = object.object_to_world();
+    return to_gltf_ * (unscaled ? without_scale(world) : world);
+  }
+
+  std::shared_ptr<DictionaryValue> add_node(const Object &object, const bool unscaled)
   {
     std::shared_ptr<DictionaryValue> node = glb_.nodes->append_dict();
     node->append_str("name", object.id.name + 2);
-    const float4x4 matrix = to_gltf_ * world;
-    append_floats(*node, "matrix", Span<float>(matrix.base_ptr(), 16));
+    append_trs(*node, this->node_matrix(object, unscaled));
+    /* Instances are not sampled for animation (they have no stable identity). */
+    if (!(object.base_flag & BASE_FROM_DUPLI)) {
+      tracks_.add(DEG_get_original(&object),
+                  AnimTrack{int(glb_.nodes->elements().size()) - 1, unscaled, {}});
+    }
     return node;
+  }
+
+  /**
+   * Evaluate every frame of the scene range, record the objects' transforms and write a glTF
+   * animation for the ones that move. Keyframes, constraints, parents and drivers all count, as
+   * the evaluated transform is sampled.
+   */
+  void sample_animation()
+  {
+    const int start = scene_->r.sfra;
+    const int end = std::min(scene_->r.efra, start + 3000);
+    if (tracks_.is_empty() || end <= start) {
+      return;
+    }
+    const float fps = float(scene_->r.frs_sec) / scene_->r.frs_sec_base;
+    const float current = float(scene_->r.cfra);
+    DEGObjectIterSettings settings = this->iter_settings();
+
+    Vector<float> times;
+    for (int frame = start; frame <= end; frame++) {
+      DEG_evaluate_on_framechange(depsgraph_, float(frame));
+      times.append(float(frame - start) / fps);
+      DEG_OBJECT_ITER_BEGIN (&settings, object) {
+        if (object->base_flag & BASE_FROM_DUPLI) {
+          continue;
+        }
+        if (AnimTrack *track = tracks_.lookup_ptr(DEG_get_original(object))) {
+          track->samples.append(this->node_matrix(*object, track->unscaled));
+        }
+      }
+      DEG_OBJECT_ITER_END;
+    }
+    DEG_evaluate_on_framechange(depsgraph_, current);
+
+    std::shared_ptr<ArrayValue> samplers = std::make_shared<ArrayValue>();
+    std::shared_ptr<ArrayValue> channels = std::make_shared<ArrayValue>();
+    int time_accessor = -1;
+
+    for (const AnimTrack &track : tracks_.values()) {
+      if (track.samples.size() != times.size()) {
+        continue; /* Hidden on some frames. */
+      }
+      bool moves = false;
+      for (const float4x4 &m : track.samples) {
+        for (int i = 0; i < 16 && !moves; i++) {
+          moves = std::abs(m.base_ptr()[i] - track.samples[0].base_ptr()[i]) > 1e-5f;
+        }
+      }
+      if (!moves) {
+        continue;
+      }
+      if (time_accessor == -1) {
+        time_accessor = glb_.add_accessor(GlbBuilder::bytes(times.as_span()),
+                                          GltfComponent::Float,
+                                          int(times.size()),
+                                          "SCALAR",
+                                          GltfTarget::None,
+                                          Span<float>(&times.first(), 1),
+                                          Span<float>(&times.last(), 1));
+      }
+      Vector<float3> locs, scales;
+      Vector<float4> rots;
+      for (const float4x4 &m : track.samples) {
+        float3 loc, scale;
+        math::Quaternion q;
+        math::to_loc_rot_scale<true>(m, loc, q, scale);
+        float4 r(q.x, q.y, q.z, q.w);
+        /* Stay in one hemisphere so the interpolation takes the short way round. */
+        if (!rots.is_empty() && math::dot(rots.last(), r) < 0.0f) {
+          r = -r;
+        }
+        locs.append(loc);
+        rots.append(r);
+        scales.append(scale);
+      }
+      auto add_channel = [&](const char *path, const Span<uint8_t> data, const char *type) {
+        const int output = glb_.add_accessor(
+            data, GltfComponent::Float, int(times.size()), type, GltfTarget::None);
+        std::shared_ptr<DictionaryValue> sampler = samplers->append_dict();
+        sampler->append_int("input", time_accessor);
+        sampler->append_int("output", output);
+        sampler->append_str("interpolation", "LINEAR");
+        std::shared_ptr<DictionaryValue> channel = channels->append_dict();
+        channel->append_int("sampler", int(samplers->elements().size()) - 1);
+        std::shared_ptr<DictionaryValue> target = channel->append_dict("target");
+        target->append_int("node", track.node);
+        target->append_str("path", path);
+      };
+      add_channel("translation", GlbBuilder::bytes(locs.as_span()), "VEC3");
+      add_channel("rotation", GlbBuilder::bytes(rots.as_span()), "VEC4");
+      add_channel("scale", GlbBuilder::bytes(scales.as_span()), "VEC3");
+      animated_count++;
+    }
+
+    if (!channels->elements().is_empty()) {
+      std::shared_ptr<DictionaryValue> animation = glb_.animations->append_dict();
+      animation->append_str("name", scene_->id.name + 2);
+      animation->append("samplers", samplers);
+      animation->append("channels", channels);
+    }
   }
 
   /** Extras shared by every node: the object name and the "web_info" text for the info card. */
@@ -400,8 +625,7 @@ class SceneExporter {
     const float3 color = BKE_light_color(light);
     const float exposure = std::pow(2.0f, light.exposure);
 
-    std::shared_ptr<DictionaryValue> node = this->add_node(object,
-                                                           without_scale(object.object_to_world()));
+    std::shared_ptr<DictionaryValue> node = this->add_node(object, true);
     std::shared_ptr<DictionaryValue> extras = add_extras(*node, object);
     extras->append_bool("castShadow", (light.mode & LA_SHADOW) != 0);
 
@@ -485,8 +709,7 @@ class SceneExporter {
     persp->append_double("znear", std::max(cam.clip_start, 1e-4f));
     persp->append_double("zfar", std::max(cam.clip_end, cam.clip_start + 1.0f));
 
-    std::shared_ptr<DictionaryValue> node = this->add_node(object,
-                                                           without_scale(object.object_to_world()));
+    std::shared_ptr<DictionaryValue> node = this->add_node(object, true);
     add_extras(*node, object);
     node->append_int("camera", int(glb_.cameras->elements().size()) - 1);
     has_camera = true;
@@ -521,7 +744,7 @@ class SceneExporter {
       mesh_cache_.add(key.str(), mesh_index);
     }
 
-    std::shared_ptr<DictionaryValue> node = this->add_node(object, object.object_to_world());
+    std::shared_ptr<DictionaryValue> node = this->add_node(object, false);
     node->append_int("mesh", mesh_index);
     std::shared_ptr<DictionaryValue> extras = add_extras(*node, object);
     extras->append_bool("castShadow", !(object.visibility_flag & OB_HIDE_SHADOW));
@@ -646,6 +869,69 @@ class SceneExporter {
     return index;
   }
 
+  /**
+   * glTF wants roughness in the green and metalness in the blue channel of one texture. Build it
+   * from the images feeding the two inputs; an input without an image fills its channel with its
+   * slider value.
+   */
+  int metal_rough_texture(const std::optional<ChannelSource> &rough,
+                          const float rough_value,
+                          const std::optional<ChannelSource> &metal,
+                          const float metal_value,
+                          const char *name)
+  {
+    std::stringstream key;
+    auto key_part = [&](const std::optional<ChannelSource> &src, const float value) {
+      if (src) {
+        key << static_cast<const void *>(src->image) << "/" << src->channel << ";";
+      }
+      else {
+        key << value << ";";
+      }
+    };
+    key_part(rough, rough_value);
+    key_part(metal, metal_value);
+    if (const int *index = packed_cache_.lookup_ptr(key.str())) {
+      return *index;
+    }
+
+    int2 rough_size(1), metal_size(1);
+    Array<float> rough_px, metal_px;
+    const bool has_rough = rough && read_channel(rough->image, rough->channel, rough_size, rough_px);
+    const bool has_metal = metal && read_channel(metal->image, metal->channel, metal_size, metal_px);
+    int index = -1;
+    if (has_rough || has_metal) {
+      const int2 size = math::max(has_rough ? rough_size : int2(1), has_metal ? metal_size : int2(1));
+      auto sample = [&](const bool has, const Array<float> &px, const int2 src, const int x,
+                        const int y, const float fallback) {
+        if (!has) {
+          return fallback;
+        }
+        const int sx = std::min(int(int64_t(x) * src.x / size.x), src.x - 1);
+        const int sy = std::min(int(int64_t(y) * src.y / size.y), src.y - 1);
+        return px[int64_t(sy) * src.x + sx];
+      };
+      ImBuf *ibuf = IMB_allocImBuf(size.x, size.y, ImBufFlags::ByteData);
+      uint8_t *out = ibuf->byte_data_for_write();
+      for (int y = 0; y < size.y; y++) {
+        for (int x = 0; x < size.x; x++) {
+          uint8_t *p = out + (int64_t(y) * size.x + x) * 4;
+          p[0] = 255;
+          p[1] = uint8_t(std::lround(sample(has_rough, rough_px, rough_size, x, y, rough_value) * 255.0f));
+          p[2] = uint8_t(std::lround(sample(has_metal, metal_px, metal_size, x, y, metal_value) * 255.0f));
+          p[3] = 255;
+        }
+      }
+      Vector<uint8_t> png;
+      if (save_ibuf(ibuf, false, png) == ImageKind::Png) {
+        index = glb_.add_texture(png, "image/png", std::string(name) + " metal-rough");
+      }
+      IMB_freeImBuf(ibuf);
+    }
+    packed_cache_.add(key.str(), index);
+    return index;
+  }
+
   int material_index(const Material *ma)
   {
     if (ma == nullptr) {
@@ -681,6 +967,7 @@ class SceneExporter {
     Image *normal_image = nullptr;
     float normal_strength = 1.0f;
     bool alpha_from_image = false;
+    std::optional<ChannelSource> rough_src, metal_src;
 
     if (ma.nodetree) {
       const bNode *shader = surface_shader(*ma.nodetree, SH_NODE_OUTPUT_MATERIAL);
@@ -700,6 +987,8 @@ class SceneExporter {
         emission = input_color(*shader, "Emission Color", float4(0.0f)).xyz() *
                    input_float(*shader, "Emission Strength", 0.0f);
         base_image = input_image(*shader, "Base Color");
+        rough_src = input_channel(*shader, "Roughness");
+        metal_src = input_channel(*shader, "Metallic");
         if (const bNode *alpha_node = linked_node(find_input(*shader, "Alpha"))) {
           alpha_from_image = alpha_node->type_legacy == SH_NODE_TEX_IMAGE;
         }
@@ -726,8 +1015,22 @@ class SceneExporter {
     mat->append_str("name", ma.id.name + 2);
     std::shared_ptr<DictionaryValue> pbr = mat->append_dict("pbrMetallicRoughness");
     append_floats(*pbr, "baseColorFactor", Span<float>(&base.x, 4));
-    pbr->append_double("metallicFactor", std::clamp(metallic, 0.0f, 1.0f));
-    pbr->append_double("roughnessFactor", std::clamp(roughness, 0.0f, 1.0f));
+    metallic = std::clamp(metallic, 0.0f, 1.0f);
+    roughness = std::clamp(roughness, 0.0f, 1.0f);
+    const int metal_rough = (rough_src || metal_src) ?
+                                this->metal_rough_texture(
+                                    rough_src, roughness, metal_src, metallic, ma.id.name + 2) :
+                                -1;
+    if (metal_rough != -1) {
+      /* The texture holds the values, the factors only scale them. */
+      pbr->append_dict("metallicRoughnessTexture")->append_int("index", metal_rough);
+      pbr->append_double("metallicFactor", 1.0);
+      pbr->append_double("roughnessFactor", 1.0);
+    }
+    else {
+      pbr->append_double("metallicFactor", metallic);
+      pbr->append_double("roughnessFactor", roughness);
+    }
     if (base_image) {
       const int tex = this->texture_index(base_image);
       if (tex != -1) {
@@ -905,7 +1208,16 @@ bool export_web(bContext *C, const WebExportParams &params)
   config->append_str("viewTransform", scene->view_settings.view_transform);
   config->append_double("exposure", scene->view_settings.exposure);
   config->append_bool("shadows", params.use_shadows);
-  config->append_str("controls", params.controls == eWebControls::Walk ? "walk" : "orbit");
+  {
+    std::shared_ptr<DictionaryValue> ao = config->append_dict("ao");
+    ao->append_bool("enabled", params.use_ambient_occlusion);
+    /* EEVEE's horizon scan distance, when set, else half a metre. */
+    const float distance = scene->eevee.fast_gi_distance;
+    ao->append_double("distance", distance > 0.0f ? distance : 0.5f);
+  }
+  config->append_str("controls", params.controls == eWebControls::Walk ? "walk" :
+                      params.controls == eWebControls::Fly  ? "fly" :
+                                                              "orbit");
 
   if (params.single_file) {
     config->append_str("scene", "data:model/gltf-binary;base64," + base64_encode(glb));
@@ -962,9 +1274,10 @@ bool export_web(bContext *C, const WebExportParams &params)
             page.size() / 1e6);
   BKE_reportf(params.reports,
               RPT_INFO,
-              "Web Export: %d objects, %d lights%s",
+              "Web Export: %d objects, %d lights, %d animated%s",
               exporter.mesh_count,
               exporter.light_count,
+              exporter.animated_count,
               exporter.has_camera ? "" : " (no scene camera, the view is framed automatically)");
   if (!params.single_file) {
     BKE_report(params.reports,

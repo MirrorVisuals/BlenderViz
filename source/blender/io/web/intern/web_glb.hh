@@ -51,6 +51,7 @@ class GlbBuilder {
   std::shared_ptr<ArrayValue> samplers = std::make_shared<ArrayValue>();
   std::shared_ptr<ArrayValue> cameras = std::make_shared<ArrayValue>();
   std::shared_ptr<ArrayValue> lights = std::make_shared<ArrayValue>();
+  std::shared_ptr<ArrayValue> animations = std::make_shared<ArrayValue>();
   std::shared_ptr<ArrayValue> accessors = std::make_shared<ArrayValue>();
   std::shared_ptr<ArrayValue> buffer_views = std::make_shared<ArrayValue>();
 

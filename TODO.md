@@ -11,7 +11,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **360 Tour Editor, later:** comments on tours for clients; private tours (password or a private host); hotspot icons per hotspot; drag hotspots straight from a node link onto the 360 view; a tour-wide music / narration track; test the Publish and Switch buttons end to end with a second GitHub account.
 - **Waiting pedestrians:** in shot 4 of the traffic video, the couple at the zebra crossing still stand very close. Maybe make them a walking pair.
 
-- **Web Page export, later:** ambient occlusion / contact shadows (EEVEE has them, the page not yet); animation; roughness/metal textures; an offline option that ships the renderer library inside the page (it loads from a CDN now).
+- **Web Page export, later:** an offline option that ships the renderer library inside the page (it loads from a CDN now); faster collision on heavy scenes (a BVH, now plain raycasts); armature and shape-key animation (only object movement now); test walk mode with a touch screen.
 
 ## Later
 - **Cirrus overhead looks soft.** The cloud-map photos have little detail at the zenith.

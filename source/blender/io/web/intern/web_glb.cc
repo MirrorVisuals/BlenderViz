@@ -111,6 +111,7 @@ Vector<uint8_t> GlbBuilder::finish()
   append_if_used("images", images);
   append_if_used("samplers", samplers);
   append_if_used("cameras", cameras);
+  append_if_used("animations", animations);
   append_if_used("accessors", accessors);
   append_if_used("bufferViews", buffer_views);
 
