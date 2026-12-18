@@ -73,11 +73,15 @@ class SCENE_PT_unit(SceneButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
 
+        layout.operator("scene.units_setup", text="Units Setup...", icon='PREFERENCES')
+
         layout.prop(unit, "system")
 
         col = layout.column()
         col.enabled = unit.system != 'NONE'
-        col.prop(unit, "scale_length")
+        row = col.row(align=True, heading="System Unit")
+        row.prop(unit, "system_unit_value", text="")
+        row.prop(unit, "system_unit", text="")
         col.prop(unit, "use_separate")
 
         col = layout.column()

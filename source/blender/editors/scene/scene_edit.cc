@@ -589,6 +589,9 @@ static void SCENE_OT_drop_scene_asset(wmOperatorType *ot)
 /** \name Registration
  * \{ */
 
+/* `scene_units.cc` */
+void SCENE_OT_units_setup(wmOperatorType *ot);
+
 void ED_operatortypes_scene()
 {
   WM_operatortype_append(SCENE_OT_new);
@@ -597,6 +600,7 @@ void ED_operatortypes_scene()
   WM_operatortype_append(SCENE_OT_new_sequencer_scene);
 
   WM_operatortype_append(SCENE_OT_drop_scene_asset);
+  WM_operatortype_append(SCENE_OT_units_setup);
 }
 
 /** \} */

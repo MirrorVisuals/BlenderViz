@@ -13,6 +13,7 @@ set(INC_SYS
 set(SRC
   scene_edit.cc
   scene_fps.cc
+  scene_units.cc
 )
 
 set(LIB

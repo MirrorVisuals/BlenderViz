@@ -43,6 +43,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - **Push:** the local commits are not pushed. Ask the user before pushing.
 
 ## Done (recent)
+- **Units Setup:** a System Unit ("1 Unit = N mm/cm/m/km/in/ft/yd/mi", drives `scale_length`) in the Units panel, a Units Setup dialog (`SCENE_OT_units_setup`, `editors/scene/scene_units.cc`, also in View menu) with a precision-from-origin readout, and the viewport grid/snapping now built on the chosen display length unit. Test: `units_setup_check.py`.
 - `1c8a1572bbc` Web Page export (File > Export > Web Page, `wm.web_export`, C++ in `source/blender/io/web`): glTF scene + real-time WebGPU page (WebGL 2 fallback); lights and shadows, Principled materials, HDRI world, scene camera; orbit and walk, toolbar, click-for-info (`web_info` property). Test: `check_logs\web_export_check.py`.
 - Clone and Align (Object menu, `object.clone_align`, C++): select sources, click destinations, Enter; redo panel aligns position (pivot/center, local offset), orientation (per axis, offset), scale, Copy/Instance, link to destination, keep/hide/delete destinations. Test: `clone_align_check.py`. Later: try the click-to-pick mode in the GUI more, a pick-by-name list.
 - Lighting toolbar (header + Lighting tab): Camera from View, a button per light and area shape, Light Lister, Camera Lister (`30bc2f23207`); Dome Light with Infinite / Finite / Ground Projection in the Cycles kernel (`f605aa3aa5c`), Shadow Catcher Ground (`b0f9791a83b`); Material Preset dropdown (34 presets, C++ node setups).

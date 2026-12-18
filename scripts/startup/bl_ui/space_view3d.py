@@ -1481,6 +1481,7 @@ class VIEW3D_MT_view(Menu):
         layout.operator("view3d.view_persportho", text="Perspective/Orthographic")
         layout.menu("VIEW3D_MT_view_local")
         layout.prop(view, "show_viewer", text="Viewer Node")
+        layout.operator("scene.units_setup", text="Units Setup...")
 
         layout.separator()
 

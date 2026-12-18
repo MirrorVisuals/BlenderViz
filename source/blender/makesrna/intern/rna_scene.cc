@@ -6,6 +6,7 @@
  * \ingroup RNA
  */
 
+#include <algorithm>
 #include <cstdlib>
 
 #include "DNA_curve_types.h"
@@ -521,6 +522,19 @@ const EnumPropertyItem rna_enum_views_format_multiview_items[] = {
 #undef R_IMF_VIEWS_ENUM_IND
 #undef R_IMF_VIEWS_ENUM_S3D
 #undef R_IMF_VIEWS_ENUM_MV
+
+const EnumPropertyItem rna_enum_unit_system_length_items[] = {
+    {USER_SYSTEM_UNIT_MILLIMETERS, "MILLIMETERS", 0, "Millimeters", ""},
+    {USER_SYSTEM_UNIT_CENTIMETERS, "CENTIMETERS", 0, "Centimeters", ""},
+    {USER_SYSTEM_UNIT_METERS, "METERS", 0, "Meters", ""},
+    {USER_SYSTEM_UNIT_KILOMETERS, "KILOMETERS", 0, "Kilometers", ""},
+    RNA_ENUM_ITEM_SEPR,
+    {USER_SYSTEM_UNIT_INCHES, "INCHES", 0, "Inches", ""},
+    {USER_SYSTEM_UNIT_FEET, "FEET", 0, "Feet", ""},
+    {USER_SYSTEM_UNIT_YARDS, "YARDS", 0, "Yards", ""},
+    {USER_SYSTEM_UNIT_MILES, "MILES", 0, "Miles", ""},
+    {0, nullptr, 0, nullptr, nullptr},
+};
 
 const EnumPropertyItem rna_enum_stereo3d_display_items[] = {
     {S3D_DISPLAY_ANAGLYPH,
@@ -3279,6 +3293,28 @@ static void rna_UnitSettings_system_update(Main * /*bmain*/, Scene *scene, Point
   }
 }
 
+static float rna_UnitSettings_system_unit_value_get(PointerRNA *ptr)
+{
+  const UnitSettings *unit = static_cast<const UnitSettings *>(ptr->data);
+  return float(double(unit->scale_length) / BKE_unit_system_unit_scalar(unit->system_unit));
+}
+
+static void rna_UnitSettings_system_unit_value_set(PointerRNA *ptr, float value)
+{
+  UnitSettings *unit = static_cast<UnitSettings *>(ptr->data);
+  const double scale = double(value) * BKE_unit_system_unit_scalar(unit->system_unit);
+  unit->scale_length = float(std::clamp(scale, 1e-9, 1e+9));
+}
+
+static void rna_UnitSettings_system_unit_set(PointerRNA *ptr, int value)
+{
+  /* Keep the number the user typed and change what it means: "1 unit = 1 m" -> "1 unit = 1 in". */
+  UnitSettings *unit = static_cast<UnitSettings *>(ptr->data);
+  const float unit_value = rna_UnitSettings_system_unit_value_get(ptr);
+  unit->system_unit = char(value);
+  rna_UnitSettings_system_unit_value_set(ptr, unit_value);
+}
+
 static std::optional<std::string> rna_UnitSettings_path(const PointerRNA * /*ptr*/)
 {
   return "unit_settings";
@@ -5158,6 +5194,29 @@ static void rna_def_unit_settings(BlenderRNA *brna)
       " respectively can be used to avoid numerical precision problems");
   RNA_def_property_range(prop, 1e-9f, 1e+9f);
   RNA_def_property_ui_range(prop, 0.001, 100.0, 0.1, 6);
+  RNA_def_property_update(prop, NC_WINDOW, nullptr);
+
+  prop = RNA_def_property(srna, "system_unit", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_unit_system_length_items);
+  RNA_def_property_enum_funcs(prop, nullptr, "rna_UnitSettings_system_unit_set", nullptr);
+  RNA_def_property_ui_text(prop,
+                           "System Unit",
+                           "Real-world length that one internal unit represents. "
+                           "Display values, snapping and the viewport grid follow it");
+  RNA_def_property_update(prop, NC_WINDOW, nullptr);
+
+  prop = RNA_def_property(srna, "system_unit_value", PROP_FLOAT, PROP_UNSIGNED);
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_float_funcs(prop,
+                               "rna_UnitSettings_system_unit_value_get",
+                               "rna_UnitSettings_system_unit_value_set",
+                               nullptr);
+  RNA_def_property_range(prop, 1e-9f, 1e+9f);
+  RNA_def_property_ui_range(prop, 0.001, 1000.0, 0.1, 6);
+  RNA_def_property_ui_text(prop,
+                           "1 Unit",
+                           "How many system units one internal unit is "
+                           "(drives the unit scale)");
   RNA_def_property_update(prop, NC_WINDOW, nullptr);
 
   prop = RNA_def_property(srna, "use_separate", PROP_BOOLEAN, PROP_NONE);

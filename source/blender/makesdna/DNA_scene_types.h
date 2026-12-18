@@ -2535,6 +2535,23 @@ enum eUnit_RotationSystem : char {
   USER_UNIT_ROT_RADIANS = 2,
 };
 
+/**
+ * #UnitSettings::system_unit
+ * The real-world length that one internal (Blender) unit represents.
+ * Together with the system unit value it defines #UnitSettings::scale_length.
+ * Zero (meters) keeps older files unchanged.
+ */
+enum eUnit_SystemLength : char {
+  USER_SYSTEM_UNIT_METERS = 0,
+  USER_SYSTEM_UNIT_MILLIMETERS = 1,
+  USER_SYSTEM_UNIT_CENTIMETERS = 2,
+  USER_SYSTEM_UNIT_KILOMETERS = 3,
+  USER_SYSTEM_UNIT_INCHES = 4,
+  USER_SYSTEM_UNIT_FEET = 5,
+  USER_SYSTEM_UNIT_YARDS = 6,
+  USER_SYSTEM_UNIT_MILES = 7,
+};
+
 /** Display/Editing unit options for each scene. */
 struct UnitSettings {
 
@@ -2557,7 +2574,9 @@ struct UnitSettings {
   char time_unit = 0;
   char temperature_unit = 0;
 
-  char _pad[4] = {};
+  /** #eUnit_SystemLength: unit the system unit value is expressed in. */
+  char system_unit = 0;
+  char _pad[3] = {};
 };
 
 /** \} */
