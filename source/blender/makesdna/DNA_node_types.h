@@ -2713,6 +2713,9 @@ struct NodeTexSky {
   float cumulus_evolution = 0;
   /** Time-lapse: how many seconds of sky go by per second of the animation (0 read as 1). */
   float cloud_time_lapse = 0;
+  /** Wind of the cirrus (m/s), their own: they are far higher up. */
+  float cirrus_wind_speed = 0;
+  char _pad_wind[4] = {};
 };
 
 struct NodeTexImage {

@@ -242,6 +242,15 @@ scene.frame_set(60)
 wind_60 = render("wind_60")
 check(difference(wind_1, wind_60) > 1e-3, "with wind the clouds move as the frames go by")
 sky.cloud_wind_speed = 0.0
+sky.use_cumulus = False
+sky.cirrus_wind_speed = 30.0
+scene.frame_set(1)
+cirrus_1 = render("cirrus_wind_1")
+scene.frame_set(60)
+cirrus_60 = render("cirrus_wind_60")
+check(difference(cirrus_1, cirrus_60) > 1e-4, "the cirrus have their own wind")
+sky.cirrus_wind_speed = 0.0
+sky.use_cumulus = True
 sky.cumulus_evolution = 1.0
 scene.frame_set(1)
 evo_1 = render("evolve_1")

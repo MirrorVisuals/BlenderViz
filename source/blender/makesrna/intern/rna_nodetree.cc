@@ -5911,8 +5911,16 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_ui_range(prop, 0.0f, 60.0f, 10, 1);
   RNA_def_property_ui_text(prop,
                            "Wind Speed",
-                           "How fast the clouds drift as the animation plays (cumulus, m/s; the "
-                           "cirrus higher up move 3 times as fast). 0: still");
+                           "How fast the cumulus drift as the animation plays (m/s). 0: still");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "cirrus_wind_speed", PROP_FLOAT, PROP_VELOCITY);
+  RNA_def_property_range(prop, 0.0f, 150.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 60.0f, 10, 1);
+  RNA_def_property_ui_text(prop,
+                           "Wind Speed",
+                           "How fast the cirrus drift as the animation plays (m/s). Far higher up "
+                           "than the cumulus, so even a stronger wind looks slower. 0: still");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   prop = RNA_def_property(srna, "cumulus_evolution", PROP_FLOAT, PROP_FACTOR);

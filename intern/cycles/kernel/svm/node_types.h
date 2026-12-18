@@ -924,6 +924,8 @@ struct SVMNodeTexSkyCumulusData {
   float sun_top_z;
   /* Shape change with the scene time: shift of the shape noise (its units). */
   float evolve;
+  /* With Evolution (1) each cloud forms and dissolves over its lifetime, 0 without. */
+  float life;
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);
