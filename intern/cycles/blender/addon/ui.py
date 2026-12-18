@@ -2254,6 +2254,7 @@ class CYCLES_WORLD_PT_cumulus(CyclesButtonsPanel, Panel):
         col = layout.column(align=True)
         col.prop(sky, "cumulus_altitude")
         col.prop(sky, "cumulus_thickness")
+        layout.prop(sky, "use_cloud_shadows")
         col = layout.column(align=True)
         col.prop(sky, "cloud_wind_speed")
         col.prop(sky, "cloud_direction", text="Wind Direction")

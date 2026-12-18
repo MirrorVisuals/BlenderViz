@@ -79,6 +79,7 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA
       ui::Layout &col2 = layout.column(true);
       col2.prop(ptr, "cumulus_altitude", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       col2.prop(ptr, "cumulus_thickness", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      layout.prop(ptr, "use_cloud_shadows", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       ui::Layout &col3 = layout.column(true);
       col3.prop(ptr, "cloud_wind_speed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       col3.prop(ptr, "cumulus_evolution", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);

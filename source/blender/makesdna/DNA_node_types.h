@@ -2684,7 +2684,10 @@ struct NodeTexSky {
   float cloud_time_lapse = 0;
   /** Wind of the cirrus (m/s), their own: they are far higher up. */
   float cirrus_wind_speed = 0;
-  char _pad_wind[4] = {};
+  /** The cumulus seen from each point of the scene: they cast shadows on it (and shift with
+   * the camera). */
+  char use_cloud_shadows = 0;
+  char _pad_wind[3] = {};
 };
 
 struct NodeTexImage {
