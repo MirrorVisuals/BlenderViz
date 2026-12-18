@@ -25,6 +25,7 @@
 #include "BLI_listbase.hh"
 
 #include "BKE_appdir.hh"
+#include "BKE_scene.hh"
 #include "BKE_duplilist.hh"
 #include "BKE_node.hh"
 #include "BKE_node_runtime.hh"
@@ -1163,6 +1164,13 @@ static ShaderNode *add_node(Scene *scene,
     sky->set_cumulus_altitude(storage.cumulus_altitude);
     sky->set_cumulus_thickness(storage.cumulus_thickness);
     sky->set_cumulus_density(storage.cumulus_density);
+    sky->set_cloud_wind_speed(storage.cloud_wind_speed);
+    sky->set_cumulus_evolution(storage.cumulus_evolution);
+    /* The scene time, only when it moves the clouds (else the shader would change every frame). */
+    sky->set_cloud_time((storage.cloud_wind_speed > 0.0f || storage.cumulus_evolution > 0.0f) ?
+                            BKE_scene_frame_get(&b_scene) * b_scene.r.frs_sec_base /
+                                float(b_scene.r.frs_sec) :
+                            0.0f);
     /* The simulated cumulus field that comes with BlenderViz. */
     static const string les_path = []() {
       const std::optional<std::string> dir = blender::BKE_appdir_folder_id(blender::BLENDER_SYSTEM_SCRIPTS,

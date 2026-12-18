@@ -2706,7 +2706,12 @@ struct NodeTexSky {
   float cloud_cell_size = 0;
   /** Cumulus gathered in groups with open sky between, 0..1 (0: spread evenly). */
   float cumulus_clusters = 0;
-  char _pad_clusters[4] = {};
+  /** Wind: how fast the cumulus drift (m/s, the cirrus higher up 3 times as fast) toward the
+   * wind direction (cloud_direction), and how fast the cumulus change shape, 0..1. Animated by
+   * the scene time. */
+  float cloud_wind_speed = 0;
+  float cumulus_evolution = 0;
+  char _pad_wind[4] = {};
 };
 
 struct NodeTexImage {

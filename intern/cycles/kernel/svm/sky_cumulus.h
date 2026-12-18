@@ -383,7 +383,11 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   const float grad = cirrus_smoothstep(0.0f, 0.07f, h) * (1.0f - cirrus_smoothstep(0.55f, 1.0f, h));
   /* Perlin-Worley heaps, a few hundred metres to a kilometre across. */
   const float S = 1.6f * kv;
-  const float3 q = make_float3(p.x + lean + 0.45f * T * wx, p.y + 0.45f * T * wy, p.z) / S;
+  /* The shapes change with the scene time (`evolve`): the noise slides through them upward. */
+  const float3 q = make_float3(p.x + lean + 0.45f * T * wx,
+                               p.y + 0.45f * T * wy,
+                               p.z - c.evolve * S) /
+                   S;
   const float4 s = cumulus_noise(kg, sd, c.noise_id, q);
   float base = saturatef(cumulus_remap(s.x - 0.3f * (1.0f - s.y), 0.15f, 0.65f, 0.0f, 1.0f));
   /* A closed deck has no gaps between the heaps: they sit on a continuous layer. */

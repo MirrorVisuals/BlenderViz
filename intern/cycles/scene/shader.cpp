@@ -591,6 +591,12 @@ void ShaderManager::device_update_pre(Device * /*device*/,
         else if (node->special_type == SHADER_SPECIAL_TYPE_SCENE_TIME) {
           shader->has_time_dependency = true;
         }
+        else if (node->type == SkyTextureNode::get_node_type() &&
+                 static_cast<const SkyTextureNode *>(node)->is_animated())
+        {
+          /* BlenderViz: clouds moved by the wind. */
+          shader->has_time_dependency = true;
+        }
       }
     }
 
