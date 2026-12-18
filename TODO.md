@@ -65,6 +65,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - `67e363843d1` People: no foot sliding when standing or stepping round each other (body turns into the sidestep).
 - `b5aac7adf3e` Junction turns: eased entry (steering winds on), speed from the tightest point (right turns 0.42 g -> 0.26 g), turning-across cars hold oncoming lanes until clear.
 - `707cd241b59` Body lean on the suspension (bends, braking), smooth heading through turns (48-point paths).
+- `34dbda90c94` Cirrus have their own Wind Speed; with Evolution cumulus form and dissolve as they drift.
 - `91e1d401d21` Clouds Time Lapse setting; Evolution also forms and dissolves cumulus.
 - `17bb8e23bfb` Animated clouds: Wind Speed and Evolution (cumulus billow and change shape), driven by the scene time.
 - `df38a107139` Cumulus base height default 1500 m (was 8000 m); Coverage 1 now closes the whole sky (overcast).
