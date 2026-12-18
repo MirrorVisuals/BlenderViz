@@ -61,16 +61,6 @@ class SCENE_PT_scene(SceneButtonsPanel, Panel):
         layout.prop(scene, "active_clip", text="Active Clip")
 
 
-def draw_system_unit_row(layout, unit):
-    """"1 Unit = [value] [unit]" on one line, lined up with property-split rows."""
-    split = layout.split(factor=0.4)
-    split.alignment = 'RIGHT'
-    split.label(text="1 Unit =")
-    row = split.row(align=True)
-    row.prop(unit, "system_unit_value", text="")
-    row.prop(unit, "system_unit", text="")
-
-
 class SCENE_PT_unit(SceneButtonsPanel, Panel):
     bl_label = "Units"
     bl_options = {'DEFAULT_CLOSED'}
