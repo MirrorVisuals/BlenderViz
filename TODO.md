@@ -31,7 +31,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
   - Biscay 2026-05-30 works (`check_logs\biscay`): band 10 gain 0.35, floor at the 45th percentile (else overcast), overhead at a partly cloudy spot (4430, 3630). Shipped as Cirrus Wide. Its overhead is still soft (band 10 is 60 m); the Z-Image repaint did not help (soft, plus a few drawn-looking hooks).
   - The 2026 products read band 10 about 0.1 above zero everywhere; the old Browser exports did not. Worth checking before more scenes.
   - True cirrocumulus is too small for 20 m data; the mackerel cells are low cloud shrunk 3x (about 3 degrees).
-- **Cumulus:** crisper shapes up close. The low parts of tall clouds could be darker (shadow from the clouds below).
+- **Cumulus:** crisper shapes up close. Lighting left after the reference fit: backlit dense clouds a little bright, the bottoms facing the sun about 1.5x bright at low density (the ground light term).
 - **Groups:**
   - An appended group brings only its box.
   - An open group looks the same as a closed one.
@@ -65,6 +65,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - `67e363843d1` People: no foot sliding when standing or stepping round each other (body turns into the sidestep).
 - `b5aac7adf3e` Junction turns: eased entry (steering winds on), speed from the tightest point (right turns 0.42 g -> 0.26 g), turning-across cars hold oncoming lanes until clear.
 - `707cd241b59` Body lean on the suspension (bends, braking), smooth heading through turns (48-point paths).
+- `359e47be9fc` Cumulus lighting fitted to a path-traced reference (`tests/python/cumulus_reference.py`); default Density 0.4.
 - `34dbda90c94` Cirrus have their own Wind Speed; with Evolution cumulus form and dissolve as they drift.
 - `91e1d401d21` Clouds Time Lapse setting; Evolution also forms and dissolves cumulus.
 - `17bb8e23bfb` Animated clouds: Wind Speed and Evolution (cumulus billow and change shape), driven by the scene time.
