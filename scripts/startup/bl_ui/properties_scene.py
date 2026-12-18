@@ -87,6 +87,7 @@ class SCENE_PT_unit(SceneButtonsPanel, Panel):
 
         col = layout.column()
         col.enabled = unit.system != 'NONE'
+        col.prop(unit, "scale_length")
         col.prop(unit, "use_separate")
 
         col = layout.column()
@@ -98,19 +99,7 @@ class SCENE_PT_unit(SceneButtonsPanel, Panel):
         subcol.prop(unit, "time_unit", text="Time")
         subcol.prop(unit, "temperature_unit", text="Temperature")
 
-
-class SCENE_PT_unit_system(SceneButtonsPanel, Panel):
-    bl_label = "System Unit"
-    bl_parent_id = "SCENE_PT_unit"
-
-    def draw(self, context):
-        layout = self.layout
-        unit = context.scene.unit_settings
-
-        col = layout.column()
-        col.enabled = unit.system != 'NONE'
-        draw_system_unit_row(col, unit)
-
+        layout.separator()
         layout.operator("scene.units_setup", text="Units Setup...")
 
 
@@ -498,7 +487,6 @@ classes = (
     SCENE_PT_context_scene,
     SCENE_PT_scene,
     SCENE_PT_unit,
-    SCENE_PT_unit_system,
     SCENE_PT_physics,
     SCENE_PT_simulation,
     SCENE_PT_keying_sets,
