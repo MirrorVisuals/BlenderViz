@@ -113,6 +113,12 @@ double BKE_unit_closest_scalar(double value, int system, int type);
 double BKE_unit_base_scalar(int system, int type);
 
 /**
+ * Length in meters of a system unit type (#eUnit_SystemLength).
+ * The scene's unit scale is `system unit value * this`.
+ */
+double BKE_unit_system_unit_scalar(int system_unit);
+
+/**
  * \return true is the unit system exists.
  */
 bool BKE_unit_is_valid(int system, int type);

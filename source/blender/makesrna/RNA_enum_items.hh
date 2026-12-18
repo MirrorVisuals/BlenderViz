@@ -79,6 +79,7 @@ DEF_ENUM(rna_enum_views_format_items)
 DEF_ENUM(rna_enum_views_format_multilayer_items)
 DEF_ENUM(rna_enum_views_format_multiview_items)
 DEF_ENUM(rna_enum_stereo3d_display_items)
+DEF_ENUM(rna_enum_unit_system_length_items)
 DEF_ENUM(rna_enum_stereo3d_anaglyph_type_items)
 DEF_ENUM(rna_enum_stereo3d_interlace_type_items)
 

@@ -2558,6 +2558,29 @@ double BKE_unit_closest_scalar(double value, int system, int type)
   return unit->scalar;
 }
 
+double BKE_unit_system_unit_scalar(const int system_unit)
+{
+  switch (eUnit_SystemLength(system_unit)) {
+    case USER_SYSTEM_UNIT_MILLIMETERS:
+      return 0.001;
+    case USER_SYSTEM_UNIT_CENTIMETERS:
+      return 0.01;
+    case USER_SYSTEM_UNIT_KILOMETERS:
+      return 1000.0;
+    case USER_SYSTEM_UNIT_INCHES:
+      return 0.0254;
+    case USER_SYSTEM_UNIT_FEET:
+      return 0.3048;
+    case USER_SYSTEM_UNIT_YARDS:
+      return 0.9144;
+    case USER_SYSTEM_UNIT_MILES:
+      return 1609.344;
+    case USER_SYSTEM_UNIT_METERS:
+      break;
+  }
+  return 1.0;
+}
+
 double BKE_unit_base_scalar(int system, int type)
 {
   const bUnitCollection *usys = unit_get_system(system, type);

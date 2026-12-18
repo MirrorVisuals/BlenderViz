@@ -702,6 +702,19 @@ float ED_view3d_grid_scale(const Scene *scene, const View3D *v3d, const char **r
 }
 
 #define STEPS_LEN 8
+/**
+ * Index of the length unit the grid is built on: the display length unit when one is chosen,
+ * otherwise the unit system's base unit (meters / feet).
+ */
+static int view3d_grid_unit_index(const Scene *scene, const void *usys, const int len)
+{
+  const int length_unit = scene->unit.length_unit;
+  if (length_unit != USER_UNIT_ADAPTIVE && length_unit >= 0 && length_unit < len) {
+    return length_unit;
+  }
+  return BKE_unit_base_get(usys);
+}
+
 static void view3d_grid_steps_ex(const Scene *scene,
                                  const View3D *v3d,
                                  const RegionView3D *rv3d,
@@ -717,8 +730,8 @@ static void view3d_grid_steps_ex(const Scene *scene,
 
   if (usys) {
     if (rv3d->view == RV3D_VIEW_USER) {
-      /* Skip steps */
-      len = BKE_unit_base_get(usys) + 1;
+      /* Skip steps smaller than the grid unit (the display unit when one is set). */
+      len = view3d_grid_unit_index(scene, usys, len) + 1;
     }
 
     grid_scale /= scene->unit.scale_length;

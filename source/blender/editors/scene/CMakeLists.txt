@@ -18,6 +18,7 @@ set(SRC
   scene_compositor.cc
   scene_edit.cc
   scene_fps.cc
+  scene_units.cc
 )
 
 set(LIB
