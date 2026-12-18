@@ -942,6 +942,8 @@ struct SVMNodeTexSkyCumulusData {
    * below (sunlit ground, horizon) against the sky above. */
   float ms_g;
   float amb_low;
+  /* Cloud Shadows: the clouds seen from the shading point (the ray's origin), not the origin. */
+  int use_eye;
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);

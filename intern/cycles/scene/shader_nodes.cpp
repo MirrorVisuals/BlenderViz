@@ -1032,6 +1032,7 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
       .amb_gain = light[5],
       .ms_g = light[6],
       .amb_low = light[7],
+      .use_eye = use_cloud_shadows ? 1 : 0,
   };
 }
 
@@ -1191,6 +1192,7 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_FLOAT(cumulus_density, "Cumulus Density", 0.4f);
   SOCKET_FLOAT(cloud_wind_speed, "Cloud Wind Speed", 0.0f);
   SOCKET_FLOAT(cirrus_wind_speed, "Cirrus Wind Speed", 0.0f);
+  SOCKET_BOOLEAN(use_cloud_shadows, "Cloud Shadows", false);
   SOCKET_FLOAT(cumulus_evolution, "Cumulus Evolution", 0.0f);
   SOCKET_FLOAT(cloud_time, "Cloud Time", 0.0f);
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);

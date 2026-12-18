@@ -5860,6 +5860,14 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   /* BlenderViz: cumulus clouds. */
+  prop = RNA_def_property(srna, "use_cloud_shadows", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_cloud_shadows", 1);
+  RNA_def_property_ui_text(prop,
+                           "Cloud Shadows",
+                           "The cumulus cast shadows on the scene, drifting with them (the sky is "
+                           "seen from each point of the scene, not from one spot). Cycles");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
   prop = RNA_def_property(srna, "use_cumulus", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "use_cumulus", 1);
   RNA_def_property_ui_text(prop,

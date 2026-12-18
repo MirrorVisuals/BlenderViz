@@ -229,6 +229,7 @@ class SkyTextureNode : public TextureNode {
   /* BlenderViz: wind (m/s at the cumulus), shape change (0..1), and the scene time (s). */
   NODE_SOCKET_API(float, cloud_wind_speed)
   NODE_SOCKET_API(float, cirrus_wind_speed)
+  NODE_SOCKET_API(bool, use_cloud_shadows)
   NODE_SOCKET_API(float, cumulus_evolution)
   NODE_SOCKET_API(float, cloud_time)
   /* Wind or shape change: the sky changes with the scene time. */

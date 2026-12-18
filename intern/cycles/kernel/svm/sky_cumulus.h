@@ -561,7 +561,15 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     return sky_rgb;
   }
   const float earth = c.earth_radius;
-  const float t0 = cumulus_distance_to(dir.z, c.base, earth);
+  /* Cloud Shadows: seen from the point the ray starts at (km), so a point under a cloud sees
+   * the sun behind it. The sky baked for sampling stays seen from the origin. */
+  float3 eye = zero_float3();
+  if (c.use_eye && !(path_flag & PATH_RAY_IMPORTANCE_BAKE)) {
+    eye = sd->ray_P * 0.001f;
+    eye.z = fminf(eye.z, c.base - 0.05f);
+  }
+  const float base_above = c.base - eye.z;
+  const float t0 = cumulus_distance_to(dir.z, base_above, earth);
   /* Far away the layer is a thin line in the haze. */
   const float max_distance = 400.0f;
   if (t0 > max_distance) {
@@ -573,7 +581,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   const float top = (c.stamp_id >= 0) ? fmaxf(c.thickness, 2.0f * c.stamp_size + 0.4f) :
                     (c.les_id >= 0)   ? fmaxf(c.thickness, 2.2f * cumulus_height_scale(c.les_tile / 6.4f)) :
                                         c.thickness;
-  const float t1 = fminf(cumulus_distance_to(dir.z, c.base + top, earth), t0 + 22.0f * fmaxf(1.0f, cumulus_height_scale(c.les_tile / 6.4f) * 0.5f));
+  const float t1 = fminf(cumulus_distance_to(dir.z, base_above + top, earth), t0 + 22.0f * fmaxf(1.0f, cumulus_height_scale(c.les_tile / 6.4f) * 0.5f));
 
   /* Full detail, except where the sky is baked for sampling the light it casts. */
   const bool camera = (path_flag & PATH_RAY_IMPORTANCE_BAKE) == 0;
@@ -606,8 +614,9 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     const float t = t0 + (float(i) + jitter) * dt;
     float3 p = dir * t;
     p.z = t * dir.z + t * t * (1.0f - dir.z * dir.z) / (2.0f * earth);
-    p.x += c.offset_x;
-    p.y += c.offset_y;
+    p.x += c.offset_x + eye.x;
+    p.y += c.offset_y + eye.y;
+    p.z += eye.z;
     /* Edges no sharper than a step can resolve. */
     /* The simulated field carries its own coverage and heights. */
     const float2 weather = (c.les_id >= 0 || c.stamp_id >= 0) ? make_float2(1.0f, 0.75f) :

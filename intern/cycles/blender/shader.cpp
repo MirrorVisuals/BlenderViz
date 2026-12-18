@@ -1166,6 +1166,7 @@ static ShaderNode *add_node(Scene *scene,
     sky->set_cumulus_density(storage.cumulus_density);
     sky->set_cloud_wind_speed(storage.cloud_wind_speed);
     sky->set_cirrus_wind_speed(storage.cirrus_wind_speed);
+    sky->set_use_cloud_shadows(storage.use_cloud_shadows);
     sky->set_cumulus_evolution(storage.cumulus_evolution);
     /* The scene time, only when it moves the clouds (else the shader would change every frame). */
     sky->set_cloud_time((storage.cloud_wind_speed > 0.0f || storage.cirrus_wind_speed > 0.0f ||

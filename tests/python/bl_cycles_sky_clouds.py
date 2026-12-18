@@ -267,6 +267,37 @@ sky.cumulus_evolution = 0.0
 scene.frame_set(1)
 sky.use_cumulus = False
 
+print("Cloud shadows")
+# Looking straight down at 20 km of grey ground under broken cumulus, the sun high.
+bpy.ops.mesh.primitive_plane_add(size=20000.0, location=(0.0, 0.0, 0.0))
+ground = bpy.context.active_object
+sky.use_clouds = False
+sky.use_cumulus = True
+sky.cumulus_coverage = 0.5
+sky.sun_elevation = math.radians(60.0)
+cam_obj = bpy.context.scene.camera
+saved = (tuple(cam_obj.location), tuple(cam_obj.rotation_euler), cam_obj.data.lens)
+saved_type = cam_obj.data.type
+cam_obj.location = (0.0, 0.0, 1000.0)
+cam_obj.rotation_euler = (0.0, 0.0, 0.0)
+cam_obj.data.type = 'ORTHO'
+cam_obj.data.ortho_scale = 20000.0
+cam_obj.data.clip_end = 5000.0
+sky.cumulus_coverage = 0.6
+flat = render("ground_no_shadows")
+sky.use_cloud_shadows = True
+shaded = render("ground_shadows")
+def spread(px):
+    v = [px[i] + px[i + 1] + px[i + 2] for i in range(0, len(px), 4)]
+    m = sum(v) / len(v)
+    return (sum((x - m) ** 2 for x in v) / len(v)) ** 0.5 / max(m, 1e-6)
+check(spread(shaded) > 2.0 * spread(flat) + 0.02, "with Cloud Shadows the cumulus shade parts of the ground")
+check(mean(shaded, 1) < mean(flat, 1), "the shadows darken the ground")
+sky.use_cloud_shadows = False
+cam_obj.location, cam_obj.rotation_euler, cam_obj.data.lens = saved
+cam_obj.data.type = saved_type
+bpy.data.objects.remove(ground)
+
 print()
 if failures:
     print("{:d} FAILED:".format(len(failures)))
