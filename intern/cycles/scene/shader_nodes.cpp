@@ -4,6 +4,9 @@
 
 #include "shader_nodes.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "kernel/svm/node_types.h"
 #include "kernel/svm/types.h"
 #include "kernel/types.h"
@@ -974,6 +977,21 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
   sun_irradiance_at(altitude + base, sun);
   sun_irradiance_at(altitude + base + thickness, sun_top);
   const float size = max(cumulus_size, 0.05f);
+  /* The light, fitted to a path-traced volume (tests/python/cumulus_reference.py); for fitting,
+   * BLENDERVIZ_CUMULUS_LIGHT="ss,ms,a,b,depth,amb,g,low" overrides it. */
+  float light[8] = {1.0f, 2.0f, 0.55f, 0.3f, 0.35f, 7.0f, 0.01f, 0.4f};
+  if (const char *env = getenv("BLENDERVIZ_CUMULUS_LIGHT")) {
+    sscanf(env,
+           "%f,%f,%f,%f,%f,%f,%f,%f",
+           &light[0],
+           &light[1],
+           &light[2],
+           &light[3],
+           &light[4],
+           &light[5],
+           &light[6],
+           &light[7]);
+  }
   return SVMNodeTexSkyCumulusData{
       .sun_x = sun[0],
       .sun_y = sun[1],
@@ -1005,6 +1023,15 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
       /* Shapes change in about 10 minutes, the billows on them faster. */
       .evolve = max(cumulus_evolution, 0.0f) * cloud_time / 1200.0f,
       .life = (cumulus_evolution > 0.0f) ? 1.0f : 0.0f,
+      .test_shape = (getenv("BLENDERVIZ_CUMULUS_TEST") != nullptr) ? 1 : 0,
+      .ss_gain = light[0],
+      .ms_gain = light[1],
+      .ms_a = light[2],
+      .ms_b = light[3],
+      .ms_depth = light[4],
+      .amb_gain = light[5],
+      .ms_g = light[6],
+      .amb_low = light[7],
   };
 }
 
@@ -1161,7 +1188,7 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_FLOAT(cumulus_clusters, "Cumulus Clusters", 1.0f);
   SOCKET_FLOAT(cumulus_altitude, "Cumulus Altitude", 1500.0f);
   SOCKET_FLOAT(cumulus_thickness, "Cumulus Thickness", 2200.0f);
-  SOCKET_FLOAT(cumulus_density, "Cumulus Density", 0.06f);
+  SOCKET_FLOAT(cumulus_density, "Cumulus Density", 0.4f);
   SOCKET_FLOAT(cloud_wind_speed, "Cloud Wind Speed", 0.0f);
   SOCKET_FLOAT(cirrus_wind_speed, "Cirrus Wind Speed", 0.0f);
   SOCKET_FLOAT(cumulus_evolution, "Cumulus Evolution", 0.0f);
