@@ -61,6 +61,16 @@ class SCENE_PT_scene(SceneButtonsPanel, Panel):
         layout.prop(scene, "active_clip", text="Active Clip")
 
 
+def draw_system_unit_row(layout, unit):
+    """"1 Unit = [value] [unit]" on one line, lined up with property-split rows."""
+    split = layout.split(factor=0.4)
+    split.alignment = 'RIGHT'
+    split.label(text="1 Unit =")
+    row = split.row(align=True)
+    row.prop(unit, "system_unit_value", text="")
+    row.prop(unit, "system_unit", text="")
+
+
 class SCENE_PT_unit(SceneButtonsPanel, Panel):
     bl_label = "Units"
     bl_options = {'DEFAULT_CLOSED'}
@@ -73,15 +83,10 @@ class SCENE_PT_unit(SceneButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        layout.operator("scene.units_setup", text="Units Setup...", icon='PREFERENCES')
-
         layout.prop(unit, "system")
 
         col = layout.column()
         col.enabled = unit.system != 'NONE'
-        row = col.row(align=True, heading="System Unit")
-        row.prop(unit, "system_unit_value", text="")
-        row.prop(unit, "system_unit", text="")
         col.prop(unit, "use_separate")
 
         col = layout.column()
@@ -92,6 +97,21 @@ class SCENE_PT_unit(SceneButtonsPanel, Panel):
         subcol.prop(unit, "mass_unit", text="Mass")
         subcol.prop(unit, "time_unit", text="Time")
         subcol.prop(unit, "temperature_unit", text="Temperature")
+
+
+class SCENE_PT_unit_system(SceneButtonsPanel, Panel):
+    bl_label = "System Unit"
+    bl_parent_id = "SCENE_PT_unit"
+
+    def draw(self, context):
+        layout = self.layout
+        unit = context.scene.unit_settings
+
+        col = layout.column()
+        col.enabled = unit.system != 'NONE'
+        draw_system_unit_row(col, unit)
+
+        layout.operator("scene.units_setup", text="Units Setup...")
 
 
 class SceneKeyingSetsPanel:
@@ -478,6 +498,7 @@ classes = (
     SCENE_PT_context_scene,
     SCENE_PT_scene,
     SCENE_PT_unit,
+    SCENE_PT_unit_system,
     SCENE_PT_physics,
     SCENE_PT_simulation,
     SCENE_PT_keying_sets,
