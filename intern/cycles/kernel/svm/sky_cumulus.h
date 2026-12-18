@@ -356,8 +356,11 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
    * about the same coverage overall. */
   const float GS = 8.3f * sqrtf(k); /* groups of a handful of clouds, at any size */
   const float cm = saturatef(0.5f + 0.6f * cirrus_fbm(p.x / GS, p.y / GS, 2, c.seed + 540u, 1e-6f));
-  const float cov = saturatef(c.coverage + 0.3f * wc * (1.0f - c.clusters) +
-                              c.clusters * (cm - 0.5f) * 1.3f);
+  /* Toward Coverage 1 the groups and clear patches close up into an overcast deck. */
+  const float closed = cirrus_smoothstep(0.85f, 1.0f, c.coverage);
+  const float clusters = c.clusters * (1.0f - closed);
+  const float cov = saturatef(c.coverage + 0.3f * wc * (1.0f - c.clusters) * (1.0f - closed) +
+                              clusters * (cm - 0.5f) * 1.3f);
   /* Scattered cumulus from the moment at 46% cover (thinned or swollen), toward a closed deck
    * the one at 96%. Stored as square roots. */
   const float a = cirrus_smoothstep(0.35f, 0.85f, cov);
@@ -365,7 +368,9 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   float top = mix(sqr(tp4.y), sqr(tp4.w), a) * (72.0f * 0.025f * kv); /* km above the base */
   const float th = clamp(0.32f - cov * 0.5f, 0.0f, 0.3f);
   fp = saturatef((fp - th - 0.05f) * 2.9f + (cov - 0.45f) * 0.5f);
-  fp *= mix(1.0f, cirrus_smoothstep(0.2f, 0.55f, cm), c.clusters);
+  fp *= mix(1.0f, cirrus_smoothstep(0.2f, 0.55f, cm), clusters);
+  fp = mix(fp, 1.0f, closed);
+  top = fmaxf(top, closed * 0.35f * kv);
   if (fp <= 1e-3f || top <= 0.02f) {
     return 0.0f;
   }
@@ -381,6 +386,8 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   const float3 q = make_float3(p.x + lean + 0.45f * T * wx, p.y + 0.45f * T * wy, p.z) / S;
   const float4 s = cumulus_noise(kg, sd, c.noise_id, q);
   float base = saturatef(cumulus_remap(s.x - 0.3f * (1.0f - s.y), 0.15f, 0.65f, 0.0f, 1.0f));
+  /* A closed deck has no gaps between the heaps: they sit on a continuous layer. */
+  base = fmaxf(base, closed * 0.85f * (1.0f - h));
   base *= grad;
   /* The footprint cuts the heaps; narrower toward the top (domes). */
   const float cv = fp * (1.0f - 0.45f * h * h);
