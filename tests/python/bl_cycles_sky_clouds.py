@@ -248,6 +248,12 @@ evo_1 = render("evolve_1")
 scene.frame_set(600)
 evo_600 = render("evolve_600")
 check(difference(evo_1, evo_600) > 1e-3, "with Evolution the cumulus change shape over time")
+check(abs(sky.cloud_time_lapse - 1.0) < 1e-6, "Time Lapse starts at real time")
+sky.cloud_time_lapse = 60.0
+scene.frame_set(10)
+lapse_10 = render("lapse_10")
+check(difference(evo_600, lapse_10) < 1e-6, "Time Lapse 60: frame 10 shows the sky of frame 600")
+sky.cloud_time_lapse = 1.0
 sky.cumulus_evolution = 0.0
 scene.frame_set(1)
 sky.use_cumulus = False

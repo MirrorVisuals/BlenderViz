@@ -2256,6 +2256,7 @@ class CYCLES_WORLD_PT_cumulus(CyclesButtonsPanel, Panel):
         col.prop(sky, "cloud_wind_speed")
         col.prop(sky, "cloud_direction", text="Wind Direction")
         col.prop(sky, "cumulus_evolution")
+        col.prop(sky, "cloud_time_lapse")
         col = layout.column(align=True)
         col.prop(sky, "cloud_offset", text="Offset")
         col.prop(sky, "cloud_seed", text="Seed")
