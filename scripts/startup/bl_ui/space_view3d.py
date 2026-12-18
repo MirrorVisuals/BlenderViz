@@ -6540,30 +6540,6 @@ class VIEW3D_PT_active_tool_duplicate(Panel, ToolActivePanelHelper):
         return context.area.type != 'VIEW_3D'
 
 
-class VIEW3D_PT_view3d_units(Panel):
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "View"
-    bl_label = "Units"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    def draw(self, context):
-        from bl_ui.properties_scene import draw_system_unit_row
-
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        unit = context.scene.unit_settings
-
-        layout.prop(unit, "system")
-        col = layout.column()
-        col.enabled = unit.system != 'NONE'
-        col.prop(unit, "length_unit", text="Length")
-        draw_system_unit_row(col, unit)
-
-        layout.operator("scene.units_setup", text="Units Setup...")
-
-
 class VIEW3D_PT_view3d_properties(Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -9646,7 +9622,6 @@ classes = (
     VIEW3D_PT_active_tool_duplicate,
     VIEW3D_PT_view3d_properties,
     VIEW3D_PT_view3d_lock,
-    VIEW3D_PT_view3d_units,
     VIEW3D_PT_view3d_cursor,
     VIEW3D_PT_collections,
     VIEW3D_PT_object_type_visibility,
