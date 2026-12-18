@@ -65,7 +65,6 @@ set(LIB
   PRIVATE bf::intern::clog
   PRIVATE bf::sequencer
   PRIVATE bf::windowmanager
-  bf_io_web
 )
 
 if(WITH_IO_WAVEFRONT_OBJ)
@@ -101,6 +100,13 @@ if(WITH_IO_FBX)
     bf_io_fbx
   )
   add_definitions(-DWITH_IO_FBX)
+endif()
+
+if(WITH_IO_WEB)
+  list(APPEND LIB
+    bf_io_web
+  )
+  add_definitions(-DWITH_IO_WEB)
 endif()
 
 if(WITH_IO_GREASE_PENCIL)

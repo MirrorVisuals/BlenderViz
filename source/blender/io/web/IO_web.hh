@@ -37,6 +37,24 @@ struct WebExportParams {
   bool use_ambient_occlusion = true;
   /** Sample object movement over the scene's frame range and play it in the viewer. */
   bool export_animation = true;
+  /** Longest side of exported textures in pixels, 0 for no limit. */
+  int max_texture_size = 2048;
+  /** Draw scattered copies with GPU instancing. */
+  bool use_instancing = true;
+  /** Render the world with Cycles into the page's environment image. */
+  bool render_world = true;
+  /** Meshes with more triangles than this are simplified; 0 keeps every mesh as it is. */
+  int max_triangles = 100000;
+  /**
+   * Bake the light on large still surfaces (walls, floors, ceilings) with Cycles into one atlas,
+   * so the page shows the render's lighting there. Off: everything is lit in real time.
+   */
+  bool bake_lighting = false;
+  /** Side of the square lightmap atlas in texels. */
+  int lightmap_size = 2048;
+  int lightmap_samples = 256;
+  /** Surfaces smaller than this (square metres) stay lit in real time. */
+  float lightmap_min_area = 0.5f;
   eWebControls controls = eWebControls::Orbit;
   bool open_in_browser = true;
   eEvaluationMode evaluation_mode = DAG_EVAL_VIEWPORT;
