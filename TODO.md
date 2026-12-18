@@ -65,6 +65,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - `67e363843d1` People: no foot sliding when standing or stepping round each other (body turns into the sidestep).
 - `b5aac7adf3e` Junction turns: eased entry (steering winds on), speed from the tightest point (right turns 0.42 g -> 0.26 g), turning-across cars hold oncoming lanes until clear.
 - `707cd241b59` Body lean on the suspension (bends, braking), smooth heading through turns (48-point paths).
+- `df38a107139` Cumulus base height default 1500 m (was 8000 m); Coverage 1 now closes the whole sky (overcast).
 - `83d63cf33e8` Cirrus Wide cloud map: 160 x 210 km of Sentinel-2 cirrus (Bay of Biscay 2026-05-30), so far less repetition toward the horizon.
 - `d7224c0ce59` Mackerel Sky cloud map (Sentinel-2 2026-07-24, west of Ireland), shaded cells; a preset .json can set the cloud height and map shading.
 - `abe059ec81f` Cirrus glow pink at sunset (sunlight taken at the cloud height, not half of it).
