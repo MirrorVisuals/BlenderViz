@@ -1484,10 +1484,6 @@ class VIEW3D_MT_view(Menu):
 
         layout.separator()
 
-        layout.operator("scene.units_setup", text="Units Setup...", icon='DRIVER_DISTANCE')
-
-        layout.separator()
-
         layout.menu("VIEW3D_MT_view_cameras", text="Cameras")
 
         layout.separator()
