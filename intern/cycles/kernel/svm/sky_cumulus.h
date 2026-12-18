@@ -345,7 +345,10 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
    * do not line up into rows) and makes it a little more or less cloudy (regions of the sky). */
   const float wx = cirrus_fbm(p.x / (3.1f * T), p.y / (3.1f * T), 2, c.seed + 500u, 1e-6f);
   const float wy = cirrus_fbm(p.x / (3.1f * T), p.y / (3.1f * T), 2, c.seed + 510u, 1e-6f);
-  const float wc = cirrus_fbm(p.x / (4.3f * T), p.y / (4.3f * T), 2, c.seed + 520u, 1e-6f);
+  /* With Evolution the cloudier regions and the groups wander through the field (`evolve`):
+   * clouds form at one side of them and dissolve at the other. */
+  const float wc = cirrus_fbm(
+      p.x / (4.3f * T) + 0.3f * c.evolve, p.y / (4.3f * T) - 0.2f * c.evolve, 2, c.seed + 520u, 1e-6f);
   const float lean = above * 0.25f;
   const float x = (p.x + lean + 0.45f * T * wx) / T;
   const float y = (p.y + 0.45f * T * wy) / T;
@@ -355,7 +358,9 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   /* Clusters: a slow mask gathers the clouds into groups with open sky between them, keeping
    * about the same coverage overall. */
   const float GS = 8.3f * sqrtf(k); /* groups of a handful of clouds, at any size */
-  const float cm = saturatef(0.5f + 0.6f * cirrus_fbm(p.x / GS, p.y / GS, 2, c.seed + 540u, 1e-6f));
+  const float cm = saturatef(
+      0.5f + 0.6f * cirrus_fbm(p.x / GS - 0.4f * c.evolve, p.y / GS + 0.3f * c.evolve, 2,
+                               c.seed + 540u, 1e-6f));
   /* Toward Coverage 1 the groups and clear patches close up into an overcast deck. */
   const float closed = cirrus_smoothstep(0.85f, 1.0f, c.coverage);
   const float clusters = c.clusters * (1.0f - closed);

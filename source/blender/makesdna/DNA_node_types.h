@@ -2711,7 +2711,8 @@ struct NodeTexSky {
    * the scene time. */
   float cloud_wind_speed = 0;
   float cumulus_evolution = 0;
-  char _pad_wind[4] = {};
+  /** Time-lapse: how many seconds of sky go by per second of the animation (0 read as 1). */
+  float cloud_time_lapse = 0;
 };
 
 struct NodeTexImage {

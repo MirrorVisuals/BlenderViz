@@ -1169,7 +1169,8 @@ static ShaderNode *add_node(Scene *scene,
     /* The scene time, only when it moves the clouds (else the shader would change every frame). */
     sky->set_cloud_time((storage.cloud_wind_speed > 0.0f || storage.cumulus_evolution > 0.0f) ?
                             BKE_scene_frame_get(&b_scene) * b_scene.r.frs_sec_base /
-                                float(b_scene.r.frs_sec) :
+                                float(b_scene.r.frs_sec) *
+                                max(storage.cloud_time_lapse, 1.0f) :
                             0.0f);
     /* The simulated cumulus field that comes with BlenderViz. */
     static const string les_path = []() {

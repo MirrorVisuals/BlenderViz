@@ -80,6 +80,7 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext * /*C*/, Point
       ui::Layout &col3 = layout.column(true);
       col3.prop(ptr, "cloud_wind_speed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       col3.prop(ptr, "cumulus_evolution", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      col3.prop(ptr, "cloud_time_lapse", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
     }
 
     /* BlenderViz: cirrus clouds. */
@@ -161,6 +162,7 @@ static void node_shader_init_tex_sky(bNodeTree * /*ntree*/, bNode *node)
   tex->cumulus_coverage = 0.4f;
   tex->cumulus_size = 5.3f;
   tex->cumulus_clusters = 1.0f;
+  tex->cloud_time_lapse = 1.0f;
   tex->cumulus_altitude = 1500.0f;
   tex->cumulus_thickness = 2200.0f;
   tex->cumulus_density = 0.06f;

@@ -4289,6 +4289,9 @@ static void rna_ShaderNodeTexSky_clouds_update(Main *bmain, Scene *scene, Pointe
     sky->cumulus_thickness = 2200.0f;
     sky->cumulus_density = 0.06f;
   }
+  if (sky->cloud_time_lapse == 0.0f) {
+    sky->cloud_time_lapse = 1.0f;
+  }
 
   rna_Node_update(bmain, scene, ptr);
 }
@@ -5904,8 +5907,8 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   prop = RNA_def_property(srna, "cloud_wind_speed", PROP_FLOAT, PROP_VELOCITY);
-  RNA_def_property_range(prop, 0.0f, 100.0f);
-  RNA_def_property_ui_range(prop, 0.0f, 40.0f, 10, 1);
+  RNA_def_property_range(prop, 0.0f, 150.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 60.0f, 10, 1);
   RNA_def_property_ui_text(prop,
                            "Wind Speed",
                            "How fast the clouds drift as the animation plays (cumulus, m/s; the "
@@ -5916,8 +5919,19 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_range(prop, 0.0f, 1.0f);
   RNA_def_property_ui_text(prop,
                            "Evolution",
-                           "How fast the cumulus change shape as the animation plays, billowing "
-                           "up (1: as in nature, 0: fixed shapes)");
+                           "How fast the cumulus change as the animation plays: they billow, "
+                           "form and dissolve (1: as in nature, a cloud lives about 10 to 20 "
+                           "minutes; 0: fixed shapes)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "cloud_time_lapse", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 1.0f, 100000.0f);
+  RNA_def_property_ui_range(prop, 1.0f, 1000.0f, 100, 0);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Time Lapse",
+                           "Seconds of sky per second of animation, for wind and evolution (1: "
+                           "real time, 60: a minute per second, 600: ten minutes per second)");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   prop = RNA_def_property(srna, "cumulus_density", PROP_FLOAT, PROP_NONE);
