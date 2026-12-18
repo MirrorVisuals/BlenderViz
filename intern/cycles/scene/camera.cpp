@@ -77,6 +77,19 @@ NODE_DEFINE(Camera)
 
   SOCKET_FLOAT(aperture_ratio, "Aperture Ratio", 1.0f);
 
+  SOCKET_INT(lens_design, "Lens Design", 0);
+  SOCKET_FLOAT(lens_focal_length, "Lens Focal Length", 50.0f);
+  SOCKET_FLOAT(lens_fstop, "Lens F-Stop", 2.8f);
+  SOCKET_FLOAT(lens_focus_distance, "Lens Focus Distance", 10.0f);
+  SOCKET_INT(lens_coating, "Lens Coating", LENS_COATING_SINGLE);
+  SOCKET_BOOLEAN(lens_use_dispersion, "Lens Use Dispersion", true);
+  SOCKET_BOOLEAN(lens_use_flare, "Lens Use Flare", true);
+  SOCKET_FLOAT(lens_flare_boost, "Lens Flare Boost", 10.0f);
+  SOCKET_FLOAT(lens_flare_strength, "Lens Flare Strength", 1.0f);
+  SOCKET_FLOAT(lens_squeeze, "Lens Squeeze", 2.0f);
+  SOCKET_INT(lens_flare_method, "Lens Flare Method", 0);
+  SOCKET_FLOAT(lens_flare_threshold, "Lens Flare Threshold", 10.0f);
+
   static NodeEnum type_enum;
   type_enum.insert("perspective", CAMERA_PERSPECTIVE);
   type_enum.insert("orthograph", CAMERA_ORTHOGRAPHIC);
@@ -528,6 +541,46 @@ void Camera::update(Scene *scene)
   /* Rolling shutter effect */
   kcam->rolling_shutter_type = rolling_shutter_type;
   kcam->rolling_shutter_duration = rolling_shutter_duration;
+
+  /* Physical lens. */
+  kcam->lens = {};
+  if (camera_type == CAMERA_PERSPECTIVE && lens_design != LENS_DESIGN_NONE) {
+    LensParams params;
+    params.design = lens_design;
+    params.focal_mm = lens_focal_length;
+    params.fstop = lens_fstop;
+    params.focus_m = lens_focus_distance;
+    params.blades = blades;
+    params.blades_rotation = bladesrotation;
+    params.coating = lens_coating;
+    params.use_dispersion = lens_use_dispersion;
+    params.use_flare = lens_use_flare;
+    params.flare_boost = lens_flare_boost;
+    params.flare_strength = lens_flare_strength;
+    params.squeeze = lens_squeeze;
+    params.flare_method = lens_flare_method;
+    params.flare_threshold = lens_flare_threshold;
+
+    /* Largest film radius of the full frame. */
+    float max_tan = 0.0f;
+    const float2 corners[4] = {make_float2(0.0f, 0.0f),
+                               make_float2(full_width, 0.0f),
+                               make_float2(0.0f, full_height),
+                               make_float2(full_width, full_height)};
+    for (const float2 &c : corners) {
+      const float3 v = transform_perspective(&full_rastertocamera, make_float3(c.x, c.y, 0.0f));
+      max_tan = max(max_tan, len(make_float2(v.x, v.y)) / fabsf(v.z));
+    }
+    /* Quantized so small viewport resizes reuse the cache. */
+    params.film_radius = ceilf(max_tan * lens_focal_length * 1.05f * 4.0f) * 0.25f;
+
+    if (!lens_cache_valid || !(params == lens_params_cached)) {
+      lens_build(params, lens_cached);
+      lens_params_cached = params;
+      lens_cache_valid = true;
+    }
+    kcam->lens = lens_cached;
+  }
 
   /* Set further update flags */
   clear_modified();

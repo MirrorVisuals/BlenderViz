@@ -16,6 +16,8 @@ set(SRC
   background.cpp
   bake.cpp
   camera.cpp
+  camera_lens.cpp
+  camera_lens_ghosts.cpp
   constant_fold.cpp
   devicescene.cpp
   film.cpp
@@ -63,6 +65,7 @@ set(SRC_HEADERS
   bake.h
   background.h
   camera.h
+  camera_lens.h
   constant_fold.h
   devicescene.h
   film.h

@@ -1216,6 +1216,103 @@ class CyclesCustomCameraSettings(bpy.types.PropertyGroup):
         del bpy.types.Camera.cycles_custom
 
 
+class CyclesLensSettings(bpy.types.PropertyGroup):
+    __slots__ = ()
+
+    use_lens: BoolProperty(
+        name="Physical Lens",
+        description="Trace camera rays through the glass elements of a real lens design. "
+        "Gives real bokeh, distortion, vignetting, chromatic aberration, ghosts and flare. "
+        "Focus and f-stop come from the Depth of Field settings",
+        default=False,
+    )
+    design: EnumProperty(
+        name="Lens Design",
+        description="Optical design, scaled to the camera focal length",
+        items=(
+            ('1', "Double Gauss", "Standard lens design, widest aperture about f/2, clean and sharp", 1),
+            ('2', "Wide Angle", "Wide angle design, widest aperture about f/4, with barrel distortion", 2),
+            ('3', "Triplet", "Three element design, widest aperture about f/4.5, soft corners and "
+             "strong aberrations", 3),
+            ('4', "Anamorphic", "Cylindrical front group on a Double Gauss: wider horizontal view, "
+             "oval bokeh and horizontal flare streaks. The render comes out desqueezed", 4),
+        ),
+        default='1',
+    )
+    squeeze: FloatProperty(
+        name="Squeeze",
+        description="Anamorphic squeeze factor: how much wider the horizontal view of the "
+        "cylinder group is (2 is the classic cinema anamorphic, 1.33 and 1.5 are common too)",
+        min=1.1, max=2.0,
+        default=2.0,
+    )
+    coating: EnumProperty(
+        name="Coating",
+        description="Anti-reflection coating on the glass surfaces. Less coating gives brighter ghosts",
+        items=(
+            ('0', "None", "Uncoated glass, about 5% reflection per surface: strong ghosts and haze", 0),
+            ('1', "Single", "Single layer coating, coloured faint ghosts", 1),
+            ('2', "Multi", "Modern multi-layer coating, very faint ghosts", 2),
+        ),
+        default='1',
+    )
+    use_dispersion: BoolProperty(
+        name="Chromatic Aberration",
+        description="Trace each ray at one wavelength so the glass splits colours. "
+        "Adds some colour noise that clears with more samples",
+        default=True,
+    )
+    use_flare: BoolProperty(
+        name="Ghosts and Flare",
+        description="Let rays reflect between the glass surfaces, which makes ghosts and flare "
+        "from bright lights",
+        default=True,
+    )
+    flare_method: EnumProperty(
+        name="Flare Method",
+        description="How the ghosts are made",
+        items=(
+            ('0', "Ray Traced", "Rays reflect inside the lens during the render. Catches every "
+             "light, but small bright sources give noisy, blotchy ghosts", 0),
+            ('1', "Ghost Pass", "After the render, the bright parts of the image are traced through "
+             "every ghost path of the lens on a dense grid. Clean ghosts with the real shapes and "
+             "coating colours", 1),
+        ),
+        default='0',
+    )
+    flare_threshold: FloatProperty(
+        name="Flare Threshold",
+        description="Ghost Pass: pixels brighter than this make ghosts",
+        min=0.0, soft_min=1.0, soft_max=100.0,
+        default=10.0,
+    )
+    flare_sampling: FloatProperty(
+        name="Flare Sampling",
+        description="Share of rays spent on reflections (10 = about 20%). Higher gives cleaner "
+        "ghosts and a noisier image elsewhere. Brightness does not change",
+        min=1.0, soft_max=50.0, max=200.0,
+        default=10.0,
+    )
+    flare_strength: FloatProperty(
+        name="Flare Strength",
+        description="Brightness multiplier for ghosts and flare (1 is physically correct)",
+        min=0.0, soft_max=10.0,
+        default=1.0,
+    )
+
+    @classmethod
+    def register(cls):
+        bpy.types.Camera.cycles_lens = PointerProperty(
+            name="Cycles Physical Lens Settings",
+            description="Physical lens simulation",
+            type=cls,
+        )
+
+    @classmethod
+    def unregister(cls):
+        del bpy.types.Camera.cycles_lens
+
+
 class CyclesMaterialSettings(bpy.types.PropertyGroup):
     __slots__ = ()
 
@@ -2620,6 +2717,7 @@ class CyclesView3DShadingSettings(bpy.types.PropertyGroup):
 def register():
     bpy.utils.register_class(CyclesRenderSettings)
     bpy.utils.register_class(CyclesCustomCameraSettings)
+    bpy.utils.register_class(CyclesLensSettings)
     bpy.utils.register_class(CyclesMaterialSettings)
     bpy.utils.register_class(CyclesLightSettings)
     bpy.utils.register_class(CyclesWorldSettings)
@@ -2643,6 +2741,7 @@ def register():
 def unregister():
     bpy.utils.unregister_class(CyclesRenderSettings)
     bpy.utils.unregister_class(CyclesCustomCameraSettings)
+    bpy.utils.unregister_class(CyclesLensSettings)
     bpy.utils.unregister_class(CyclesMaterialSettings)
     bpy.utils.unregister_class(CyclesLightSettings)
     bpy.utils.unregister_class(CyclesWorldSettings)

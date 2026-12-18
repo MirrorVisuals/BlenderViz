@@ -1227,6 +1227,61 @@ struct LocalIntersection {
  * must match exactly. Structs are padded to ensure 16 byte alignment, and we
  * do not use float3 because its size may not be the same on all devices. */
 
+/* Physical lens: the camera ray is traced through the real lens surfaces.
+ * Lens space is in millimetres, film plane at z = 0, scene towards +z. Surfaces are stored from
+ * the rear (film side) to the front. */
+#define LENS_MAX_SURFACES 24
+#define LENS_PUPIL_BINS 64
+
+enum LensCoating { LENS_COATING_NONE = 0, LENS_COATING_SINGLE = 1, LENS_COATING_MULTI = 2 };
+
+struct KernelLens {
+  int num_surfaces; /* 0 = physical lens off. */
+  int use_flare;
+  int use_dispersion;
+  int coating;
+
+  /* Reflection probability = R * boost; boost2 is used once the ray already reflected (it then
+   * travels back towards the film and is lost unless it reflects again). These change noise, not
+   * brightness. */
+  float flare_boost;
+  float flare_boost2;
+  float flare_strength; /* Artistic multiplier on ghost paths. */
+  float focal_mm;       /* Film position = -tan(angle) * focal_mm. */
+
+  float entrance_z;  /* Entrance pupil z: becomes the camera origin. */
+  float film_radius; /* Half diagonal of the film used for the pupil table. */
+  float blades;      /* Aperture blades (0 = round). */
+  float blades_rotation;
+
+  int stop_index;
+  float stop_radius;
+  float rear_radius;
+  float rear_z;
+
+  /* Anamorphic: cylinder surfaces curve in lens y, which is the image horizontal. The image is
+   * squeezed horizontally by this factor on the film (1 = spherical lens). */
+  float squeeze;
+  int anamorphic;
+  /* Ghosts are added after the render by lens_ghost_pass (the kernel then traces no
+   * reflections). */
+  int ghost_pass;
+  float ghost_threshold;
+
+  /* Per channel: makes the film centre as bright and as neutral as a pinhole camera. */
+  float4 inv_norm;
+
+  /* z of vertex, radius of curvature (0 = plane, centre at z - radius), aperture radius, stop. */
+  float4 surf_geom[LENS_MAX_SURFACES];
+  /* Medium on the front (+z) side: refractive index n_d, Abbe number, cylinder (1 = curved in
+   * lens y only), unused. */
+  float4 surf_glass[LENS_MAX_SURFACES];
+  /* Bounds of the rays that pass, on the rear element plane, for a film point on +x:
+   * min x, min y, max x, max y. */
+  float4 pupil[LENS_PUPIL_BINS];
+};
+static_assert_align(KernelLens, 16);
+
 struct KernelCamera {
   /* type */
   int type;
@@ -1314,6 +1369,9 @@ struct KernelCamera {
   float rolling_shutter_duration;
 
   int motion_position;
+
+  /* Physical lens (perspective cameras only). */
+  KernelLens lens;
 };
 static_assert_align(KernelCamera, 16);
 
