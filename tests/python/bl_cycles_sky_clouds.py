@@ -224,6 +224,34 @@ if "Mackerel Sky" in presets and "Cirrus Streaks" in presets:
     check(abs(sky.cloud_altitude - 9000.0) < 1.0 and abs(sky.cloud_map_shading - 0.5) < 1e-4,
           "a cirrus map puts the usual height and shading back")
 
+print("Wind")
+look(30)
+sky.sun_elevation = math.radians(40.0)
+sky.use_clouds = True
+sky.use_cumulus = True
+scene = bpy.context.scene
+scene.frame_set(1)
+still_1 = render("wind_still_1")
+scene.frame_set(60)
+still_60 = render("wind_still_60")
+check(difference(still_1, still_60) < 1e-6, "without wind the clouds stay where they are")
+sky.cloud_wind_speed = 20.0
+scene.frame_set(1)
+wind_1 = render("wind_1")
+scene.frame_set(60)
+wind_60 = render("wind_60")
+check(difference(wind_1, wind_60) > 1e-3, "with wind the clouds move as the frames go by")
+sky.cloud_wind_speed = 0.0
+sky.cumulus_evolution = 1.0
+scene.frame_set(1)
+evo_1 = render("evolve_1")
+scene.frame_set(600)
+evo_600 = render("evolve_600")
+check(difference(evo_1, evo_600) > 1e-3, "with Evolution the cumulus change shape over time")
+sky.cumulus_evolution = 0.0
+scene.frame_set(1)
+sky.use_cumulus = False
+
 print()
 if failures:
     print("{:d} FAILED:".format(len(failures)))

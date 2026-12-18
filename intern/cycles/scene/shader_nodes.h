@@ -222,6 +222,19 @@ class SkyTextureNode : public TextureNode {
   NODE_SOCKET_API(float, cumulus_altitude)
   NODE_SOCKET_API(float, cumulus_thickness)
   NODE_SOCKET_API(float, cumulus_density)
+  /* BlenderViz: wind (m/s at the cumulus), shape change (0..1), and the scene time (s). */
+  NODE_SOCKET_API(float, cloud_wind_speed)
+  NODE_SOCKET_API(float, cumulus_evolution)
+  NODE_SOCKET_API(float, cloud_time)
+  /* Wind or shape change: the sky changes with the scene time. */
+  bool is_animated() const
+  {
+    return use_clouds_or_cumulus() && (cloud_wind_speed > 0.0f || cumulus_evolution > 0.0f);
+  }
+  bool use_clouds_or_cumulus() const
+  {
+    return use_clouds || use_cumulus;
+  }
   NODE_SOCKET_API(float3, vector)
   ImageHandle handle;
   /* The noise the cumulus are carved from. */
@@ -252,6 +265,7 @@ class SkyTextureNode : public TextureNode {
   float get_sun_average_radiance();
   SVMNodeTexSkyCloudsData clouds_data();
   SVMNodeTexSkyCumulusData cumulus_data();
+  float2 wind_drift(float factor) const;
   /* Sun irradiance (XYZ) at `height` (m above sea level). */
   void sun_irradiance_at(float height, float xyz[3]);
 };

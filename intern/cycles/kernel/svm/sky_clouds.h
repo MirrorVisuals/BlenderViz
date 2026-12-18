@@ -307,8 +307,21 @@ ccl_device float3 cirrus_light(KernelGlobals kg,
  * horizon at the edge, angle from the zenith proportional to the distance from the middle. Up in
  * the image is +Y (north) and right +X, turned by the wind direction. */
 ccl_device_inline float2 cirrus_map_uv(const ccl_global SVMNodeTexSkyCloudsData &c,
-                                       const float3 dir)
+                                       float3 dir)
 {
+  /* Moved by the wind: the point where the ray meets the cloud layer slides along the layer,
+   * then is seen from the eye again (the map shows the sky from one spot). */
+  if ((c.offset_x != 0.0f || c.offset_y != 0.0f) && c.altitude > 0.0f && dir.z > 0.0f) {
+    const float earth = c.earth_radius;
+    const float h = c.altitude;
+    const float b = earth * dir.z;
+    const float t = -b + sqrtf(b * b + 2.0f * earth * h + h * h);
+    float3 p = dir * t + make_float3(c.offset_x, c.offset_y, 0.0f);
+    /* Back onto the layer (a sphere around the Earth's centre). */
+    const float3 centre = make_float3(0.0f, 0.0f, -earth);
+    p = centre + normalize(p - centre) * (earth + h);
+    dir = normalize(p);
+  }
   const float ca = cosf(c.direction);
   const float sa = sinf(c.direction);
   const float x = dir.x * ca + dir.y * sa;
@@ -522,8 +535,8 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
     const float footprint = t * pixel_angle / fmaxf(cos_incidence, 0.05f);
     const float ca = cosf(c.direction);
     const float sa = sinf(c.direction);
-    const float x = dir.x * t;
-    const float y = dir.y * t;
+    const float x = dir.x * t + c.offset_x;
+    const float y = dir.y * t + c.offset_y;
     const float size = 0.15f * c.scale;
     const float u = (x * ca + y * sa) / size;
     const float v = (-x * sa + y * ca) / size;
@@ -546,8 +559,8 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
     const float ca = cosf(c.direction);
     const float sa = sinf(c.direction);
     const float size = 0.3f * c.scale;
-    const float x = dir.x * t;
-    const float y = dir.y * t;
+    const float x = dir.x * t + c.offset_x;
+    const float y = dir.y * t + c.offset_y;
     const float n = cirrus_fbm(
         (x * ca + y * sa) / size, (-x * sa + y * ca) / size, 4, c.seed + 91u, footprint / size);
     /* Fray: thin the edge where the noise is low, a little wisp outward where it is high. */

@@ -944,6 +944,14 @@ void SkyTextureNode::sun_irradiance_at(const float height, float xyz[3])
   }
 }
 
+/* BlenderViz: how far the wind has moved the clouds by the scene time (m), `factor` times the
+ * wind at the cumulus. Toward the wind direction: the layer is sampled further along it. */
+float2 SkyTextureNode::wind_drift(const float factor) const
+{
+  const float d = max(cloud_wind_speed, 0.0f) * factor * cloud_time;
+  return make_float2(d * cosf(cloud_direction), d * sinf(cloud_direction));
+}
+
 /* BlenderViz: the cumulus clouds (kernel/svm/sky_cumulus.h). */
 SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
 {
@@ -967,8 +975,8 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
       .shape_scale = 10.0f * size,
       .detail_scale = 0.75f * size,
       .weather_scale = 7.0f * size,
-      .offset_x = cloud_offset_x / 1000.0f,
-      .offset_y = cloud_offset_y / 1000.0f,
+      .offset_x = (cloud_offset_x + wind_drift(1.0f).x) / 1000.0f,
+      .offset_y = (cloud_offset_y + wind_drift(1.0f).y) / 1000.0f,
       .rayleigh_r = 0.0058f * air_density,
       .rayleigh_g = 0.0135f * air_density,
       .rayleigh_b = 0.0331f * air_density,
@@ -983,6 +991,8 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
       .sun_top_x = sun_top[0],
       .sun_top_y = sun_top[1],
       .sun_top_z = sun_top[2],
+      /* Shapes change in about 10 minutes, the billows on them faster. */
+      .evolve = max(cumulus_evolution, 0.0f) * cloud_time / 1200.0f,
   };
 }
 
@@ -1018,8 +1028,8 @@ SVMNodeTexSkyCloudsData SkyTextureNode::clouds_data()
       .turbulence = cloud_turbulence,
       .dapple = clamp(cloud_dapple, 0.0f, 1.0f),
       .comb = cloud_comb,
-      .offset_x = cloud_offset_x / 1000.0f,
-      .offset_y = cloud_offset_y / 1000.0f,
+      .offset_x = (cloud_offset_x + wind_drift(3.0f).x) / 1000.0f,
+      .offset_y = (cloud_offset_y + wind_drift(3.0f).y) / 1000.0f,
       .below = 1.0f - expf(-h / 8.0f),
       .extinction_r = 0.0058f * rayleigh + mie,
       .extinction_g = 0.0135f * rayleigh + mie,
@@ -1140,6 +1150,9 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_FLOAT(cumulus_altitude, "Cumulus Altitude", 1500.0f);
   SOCKET_FLOAT(cumulus_thickness, "Cumulus Thickness", 2200.0f);
   SOCKET_FLOAT(cumulus_density, "Cumulus Density", 0.06f);
+  SOCKET_FLOAT(cloud_wind_speed, "Cloud Wind Speed", 0.0f);
+  SOCKET_FLOAT(cumulus_evolution, "Cumulus Evolution", 0.0f);
+  SOCKET_FLOAT(cloud_time, "Cloud Time", 0.0f);
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);
   SOCKET_OUT_COLOR(color, "Color");
 

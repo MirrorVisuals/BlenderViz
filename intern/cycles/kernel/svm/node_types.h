@@ -892,6 +892,8 @@ struct SVMNodeTexSkyCumulusData {
   float sun_top_x;
   float sun_top_y;
   float sun_top_z;
+  /* Shape change with the scene time: shift of the shape noise (its units). */
+  float evolve;
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);

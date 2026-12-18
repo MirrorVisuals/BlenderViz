@@ -79,6 +79,9 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA
       ui::Layout &col2 = layout.column(true);
       col2.prop(ptr, "cumulus_altitude", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       col2.prop(ptr, "cumulus_thickness", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      ui::Layout &col3 = layout.column(true);
+      col3.prop(ptr, "cloud_wind_speed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      col3.prop(ptr, "cumulus_evolution", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
     }
 
     /* BlenderViz: cirrus clouds. */
@@ -96,6 +99,7 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA
         col.prop(ptr, "cloud_cell_size", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         col.prop(ptr, "cloud_map_shading", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         col.prop(ptr, "cloud_direction", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "cloud_wind_speed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         ui::Layout &col2 = layout.column(true);
         col2.prop(ptr, "cloud_edge_softness", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         col2.prop(ptr, "cloud_edge_detail", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
@@ -110,6 +114,7 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA
       col.prop(ptr, "cloud_dapple", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       ui::Layout &col2 = layout.column(true);
       col2.prop(ptr, "cloud_direction", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      col2.prop(ptr, "cloud_wind_speed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       col2.prop(ptr, "cloud_comb", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       col2.prop(ptr, "cloud_turbulence", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       ui::Layout &col3 = layout.column(true);
