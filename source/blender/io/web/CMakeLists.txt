@@ -8,6 +8,7 @@ set(INC
   ../common
   ../../editors/include
   ../../makesrna
+  ../../render
 )
 
 set(INC_SYS
@@ -16,11 +17,15 @@ set(INC_SYS
 set(SRC
   IO_web.cc
   intern/web_export.cc
+  intern/web_bake.cc
   intern/web_glb.cc
+  intern/web_lightmap.cc
 
   IO_web.hh
   intern/web_export.hh
+  intern/web_bake.hh
   intern/web_glb.hh
+  intern/web_lightmap.hh
 )
 
 # The viewer page template, built into the binary.
@@ -36,6 +41,12 @@ set(LIB
   PRIVATE bf::intern::guardedalloc
   bf_io_common
   PRIVATE bf::windowmanager
+  PRIVATE bf::render
+  PRIVATE bf::dependencies::optional::openimagedenoise
 )
+
+if(WITH_MESHOPTIMIZER)
+  list(APPEND LIB PRIVATE bf::dependencies::optional::meshoptimizer)
+endif()
 
 blender_add_lib(bf_io_web "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")

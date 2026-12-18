@@ -461,6 +461,8 @@ option(WITH_IO_PLY "Enable PLY 3D file format support (*.ply)" ON)
 option(WITH_IO_STL "Enable STL 3D file format support (*.stl)" ON)
 option(WITH_IO_FBX "Enable FBX 3D file format support (*.fbx)" ON)
 option(WITH_IO_GREASE_PENCIL "Enable Grease Pencil file format IO (*.svg, *.pdf)" ON)
+option(WITH_IO_WEB "Enable the experimental Web Page export (*.html)" OFF)
+mark_as_advanced(WITH_IO_WEB)
 
 # Sound output
 option(WITH_SDL_AUDIO "Enable SDL audio support" OFF)

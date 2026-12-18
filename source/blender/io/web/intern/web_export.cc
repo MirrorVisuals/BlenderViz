@@ -15,10 +15,15 @@
 
 #include <cfloat>
 #include <cmath>
+#include <array>
 #include <optional>
 #include <sstream>
 
 #include "BKE_attribute.hh"
+#include "BLI_color_types.hh"
+#include "BLI_vector_set.hh"
+#include "BKE_collection.hh"
+#include "BKE_lib_id.hh"
 #include "BKE_camera.h"
 #include "BKE_context.hh"
 #include "BKE_idprop.hh"
@@ -28,6 +33,7 @@
 #include "BKE_light.h"
 #include "BKE_main.hh"
 #include "BKE_material.hh"
+#include "BKE_mesh.h"
 #include "BKE_mesh.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
@@ -46,13 +52,19 @@
 #include "BLI_math_vector.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_string.h"
+#include "BLI_function_ref.hh"
+#include "BLI_task.hh"
 #include "BLI_utildefines.h"
 
 #include "DEG_depsgraph.hh"
+#include "RE_pipeline.h"
+#include "RNA_access.hh"
+#include "RNA_path.hh"
 #include "DEG_depsgraph_build.hh"
 #include "DEG_depsgraph_query.hh"
 
 #include "DNA_camera_types.h"
+#include "DNA_curves_types.h"
 #include "DNA_image_types.h"
 #include "DNA_layer_types.h"
 #include "DNA_light_types.h"
@@ -71,8 +83,12 @@
 #include "IMB_imbuf_types.hh"
 
 #include "IO_web.hh"
+#include "meshoptimizer.h"
+
+#include "web_bake.hh"
 #include "web_export.hh"
 #include "web_glb.hh"
+#include "web_lightmap.hh"
 
 #include "CLG_log.h"
 
@@ -143,18 +159,23 @@ static ImageKind sniff_image(const Span<uint8_t> data)
   return ImageKind::Unknown;
 }
 
-/** Encode an image buffer as PNG (or Radiance HDR) bytes, through a temporary file. */
-static ImageKind save_ibuf(ImBuf *ibuf, const bool hdr, Vector<uint8_t> &r_data)
+/** Encode an image buffer as PNG, JPEG or Radiance HDR bytes, through a temporary file. */
+static ImageKind save_ibuf(ImBuf *ibuf, const ImageKind format, Vector<uint8_t> &r_data)
 {
+  const bool hdr = format == ImageKind::Hdr;
+  const bool jpeg = format == ImageKind::Jpeg;
   char temp_path[FILE_MAX];
-  BLI_path_join(
-      temp_path, sizeof(temp_path), BKE_tempdir_session(), hdr ? "web_tmp.hdr" : "web_tmp.png");
+  BLI_path_join(temp_path,
+                sizeof(temp_path),
+                BKE_tempdir_session(),
+                hdr ? "web_tmp.hdr" : (jpeg ? "web_tmp.jpg" : "web_tmp.png"));
 
   ImageFormatData imf;
   BKE_image_format_init(&imf);
-  imf.imtype = hdr ? R_IMF_IMTYPE_RADHDR : R_IMF_IMTYPE_PNG;
+  imf.imtype = hdr ? R_IMF_IMTYPE_RADHDR : (jpeg ? R_IMF_IMTYPE_JPEG90 : R_IMF_IMTYPE_PNG);
   imf.depth = hdr ? R_IMF_CHAN_DEPTH_32 : R_IMF_CHAN_DEPTH_8;
-  imf.color_mode = hdr ? ImColorMode::RGB : ImColorMode::RGBA;
+  imf.color_mode = (hdr || jpeg) ? ImColorMode::RGB : ImColorMode::RGBA;
+  imf.quality = 88;
   const bool saved = BKE_imbuf_write_as(ibuf, temp_path, &imf, true);
   BKE_image_format_free(&imf);
 
@@ -166,11 +187,91 @@ static ImageKind save_ibuf(ImBuf *ibuf, const bool hdr, Vector<uint8_t> &r_data)
   return kind;
 }
 
+/** The image's own file bytes (packed or on disk), when it has any. */
+static ImageKind original_bytes(Main *bmain, Image *image, Vector<uint8_t> &r_data)
+{
+  if (const ImagePackedFile *ipf = static_cast<const ImagePackedFile *>(image->packedfiles.first)) {
+    if (ipf->packedfile && ipf->packedfile->data) {
+      r_data = Vector<uint8_t>(Span<uint8_t>(static_cast<const uint8_t *>(ipf->packedfile->data),
+                                             ipf->packedfile->size));
+      return sniff_image(r_data);
+    }
+  }
+  else if (image->source == IMA_SRC_FILE) {
+    char filepath[FILE_MAX];
+    STRNCPY(filepath, image->filepath);
+    BLI_path_abs(filepath, ID_BLEND_PATH(bmain, &image->id));
+    if (read_file(filepath, r_data)) {
+      return sniff_image(r_data);
+    }
+  }
+  r_data.clear();
+  return ImageKind::Unknown;
+}
+
+/**
+ * Bytes of an image made for the web: at most `max_size` pixels on its long side (0: no limit),
+ * JPEG, or PNG when `keep_alpha`. A file already in that shape is used as it is; anything else is
+ * scaled down and saved again. `hdr` keeps high dynamic range (Radiance HDR, or the original HDR
+ * or EXR file) for world images.
+ */
+static ImageKind web_image_bytes(Main *bmain,
+                                 Image *image,
+                                 const int max_size,
+                                 const bool keep_alpha,
+                                 const bool hdr,
+                                 Vector<uint8_t> &r_data)
+{
+  void *lock;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
+  if (ibuf == nullptr) {
+    BKE_image_release_ibuf(image, ibuf, lock);
+    /* No pixels Blender can load: the file might still be one the browser reads. */
+    const ImageKind kind = original_bytes(bmain, image, r_data);
+    return (hdr || ELEM(kind, ImageKind::Png, ImageKind::Jpeg)) ? kind : ImageKind::Unknown;
+  }
+  const int long_side = std::max(ibuf->x, ibuf->y);
+  const bool fits = max_size <= 0 || long_side <= max_size;
+
+  if (fits) {
+    const ImageKind kind = original_bytes(bmain, image, r_data);
+    /* A PNG can be 16 bit and several times bigger than its pixels need: only keep small ones. */
+    /* PNGs only where alpha needs them (and not 16 bit ones); everything else becomes JPEG. */
+    const bool lean_png = kind == ImageKind::Png && keep_alpha &&
+                          r_data.size() <= int64_t(ibuf->x) * ibuf->y * 4;
+    /* JPEGs saved at top quality are several times bigger than the web needs: save them again. */
+    const bool lean_jpeg = kind == ImageKind::Jpeg && !keep_alpha &&
+                           r_data.size() <= int64_t(ibuf->x) * ibuf->y / 3;
+    const bool usable = hdr ? kind != ImageKind::Unknown : lean_jpeg || lean_png;
+    if (usable) {
+      BKE_image_release_ibuf(image, ibuf, lock);
+      return kind;
+    }
+  }
+
+  ImBuf *copy = IMB_dupImBuf(ibuf);
+  BKE_image_release_ibuf(image, ibuf, lock);
+  if (copy == nullptr) {
+    return ImageKind::Unknown;
+  }
+  if (!fits) {
+    const float scale = float(max_size) / float(long_side);
+    IMB_scale(copy,
+              int2(std::max(1, int(copy->x * scale + 0.5f)), std::max(1, int(copy->y * scale + 0.5f))),
+              IMBScaleFilter::Box,
+              true);
+  }
+  const ImageKind kind = save_ibuf(
+      copy, hdr ? ImageKind::Hdr : (keep_alpha ? ImageKind::Png : ImageKind::Jpeg), r_data);
+  IMB_freeImBuf(copy);
+  return kind;
+}
+
 /**
  * Get the bytes of an image in a format the browser can load: the packed or original file when it
  * already is one, otherwise the pixels saved again (PNG, or Radiance HDR for `want_hdr`).
  */
-static ImageKind image_file_bytes(Main *bmain,
+[[maybe_unused]] static ImageKind image_file_bytes(Main *bmain,
                                   Image *image,
                                   const bool want_hdr,
                                   Vector<uint8_t> &r_data)
@@ -201,7 +302,8 @@ static ImageKind image_file_bytes(Main *bmain,
   /* Save the pixels again. */
   void *lock;
   ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
-  const ImageKind kind = ibuf ? save_ibuf(ibuf, want_hdr, r_data) : ImageKind::Unknown;
+  const ImageKind kind = ibuf ? save_ibuf(ibuf, want_hdr ? ImageKind::Hdr : ImageKind::Png, r_data) :
+                               ImageKind::Unknown;
   BKE_image_release_ibuf(image, ibuf, lock);
   return kind;
 }
@@ -274,6 +376,8 @@ static Image *input_image(const bNode &node, const StringRef name)
 struct ChannelSource {
   Image *image = nullptr;
   int channel = 0;
+  /** Through an Invert Color node: one minus the value. */
+  bool invert = false;
 };
 
 /**
@@ -290,6 +394,13 @@ static std::optional<ChannelSource> input_channel(const bNode &node, const Strin
   if (from->type_legacy == SH_NODE_TEX_IMAGE && from->id) {
     return ChannelSource{reinterpret_cast<Image *>(from->id),
                          STREQ(link->fromsock->name, "Alpha") ? 3 : 0};
+  }
+  if (from->type_legacy == SH_NODE_INVERT && input_float(*from, "Fac", 1.0f) >= 0.999f) {
+    std::optional<ChannelSource> inner = input_channel(*from, "Color");
+    if (inner) {
+      inner->invert = !inner->invert;
+    }
+    return inner;
   }
   if (ELEM(from->type_legacy, SH_NODE_SEPARATE_COLOR, SH_NODE_SEPRGB_LEGACY)) {
     int index = 0;
@@ -399,6 +510,98 @@ static void append_trs(DictionaryValue &node, const float4x4 &m)
   append_floats(node, "scale", Span<float>(&scale.x, 3));
 }
 
+/**
+ * One material slot's faces, or the part of them where geometry attributes make the material
+ * pick the same thing (one of several plank images, say).
+ */
+struct MaterialPart {
+  const Material *material = nullptr;
+  /** Empty for a whole slot. */
+  AttributeValues values;
+  uint64_t key = 0;
+  int number = 0;
+};
+
+/**
+ * The inputs of a material's surface shader that make its look: base colour, alpha, roughness,
+ * metallic and the normal map's colour (null where missing), and the node groups entered.
+ */
+static bool shader_inputs(const Material &ma,
+                          Vector<const bNodeSocket *> &r_sockets,
+                          Vector<const bNode *> &r_group_path)
+{
+  if (ma.nodetree == nullptr) {
+    return false;
+  }
+  const bNodeSocket *surface = nullptr;
+  for (const bNode &node : ma.nodetree->nodes) {
+    if (node.type_legacy == SH_NODE_OUTPUT_MATERIAL && (node.flag & NODE_DO_OUTPUT)) {
+      surface = find_input(node, "Surface");
+    }
+  }
+  const bNode *shader = find_surface_bsdf(surface, r_group_path);
+  if (shader == nullptr) {
+    return false;
+  }
+  if (shader->type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+    for (const char *name : {"Base Color", "Alpha", "Roughness", "Metallic"}) {
+      r_sockets.append(find_input(*shader, name));
+    }
+    const bNode *normal_map = linked_node(find_input(*shader, "Normal"));
+    r_sockets.append(normal_map && normal_map->type_legacy == SH_NODE_NORMAL_MAP ?
+                         find_input(*normal_map, "Color") :
+                         nullptr);
+    return true;
+  }
+  if (shader->type_legacy == SH_NODE_BSDF_DIFFUSE) {
+    r_sockets.append(find_input(*shader, "Color"));
+    return true;
+  }
+  if (shader->type_legacy == SH_NODE_BSDF_HAIR_PRINCIPLED) {
+    r_sockets.append(find_input(*shader, "Color"));
+    r_sockets.append(find_input(*shader, "Tint"));
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The colour Cycles gives hair (Principled Hair BSDF): its absorption from melanin and tint, or
+ * from a colour, turned back into the colour it reflects. A surface covered in fur looks this.
+ */
+struct HairColor {
+  bool from_melanin = true;
+  float3 melanin_sigma = float3(0.0f);
+  float scale = 5.969f;
+
+  float4 operator()(const float4 tint_or_color) const
+  {
+    float4 r(0.0f, 0.0f, 0.0f, 1.0f);
+    for (int k = 0; k < 3; k++) {
+      const float t = std::log(std::max(tint_or_color[k], 1e-4f)) / scale;
+      const float sigma = (from_melanin ? melanin_sigma[k] : 0.0f) + t * t;
+      r[k] = std::exp(-std::sqrt(sigma) * scale);
+    }
+    return r;
+  }
+};
+
+static HairColor hair_color(const bNode &hair)
+{
+  HairColor h;
+  const float x = std::clamp(input_float(hair, "Radial Roughness", 0.3f), 0.0f, 1.0f);
+  h.scale = (((((0.245f * x) + 5.574f) * x - 10.73f) * x + 2.532f) * x - 0.215f) * x + 5.969f;
+  const NodeShaderHairPrincipled *data = static_cast<const NodeShaderHairPrincipled *>(
+      hair.storage);
+  h.from_melanin = !data || data->parametrization != SHD_PRINCIPLED_HAIR_REFLECTANCE;
+  const float melanin = -std::log(
+      std::max(1.0f - std::clamp(input_float(hair, "Melanin", 0.8f), 0.0f, 1.0f), 1e-4f));
+  const float redness = std::clamp(input_float(hair, "Melanin Redness", 1.0f), 0.0f, 1.0f);
+  h.melanin_sigma = melanin * (1.0f - redness) * float3(0.506f, 0.841f, 1.653f) +
+                    melanin * redness * float3(0.343f, 0.733f, 1.924f);
+  return h;
+}
+
 /** An exported object whose transform is sampled over the frame range. */
 struct AnimTrack {
   int node;
@@ -410,14 +613,16 @@ struct CornerKey {
   int vert;
   float3 normal;
   float2 uv;
+  float2 light_uv;
 
   uint64_t hash() const
   {
-    return get_default_hash(vert, normal.x, normal.y, normal.z, uv.x, uv.y);
+    return get_default_hash(
+        get_default_hash(vert, normal.x, normal.y, normal.z, uv.x, uv.y), light_uv.x, light_uv.y);
   }
   friend bool operator==(const CornerKey &a, const CornerKey &b)
   {
-    return a.vert == b.vert && a.normal == b.normal && a.uv == b.uv;
+    return a.vert == b.vert && a.normal == b.normal && a.uv == b.uv && a.light_uv == b.light_uv;
   }
 };
 
@@ -426,12 +631,19 @@ class SceneExporter {
   Scene *scene_;
   Depsgraph *depsgraph_;
   const WebExportParams &params_;
+  const Lightmap *lightmap_;
   GlbBuilder glb_;
   const float4x4 to_gltf_ = axis_conversion();
 
   Map<std::string, int> mesh_cache_;
   Map<const Material *, int> material_cache_;
-  Map<const Image *, int> texture_cache_;
+  Map<std::pair<const Material *, uint64_t>, int> material_part_cache_;
+  /** Surfaces with fur on them (hair curves deformed onto them): the fur's material. */
+  Map<const Object *, const Material *> fur_;
+  /** Keyed by image pointer, with the lowest bit set when the alpha is kept. */
+  Map<uintptr_t, int> texture_cache_;
+  /** Scattered copies of one mesh, drawn with GPU instancing: mesh index and shadow flag. */
+  Map<std::pair<int, bool>, Vector<float4x4>> instance_groups_;
   Map<std::string, int> packed_cache_;
   Map<const Object *, AnimTrack> tracks_;
   int default_material_ = -1;
@@ -441,9 +653,15 @@ class SceneExporter {
   int light_count = 0;
   bool has_camera = false;
   int animated_count = 0;
+  int instance_count = 0;
+  int simplified_count = 0;
 
-  SceneExporter(Main *bmain, Scene *scene, Depsgraph *depsgraph, const WebExportParams &params)
-      : bmain_(bmain), scene_(scene), depsgraph_(depsgraph), params_(params)
+  SceneExporter(Main *bmain,
+                Scene *scene,
+                Depsgraph *depsgraph,
+                const WebExportParams &params,
+                const Lightmap *lightmap)
+      : bmain_(bmain), scene_(scene), depsgraph_(depsgraph), params_(params), lightmap_(lightmap)
   {
   }
 
@@ -459,6 +677,20 @@ class SceneExporter {
   Vector<uint8_t> export_scene()
   {
     DEGObjectIterSettings settings = this->iter_settings();
+
+    /* Hair curves are too many to draw; the surface they grow on takes their colour. */
+    DEG_OBJECT_ITER_BEGIN (&settings, object) {
+      /* The original data: the evaluated one may be a mesh made from the curves. */
+      const Object *orig = DEG_get_original(object);
+      if (orig->type == OB_CURVES && orig->data) {
+        const Curves *curves = reinterpret_cast<const Curves *>(orig->data);
+        const Material *ma = BKE_object_material_get(const_cast<Object *>(orig), 1);
+        if (curves->surface && ma) {
+          fur_.add(curves->surface, ma);
+        }
+      }
+    }
+    DEG_OBJECT_ITER_END;
 
     DEG_OBJECT_ITER_BEGIN (&settings, object) {
       if (params_.export_selected_objects && !(object->base_flag & BASE_SELECTED)) {
@@ -478,6 +710,7 @@ class SceneExporter {
     }
     DEG_OBJECT_ITER_END;
 
+    this->write_instances();
     if (params_.export_animation) {
       this->sample_animation();
     }
@@ -610,7 +843,9 @@ class SceneExporter {
   {
     std::shared_ptr<DictionaryValue> extras = node.append_dict("extras");
     extras->append_str("blenderName", object.id.name + 2);
-    const IDProperty *info = object.id.properties ? IDP_GetPropertyTypeFromGroup(
+    /* Only a real property group: copies made for instancing may carry none. */
+    const IDProperty *info = (object.id.properties && object.id.properties->type == IDP_GROUP) ?
+                                 IDP_GetPropertyTypeFromGroup(
                                                         object.id.properties, "web_info", IDP_STRING) :
                                                     nullptr;
     if (info) {
@@ -710,7 +945,15 @@ class SceneExporter {
     persp->append_double("zfar", std::max(cam.clip_end, cam.clip_start + 1.0f));
 
     std::shared_ptr<DictionaryValue> node = this->add_node(object, true);
-    add_extras(*node, object);
+    std::shared_ptr<DictionaryValue> extras = add_extras(*node, object);
+    if (cam.shiftx != 0.0f || cam.shifty != 0.0f) {
+      /* Lens shift as an offset in normalized device coordinates (-1..1 across the frame).
+       * Blender measures it in the fitted sensor side. */
+      const bool horizontal = fit == CAMERA_SENSOR_FIT_HOR;
+      std::shared_ptr<ArrayValue> shift = extras->append_array("lensShift");
+      shift->append_double(2.0f * cam.shiftx * (horizontal ? 1.0f : 1.0f / aspect));
+      shift->append_double(2.0f * cam.shifty * (horizontal ? aspect : 1.0f));
+    }
     node->append_int("camera", int(glb_.cameras->elements().size()) - 1);
     has_camera = true;
   }
@@ -725,8 +968,19 @@ class SceneExporter {
 
     const int mat_count = std::max(BKE_object_material_count_eval(ob_eval), 1);
     Vector<const Material *> materials;
+    const Material *fur = fur_.lookup_default(DEG_get_original(&object), nullptr);
     for (int i = 0; i < mat_count; i++) {
-      materials.append(BKE_object_material_get_eval(ob_eval, short(i + 1)));
+      materials.append(fur ? fur : BKE_object_material_get_eval(ob_eval, short(i + 1)));
+    }
+
+    /* Baked surfaces have atlas UVs of their own. */
+    Span<float2> light_uvs;
+    if (lightmap_ && !(object.base_flag & BASE_FROM_DUPLI)) {
+      if (const Array<float2> *uvs = lightmap_->corner_uvs.lookup_ptr(DEG_get_original(&object))) {
+        if (uvs->size() == mesh->corners_num) {
+          light_uvs = *uvs;
+        }
+      }
     }
 
     /* Instances share their glTF mesh. */
@@ -735,24 +989,84 @@ class SceneExporter {
     for (const Material *ma : materials) {
       key << ":" << static_cast<const void *>(ma);
     }
+    if (!light_uvs.is_empty()) {
+      key << ":lightmap:" << static_cast<const void *>(&object);
+    }
     int mesh_index = mesh_cache_.lookup_default(key.str(), -1);
     if (mesh_index == -1) {
-      mesh_index = this->add_mesh(*mesh, materials, object.id.name + 2);
+      mesh_index = this->add_mesh(*mesh, materials, object.id.name + 2, light_uvs);
       if (mesh_index == -1) {
         return;
       }
       mesh_cache_.add(key.str(), mesh_index);
     }
 
+    const bool cast_shadow = !(object.visibility_flag & OB_HIDE_SHADOW);
+    if (params_.use_instancing && (object.base_flag & BASE_FROM_DUPLI)) {
+      /* Scattered copies (geometry nodes, particles, collection instances) become one instanced
+       * draw per mesh instead of a node each. */
+      instance_groups_.lookup_or_add_default({mesh_index, cast_shadow})
+          .append(this->node_matrix(object, false));
+      instance_count++;
+      return;
+    }
+
     std::shared_ptr<DictionaryValue> node = this->add_node(object, false);
     node->append_int("mesh", mesh_index);
     std::shared_ptr<DictionaryValue> extras = add_extras(*node, object);
-    extras->append_bool("castShadow", !(object.visibility_flag & OB_HIDE_SHADOW));
+    extras->append_bool("castShadow", cast_shadow);
+    if (!light_uvs.is_empty()) {
+      extras->append_bool("lightmap", true);
+    }
     mesh_count++;
   }
 
-  int add_mesh(const Mesh &mesh, const Span<const Material *> materials, const char *name)
+  /** One node per instanced mesh, with every copy's transform (EXT_mesh_gpu_instancing). */
+  void write_instances()
   {
+    for (const auto item : instance_groups_.items()) {
+      const int mesh_index = item.key.first;
+      const Span<float4x4> matrices = item.value;
+      std::shared_ptr<DictionaryValue> node = glb_.nodes->append_dict();
+      node->append_int("mesh", mesh_index);
+      node->append_dict("extras")->append_bool("castShadow", item.key.second);
+      if (matrices.size() == 1) {
+        append_trs(*node, matrices[0]);
+        continue;
+      }
+      Vector<float3> locs, scales;
+      Vector<float4> rots;
+      for (const float4x4 &m : matrices) {
+        float3 loc, scale;
+        math::Quaternion q;
+        math::to_loc_rot_scale<true>(m, loc, q, scale);
+        locs.append(loc);
+        rots.append(float4(q.x, q.y, q.z, q.w));
+        scales.append(scale);
+      }
+      const int count = int(matrices.size());
+      std::shared_ptr<DictionaryValue> attrs = node->append_dict("extensions")
+                                                   ->append_dict("EXT_mesh_gpu_instancing")
+                                                   ->append_dict("attributes");
+      attrs->append_int("TRANSLATION",
+                        glb_.add_accessor(GlbBuilder::bytes(locs.as_span()),
+                                          GltfComponent::Float, count, "VEC3", GltfTarget::None));
+      attrs->append_int("ROTATION",
+                        glb_.add_accessor(GlbBuilder::bytes(rots.as_span()),
+                                          GltfComponent::Float, count, "VEC4", GltfTarget::None));
+      attrs->append_int("SCALE",
+                        glb_.add_accessor(GlbBuilder::bytes(scales.as_span()),
+                                          GltfComponent::Float, count, "VEC3", GltfTarget::None));
+      glb_.use_extension("EXT_mesh_gpu_instancing");
+    }
+  }
+
+  int add_mesh(const Mesh &mesh,
+               const Span<const Material *> materials,
+               const char *name,
+               const Span<float2> light_uvs = {})
+  {
+    const bool has_light_uv = !light_uvs.is_empty();
     const Span<float3> positions = mesh.vert_positions();
     const Span<int> corner_verts = mesh.corner_verts();
     const Span<float3> corner_normals = mesh.corner_normals();
@@ -761,8 +1075,18 @@ class SceneExporter {
 
     const bke::AttributeAccessor attributes = mesh.attributes();
     VArraySpan<float2> uv_map;
-    const StringRef uv_name = mesh.active_uv_map_name();
-    if (!uv_name.is_empty()) {
+    /* Texture coordinates: the attribute the materials' images use, else the active UV map. */
+    std::string uv_name = mesh.active_uv_map_name();
+    for (const Material *ma : materials) {
+      if (ma && ma->nodetree) {
+        const std::string source = material_uv_source(*ma->nodetree);
+        if (!source.empty() && attributes.contains(source)) {
+          uv_name = source;
+          break;
+        }
+      }
+    }
+    if (!uv_name.empty()) {
       uv_map = *attributes.lookup<float2>(uv_name, bke::AttrDomain::Corner);
     }
     const bool has_uv = !uv_map.is_empty();
@@ -774,27 +1098,89 @@ class SceneExporter {
     Vector<float3> out_positions;
     Vector<float3> out_normals;
     Vector<float2> out_uvs;
+    Vector<float2> out_light_uvs;
     Array<int> corner_to_vertex(mesh.corners_num);
     for (const int corner : corner_verts.index_range()) {
       const int vert = corner_verts[corner];
       const float2 uv = has_uv ? uv_map[corner] : float2(0.0f);
-      const CornerKey ckey{vert, corner_normals[corner], uv};
+      const float2 light_uv = has_light_uv ? light_uvs[corner] : float2(0.0f);
+      const CornerKey ckey{vert, corner_normals[corner], uv, light_uv};
       corner_to_vertex[corner] = vertex_map.lookup_or_add_cb(ckey, [&]() {
         out_positions.append(positions[vert]);
         out_normals.append(corner_normals[corner]);
+        out_light_uvs.append(float2(light_uv.x, 1.0f - light_uv.y));
         out_uvs.append(float2(uv.x, 1.0f - uv.y)); /* glTF's V runs down. */
         return int(out_positions.size()) - 1;
       });
     }
 
-    /* Split the triangles by material slot. */
-    const int slots = int(materials.size());
-    Array<Vector<uint32_t>> indices(slots);
+    /* Split the triangles by material slot, and by what geometry attributes make a material
+     * pick. */
+    Vector<MaterialPart> parts;
+    Array<int> face_part(mesh.faces_num);
+    this->split_material_parts(mesh, materials, material_indices, parts, face_part);
+    Array<Vector<uint32_t>> indices(parts.size());
     for (const int tri : tris.index_range()) {
-      const int slot = std::clamp(material_indices[tri_faces[tri]], 0, slots - 1);
+      const int part = face_part[tri_faces[tri]];
       for (int i = 0; i < 3; i++) {
-        indices[slot].append(uint32_t(corner_to_vertex[tris[tri][i]]));
+        indices[part].append(uint32_t(corner_to_vertex[tris[tri][i]]));
       }
+    }
+
+    /* Dense meshes (scans, sculpts, plants): simplify to the triangle limit, keeping UV seams and
+     * material borders, then drop the vertices no longer used. */
+    int64_t tri_total = 0;
+    for (const Vector<uint32_t> &list : indices) {
+      tri_total += list.size() / 3;
+    }
+    if (params_.max_triangles > 0 && tri_total > params_.max_triangles) {
+      const double ratio = double(params_.max_triangles) / double(tri_total);
+      threading::parallel_for(indices.index_range(), 1, [&](const IndexRange range) {
+        for (const int slot : range) {
+          Vector<uint32_t> &list = indices[slot];
+          if (list.size() < 300) {
+            continue;
+          }
+          const size_t target = std::max<size_t>(size_t(list.size() * ratio) / 3 * 3, 3);
+          Vector<uint32_t> out(list.size());
+          const size_t n = meshopt_simplify(out.data(),
+                                            list.data(),
+                                            list.size(),
+                                            &out_positions[0].x,
+                                            out_positions.size(),
+                                            sizeof(float3),
+                                            target,
+                                            /* At most 0.5% of the mesh size off, so fine shapes
+                                             * (grilles, lettering) stay; seams and borders hold. */
+                                            0.005f,
+                                            0,
+                                            nullptr);
+          if (n > 0) {
+            out.resize(int64_t(n));
+            list = std::move(out);
+          }
+        }
+      });
+      Array<int> remap(out_positions.size(), -1);
+      Vector<float3> kept_positions, kept_normals;
+      Vector<float2> kept_uvs, kept_light_uvs;
+      for (Vector<uint32_t> &list : indices) {
+        for (uint32_t &i : list) {
+          if (remap[i] == -1) {
+            remap[i] = int(kept_positions.size());
+            kept_positions.append(out_positions[i]);
+            kept_normals.append(out_normals[i]);
+            kept_uvs.append(out_uvs[i]);
+            kept_light_uvs.append(out_light_uvs[i]);
+          }
+          i = uint32_t(remap[i]);
+        }
+      }
+      out_positions = std::move(kept_positions);
+      out_normals = std::move(kept_normals);
+      out_uvs = std::move(kept_uvs);
+      out_light_uvs = std::move(kept_light_uvs);
+      simplified_count++;
     }
 
     float3 min(FLT_MAX), max(-FLT_MAX);
@@ -810,17 +1196,39 @@ class SceneExporter {
                                           GltfTarget::ArrayBuffer,
                                           Span<float>(&min.x, 3),
                                           Span<float>(&max.x, 3));
-    const int nor_acc = glb_.add_accessor(GlbBuilder::bytes(out_normals.as_span()),
-                                          GltfComponent::Float,
-                                          count,
-                                          "VEC3",
-                                          GltfTarget::ArrayBuffer);
+    /* Normals as normalized bytes, four per vertex (KHR_mesh_quantization). */
+    Array<int8_t> packed_normals(int64_t(count) * 4, 0);
+    for (const int i : IndexRange(count)) {
+      const float3 n = math::normalize(out_normals[i]);
+      for (int k = 0; k < 3; k++) {
+        packed_normals[i * 4 + k] = int8_t(std::lround(std::clamp(n[k], -1.0f, 1.0f) * 127.0f));
+      }
+    }
+    const int nor_acc = glb_.add_accessor(
+        Span<uint8_t>(reinterpret_cast<const uint8_t *>(packed_normals.data()),
+                      packed_normals.size()),
+        GltfComponent::Byte,
+        count,
+        "VEC3",
+        GltfTarget::ArrayBuffer,
+        {},
+        {},
+        true,
+        4);
+    glb_.use_extension("KHR_mesh_quantization");
     const int uv_acc = has_uv ? glb_.add_accessor(GlbBuilder::bytes(out_uvs.as_span()),
                                                   GltfComponent::Float,
                                                   count,
                                                   "VEC2",
                                                   GltfTarget::ArrayBuffer) :
                                 -1;
+    const int light_uv_acc = has_light_uv ?
+                                 glb_.add_accessor(GlbBuilder::bytes(out_light_uvs.as_span()),
+                                                   GltfComponent::Float,
+                                                   count,
+                                                   "VEC2",
+                                                   GltfTarget::ArrayBuffer) :
+                                 -1;
 
     std::shared_ptr<DictionaryValue> gltf_mesh = glb_.meshes->append_dict();
     gltf_mesh->append_str("name", name);
@@ -836,25 +1244,50 @@ class SceneExporter {
       if (uv_acc != -1) {
         attrs->append_int("TEXCOORD_0", uv_acc);
       }
-      prim->append_int("indices",
-                       glb_.add_accessor(GlbBuilder::bytes(indices[slot].as_span()),
-                                         GltfComponent::UnsignedInt,
-                                         int(indices[slot].size()),
-                                         "SCALAR",
-                                         GltfTarget::ElementArrayBuffer));
-      prim->append_int("material", this->material_index(materials[slot]));
+      if (light_uv_acc != -1) {
+        /* A lightmap needs a first UV set before it, even an unused one. */
+        if (uv_acc == -1) {
+          attrs->append_int("TEXCOORD_0", light_uv_acc);
+        }
+        attrs->append_int("TEXCOORD_1", light_uv_acc);
+      }
+      int index_acc;
+      if (count <= 65535) {
+        /* Small meshes: 16-bit indices. */
+        Array<uint16_t> small(indices[slot].size());
+        for (const int64_t i : indices[slot].index_range()) {
+          small[i] = uint16_t(indices[slot][i]);
+        }
+        index_acc = glb_.add_accessor(
+            Span<uint8_t>(reinterpret_cast<const uint8_t *>(small.data()), small.size() * 2),
+            GltfComponent::UnsignedShort,
+            int(small.size()),
+            "SCALAR",
+            GltfTarget::ElementArrayBuffer);
+      }
+      else {
+        index_acc = glb_.add_accessor(GlbBuilder::bytes(indices[slot].as_span()),
+                                      GltfComponent::UnsignedInt,
+                                      int(indices[slot].size()),
+                                      "SCALAR",
+                                      GltfTarget::ElementArrayBuffer);
+      }
+      prim->append_int("indices", index_acc);
+      prim->append_int("material", this->material_index(parts[slot]));
     }
     return int(glb_.meshes->elements().size()) - 1;
   }
 
-  int texture_index(Image *image)
+  int texture_index(Image *image, const bool keep_alpha = false)
   {
-    if (const int *index = texture_cache_.lookup_ptr(image)) {
+    const uintptr_t key = reinterpret_cast<uintptr_t>(image) | (keep_alpha ? 1 : 0);
+    if (const int *index = texture_cache_.lookup_ptr(key)) {
       return *index;
     }
     Vector<uint8_t> data;
     int index = -1;
-    const ImageKind kind = image_file_bytes(bmain_, image, false, data);
+    const ImageKind kind = web_image_bytes(
+        bmain_, image, params_.max_texture_size, keep_alpha, false, data);
     if (ELEM(kind, ImageKind::Png, ImageKind::Jpeg)) {
       index = glb_.add_texture(
           data, kind == ImageKind::Png ? "image/png" : "image/jpeg", image->id.name + 2);
@@ -865,70 +1298,284 @@ class SceneExporter {
                   "Web Export: could not read image '%s', it is left out",
                   image->id.name + 2);
     }
-    texture_cache_.add(image, index);
+    texture_cache_.add(key, index);
     return index;
   }
 
-  /**
-   * glTF wants roughness in the green and metalness in the blue channel of one texture. Build it
-   * from the images feeding the two inputs; an input without an image fills its channel with its
-   * slider value.
-   */
-  int metal_rough_texture(const std::optional<ChannelSource> &rough,
-                          const float rough_value,
-                          const std::optional<ChannelSource> &metal,
-                          const float metal_value,
-                          const char *name)
+  /** Encode a baked texture (RGBA bytes per texel) as JPEG, or PNG when it has alpha. */
+  int encode_texture(const int2 size,
+                     const FunctionRef<void(int64_t, uint8_t *)> texel,
+                     const bool with_alpha,
+                     const std::string &name)
   {
-    std::stringstream key;
-    auto key_part = [&](const std::optional<ChannelSource> &src, const float value) {
-      if (src) {
-        key << static_cast<const void *>(src->image) << "/" << src->channel << ";";
+    ImBuf *ibuf = IMB_allocImBuf(size.x, size.y, ImBufFlags::ByteData);
+    uint8_t *out = ibuf->byte_data_for_write();
+    threading::parallel_for(IndexRange(int64_t(size.x) * size.y), 8192, [&](const IndexRange r) {
+      for (const int64_t i : r) {
+        texel(i, out + i * 4);
       }
-      else {
-        key << value << ";";
+    });
+    Vector<uint8_t> data;
+    int index = -1;
+    const ImageKind kind = save_ibuf(ibuf, with_alpha ? ImageKind::Png : ImageKind::Jpeg, data);
+    if (ELEM(kind, ImageKind::Png, ImageKind::Jpeg)) {
+      index = glb_.add_texture(data, kind == ImageKind::Png ? "image/png" : "image/jpeg", name);
+    }
+    IMB_freeImBuf(ibuf);
+    return index;
+  }
+
+  /** A texture reference, with its UV transform when it has one (KHR_texture_transform). */
+  std::shared_ptr<DictionaryValue> add_texture_ref(DictionaryValue &parent,
+                                                   const char *key,
+                                                   const int texture,
+                                                   const UvTransform &uv)
+  {
+    std::shared_ptr<DictionaryValue> ref = parent.append_dict(key);
+    ref->append_int("index", texture);
+    if (!uv.is_identity()) {
+      /* Blender's UVs run up, glTF's down: flip V on both sides of the transform. */
+      const float a = uv.matrix[0][0], c = uv.matrix[0][1];
+      const float b = uv.matrix[1][0], d = uv.matrix[1][1];
+      const float ga = a, gb = -b, gc = -c, gd = d;
+      const float2 offset(b + uv.offset.x, 1.0f - d - uv.offset.y);
+      /* glTF: uv' = T * R * S * uv, with R = [cos sin; -sin cos] (rows). */
+      const float rotation = std::atan2(-gc, ga);
+      const float sx = std::hypot(ga, gc);
+      const float cr = std::cos(rotation), sr = std::sin(rotation);
+      const float sy = std::abs(cr) > 1e-3f ? gd / cr : gb / sr;
+      std::shared_ptr<DictionaryValue> tt = ref->append_dict("extensions")->append_dict(
+          "KHR_texture_transform");
+      append_floats(*tt, "offset", Span<float>(&offset.x, 2));
+      const float2 scale(sx, sy);
+      append_floats(*tt, "scale", Span<float>(&scale.x, 2));
+      if (std::abs(rotation) > 1e-6f) {
+        tt->append_double("rotation", rotation);
       }
-    };
-    key_part(rough, rough_value);
-    key_part(metal, metal_value);
-    if (const int *index = packed_cache_.lookup_ptr(key.str())) {
+      glb_.use_extension("KHR_texture_transform");
+    }
+    return ref;
+  }
+
+  struct BaseColorResult {
+    float4 factor;
+    int texture = -1;
+    UvTransform uv;
+    bool alpha_texture = false;
+  };
+
+  /** Base colour and alpha: an image used directly, or the node chain baked. */
+  BaseColorResult base_color(const bNodeSocket *color,
+                             const bNodeSocket *alpha,
+                             const float4 fallback,
+                             const char *name,
+                             const Span<const bNode *> group_path,
+                             const AttributeValues *values = nullptr,
+                             const std::optional<HairColor> &remap = std::nullopt)
+  {
+    BaseColorResult r;
+    r.factor = fallback;
+    const bNodeLink *color_link = color ? resolve_link(color) : nullptr;
+    const bNodeLink *alpha_link = alpha ? resolve_link(alpha) : nullptr;
+    if (color_link == nullptr && alpha_link == nullptr) {
+      return r;
+    }
+    /* An image straight into Base Color, its own alpha (or none) into Alpha: use the file. */
+    const bNode *image_node = color_link ? color_link->fromnode : nullptr;
+    const bool direct = !remap && image_node && image_node->type_legacy == SH_NODE_TEX_IMAGE &&
+                        image_node->id && STREQ(color_link->fromsock->name, "Color") &&
+                        (alpha_link == nullptr ||
+                         (alpha_link->fromnode == image_node &&
+                          STREQ(alpha_link->fromsock->name, "Alpha")));
+    if (direct) {
+      r.texture = this->texture_index(reinterpret_cast<Image *>(image_node->id),
+                                      alpha_link != nullptr);
+      if (r.texture != -1) {
+        r.factor = float4(1.0f, 1.0f, 1.0f, alpha_link ? 1.0f : fallback.w);
+        r.uv = image_node_uv_transform(*image_node);
+        r.alpha_texture = alpha_link != nullptr;
+      }
+      return r;
+    }
+    const bNodeSocket *sockets[2] = {color, alpha};
+    const BakedInputs baked = bake_inputs(
+        Span<const bNodeSocket *>(sockets, 2), params_.max_texture_size, group_path, values);
+    BakedField col = std::move(const_cast<BakedField &>(baked.values[0]));
+    const BakedField &alp = baked.values[1];
+    if (remap) {
+      col.constant = (*remap)(col.constant);
+      threading::parallel_for(col.pixels.index_range(), 8192, [&](const IndexRange range) {
+        for (const int64_t i : range) {
+          col.pixels[i] = (*remap)(col.pixels[i]);
+        }
+      });
+    }
+    if (baked.size.x == 0) {
+      r.factor = float4(col.constant.xyz(), alpha ? alp.constant.x : fallback.w);
+      return r;
+    }
+    const bool has_alpha = alpha_link != nullptr && !(alp.is_constant() && alp.constant.x >= 1.0f);
+    r.texture = this->encode_texture(
+        baked.size,
+        [&](const int64_t i, uint8_t *p) {
+          const float4 c = col.is_constant() ? col.constant : col.pixels[i];
+          for (int k = 0; k < 3; k++) {
+            p[k] = uint8_t(
+                std::lround(std::clamp(linearrgb_to_srgb(std::max(c[k], 0.0f)), 0.0f, 1.0f) *
+                            255.0f));
+          }
+          const float a = has_alpha ? (alp.is_constant() ? alp.constant.x : alp.pixels[i].x) :
+                                      1.0f;
+          p[3] = uint8_t(std::lround(std::clamp(a, 0.0f, 1.0f) * 255.0f));
+        },
+        has_alpha,
+        std::string(name) + " base");
+    if (r.texture != -1) {
+      r.factor = float4(1.0f, 1.0f, 1.0f, has_alpha ? 1.0f : (alpha ? alp.constant.x : fallback.w));
+      r.uv = baked.uv_transform;
+      r.alpha_texture = has_alpha;
+    }
+    return r;
+  }
+
+  struct MetalRoughResult {
+    float roughness, metallic;
+    int texture = -1;
+    UvTransform uv;
+  };
+
+  /** glTF wants roughness in green and metalness in blue of one texture: bake both. */
+  MetalRoughResult metal_rough(const bNodeSocket *rough, const bNodeSocket *metal,
+                               const float rough_value,
+                               const float metal_value,
+                               const char *name,
+                               const Span<const bNode *> group_path,
+                               const AttributeValues *values = nullptr)
+  {
+    MetalRoughResult r{rough_value, metal_value};
+    if (!(rough && resolve_link(rough)) && !(metal && resolve_link(metal))) {
+      return r;
+    }
+    const bNodeSocket *sockets[2] = {rough, metal};
+    const BakedInputs baked = bake_inputs(
+        Span<const bNodeSocket *>(sockets, 2), params_.max_texture_size, group_path, values);
+    const BakedField &rf = baked.values[0];
+    const BakedField &mf = baked.values[1];
+    if (baked.size.x == 0) {
+      r.roughness = rough ? rf.constant.x : rough_value;
+      r.metallic = metal ? mf.constant.x : metal_value;
+      return r;
+    }
+    r.texture = this->encode_texture(
+        baked.size,
+        [&](const int64_t i, uint8_t *p) {
+          const float rv = rough ? (rf.is_constant() ? rf.constant.x : rf.pixels[i].x) :
+                                   rough_value;
+          const float mv = metal ? (mf.is_constant() ? mf.constant.x : mf.pixels[i].x) :
+                                   metal_value;
+          p[0] = 255;
+          p[1] = uint8_t(std::lround(std::clamp(rv, 0.0f, 1.0f) * 255.0f));
+          p[2] = uint8_t(std::lround(std::clamp(mv, 0.0f, 1.0f) * 255.0f));
+          p[3] = 255;
+        },
+        false,
+        std::string(name) + " metal-rough");
+    r.uv = baked.uv_transform;
+    return r;
+  }
+
+
+  /**
+   * Faces whose material reads geometry attributes (a random value per plank, say) are grouped
+   * by what the material makes of those values, each group a material of its own. At most 32
+   * groups per slot; more (a smooth gradient) keeps the slot whole.
+   */
+  void split_material_parts(const Mesh &mesh,
+                            const Span<const Material *> materials,
+                            const Span<int> material_indices,
+                            Vector<MaterialPart> &parts,
+                            MutableSpan<int> face_part)
+  {
+    const int slots = int(materials.size());
+    for (const int s : IndexRange(slots)) {
+      parts.append({materials[s]});
+    }
+    for (const int f : face_part.index_range()) {
+      face_part[f] = std::clamp(material_indices[f], 0, slots - 1);
+    }
+    const bke::AttributeAccessor attributes = mesh.attributes();
+    for (const int s : IndexRange(slots)) {
+      const Material *ma = materials[s];
+      if (ma == nullptr || ma->nodetree == nullptr) {
+        continue;
+      }
+      VectorSet<std::string> names;
+      material_attribute_names(*ma->nodetree, material_uv_source(*ma->nodetree), names);
+      Vector<std::pair<std::string, VArraySpan<ColorGeometry4f>>> columns;
+      for (const std::string &name : names) {
+        if (!attributes.contains(name)) {
+          continue;
+        }
+        VArray<ColorGeometry4f> values = *attributes.lookup<ColorGeometry4f>(name,
+                                                                            bke::AttrDomain::Face);
+        if (values) {
+          columns.append({name, VArraySpan<ColorGeometry4f>(std::move(values))});
+        }
+      }
+      Vector<const bNodeSocket *> sockets;
+      Vector<const bNode *> group_path;
+      if (columns.is_empty() || !shader_inputs(*ma, sockets, group_path)) {
+        continue;
+      }
+      const int64_t first_part = parts.size();
+      Map<uint64_t, uint64_t> key_by_values;
+      Map<uint64_t, int> part_by_key;
+      bool too_many = false;
+      for (const int f : face_part.index_range()) {
+        if (face_part[f] != s) {
+          continue;
+        }
+        AttributeValues values;
+        uint64_t values_hash = 0;
+        for (const auto &column : columns) {
+          const ColorGeometry4f c = column.second[f];
+          values.add(column.first, float4(c.r, c.g, c.b, c.a));
+          values_hash = get_default_hash(values_hash, c.r, c.g, c.b, c.a);
+        }
+        const uint64_t key = key_by_values.lookup_or_add_cb(
+            values_hash, [&]() { return trace_inputs(sockets, group_path, values).key; });
+        face_part[f] = part_by_key.lookup_or_add_cb(key, [&]() {
+          MaterialPart part{ma, values, key, int(part_by_key.size()) + 1};
+          parts.append(std::move(part));
+          return int(parts.size()) - 1;
+        });
+        if (part_by_key.size() > 32) {
+          too_many = true;
+          break;
+        }
+      }
+      if (too_many) {
+        for (int &part : face_part) {
+          if (part >= first_part) {
+            part = s;
+          }
+        }
+        parts.resize(first_part);
+      }
+    }
+  }
+
+  int material_index(const MaterialPart &part)
+  {
+    if (part.material == nullptr || part.values.is_empty()) {
+      return this->material_index(part.material);
+    }
+    const std::pair<const Material *, uint64_t> key{part.material, part.key};
+    if (const int *index = material_part_cache_.lookup_ptr(key)) {
       return *index;
     }
-
-    int2 rough_size(1), metal_size(1);
-    Array<float> rough_px, metal_px;
-    const bool has_rough = rough && read_channel(rough->image, rough->channel, rough_size, rough_px);
-    const bool has_metal = metal && read_channel(metal->image, metal->channel, metal_size, metal_px);
-    int index = -1;
-    if (has_rough || has_metal) {
-      const int2 size = math::max(has_rough ? rough_size : int2(1), has_metal ? metal_size : int2(1));
-      auto sample = [&](const bool has, const Array<float> &px, const int2 src, const int x,
-                        const int y, const float fallback) {
-        if (!has) {
-          return fallback;
-        }
-        const int sx = std::min(int(int64_t(x) * src.x / size.x), src.x - 1);
-        const int sy = std::min(int(int64_t(y) * src.y / size.y), src.y - 1);
-        return px[int64_t(sy) * src.x + sx];
-      };
-      ImBuf *ibuf = IMB_allocImBuf(size.x, size.y, ImBufFlags::ByteData);
-      uint8_t *out = ibuf->byte_data_for_write();
-      for (int y = 0; y < size.y; y++) {
-        for (int x = 0; x < size.x; x++) {
-          uint8_t *p = out + (int64_t(y) * size.x + x) * 4;
-          p[0] = 255;
-          p[1] = uint8_t(std::lround(sample(has_rough, rough_px, rough_size, x, y, rough_value) * 255.0f));
-          p[2] = uint8_t(std::lround(sample(has_metal, metal_px, metal_size, x, y, metal_value) * 255.0f));
-          p[3] = 255;
-        }
-      }
-      Vector<uint8_t> png;
-      if (save_ibuf(ibuf, false, png) == ImageKind::Png) {
-        index = glb_.add_texture(png, "image/png", std::string(name) + " metal-rough");
-      }
-      IMB_freeImBuf(ibuf);
-    }
-    packed_cache_.add(key.str(), index);
+    const int index = this->add_material(*part.material, &part.values, part.number);
+    material_part_cache_.add(key, index);
     return index;
   }
 
@@ -955,7 +1602,9 @@ class SceneExporter {
     return index;
   }
 
-  int add_material(const Material &ma)
+  int add_material(const Material &ma,
+                   const AttributeValues *values = nullptr,
+                   const int part_number = 0)
   {
     float4 base(ma.r, ma.g, ma.b, ma.a);
     float metallic = ma.metallic;
@@ -963,20 +1612,21 @@ class SceneExporter {
     float3 emission(0.0f);
     float transmission = 0.0f;
     float ior = 1.5f;
-    Image *base_image = nullptr;
-    Image *normal_image = nullptr;
+    const bNodeSocket *base_socket = nullptr, *alpha_socket = nullptr;
+    const bNodeSocket *rough_socket = nullptr, *metal_socket = nullptr;
+    const bNodeSocket *normal_color = nullptr;
     float normal_strength = 1.0f;
-    bool alpha_from_image = false;
-    std::optional<ChannelSource> rough_src, metal_src;
+    Vector<const bNode *> group_path;
+    std::optional<HairColor> hair;
 
     if (ma.nodetree) {
-      const bNode *shader = surface_shader(*ma.nodetree, SH_NODE_OUTPUT_MATERIAL);
-      if (shader == nullptr || shader->type_legacy != SH_NODE_BSDF_PRINCIPLED) {
-        /* Mixes and the like: use the first Principled BSDF in the tree, if any. */
-        if (const bNode *principled = find_node(*ma.nodetree, SH_NODE_BSDF_PRINCIPLED)) {
-          shader = principled;
+      const bNodeSocket *surface = nullptr;
+      for (const bNode &node : ma.nodetree->nodes) {
+        if (node.type_legacy == SH_NODE_OUTPUT_MATERIAL && (node.flag & NODE_DO_OUTPUT)) {
+          surface = find_input(node, "Surface");
         }
       }
+      const bNode *shader = find_surface_bsdf(surface, group_path);
       if (shader && shader->type_legacy == SH_NODE_BSDF_PRINCIPLED) {
         base = input_color(*shader, "Base Color", base);
         base.w = input_float(*shader, "Alpha", 1.0f);
@@ -986,23 +1636,36 @@ class SceneExporter {
         transmission = input_float(*shader, "Transmission Weight", 0.0f);
         emission = input_color(*shader, "Emission Color", float4(0.0f)).xyz() *
                    input_float(*shader, "Emission Strength", 0.0f);
-        base_image = input_image(*shader, "Base Color");
-        rough_src = input_channel(*shader, "Roughness");
-        metal_src = input_channel(*shader, "Metallic");
-        if (const bNode *alpha_node = linked_node(find_input(*shader, "Alpha"))) {
-          alpha_from_image = alpha_node->type_legacy == SH_NODE_TEX_IMAGE;
-        }
+        base_socket = find_input(*shader, "Base Color");
+        alpha_socket = find_input(*shader, "Alpha");
+        rough_socket = find_input(*shader, "Roughness");
+        metal_socket = find_input(*shader, "Metallic");
         const bNode *normal_map = linked_node(find_input(*shader, "Normal"));
         if (normal_map && normal_map->type_legacy == SH_NODE_NORMAL_MAP) {
-          normal_image = input_image(*normal_map, "Color");
+          normal_color = find_input(*normal_map, "Color");
           normal_strength = input_float(*normal_map, "Strength", 1.0f);
         }
       }
       else if (shader && shader->type_legacy == SH_NODE_BSDF_DIFFUSE) {
         base = input_color(*shader, "Color", base);
-        base_image = input_image(*shader, "Color");
+        base_socket = find_input(*shader, "Color");
         metallic = 0.0f;
         roughness = 1.0f;
+      }
+      else if (shader && shader->type_legacy == SH_NODE_BSDF_HAIR_PRINCIPLED) {
+        /* Fur: matte, in the colour Cycles gives the hair. */
+        hair = hair_color(*shader);
+        base_socket = find_input(*shader, hair->from_melanin ? "Tint" : "Color");
+        base = (*hair)(input_color(*shader, hair->from_melanin ? "Tint" : "Color", float4(1.0f)));
+        metallic = 0.0f;
+        roughness = 0.9f;
+      }
+      else if (shader && shader->type_legacy == SH_NODE_BSDF_GLASS) {
+        base = input_color(*shader, "Color", float4(1.0f));
+        roughness = input_float(*shader, "Roughness", 0.0f);
+        ior = input_float(*shader, "IOR", 1.45f);
+        metallic = 0.0f;
+        transmission = 1.0f;
       }
       else if (shader && shader->type_legacy == SH_NODE_EMISSION) {
         emission = input_color(*shader, "Color", float4(1.0f)).xyz() *
@@ -1012,37 +1675,57 @@ class SceneExporter {
     }
 
     std::shared_ptr<DictionaryValue> mat = glb_.materials->append_dict();
-    mat->append_str("name", ma.id.name + 2);
+    mat->append_str("name",
+                    part_number > 0 ? std::string(ma.id.name + 2) + " " + std::to_string(part_number) :
+                                      std::string(ma.id.name + 2));
     std::shared_ptr<DictionaryValue> pbr = mat->append_dict("pbrMetallicRoughness");
+
+    const BaseColorResult color = this->base_color(
+        base_socket, alpha_socket, base, ma.id.name + 2, group_path, values, hair);
+    base = color.factor;
+    const bool alpha_from_image = color.alpha_texture;
     append_floats(*pbr, "baseColorFactor", Span<float>(&base.x, 4));
-    metallic = std::clamp(metallic, 0.0f, 1.0f);
-    roughness = std::clamp(roughness, 0.0f, 1.0f);
-    const int metal_rough = (rough_src || metal_src) ?
-                                this->metal_rough_texture(
-                                    rough_src, roughness, metal_src, metallic, ma.id.name + 2) :
-                                -1;
-    if (metal_rough != -1) {
+    if (color.texture != -1) {
+      this->add_texture_ref(*pbr, "baseColorTexture", color.texture, color.uv);
+    }
+
+    const MetalRoughResult mr = this->metal_rough(rough_socket,
+                                                  metal_socket,
+                                                  std::clamp(roughness, 0.0f, 1.0f),
+                                                  std::clamp(metallic, 0.0f, 1.0f),
+                                                  ma.id.name + 2,
+                                                  group_path,
+                                                  values);
+    if (mr.texture != -1) {
       /* The texture holds the values, the factors only scale them. */
-      pbr->append_dict("metallicRoughnessTexture")->append_int("index", metal_rough);
+      this->add_texture_ref(*pbr, "metallicRoughnessTexture", mr.texture, mr.uv);
       pbr->append_double("metallicFactor", 1.0);
       pbr->append_double("roughnessFactor", 1.0);
     }
     else {
-      pbr->append_double("metallicFactor", metallic);
-      pbr->append_double("roughnessFactor", roughness);
+      pbr->append_double("metallicFactor", std::clamp(mr.metallic, 0.0f, 1.0f));
+      pbr->append_double("roughnessFactor", std::clamp(mr.roughness, 0.0f, 1.0f));
     }
-    if (base_image) {
-      const int tex = this->texture_index(base_image);
-      if (tex != -1) {
-        pbr->append_dict("baseColorTexture")->append_int("index", tex);
+
+    if (normal_color) {
+      const bNodeLink *link = resolve_link(normal_color);
+      const bNode *image_node = (link && link->fromnode->type_legacy == SH_NODE_TEX_IMAGE) ?
+                                    link->fromnode :
+                                    nullptr;
+      if (image_node == nullptr && values) {
+        /* The normal map this part's attribute values pick. */
+        image_node = trace_inputs(Span<const bNodeSocket *>(&normal_color, 1), group_path, *values)
+                         .images[0];
       }
-    }
-    if (normal_image) {
-      const int tex = this->texture_index(normal_image);
-      if (tex != -1) {
-        std::shared_ptr<DictionaryValue> normal = mat->append_dict("normalTexture");
-        normal->append_int("index", tex);
-        normal->append_double("scale", normal_strength);
+      if (image_node == nullptr) {
+        image_node = find_upstream_image_node(normal_color);
+      }
+      if (image_node && image_node->id) {
+        const int tex = this->texture_index(reinterpret_cast<Image *>(image_node->id));
+        if (tex != -1) {
+          this->add_texture_ref(*mat, "normalTexture", tex, image_node_uv_transform(*image_node))
+              ->append_double("scale", normal_strength);
+        }
       }
     }
 
@@ -1068,7 +1751,13 @@ class SceneExporter {
       extension("KHR_materials_transmission")->append_double("transmissionFactor", transmission);
       extension("KHR_materials_ior")->append_double("ior", ior);
     }
-    if (base.w < 1.0f || alpha_from_image) {
+    if (alpha_from_image && ma.surface_render_method == MA_SURFACE_METHOD_DEFERRED) {
+      /* Dithered textured alpha (leaves, cut-outs, light gobos): a hard cut-out, which also
+       * shapes the shadows. */
+      mat->append_str("alphaMode", "MASK");
+      mat->append_double("alphaCutoff", 0.5);
+    }
+    else if (base.w < 1.0f || alpha_from_image) {
       mat->append_str("alphaMode", "BLEND");
     }
     mat->append_bool("doubleSided", !(ma.blend_flag & MA_BL_CULL_BACKFACE));
@@ -1107,7 +1796,144 @@ static std::string html_escape(const StringRef text)
 }
 
 /** World settings for the viewer: a flat colour or an equirectangular image. */
+/**
+ * Render the scene's world with Cycles through an equirectangular camera, in a temporary scene
+ * holding nothing but the world, so any world node setup (sky textures, groups, light path
+ * tricks) ends up in one environment image. The image is laid out like an Environment Texture
+ * lookup: the middle looks along -X, up is +Z.
+ */
+/** The sun taken out of a world image, as EEVEE does it. */
+struct WorldSun {
+  /** Unit vector towards the sun, Blender axes. */
+  float3 direction = float3(0.0f);
+  /** Irradiance it gives a surface facing it. */
+  float3 irradiance = float3(0.0f);
+  bool found = false;
+};
+
+/**
+ * Light brighter than the world's sun threshold leaves the image and becomes one sun (with
+ * shadows), which is how EEVEE lights such a world. Blurred into the environment it would wash
+ * every surface out instead.
+ */
+static WorldSun extract_world_sun(ImBuf &ibuf, const float threshold)
+{
+  WorldSun sun;
+  if (threshold <= 0.0f) {
+    return sun;
+  }
+  const int w = ibuf.x, h = ibuf.y;
+  float *pixels = const_cast<float *>(ibuf.float_buffer.data);
+  const int channels = ibuf.channels;
+  double3 sum_dir(0.0), sum_e(0.0);
+  for (int y = 0; y < h; y++) {
+    const double lat = (double(y) + 0.5) / h * M_PI - M_PI_2;
+    const double solid_angle = (2.0 * M_PI / w) * (M_PI / h) * std::cos(lat);
+    for (int x = 0; x < w; x++) {
+      float *px = pixels + (int64_t(y) * w + x) * channels;
+      const float lum = 0.2126f * px[0] + 0.7152f * px[1] + 0.0722f * px[2];
+      if (!(lum > threshold)) {
+        continue;
+      }
+      const float keep = threshold / lum;
+      const double lon = (double(x) + 0.5) / w * 2.0 * M_PI - M_PI;
+      /* Environment Texture layout: the middle looks along -X, up is +Z. */
+      const double3 dir(-std::cos(lat) * std::cos(lon), -std::cos(lat) * std::sin(lon),
+                        std::sin(lat));
+      const double3 excess = double3(px[0], px[1], px[2]) * double(1.0f - keep) * solid_angle;
+      sum_e += excess;
+      sum_dir += dir * (0.2126 * excess.x + 0.7152 * excess.y + 0.0722 * excess.z);
+      for (int c = 0; c < 3; c++) {
+        px[c] *= keep;
+      }
+    }
+  }
+  /* A few bright speckles are not a sun. */
+  if (math::length(sum_dir) > 1e-9 && std::max({sum_e.x, sum_e.y, sum_e.z}) > 0.1) {
+    sun.direction = float3(math::normalize(sum_dir));
+    sun.irradiance = float3(sum_e);
+    sun.found = true;
+  }
+  return sun;
+}
+
+static bool render_world_hdr(Main *bmain,
+                             const Scene &scene,
+                             const int width,
+                             Vector<uint8_t> &r_hdr,
+                             WorldSun &r_sun)
+{
+  if (scene.world == nullptr) {
+    return false;
+  }
+  Scene *tmp = BKE_scene_add(bmain, "Web Export World");
+  tmp->world = scene.world;
+  id_us_plus(&scene.world->id);
+  STRNCPY(tmp->r.engine, "CYCLES");
+  tmp->r.xsch = width;
+  tmp->r.ysch = width / 2;
+  tmp->r.size = 100;
+  tmp->r.xasp = tmp->r.yasp = 1.0f;
+  tmp->r.mode &= ~R_BORDER;
+  tmp->r.scemode &= ~R_DOCOMP;
+
+  Camera *cam = BKE_camera_add(bmain, "Web Export World");
+  cam->type = CAM_PANO;
+  cam->panorama_type = CAM_PANORAMA_EQUIRECTANGULAR;
+  cam->longitude_min = float(-M_PI);
+  cam->longitude_max = float(M_PI);
+  cam->latitude_min = float(-M_PI_2);
+  cam->latitude_max = float(M_PI_2);
+  Object *cam_ob = BKE_object_add_only_object(bmain, OB_CAMERA, "Web Export World");
+  cam_ob->data = &cam->id;
+  /* Look along -X with +Z up. */
+  cam_ob->rot[0] = float(M_PI_2);
+  cam_ob->rot[1] = 0.0f;
+  cam_ob->rot[2] = float(M_PI_2);
+  BKE_collection_object_add(bmain, tmp->master_collection, cam_ob);
+  tmp->camera = cam_ob;
+
+  /* Few samples: the world alone converges fast. */
+  PointerRNA scene_ptr = RNA_id_pointer_create(&tmp->id);
+  auto set_int = [&](const char *path, const int value) {
+    PointerRNA ptr;
+    PropertyRNA *prop;
+    if (RNA_path_resolve_property(&scene_ptr, path, &ptr, &prop)) {
+      RNA_property_int_set(&ptr, prop, value);
+    }
+  };
+  auto set_bool = [&](const char *path, const bool value) {
+    PointerRNA ptr;
+    PropertyRNA *prop;
+    if (RNA_path_resolve_property(&scene_ptr, path, &ptr, &prop)) {
+      RNA_property_boolean_set(&ptr, prop, value);
+    }
+  };
+  set_int("cycles.samples", 48);
+  set_bool("cycles.use_denoising", false);
+  set_bool("cycles.use_adaptive_sampling", true);
+
+  bool ok = false;
+  Render *re = RE_NewSceneRender(tmp);
+  RE_RenderFrame(re, bmain, tmp, nullptr, cam_ob, tmp->r.cfra, 0.0f, false);
+  RenderResult rres;
+  RE_AcquireResultImage(re, &rres, 0);
+  if (rres.ibuf && rres.ibuf->float_buffer.data) {
+    r_sun = extract_world_sun(*const_cast<ImBuf *>(rres.ibuf), scene.world->sun_threshold);
+    ok = save_ibuf(rres.ibuf, ImageKind::Hdr, r_hdr) == ImageKind::Hdr;
+  }
+  RE_ReleaseResultImage(re);
+  RE_FreeRender(re);
+
+  BKE_id_delete(bmain, tmp);
+  BKE_id_delete(bmain, cam_ob);
+  BKE_id_delete(bmain, cam);
+  return ok;
+}
+
 static void add_world(Main *bmain,
+                      const int max_texture_size,
+                      const bool render_world,
                       const Scene &scene,
                       DictionaryValue &config,
                       Vector<uint8_t> &r_env_data,
@@ -1118,6 +1944,34 @@ static void add_world(Main *bmain,
   float strength = 1.0f;
   float rotation = 0.0f;
   r_env_kind = ImageKind::Unknown;
+
+  WorldSun sun;
+  if (render_world && scene.world &&
+      render_world_hdr(bmain,
+                       scene,
+                       max_texture_size > 0 ? std::min(max_texture_size, 4096) : 4096,
+                       r_env_data,
+                       sun))
+  {
+    r_env_kind = ImageKind::Hdr;
+    const float3 white(1.0f);
+    append_floats(*world_cfg, "color", Span<float>(&white.x, 3));
+    world_cfg->append_double("strength", 1.0);
+    world_cfg->append_double("rotation", 0.0);
+    if (sun.found) {
+      std::shared_ptr<DictionaryValue> sun_cfg = world_cfg->append_dict("sun");
+      /* glTF axes; the light travels away from the sun. */
+      const float3 towards(sun.direction.x, sun.direction.z, -sun.direction.y);
+      append_floats(*sun_cfg, "direction", Span<float>(&towards.x, 3));
+      const float peak = std::max({sun.irradiance.x, sun.irradiance.y, sun.irradiance.z});
+      const float3 color = sun.irradiance / std::max(peak, 1e-6f);
+      append_floats(*sun_cfg, "color", Span<float>(&color.x, 3));
+      sun_cfg->append_double("intensity", peak);
+      sun_cfg->append_bool("shadow", (scene.world->flag & WO_USE_SUN_SHADOW) != 0);
+      sun_cfg->append_double("angle", scene.world->sun_angle);
+    }
+    return;
+  }
 
   if (const World *world = scene.world) {
     color = float3(world->horr, world->horg, world->horb);
@@ -1134,8 +1988,13 @@ static void add_world(Main *bmain,
       strength = input_float(*background, "Strength", 1.0f);
       const bNode *env = linked_node(find_input(*background, "Color"));
       if (env && env->type_legacy == SH_NODE_TEX_ENVIRONMENT && env->id) {
-        r_env_kind = image_file_bytes(
-            bmain, reinterpret_cast<Image *>(env->id), true, r_env_data);
+        /* Worlds get twice the texture limit: they fill the whole background. */
+        r_env_kind = web_image_bytes(bmain,
+                                     reinterpret_cast<Image *>(env->id),
+                                     max_texture_size > 0 ? max_texture_size * 2 : 0,
+                                     false,
+                                     true,
+                                     r_env_data);
         /* A Mapping node turning the lookup about Z turns the world the other way. */
         const bNode *mapping = linked_node(find_input(*env, "Vector"));
         if (mapping && mapping->type_legacy == SH_NODE_MAPPING) {
@@ -1184,7 +2043,17 @@ bool export_web(bContext *C, const WebExportParams &params)
   DEG_graph_build_from_view_layer(depsgraph);
   BKE_scene_graph_update_tagged(depsgraph, bmain);
 
-  SceneExporter exporter(bmain, scene, depsgraph, params);
+  /* Baked lighting first: it needs the evaluated meshes the export will write. */
+  Lightmap lightmap;
+  const bool baked = params.bake_lighting &&
+                     bake_lightmap(bmain, scene, view_layer, depsgraph, params, lightmap);
+  if (params.bake_lighting) {
+    /* The bake added and removed a temporary object. */
+    DEG_graph_relations_update(depsgraph);
+    BKE_scene_graph_update_tagged(depsgraph, bmain);
+  }
+
+  SceneExporter exporter(bmain, scene, depsgraph, params, baked ? &lightmap : nullptr);
   const Vector<uint8_t> glb = exporter.export_scene();
 
   /* File names next to the page. */
@@ -1207,7 +2076,50 @@ bool export_web(bContext *C, const WebExportParams &params)
   config->append_str("title", stem);
   config->append_str("viewTransform", scene->view_settings.view_transform);
   config->append_double("exposure", scene->view_settings.exposure);
+  {
+    /* The scene's own view transform and look, as a 3D table the page applies to its linear
+     * output: the page then shows the colours the render shows. Exposure stays out of it (the
+     * page applies it), so the table spans 2^-12 .. 2^10 on a log2 scale. */
+    constexpr int n = 33;
+    constexpr float lo = -12.0f, hi = 10.0f;
+    ColorManagedViewSettings view = scene->view_settings;
+    view.exposure = 0.0f;
+    const ColormanageProcessor processor = ColormanageProcessor::display_processor_new(
+        &view, &scene->display_settings, DISPLAY_SPACE_IMAGE_OUTPUT);
+    Array<float> rgb(int64_t(n) * n * n * 3);
+    const auto decode = [&](const int i) {
+      return std::exp2(lo + (hi - lo) * float(i) / float(n - 1)) - std::exp2(lo);
+    };
+    for (int b = 0; b < n; b++) {
+      for (int g = 0; g < n; g++) {
+        for (int r = 0; r < n; r++) {
+          const float lin[3] = {decode(r), decode(g), decode(b)};
+          float *px = &rgb[((int64_t(b) * n + g) * n + r) * 3];
+          IMB_colormanagement_rec709_to_scene_linear(px, lin);
+        }
+      }
+    }
+    processor.apply(rgb.data(), n * n, n, 3, false);
+    Array<uint8_t> bytes(int64_t(n) * n * n * 4);
+    for (const int64_t i : IndexRange(int64_t(n) * n * n)) {
+      for (int k = 0; k < 3; k++) {
+        bytes[i * 4 + k] = uint8_t(std::clamp(rgb[i * 3 + k], 0.0f, 1.0f) * 255.0f + 0.5f);
+      }
+      bytes[i * 4 + 3] = 255;
+    }
+    std::shared_ptr<DictionaryValue> lut = std::make_shared<DictionaryValue>();
+    lut->append_int("size", n);
+    lut->append_double("min", lo);
+    lut->append_double("max", hi);
+    lut->append_str("data", base64_encode(bytes));
+    config->append("viewLut", lut);
+  }
   config->append_bool("shadows", params.use_shadows);
+  /* Animations start where the scene's current frame is, matching the home view. */
+  config->append_double("startTime",
+                        double(std::clamp(scene->r.cfra, scene->r.sfra, scene->r.efra) -
+                               scene->r.sfra) /
+                            (double(scene->r.frs_sec) / double(scene->r.frs_sec_base)));
   {
     std::shared_ptr<DictionaryValue> ao = config->append_dict("ao");
     ao->append_bool("enabled", params.use_ambient_occlusion);
@@ -1228,7 +2140,13 @@ bool export_web(bContext *C, const WebExportParams &params)
 
   Vector<uint8_t> env_data;
   ImageKind env_kind;
-  add_world(bmain, *scene, *config, env_data, env_kind);
+  add_world(bmain,
+            params.max_texture_size,
+            params.render_world,
+            *scene,
+            *config,
+            env_data,
+            env_kind);
   if (env_kind != ImageKind::Unknown) {
     DictionaryValue &world_cfg = const_cast<DictionaryValue &>(*config->lookup_dict("world"));
     world_cfg.append_str("format", image_kind_name(env_kind));
@@ -1242,6 +2160,23 @@ bool export_web(bContext *C, const WebExportParams &params)
                            write_side_file((std::string("_world.") + image_kind_name(env_kind)).c_str(),
                                            env_data));
     }
+  }
+
+  if (baked) {
+    Vector<uint8_t> lightmap_data;
+    if (save_ibuf(lightmap.ibuf, ImageKind::Hdr, lightmap_data) == ImageKind::Hdr) {
+      std::shared_ptr<DictionaryValue> lightmap_cfg = config->append_dict("lightmap");
+      lightmap_cfg->append_str("format", "hdr");
+      lightmap_cfg->append_str("image",
+                               params.single_file ?
+                                   "data:image/vnd.radiance;base64," + base64_encode(lightmap_data) :
+                                   write_side_file("_lightmap.hdr", lightmap_data));
+    }
+    BKE_reportf(params.reports,
+                RPT_INFO,
+                "Web Export: baked the light on %d surfaces in %.0f s",
+                lightmap.surfaces,
+                lightmap.seconds);
   }
 
   DEG_graph_free(depsgraph);
@@ -1274,8 +2209,10 @@ bool export_web(bContext *C, const WebExportParams &params)
             page.size() / 1e6);
   BKE_reportf(params.reports,
               RPT_INFO,
-              "Web Export: %d objects, %d lights, %d animated%s",
+              "Web Export: %d objects, %d instances, %d simplified meshes, %d lights, %d animated%s",
               exporter.mesh_count,
+              exporter.instance_count,
+              exporter.simplified_count,
               exporter.light_count,
               exporter.animated_count,
               exporter.has_camera ? "" : " (no scene camera, the view is framed automatically)");

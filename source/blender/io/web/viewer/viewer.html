@@ -121,7 +121,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { pass, mrt, output, normalView } from 'three/tsl';
+import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, luminance, uniform, texture3D, mix } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -135,12 +135,36 @@ const renderer = new THREE.WebGPURenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = config.shadows;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-/* Closest real-time match for the scene's view transform (an ACES OCIO view maps to ACES). */
-renderer.toneMapping = /aces|filmic/i.test(config.viewTransform) ? THREE.ACESFilmicToneMapping
-                     : /agx/i.test(config.viewTransform) ? THREE.AgXToneMapping
+renderer.shadowMap.type = THREE.PCFShadowMap;
+/* Closest real-time match for the scene's view transform (an ACES OCIO view maps to ACES).
+ * Filmic keeps far more highlight range than the ACES curve here: AgX, its successor, is closer. */
+renderer.toneMapping = /aces/i.test(config.viewTransform) ? THREE.ACESFilmicToneMapping
+                     : /agx|filmic/i.test(config.viewTransform) ? THREE.AgXToneMapping
                      : THREE.NoToneMapping;
 renderer.toneMappingExposure = Math.pow(2, config.exposure);
+/* The scene's own view transform and look, baked by the exporter as a 3D table: used in place of
+ * the closest built-in curve, so the page shows the colours the render shows. */
+let viewLut = null;
+if (config.viewLut) {
+  const n = config.viewLut.size;
+  const bytes = Uint8Array.from(atob(config.viewLut.data), (c) => c.charCodeAt(0));
+  viewLut = new THREE.Data3DTexture(bytes, n, n, n);
+  viewLut.format = THREE.RGBAFormat;
+  viewLut.type = THREE.UnsignedByteType;
+  viewLut.minFilter = viewLut.magFilter = THREE.LinearFilter;
+  viewLut.wrapS = viewLut.wrapT = viewLut.wrapR = THREE.ClampToEdgeWrapping;
+  viewLut.colorSpace = THREE.NoColorSpace;
+  viewLut.needsUpdate = true;
+  renderer.toneMapping = THREE.NoToneMapping;
+}
+const viewExposure = uniform(Math.pow(2, config.exposure));
+function viewTransform(color) {
+  if (!viewLut) return color;
+  const { size: n, min: lo, max: hi } = config.viewLut;
+  const t = color.rgb.mul(viewExposure).max(0).add(Math.pow(2, lo)).log2().sub(lo).div(hi - lo);
+  const uvw = t.clamp(0, 1).mul((n - 1) / n).add(0.5 / n);
+  return vec4(texture3D(viewLut, uvw).rgb, 1);
+}
 document.body.prepend(renderer.domElement);
 await renderer.init();
 $('backend').textContent = renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGL 2';
@@ -204,38 +228,272 @@ if (box.isEmpty()) box.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1
 const sceneCenter = box.getCenter(new THREE.Vector3());
 const sceneSize = box.getSize(new THREE.Vector3()).length();
 
+/** Threshold of a 4x4 ordered dither at this pixel, 1/32 .. 31/32. */
+function bayer4() {
+  const x = screenCoordinate.x.floor(), y = screenCoordinate.y.floor();
+  const b2 = (a, b) => a.mul(2).add(b.mul(3)).mod(4);
+  const fine = b2(x.mod(2), y.mod(2));
+  const coarse = b2(x.div(2).floor().mod(2), y.div(2).floor().mod(2));
+  return fine.mul(4).add(coarse).add(0.5).div(16);
+}
+
+/* The sun EEVEE takes out of the world image, as a light of its own. */
+if (config.world.sun) {
+  const s = config.world.sun;
+  const sun = new THREE.DirectionalLight(linearColor(s.color), s.intensity);
+  sun.name = 'World Sun';
+  sun.lookAt(new THREE.Vector3(...s.direction).negate());
+  sun.userData.castShadow = s.shadow;
+  gltf.scene.add(sun);
+}
+
+/* ---------------------------------------------------------------- Baked light
+ * Large still surfaces come with a second UV set into one lightmap that Cycles baked: the light a
+ * white surface there sends back (sun, lamps, sky, every bounce). They show their colour times that
+ * light; lamps, the sun and the sky only add their reflections on them. */
+const lightmap = config.lightmap ? await new RGBELoader().loadAsync(config.lightmap.image) : null;
+if (lightmap) {
+  lightmap.flipY = false;
+  lightmap.colorSpace = THREE.LinearSRGBColorSpace;
+  lightmap.minFilter = lightmap.magFilter = THREE.LinearFilter;
+  lightmap.generateMipmaps = false;
+  lightmap.needsUpdate = true;
+}
+/* The world's mean radiance: what the baked light of a spot open to the whole sky would be. Baked
+ * light below it means the spot sees less sky, so it reflects less of it too. */
+const skyRadiance = uniform(1);
+function measureSky(tex) {
+  const { data, width, height } = tex.image ?? {};
+  if (!data) return;
+  const half = data instanceof Uint16Array, step = Math.max(1, Math.floor(width / 256));
+  let sum = 0, weight = 0;
+  for (let y = 0; y < height; y += step) {
+    const w = Math.cos(((y + 0.5) / height - 0.5) * Math.PI);
+    for (let x = 0; x < width; x += step) {
+      const i = (y * width + x) * 4;
+      const v = (k) => half ? THREE.DataUtils.fromHalfFloat(data[i + k]) : data[i + k];
+      sum += w * (0.2126 * v(0) + 0.7152 * v(1) + 0.0722 * v(2));
+      weight += w;
+    }
+  }
+  if (weight > 0 && sum > 0) skyRadiance.value = (sum / weight) * (config.world.strength ?? 1);
+}
+if (lightmap && scene.environment) measureSky(scene.environment);
+const bakedMaterials = new Map();
+function bakedMaterial(mat) {
+  let baked = bakedMaterials.get(mat);
+  if (baked) return baked;
+  baked = new (mat.isMeshPhysicalMaterial ? THREE.MeshPhysicalNodeMaterial : THREE.MeshStandardNodeMaterial)();
+  for (const key in mat) baked[key] = mat[key];
+  const light = texture(lightmap, uv(1)).rgb;
+  const setupModel = baked.setupLightingModel.bind(baked);
+  baked.setupLightingModel = (builder) => {
+    const model = setupModel(builder);
+    const base = Object.getPrototypeOf(model);
+    const specularOnly = (input) => ({ ...input, reflectedLight: { ...input.reflectedLight, directDiffuse: vec3(0).toVar() } });
+    model.direct = function (input, b) { base.direct.call(this, specularOnly(input), b); };
+    model.directRectArea = function (input, b) { base.directRectArea.call(this, specularOnly(input), b); };
+    roomLighting(model, base, light);
+    return model;
+  };
+  /* Shaders are shared by material settings; this one's lighting differs. */
+  const cacheKey = baked.customProgramCacheKey.bind(baked);
+  baked.customProgramCacheKey = () => cacheKey() + ':baked-light';
+  bakedMaterials.set(mat, baked);
+  return baked;
+}
+
+/* Indoors, what a surface reflects is mostly the room around it, lit as brightly as the baked light
+ * says, not the sky: the sky only shows in reflections where the spot is as bright as open air. */
+const roomAlbedo = 0.5;
+function roomLighting(model, base, light) {
+  const share = luminance(light).div(skyRadiance).clamp(0, 1), openness = share.mul(share);
+  model.indirectSpecular = function (b) {
+    const ctx = b.context, radiance = ctx.radiance, ibl = ctx.iblIrradiance;
+    ctx.radiance = mix(light.mul(roomAlbedo), radiance, openness);
+    ctx.iblIrradiance = mix(light.mul(Math.PI * roomAlbedo), ibl, openness);
+    base.indirectSpecular.call(this, b);
+    ctx.radiance = radiance;
+    ctx.iblIrradiance = ibl;
+  };
+  model.indirectDiffuse = function (b) { b.context.reflectedLight.indirectDiffuse.addAssign(diffuseColor.rgb.mul(light)); };
+}
+
+/* Things too small or too detailed to bake (furniture, props) take the baked light around them:
+ * a probe at their centre looks out in 14 directions and averages what the baked surfaces it
+ * meets send back (open directions, through windows, see the sky). */
+const probeMaterials = new Map();
+const probeLight = uniform(new THREE.Color(1, 1, 1)).onObjectUpdate(({ object }) => object.userData.probe ?? probeLight.value);
+function probeMaterial(mat) {
+  let probed = probeMaterials.get(mat);
+  if (probed) return probed;
+  probed = new (mat.isMeshPhysicalMaterial ? THREE.MeshPhysicalNodeMaterial : THREE.MeshStandardNodeMaterial)();
+  for (const key in mat) probed[key] = mat[key];
+  const setupModel = probed.setupLightingModel.bind(probed);
+  probed.setupLightingModel = (builder) => {
+    const model = setupModel(builder);
+    roomLighting(model, Object.getPrototypeOf(model), vec3(probeLight));
+    return model;
+  };
+  const cacheKey = probed.customProgramCacheKey.bind(probed);
+  probed.customProgramCacheKey = () => cacheKey() + ':probe-light';
+  probeMaterials.set(mat, probed);
+  return probed;
+}
+function placeProbes(root) {
+  const baked = [], probed = [];
+  root.updateMatrixWorld(true);
+  root.traverse((o) => {
+    if (!o.isMesh || !o.material || o.material.transparent) return;
+    (o.geometry.attributes.uv1 ? baked : probed).push(o);
+  });
+  if (!baked.length) return;
+  const { data, width, height } = lightmap.image;
+  const half = data instanceof Uint16Array;
+  const value = (i) => half ? THREE.DataUtils.fromHalfFloat(data[i]) : data[i];
+  const dirs = [];
+  for (const x of [-1, 0, 1]) for (const y of [-1, 0, 1]) for (const z of [-1, 0, 1]) {
+    const n = Math.abs(x) + Math.abs(y) + Math.abs(z);
+    if (n === 1 || n === 3) dirs.push(new THREE.Vector3(x, y, z).normalize());
+  }
+  const sky = skyRadiance.value;
+  const ray = new THREE.Raycaster();
+  const box = new THREE.Box3(), center = new THREE.Vector3(), size = new THREE.Vector3();
+  const cache = new Map();
+  for (const o of probed) {
+    box.setFromObject(o).getCenter(center);
+    box.getSize(size);
+    const key = center.toArray().map((v) => Math.round(v * 4)).join(',');
+    let probe = cache.get(key);
+    if (!probe) {
+      probe = new THREE.Color(0, 0, 0);
+      for (const d of dirs) {
+        /* Start outside the object itself, so it doesn't shade its own probe. */
+        ray.set(center, d);
+        ray.near = Math.min(size.length() * 0.5, 0.5);
+        ray.far = 50;
+        const hit = ray.intersectObjects(baked, false)[0];
+        if (!hit || !hit.uv1) { probe.r += sky; probe.g += sky; probe.b += sky; continue; }
+        const x = Math.min(width - 1, Math.floor(hit.uv1.x * width));
+        const y = Math.min(height - 1, Math.floor(hit.uv1.y * height));
+        const i = (y * width + x) * 4;
+        probe.r += value(i) * roomAlbedo; probe.g += value(i + 1) * roomAlbedo; probe.b += value(i + 2) * roomAlbedo;
+      }
+      probe.multiplyScalar(1 / dirs.length);
+      cache.set(key, probe);
+    }
+    o.userData.probe = probe;
+    o.material = probeMaterial(o.material);
+  }
+}
+
 const shadowLights = [];
+const sunLights = [];
+const sunShadowSize = matchMedia('(pointer: coarse)').matches ? 2048 : 4096;
 gltf.scene.traverse((obj) => {
   const extras = obj.userData ?? {};
   if (obj.isMesh) {
     obj.castShadow = extras.castShadow !== false;
     obj.receiveShadow = true;
+    /* Cut-outs (leaves, light gobos): the shadow pass only knows alphaTest, so hand it the
+     * colour texture's alpha too, dithered so half-transparent parts let half the light through
+     * (as the renderer's hashed shadows do). An ordered 4x4 pattern, which the shadow filter
+     * smooths out, rather than noise. */
+    if (lightmap && obj.geometry.attributes.uv1) obj.material = bakedMaterial(obj.material);
+    const mat = obj.material;
+    if (mat && mat.alphaTest > 0 && mat.map && !mat.castShadowNode) {
+      const alpha = texture(mat.map, uv()).a;
+      mat.castShadowNode = vec4(1, 1, 1, step(bayer4(), alpha));
+    }
   }
   if (obj.isLight) {
     /* The loader makes a light-only node the light itself, else the light is its child. */
     const nodeExtras = 'castShadow' in extras ? extras : (obj.parent?.userData ?? {});
     if (nodeExtras.castShadow && (obj.isDirectionalLight || obj.isSpotLight || obj.isPointLight)) {
       obj.castShadow = true;
-      obj.shadow.bias = -0.0005;
-      obj.shadow.normalBias = 0.02;
-      obj.shadow.mapSize.set(obj.isPointLight ? 1024 : 2048, obj.isPointLight ? 1024 : 2048);
+      /* Filtered edges, a few texels wide, instead of hard stair steps. */
+      obj.shadow.radius = obj.isDirectionalLight ? 2.5 : 3;
+      obj.shadow.bias = -0.0002;
+      obj.shadow.normalBias = 0.01;
+      const size = obj.isPointLight ? 1024 : (obj.isDirectionalLight ? sunShadowSize : 2048);
+      obj.shadow.mapSize.set(size, size);
       if (obj.isDirectionalLight) {
-        /* Fit the sun's shadow frustum around the whole scene. */
-        const half = sceneSize * 0.6;
-        Object.assign(obj.shadow.camera, { left: -half, right: half, top: half, bottom: -half, near: 0.1, far: sceneSize * 4 });
-        /* Only the direction of a sun matters: put it behind the scene centre. */
+        /* Only the direction of a sun matters; its shadow frustum follows the view (below). */
         obj.updateWorldMatrix(true, false);
         const dir = new THREE.Vector3(0, 0, -1).transformDirection(obj.matrixWorld);
-        const worldPos = sceneCenter.clone().addScaledVector(dir, -sceneSize * 1.5);
-        obj.position.copy(obj.parent.worldToLocal(worldPos));
-        obj.target.position.set(0, 0, -1);
-        obj.add(obj.target);
-        obj.shadow.camera.updateProjectionMatrix();
+        sunLights.push({ light: obj, dir });
       }
       shadowLights.push(obj);
     }
   }
 });
+if (lightmap) {
+  const t0 = performance.now();
+  placeProbes(gltf.scene);
+  console.log(`probes ${Math.round(performance.now() - t0)} ms`);
+}
+
+/* Suns go to the scene root, so their shadow frustum can be placed in world space. */
+sunLights.forEach(({ light }) => {
+  scene.attach(light);
+  scene.add(light.target);
+});
+
+/**
+ * One shadow map per sun, fitted each frame to the part of the scene the camera sees (out to a few
+ * times the orbit distance), so its texels stay small; snapped to whole texels so edges don't
+ * shimmer while moving. Shadow casters outside the view still count (the depth range covers the
+ * whole scene).
+ */
+const boxCorners = [];
+for (let i = 0; i < 8; i++) {
+  boxCorners.push(new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z));
+}
+const _lightRot = new THREE.Matrix4(), _toLight = new THREE.Matrix4(), _p = new THREE.Vector3();
+function fitSunShadows() {
+  if (!sunLights.length) return;
+  camera.updateMatrixWorld();
+  const reach = mode === 'orbit' ? Math.max(6, camera.position.distanceTo(orbit.target) * 3) : 25;
+  const far = Math.min(reach, sceneSize * 1.2);
+  const tanY = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const view = [];
+  for (const d of [camera.near, far]) {
+    const h = tanY * d, w = h * camera.aspect;
+    for (const [x, y] of [[-w, -h], [w, -h], [w, h], [-w, h]]) view.push(new THREE.Vector3(x, y, -d).applyMatrix4(camera.matrixWorld));
+  }
+  for (const { light, dir } of sunLights) {
+    const up = Math.abs(dir.y) > 0.99 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+    light.shadow.camera.up.copy(up);
+    _lightRot.lookAt(new THREE.Vector3(), dir, up);
+    _toLight.copy(_lightRot).invert();
+    const bounds = (points) => {
+      const b = new THREE.Box3();
+      points.forEach((p) => b.expandByPoint(_p.copy(p).applyMatrix4(_toLight)));
+      return b;
+    };
+    const sceneB = bounds(boxCorners), viewB = bounds(view);
+    const minX = Math.max(sceneB.min.x, viewB.min.x), maxX = Math.min(sceneB.max.x, viewB.max.x);
+    const minY = Math.max(sceneB.min.y, viewB.min.y), maxY = Math.min(sceneB.max.y, viewB.max.y);
+    const fit = maxX > minX && maxY > minY;
+    let x0 = fit ? minX : sceneB.min.x, x1 = fit ? maxX : sceneB.max.x;
+    let y0 = fit ? minY : sceneB.min.y, y1 = fit ? maxY : sceneB.max.y;
+    /* Square, snapped to texels. */
+    const side = Math.max(x1 - x0, y1 - y0) * 1.02 + 0.01;
+    const texel = side / light.shadow.mapSize.x;
+    const cx = Math.round((x0 + x1) / 2 / texel) * texel, cy = Math.round((y0 + y1) / 2 / texel) * texel;
+    const margin = 1;
+    const eye = new THREE.Vector3(cx, cy, sceneB.max.z + margin).applyMatrix4(_lightRot);
+    light.position.copy(eye);
+    light.target.position.copy(eye).add(dir);
+    light.target.updateMatrixWorld();
+    Object.assign(light.shadow.camera, {
+      left: -side / 2, right: side / 2, top: side / 2, bottom: -side / 2,
+      near: 0.01, far: sceneB.max.z - sceneB.min.z + margin * 2,
+    });
+    light.shadow.camera.updateProjectionMatrix();
+    light.shadow.normalBias = texel * 1.5;
+  }
+}
 
 /* Area lights are not part of glTF; they come through as node extras. */
 gltf.scene.traverse((obj) => {
@@ -248,7 +506,7 @@ gltf.scene.traverse((obj) => {
 
 /* ---------------------------------------------------------------- Camera */
 
-const home = { position: new THREE.Vector3(), target: new THREE.Vector3(), fov: 50, aspect: 16 / 9 };
+const home = { position: new THREE.Vector3(), target: new THREE.Vector3(), fov: 50, aspect: 16 / 9, shift: [0, 0] };
 const gltfCamera = gltf.cameras.find((c) => c.isPerspectiveCamera);
 if (gltfCamera) {
   gltfCamera.updateWorldMatrix(true, false);
@@ -260,6 +518,8 @@ if (gltfCamera) {
   home.target.copy(pos).addScaledVector(forward, dist);
   home.fov = gltfCamera.fov;
   home.aspect = gltfCamera.aspect || home.aspect;
+  const shift = gltfCamera.userData.lensShift || gltfCamera.parent?.userData?.lensShift;
+  if (Array.isArray(shift)) home.shift = shift;
 } else {
   home.target.copy(sceneCenter);
   home.position.copy(sceneCenter).add(new THREE.Vector3(1, 0.6, 1).normalize().multiplyScalar(sceneSize * 0.9));
@@ -281,9 +541,11 @@ aoPass.radius.value = config.ao.distance;
 const scenePassDepth = scenePass.getTextureNode('depth'), scenePassNormal = scenePass.getTextureNode('normal');
 const aoDenoised = denoise(aoPass.getTextureNode(), scenePassDepth, scenePassNormal, camera);
 const sceneWithAO = aoDenoised.r.mul(sceneColor);
-let aoOn = config.ao.enabled;
+/* Baked light has its occlusion already. */
+let aoOn = config.ao.enabled && !config.lightmap;
 function applyAO() {
-  postProcessing.outputNode = aoOn ? sceneWithAO : sceneColor;
+  postProcessing.outputNode = viewTransform(aoOn ? sceneWithAO : sceneColor);
+  postProcessing.outputColorTransform = !viewLut;
   postProcessing.needsUpdate = true;
   $('btn-ao').classList.toggle('active', aoOn);
 }
@@ -489,6 +751,17 @@ function fitFov() {
   camera.aspect = aspect;
   camera.fov = aspect >= home.aspect ? home.fov
     : THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(home.fov) / 2) * home.aspect / aspect));
+  /* The camera's lens shift, in orbit only: walking and flying look straight through the middle.
+   * A view offset, so it survives the renderer rebuilding the projection. */
+  if (mode === 'orbit' && (home.shift[0] || home.shift[1])) {
+    const sx = home.shift[0] * (aspect >= home.aspect ? home.aspect / aspect : 1);
+    const sy = home.shift[1] * (aspect >= home.aspect ? 1 : aspect / home.aspect);
+    /* The full size sets the camera's aspect, so it has to be the canvas's own. */
+    const w = 1000 * aspect, h = 1000;
+    camera.setViewOffset(w, h, sx * w / 2, -sy * h / 2, w, h);
+  } else {
+    camera.clearViewOffset();
+  }
   camera.updateProjectionMatrix();
 }
 
@@ -509,6 +782,7 @@ function setMode(next) {
   $('btn-fly').classList.toggle('active', mode === 'fly');
   $('stick').style.display = mode !== 'orbit' && matchMedia('(pointer: coarse)').matches ? 'block' : 'none';
   orbit.enabled = mode === 'orbit';
+  fitFov();
   $('crosshair').style.display = mode !== 'orbit' ? 'block' : 'none';
   velocity.set(0, 0, 0);
   person.vy = 0;
@@ -629,6 +903,7 @@ addEventListener('resize', () => {
 
 const mixer = new THREE.AnimationMixer(gltf.scene);
 gltf.animations.forEach((clip) => mixer.clipAction(clip).play());
+mixer.setTime(config.startTime || 0);
 let playing = gltf.animations.length > 0;
 const PLAY_ICON = '<svg viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></svg>';
 const PAUSE_ICON = '<svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>';
@@ -657,6 +932,7 @@ renderer.setAnimationLoop(() => {
   if (playing) mixer.update(dt);
   if (mode === 'orbit') orbit.update();
   updateWalk(dt);
+  fitSunShadows();
   postProcessing.render();
   frames++; fpsTime += dt;
   if (fpsTime > 0.5) { $('fps').textContent = `${Math.round(frames / fpsTime)} fps`; frames = 0; fpsTime = 0; }

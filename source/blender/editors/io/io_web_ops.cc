@@ -6,6 +6,8 @@
  * \ingroup editor/io
  */
 
+#ifdef WITH_IO_WEB
+
 #include "BKE_context.hh"
 #include "BKE_report.hh"
 
@@ -50,6 +52,14 @@ static const EnumPropertyItem web_controls_items[] = {
      "Start flying freely through the scene, without collision"},
     {0, nullptr, 0, nullptr, nullptr}};
 
+static const EnumPropertyItem web_texture_size_items[] = {
+    {512, "512", 0, "512 px", ""},
+    {1024, "1024", 0, "1024 px", ""},
+    {2048, "2048", 0, "2048 px", "Good for most pages"},
+    {4096, "4096", 0, "4096 px", "Sharper, four times the download"},
+    {0, "ORIGINAL", 0, "Original", "Keep every texture at its own size (pages can get very large)"},
+    {0, nullptr, 0, nullptr, nullptr}};
+
 static wmOperatorStatus wm_web_export_invoke(bContext *C, wmOperator *op, const wmEvent * /*event*/)
 {
   ED_fileselect_ensure_default_filepath(C, op, ".html");
@@ -70,6 +80,13 @@ static wmOperatorStatus wm_web_export_exec(bContext *C, wmOperator *op)
   params.use_shadows = RNA_boolean_get(op->ptr, "use_shadows");
   params.use_ambient_occlusion = RNA_boolean_get(op->ptr, "use_ambient_occlusion");
   params.export_animation = RNA_boolean_get(op->ptr, "export_animation");
+  params.max_texture_size = RNA_enum_get(op->ptr, "max_texture_size");
+  params.use_instancing = RNA_boolean_get(op->ptr, "use_instancing");
+  params.render_world = RNA_boolean_get(op->ptr, "render_world");
+  params.max_triangles = RNA_int_get(op->ptr, "max_triangles");
+  params.bake_lighting = RNA_boolean_get(op->ptr, "bake_lighting");
+  params.lightmap_size = RNA_enum_get(op->ptr, "lightmap_size");
+  params.lightmap_samples = RNA_int_get(op->ptr, "lightmap_samples");
   params.controls = eWebControls(RNA_enum_get(op->ptr, "controls"));
   params.open_in_browser = RNA_boolean_get(op->ptr, "open_in_browser");
   params.reports = op->reports;
@@ -104,7 +121,19 @@ static void wm_web_export_draw(bContext *C, wmOperator *op)
     col.prop(ptr, "single_file", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "export_selected_objects", UI_ITEM_NONE, IFACE_("Selection Only"), ICON_NONE);
     col.prop(ptr, "export_animation", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "max_texture_size", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "use_instancing", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "render_world", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "max_triangles", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "open_in_browser", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+  }
+  if (ui::Layout *panel = layout.panel(C, "WEB_export_lighting", false, IFACE_("Baked Lighting"))) {
+    ui::Layout &col = panel->column(false);
+    col.prop(ptr, "bake_lighting", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    ui::Layout &sub = col.column(false);
+    sub.active_set(RNA_boolean_get(ptr, "bake_lighting"));
+    sub.prop(ptr, "lightmap_size", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    sub.prop(ptr, "lightmap_samples", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   }
   if (ui::Layout *panel = layout.panel(C, "WEB_export_viewer", false, IFACE_("Viewer"))) {
     ui::Layout &col = panel->column(false);
@@ -175,8 +204,73 @@ void WM_OT_web_export(wmOperatorType *ot)
                   "Sample moving objects, lights and the camera over the scene's frame range and "
                   "play them in a loop");
 
+  RNA_def_enum(ot->srna,
+               "max_texture_size",
+               web_texture_size_items,
+               2048,
+               "Max Texture Size",
+               "Textures larger than this are scaled down; colour and other opaque textures are "
+               "saved as JPEG");
+  RNA_def_boolean(ot->srna,
+                  "use_instancing",
+                  true,
+                  "GPU Instancing",
+                  "Draw scattered copies of a mesh (geometry nodes, particles, collection "
+                  "instances) in one go instead of as separate objects");
+
+  RNA_def_boolean(ot->srna,
+                  "render_world",
+                  true,
+                  "Render World",
+                  "Render the world with Cycles into the page's environment image, so any world "
+                  "setup (sky texture, node groups) lights and backs the page. Off: use the "
+                  "world's environment image or colour");
+
+  RNA_def_int(ot->srna,
+              "max_triangles",
+              100000,
+              0,
+              INT_MAX,
+              "Max Triangles per Mesh",
+              "Simplify meshes with more triangles than this (scans, sculpts, dense plants) so "
+              "the page stays light; 0 keeps every mesh as it is",
+              0,
+              2000000);
+
+  RNA_def_boolean(ot->srna,
+                  "bake_lighting",
+                  false,
+                  "Bake Lighting",
+                  "Bake the light on large still surfaces (walls, floors, ceilings) with Cycles into "
+                  "one lightmap, so the page shows the render's lighting there: sun, lamps, sky "
+                  "and bounced light. Reflections and smaller objects stay real-time");
+  static const EnumPropertyItem lightmap_size_items[] = {
+      {1024, "1024", 0, "1024", ""},
+      {2048, "2048", 0, "2048", ""},
+      {4096, "4096", 0, "4096", ""},
+      {8192, "8192", 0, "8192", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  RNA_def_enum(ot->srna,
+               "lightmap_size",
+               lightmap_size_items,
+               2048,
+               "Lightmap Size",
+               "Side of the lightmap in pixels; larger is sharper but heavier to load");
+  RNA_def_int(ot->srna,
+              "lightmap_samples",
+              256,
+              1,
+              65536,
+              "Bake Samples",
+              "Cycles samples per lightmap pixel; the result is denoised",
+              16,
+              4096);
+
   prop = RNA_def_string(ot->srna, "filter_glob", "*.html", 0, "Extension Filter", "");
   RNA_def_property_flag(prop, PROP_HIDDEN);
 }
 
 }  // namespace blender
+
+#endif /* WITH_IO_WEB */

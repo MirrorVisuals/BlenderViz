@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 
+#include "BLI_map.hh"
 #include "BLI_serialize.hh"
 #include "BLI_set.hh"
 #include "BLI_span.hh"
@@ -26,6 +27,8 @@ using serialize::DictionaryValue;
 
 /** glTF accessor component types. */
 enum class GltfComponent : int {
+  Byte = 5120,
+  UnsignedShort = 5123,
   UnsignedInt = 5125,
   Float = 5126,
 };
@@ -40,6 +43,8 @@ enum class GltfTarget : int {
 class GlbBuilder {
   Vector<uint8_t> bin_;
   Set<std::string> extensions_used_;
+  /** Identical image bytes share one texture (the same file loaded under several names). */
+  Map<std::string, int> texture_by_content_;
 
  public:
   std::shared_ptr<DictionaryValue> root = std::make_shared<DictionaryValue>();
@@ -56,7 +61,7 @@ class GlbBuilder {
   std::shared_ptr<ArrayValue> buffer_views = std::make_shared<ArrayValue>();
 
   /** Add raw bytes to the binary chunk. \return The buffer view index. */
-  int add_buffer_view(Span<uint8_t> data, GltfTarget target);
+  int add_buffer_view(Span<uint8_t> data, GltfTarget target, int byte_stride = 0);
 
   /**
    * Add an accessor over a new buffer view.
@@ -69,7 +74,9 @@ class GlbBuilder {
                    const char *type,
                    GltfTarget target,
                    Span<float> min = {},
-                   Span<float> max = {});
+                   Span<float> max = {},
+                   bool normalized = false,
+                   int byte_stride = 0);
 
   /** Add an image (PNG or JPEG bytes) and a texture using it. \return The texture index. */
   int add_texture(Span<uint8_t> data, const char *mime_type, const std::string &name);

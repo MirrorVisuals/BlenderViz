@@ -81,7 +81,9 @@ void ED_operatortypes_io()
   ed::io::fbx_file_handler_add();
 #endif
 
+#ifdef WITH_IO_WEB
   WM_operatortype_append(WM_OT_web_export);
+#endif
 
   WM_operatortype_append(WM_OT_drop_import_file);
   ED_dropbox_drop_import_file();

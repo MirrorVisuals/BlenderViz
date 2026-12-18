@@ -5,7 +5,6 @@
 
 add_subdirectory(common)
 add_subdirectory(csv)
-add_subdirectory(web)
 
 if(WITH_IO_WAVEFRONT_OBJ)
   add_subdirectory(wavefront_obj)
@@ -25,6 +24,10 @@ endif()
 
 if(WITH_IO_FBX)
   add_subdirectory(fbx)
+endif()
+
+if(WITH_IO_WEB)
+  add_subdirectory(web)
 endif()
 
 if(WITH_ALEMBIC)
