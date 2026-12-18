@@ -443,6 +443,22 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   return saturatef(d / (0.13f + blur * 1.6f));
 }
 
+/* Test only: a fixed cluster of uniform spheres (km, from the eye), the same as in
+ * tests/python/cumulus_reference.py, so the lighting can be compared with a path-traced volume. */
+ccl_device float cumulus_density_test(const float3 p)
+{
+  const float4 s[4] = {make_float4(0.0f, 5.0f, 1.8f, 0.7f),
+                       make_float4(0.6f, 5.2f, 1.6f, 0.5f),
+                       make_float4(-0.55f, 4.9f, 1.55f, 0.5f),
+                       make_float4(0.1f, 5.1f, 2.4f, 0.45f)};
+  for (int i = 0; i < 4; i++) {
+    if (len(p - make_float3(s[i].x, s[i].y, s[i].z)) < s[i].w) {
+      return 1.0f;
+    }
+  }
+  return 0.0f;
+}
+
 /* Density (0..1) at `p` (x, y along the ground, z height above it). */
 ccl_device float cumulus_density(KernelGlobals kg,
                                  ccl_private ShaderData *sd,
@@ -452,6 +468,9 @@ ccl_device float cumulus_density(KernelGlobals kg,
                                  const bool detail,
                                  const float blur)
 {
+  if (c.test_shape) {
+    return cumulus_density_test(p);
+  }
   if (c.stamp_id >= 0) {
     return cumulus_density_stamps(kg, sd, c, p, detail, blur);
   }
@@ -567,7 +586,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   const float cos_t = dot(dir, sun_dir);
   float phase[4];
   for (int k = 0; k < 4; k++) {
-    const float g = 1.0f / float(1 << k);
+    const float g = powf(c.ms_g, float(k));
     phase[k] = 0.8f * cirrus_phase_hg(cos_t, 0.8f * g) + 0.2f * cirrus_phase_hg(cos_t, -0.3f * g);
   }
   /* The sun at the base and the top of the layer; in between it changes as through air
@@ -578,7 +597,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   /* Light from all around: the sky above at the tops, the horizon and the sunlit ground below. */
   const float3 amb_top = ambient.above * (M_PI_F * 0.38f);
   const float3 ground = sun_xyz * (fmaxf(sun_dir.z, 0.0f) * 0.25f);
-  const float3 amb_bottom = ground * 0.3f + ambient.below * (M_PI_F * 0.22f);
+  const float3 amb_bottom = (ground * 0.3f + ambient.below * (M_PI_F * 0.22f)) * c.amb_low;
 
   float transmittance = 1.0f;
   float3 light = zero_float3();
@@ -613,18 +632,21 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
             (ld - prev);
       prev = ld;
     }
-    /* Multiple scattering as octaves (Wrenninge 2013): each order carries a little less light
-     * (a), reaches deeper (its extinction scaled by b) and scatters more evenly (g halved), so
-     * thick clouds glow from within instead of going flat. */
-    float scatter = 0.0f, a_k = 1.0f, b_k = 1.0f;
-    for (int k = 0; k < 4; k++) {
-      scatter += a_k * phase[k] * expf(-od * b_k);
-      a_k *= 0.5f;
-      b_k *= 0.5f;
+    /* Single scattering: exactly the sunlight that reaches the point, scattered once. */
+    float scatter = c.ss_gain * phase[0] * expf(-od);
+    /* Multiple scattering as octaves (Wrenninge 2013): each order carries less light (a),
+     * reaches deeper (its extinction scaled by b) and scatters more evenly (g halved), so thick
+     * clouds glow from within instead of going flat. It builds up only where there is cloud
+     * enough around the point to scatter it (toward the sun and here): thin wisps and edges
+     * get single scattering only, as in a path-traced volume. */
+    float ms = 0.0f, a_k = c.ms_a, b_k = c.ms_b;
+    for (int k = 1; k < 4; k++) {
+      ms += a_k * phase[k] * expf(-od * b_k);
+      a_k *= c.ms_a;
+      b_k *= c.ms_b;
     }
-    /* Edges facing the sun are a little darker: little light has scattered in yet. */
-    const float powder = 1.0f - expf(-rho * c.sigma * 0.15f);
-    scatter *= M_PI_F * 0.95f * (0.55f + 0.45f * powder);
+    const float depth_here = od + rho * c.sigma * 0.3f;
+    scatter += c.ms_gain * ms * (1.0f - expf(-c.ms_depth * depth_here));
     const float hn = saturatef((p.z - c.base) / (c.thickness * weather.y));
     /* Light of the sky around, shaded by the cloud over (and under) the point: bright at open
      * edges and tops, darker deep inside and under thick cloud. */
@@ -651,7 +673,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
                                                             sun_xyz.y + (sun_top.y - sun_xyz.y) * fh;
     sun_here.z = (sun_xyz.z > 1e-6f && sun_top.z > 1e-6f) ? sun_xyz.z * powf(sun_top.z / sun_xyz.z, fh) :
                                                             sun_xyz.z + (sun_top.z - sun_xyz.z) * fh;
-    const float3 source = sun_here * (scatter + 0.015f * expf(-od * 0.04f)) + amb * (1.0f / M_2PI_F);
+    const float3 source = sun_here * scatter + amb * (c.amb_gain / M_2PI_F);
     const float step_t = expf(-rho * c.sigma * dt);
     const float absorbed = transmittance * (1.0f - step_t);
     light += source * absorbed;
@@ -673,7 +695,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   const float dz = fmaxf(dir.z, 1e-4f);
   const float column_r = 8.0f * (1.0f - expf(-dist * dz / 8.0f)) / dz;
   const float column_m = 1.2f * (1.0f - expf(-dist * dz / 1.2f)) / dz;
-  const float3 t_air = make_float3(expf(-(c.rayleigh_r * column_r + c.mie * 2.5f * column_m)),
+  float3 t_air = make_float3(expf(-(c.rayleigh_r * column_r + c.mie * 2.5f * column_m)),
                                    expf(-(c.rayleigh_g * column_r + c.mie * 2.5f * column_m)),
                                    expf(-(c.rayleigh_b * column_r + c.mie * 2.5f * column_m)));
   const float3 cloud_rgb = xyz_to_rgb_clamped(kg, light);
@@ -684,7 +706,11 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   const float3 no_disc = min(sky_rgb, max(clear_sky, xyz_to_rgb_clamped(kg, ambient.above)) * 1.5f);
   const float3 behind = mix(no_disc, sky_rgb, cirrus_smoothstep(0.6f, 0.95f, transmittance));
   /* Far clouds lose their contrast into the haze of the horizon (at sunset its glow). */
-  const float fade_far = 1.0f - expf(-dist / 70.0f);
+  float fade_far = 1.0f - expf(-dist / 70.0f);
+  if (c.test_shape) {
+    t_air = one_float3();
+    fade_far = 0.0f;
+  }
   const float3 cloud_far = mix(cloud_rgb, haze, 0.75f * fade_far);
   return behind * transmittance + cloud_far * t_air +
          haze * (one_float3() - t_air) * (1.0f - transmittance);

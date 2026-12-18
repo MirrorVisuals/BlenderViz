@@ -896,6 +896,22 @@ struct SVMNodeTexSkyCumulusData {
   float evolve;
   /* With Evolution (1) each cloud forms and dissolves over its lifetime, 0 without. */
   float life;
+  /* Test only (BLENDERVIZ_CUMULUS_TEST=1): a fixed cluster of uniform spheres instead of the
+   * clouds, and no air in front, to compare the lighting with a path-traced volume. */
+  int test_shape;
+  /* Light (fitted to a path-traced volume, tests/python/cumulus_reference.py): single
+   * scattering, multiple scattering (its gain, octave falloff of light and extinction, how fast
+   * it builds up with depth) and the sky light. */
+  float ss_gain;
+  float ms_gain;
+  float ms_a;
+  float ms_b;
+  float ms_depth;
+  float amb_gain;
+  /* How fast the octaves lose their forward peak (g times this per order), and the light from
+   * below (sunlit ground, horizon) against the sky above. */
+  float ms_g;
+  float amb_low;
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);
