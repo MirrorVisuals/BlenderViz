@@ -5,6 +5,7 @@
 #pragma once
 
 #include "kernel/types.h"
+#include "scene/camera_lens.h"
 
 #include "graph/node.h"
 
@@ -113,6 +114,20 @@ class Camera : public Node {
   /* anamorphic lens bokeh */
   NODE_SOCKET_API(float, aperture_ratio)
 
+  /* physical lens (perspective only), see camera_lens.h */
+  NODE_SOCKET_API(int, lens_design)
+  NODE_SOCKET_API(float, lens_focal_length)
+  NODE_SOCKET_API(float, lens_fstop)
+  NODE_SOCKET_API(float, lens_focus_distance)
+  NODE_SOCKET_API(int, lens_coating)
+  NODE_SOCKET_API(bool, lens_use_dispersion)
+  NODE_SOCKET_API(bool, lens_use_flare)
+  NODE_SOCKET_API(float, lens_flare_boost)
+  NODE_SOCKET_API(float, lens_flare_strength)
+  NODE_SOCKET_API(float, lens_squeeze)
+  NODE_SOCKET_API(int, lens_flare_method)
+  NODE_SOCKET_API(float, lens_flare_threshold)
+
   /* sensor */
   NODE_SOCKET_API(float, sensorwidth)
   NODE_SOCKET_API(float, sensorheight)
@@ -189,6 +204,11 @@ class Camera : public Node {
 
   /* Kernel camera data, copied here for dicing. */
   KernelCamera kernel_camera;
+
+  /* Physical lens, rebuilt only when its settings change. */
+  LensParams lens_params_cached;
+  KernelLens lens_cached = {};
+  bool lens_cache_valid = false;
   array<DecomposedTransform> kernel_camera_motion;
 
   /* Custom camera script. */

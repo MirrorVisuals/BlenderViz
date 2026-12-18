@@ -6,6 +6,8 @@
 
 #include "session/output_driver.h"
 
+#include <functional>
+
 namespace blender {
 struct RenderEngine;
 }
@@ -20,6 +22,9 @@ class BlenderOutputDriver : public OutputDriver {
   void write_render_tile(const Tile &tile) override;
   bool update_render_tile(const Tile &tile) override;
   bool read_render_tile(const Tile &tile) override;
+
+ /* Called on the full-frame Combined pass before it is written (lens ghost pass). */
+  std::function<void(const Tile &tile, float *pixels, int channels)> combined_post;
 
  protected:
   blender::RenderEngine &b_engine_;

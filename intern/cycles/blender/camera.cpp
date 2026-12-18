@@ -65,6 +65,19 @@ class BlenderCamera {
 
   float aperture_ratio = 1.0f;
 
+  /* Physical lens. */
+  int lens_design = 0;
+  float lens_fstop = 2.8f;
+  float lens_focus_distance = 10.0f;
+  int lens_coating = 1;
+  bool lens_use_dispersion = true;
+  bool lens_use_flare = true;
+  float lens_flare_boost = 10.0f;
+  float lens_flare_strength = 1.0f;
+  float lens_squeeze = 2.0f;
+  int lens_flare_method = 0;
+  float lens_flare_threshold = 10.0f;
+
   PanoramaType panorama_type = PANORAMA_EQUIRECTANGULAR;
   float fisheye_fov = M_PI_F;
   float fisheye_lens = 10.5f;
@@ -316,6 +329,31 @@ static void blender_camera_from_object(BlenderCamera *bcam,
       bcam->aperturerotation = 0.0f;
       bcam->focaldistance = 0.0f;
       bcam->aperture_ratio = 1.0f;
+    }
+
+    /* Physical lens: uses the depth of field focus and f-stop even when depth of field is off,
+     * since a real lens always has them. */
+    bcam->lens_design = 0;
+    if (bcam->type == CAMERA_PERSPECTIVE) {
+      blender::PointerRNA camera_rna_ptr = RNA_id_pointer_create(&b_camera.id);
+      blender::PointerRNA clens = RNA_pointer_get(&camera_rna_ptr, "cycles_lens");
+      if (clens.data && RNA_boolean_get(&clens, "use_lens")) {
+        bcam->lens_design = RNA_enum_get(&clens, "design");
+        bcam->lens_coating = RNA_enum_get(&clens, "coating");
+        bcam->lens_use_dispersion = RNA_boolean_get(&clens, "use_dispersion");
+        bcam->lens_use_flare = RNA_boolean_get(&clens, "use_flare");
+        bcam->lens_flare_boost = RNA_float_get(&clens, "flare_sampling");
+        bcam->lens_flare_strength = RNA_float_get(&clens, "flare_strength");
+        bcam->lens_squeeze = RNA_float_get(&clens, "squeeze");
+        bcam->lens_flare_method = RNA_enum_get(&clens, "flare_method");
+        bcam->lens_flare_threshold = RNA_float_get(&clens, "flare_threshold");
+        bcam->lens_fstop = max(b_camera.dof.aperture_fstop, 0.5f);
+        bcam->lens_focus_distance = blender_camera_focal_distance(b_engine, b_ob, b_camera, bcam);
+        bcam->apertureblades = b_camera.dof.aperture_blades;
+        bcam->aperturerotation = b_camera.dof.aperture_rotation;
+        /* The lens makes its own depth of field. */
+        bcam->aperturesize = 0.0f;
+      }
     }
 
     if (is_viewport_stereo3d_active(b_render, b_v3d, b_rv3d)) {
@@ -681,6 +719,21 @@ static void blender_camera_sync(Camera *cam,
   cam->set_aperturesize(bcam->aperturesize);
   cam->set_blades(bcam->apertureblades);
   cam->set_bladesrotation(bcam->aperturerotation);
+
+  /* physical lens */
+  const bool use_lens = bcam->type == CAMERA_PERSPECTIVE && bcam->lens_design != 0;
+  cam->set_lens_design(use_lens ? bcam->lens_design : 0);
+  cam->set_lens_focal_length(bcam->lens);
+  cam->set_lens_fstop(bcam->lens_fstop);
+  cam->set_lens_focus_distance(bcam->lens_focus_distance);
+  cam->set_lens_coating(bcam->lens_coating);
+  cam->set_lens_use_dispersion(bcam->lens_use_dispersion);
+  cam->set_lens_use_flare(bcam->lens_use_flare);
+  cam->set_lens_flare_boost(bcam->lens_flare_boost);
+  cam->set_lens_flare_strength(bcam->lens_flare_strength);
+  cam->set_lens_squeeze(bcam->lens_squeeze);
+  cam->set_lens_flare_method(bcam->lens_flare_method);
+  cam->set_lens_flare_threshold(bcam->lens_flare_threshold);
 
   /* transform */
   cam->set_matrix(blender_camera_matrix(bcam->matrix, bcam->type, bcam->panorama_type));

@@ -113,6 +113,9 @@ void BlenderOutputDriver::write_render_tile(const Tile &tile)
     if (!tile.get_pass_pixels(b_pass.name, b_pass.channels, pixels.data())) {
       memset(pixels.data(), 0, pixels.size() * sizeof(float));
     }
+    else if (combined_post && strcmp(b_pass.name, "Combined") == 0 && tile.size == tile.full_size) {
+      combined_post(tile, pixels.data(), b_pass.channels);
+    }
     if (b_pass.ibuf && b_pass.ibuf->float_data()) {
       float *rect = b_pass.ibuf->float_data_for_write();
       const size_t size_in_bytes = sizeof(float) * b_pass.rectx * b_pass.recty * b_pass.channels;

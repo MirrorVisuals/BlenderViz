@@ -51,6 +51,12 @@ class CYCLES_PT_integrator_presets(CyclesPresetPanel):
     preset_add_operator = "render.cycles_integrator_preset_add"
 
 
+class CYCLES_PT_lens_presets(CyclesPresetPanel):
+    bl_label = "Camera and Lens Presets"
+    preset_subdir = "cycles/lens"
+    preset_add_operator = "render.cycles_lens_preset_add"
+
+
 class CYCLES_PT_performance_presets(CyclesPresetPanel):
     bl_label = "Performance Presets"
     preset_subdir = "cycles/performance"
@@ -1244,6 +1250,53 @@ class CYCLES_CAMERA_PT_dof_aperture(CyclesButtonsPanel, Panel):
         col.prop(dof, "aperture_blades")
         col.prop(dof, "aperture_rotation")
         col.prop(dof, "aperture_ratio")
+
+
+class CYCLES_CAMERA_PT_physical_lens(CyclesButtonsPanel, Panel):
+    bl_label = "Physical Lens"
+    bl_context = "data"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.camera and CyclesButtonsPanel.poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(context.camera.cycles_lens, "use_lens", text="")
+
+    def draw_header_preset(self, _context):
+        CYCLES_PT_lens_presets.draw_panel_header(self.layout)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+
+        cam = context.camera
+        clens = cam.cycles_lens
+        layout.active = clens.use_lens and cam.type == 'PERSP'
+
+        col = layout.column()
+        col.prop(clens, "design")
+        if clens.design == '4':
+            col.prop(clens, "squeeze")
+        col.prop(clens, "coating")
+        col.prop(clens, "use_dispersion")
+
+        col = layout.column(heading="Flare")
+        col.prop(clens, "use_flare", text="Ghosts and Flare")
+        sub = col.column()
+        sub.active = clens.use_flare
+        sub.prop(clens, "flare_method", text="Method")
+        if clens.flare_method == '1':
+            sub.prop(clens, "flare_threshold", text="Threshold")
+        else:
+            sub.prop(clens, "flare_sampling", text="Sampling")
+        sub.prop(clens, "flare_strength", text="Strength")
+
+        col = layout.column(align=True)
+        col.label(text="Focus and f-stop: Depth of Field panel", icon='INFO')
+        if cam.type != 'PERSP':
+            col.label(text="Perspective cameras only", icon='ERROR')
 
 
 class CYCLES_CAMERA_PT_lens_custom_parameters(CyclesButtonsPanel, Panel):
@@ -3146,6 +3199,7 @@ def get_panels():
 
 classes = (
     CYCLES_PT_sampling_presets,
+    CYCLES_PT_lens_presets,
     CYCLES_PT_viewport_sampling_presets,
     CYCLES_PT_integrator_presets,
     CYCLES_PT_performance_presets,
@@ -3200,6 +3254,7 @@ classes = (
     CYCLES_PT_post_processing,
     CYCLES_CAMERA_PT_dof,
     CYCLES_CAMERA_PT_dof_aperture,
+    CYCLES_CAMERA_PT_physical_lens,
     CYCLES_CAMERA_PT_lens_custom_parameters,
     CYCLES_PT_context_material,
     CYCLES_OBJECT_PT_motion_blur,

@@ -6,6 +6,7 @@
 
 #include "kernel/globals.h"
 
+#include "kernel/camera/lens.h"
 #include "kernel/camera/projection.h"
 #include "kernel/sample/mapping.h"
 #include "kernel/util/differential.h"
@@ -170,6 +171,79 @@ ccl_device Spectrum camera_sample_perspective(KernelGlobals kg,
   ray->tmax = kernel_data.cam.cliplength * z_inv;
 
   return one_spectrum();
+}
+
+/* Physical Lens Camera */
+
+ccl_device Spectrum camera_sample_lens(KernelGlobals kg,
+                                       const float2 raster_xy,
+                                       const float2 rand_lens,
+                                       ccl_private Ray *ray)
+{
+  ccl_constant KernelLens *lens = &kernel_data.cam.lens;
+
+  /* Film point: the lens turns the image upside down, so mirror the pinhole position. */
+  const ProjectionTransform rastertocamera = kernel_data.cam.rastertocamera;
+  const float3 Pcamera = transform_perspective(&rastertocamera, make_float3(raster_xy));
+  const float2 tan_xy = make_float2(Pcamera.x / Pcamera.z, Pcamera.y / Pcamera.z);
+  float2 film = -tan_xy * lens->focal_mm;
+  if (lens->anamorphic) {
+    /* Squeezed horizontally on the film; the cylinders work in lens y, so the image horizontal
+     * maps to lens y. The render comes out desqueezed. */
+    film = make_float2(-film.y, film.x / lens->squeeze);
+  }
+
+  uint rng = hash_uint3(__float_as_uint(rand_lens.x),
+                        __float_as_uint(rand_lens.y),
+                        __float_as_uint(raster_xy.x) ^ (__float_as_uint(raster_xy.y) * 7919u));
+
+  float3 P, D;
+  const float3 weight = lens_generate_ray(lens, film, rand_lens, &rng, &P, &D);
+  if (is_zero(weight)) {
+    return zero_spectrum();
+  }
+
+  if (lens->anamorphic) {
+    P = make_float3(P.y, -P.x, P.z);
+    D = make_float3(D.y, -D.x, D.z);
+  }
+
+  /* Lens space (mm) to camera space (m), origin at the entrance pupil. */
+  P = make_float3(P.x, P.y, P.z - lens->entrance_z) * 1e-3f;
+
+  Transform cameratoworld = kernel_data.cam.cameratoworld;
+  if (kernel_data.cam.num_motion_steps) {
+    transform_motion_array_interpolate(&cameratoworld,
+                                       kernel_data_array(camera_motion),
+                                       kernel_data.cam.num_motion_steps,
+                                       ray->time);
+  }
+
+  ray->P = transform_point(&cameratoworld, P);
+  ray->D = normalize(transform_direction(&cameratoworld, D));
+
+#ifdef __RAY_DIFFERENTIALS__
+  /* Differentials of the matching pinhole camera. */
+  const float3 Dcenter = transform_direction(&cameratoworld, Pcamera);
+  const float3 Dcenter_normalized = normalize(Dcenter);
+  ray->dP = differential_zero_compact();
+  differential3 dD;
+  dD.dx = normalize(Dcenter + make_float3(kernel_data.cam.dx)) - Dcenter_normalized;
+  dD.dy = normalize(Dcenter + make_float3(kernel_data.cam.dy)) - Dcenter_normalized;
+  ray->dD = differential_make_compact(dD) * kernel_data.cam.differential_scale;
+#endif
+
+  const float nearclip = kernel_data.cam.nearclip;
+  ray->P += nearclip * ray->D;
+  ray->dP += nearclip * ray->dD;
+  ray->tmin = 0.0f;
+  ray->tmax = kernel_data.cam.cliplength;
+
+#ifdef __SPECTRAL_RENDERING__
+  return make_spectrum(average(weight));
+#else
+  return weight;
+#endif
 }
 
 /* Orthographic Camera */
@@ -508,6 +582,9 @@ ccl_device_inline Spectrum camera_sample(KernelGlobals kg,
   /* sample */
   r_cache_miss = false;
   if (kernel_data.cam.type == CAMERA_PERSPECTIVE) {
+    if (kernel_data.cam.lens.num_surfaces > 0) {
+      return camera_sample_lens(kg, raster, lens_uv, ray);
+    }
     return camera_sample_perspective(kg, raster, lens_uv, ray);
   }
   if (kernel_data.cam.type == CAMERA_ORTHOGRAPHIC) {

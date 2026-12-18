@@ -14,6 +14,7 @@
 #include "scene/background.h"
 #include "scene/bake.h"
 #include "scene/camera.h"
+#include "scene/camera_lens.h"
 #include "scene/film.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
@@ -347,7 +348,20 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
 
   /* Create driver to write out render results. */
   ensure_display_driver_if_needed();
-  session->set_output_driver(make_unique<BlenderOutputDriver>(b_engine));
+  {
+    unique_ptr<BlenderOutputDriver> driver = make_unique<BlenderOutputDriver>(b_engine);
+    Session *ses = session.get();
+    driver->combined_post = [ses](const OutputDriver::Tile &tile, float *pixels, int channels) {
+      Camera *cam = ses->scene->camera;
+      lens_ghost_pass(cam->kernel_camera.lens,
+                      cam->kernel_camera.rastertocamera,
+                      tile.size.x,
+                      tile.size.y,
+                      channels,
+                      pixels);
+    };
+    session->set_output_driver(std::move(driver));
+  }
 
   session->full_buffer_written_cb = [&](string_view filename) { full_buffer_written(filename); };
 

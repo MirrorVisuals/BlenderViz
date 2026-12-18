@@ -112,7 +112,36 @@ class AddPresetPerformance(AddPresetBase, Operator):
     preset_subdir = "cycles/performance"
 
 
+class AddPresetLens(AddPresetBase, Operator):
+    '''Add a Camera and Physical Lens Preset'''
+    bl_idname = "render.cycles_lens_preset_add"
+    bl_label = "Add Camera and Lens Preset"
+    preset_menu = "CYCLES_PT_lens_presets"
+
+    preset_defines = [
+        "camera = bpy.context.camera",
+        "lens = camera.cycles_lens",
+    ]
+
+    preset_values = [
+        "camera.sensor_fit",
+        "camera.sensor_width",
+        "camera.sensor_height",
+        "camera.lens",
+        "camera.dof.use_dof",
+        "camera.dof.aperture_fstop",
+        "camera.dof.aperture_blades",
+        "lens.use_lens",
+        "lens.design",
+        "lens.squeeze",
+        "lens.coating",
+    ]
+
+    preset_subdir = "cycles/lens"
+
+
 classes = (
+    AddPresetLens,
     AddPresetIntegrator,
     AddPresetSampling,
     AddPresetViewportSampling,
