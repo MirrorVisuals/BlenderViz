@@ -1149,7 +1149,7 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_FLOAT(cumulus_coverage, "Cumulus Coverage", 0.4f);
   SOCKET_FLOAT(cumulus_size, "Cumulus Size", 5.3f);
   SOCKET_FLOAT(cumulus_clusters, "Cumulus Clusters", 1.0f);
-  SOCKET_FLOAT(cumulus_altitude, "Cumulus Altitude", 8000.0f);
+  SOCKET_FLOAT(cumulus_altitude, "Cumulus Altitude", 1500.0f);
   SOCKET_FLOAT(cumulus_thickness, "Cumulus Thickness", 2200.0f);
   SOCKET_FLOAT(cumulus_density, "Cumulus Density", 0.06f);
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);

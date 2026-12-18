@@ -4285,7 +4285,7 @@ static void rna_ShaderNodeTexSky_clouds_update(Main *bmain, Scene *scene, Pointe
     sky->cumulus_coverage = 0.4f;
     sky->cumulus_size = 5.3f;
     sky->cumulus_clusters = 1.0f;
-    sky->cumulus_altitude = 8000.0f;
+    sky->cumulus_altitude = 1500.0f;
     sky->cumulus_thickness = 2200.0f;
     sky->cumulus_density = 0.06f;
   }
@@ -5889,7 +5889,7 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
 
   prop = RNA_def_property(srna, "cumulus_altitude", PROP_FLOAT, PROP_DISTANCE);
   RNA_def_property_range(prop, 200.0f, 8000.0f);
-  RNA_def_property_float_default(prop, 8000.0f);
+  RNA_def_property_float_default(prop, 1500.0f);
   RNA_def_property_ui_text(
       prop, "Base Height", "Height of the flat bases of the clouds above sea level");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
