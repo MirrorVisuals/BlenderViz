@@ -312,6 +312,19 @@ ccl_device float cumulus_density_stamps(KernelGlobals kg,
   return saturatef(d / (0.08f + blur * 0.4f));
 }
 
+/* BlenderViz: a noise that changes over time (`t` in lifetimes of a cloud) without moving: two
+ * noises cross-faded, a new one each lifetime, kept at the same contrast. */
+ccl_device float cumulus_life(const float x, const float y, const float t, const uint seed)
+{
+  const float i = floorf(t);
+  const float f = t - i;
+  const float w = f * f * (3.0f - 2.0f * f);
+  const uint k = uint(int(i));
+  const float n0 = cirrus_fbm(x, y, 2, seed + k * 131u, 1e-6f);
+  const float n1 = cirrus_fbm(x + 3.7f, y - 1.9f, 2, seed + (k + 1u) * 131u, 1e-6f);
+  return (n0 * (1.0f - w) + n1 * w) / sqrtf(sqr(1.0f - w) + w * w);
+}
+
 /* Density (0..1) at `p` from the simulated cumulus field. */
 /* How the height of the clouds grows with their size: as the width up to size 2, then slower (at
  * size 10 towering cumulus of about 11 km, not 22). */
@@ -364,8 +377,14 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   /* Toward Coverage 1 the groups and clear patches close up into an overcast deck. */
   const float closed = cirrus_smoothstep(0.85f, 1.0f, c.coverage);
   const float clusters = c.clusters * (1.0f - closed);
-  const float cov = saturatef(c.coverage + 0.3f * wc * (1.0f - c.clusters) * (1.0f - closed) +
-                              clusters * (cm - 0.5f) * 1.3f);
+  float cov = saturatef(c.coverage + 0.3f * wc * (1.0f - c.clusters) * (1.0f - closed) +
+                        clusters * (cm - 0.5f) * 1.3f);
+  /* With Evolution each cloud lives about 15 minutes: a mask carried with
+   * the wind, a few clouds across, grows clouds in one place and dissolves them in another. */
+  if (c.life > 0.0f) {
+    const float lv = cumulus_life(p.x / (0.35f * T), p.y / (0.35f * T), c.evolve * 1.33f, c.seed + 560u);
+    cov = saturatef(cov + 0.55f * lv * (1.0f - closed));
+  }
   /* Scattered cumulus from the moment at 46% cover (thinned or swollen), toward a closed deck
    * the one at 96%. Stored as square roots. */
   const float a = cirrus_smoothstep(0.35f, 0.85f, cov);
