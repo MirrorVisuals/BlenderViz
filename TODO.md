@@ -65,6 +65,7 @@ Keep this short. Move items to "Done" with the commit id when finished.
 - `67e363843d1` People: no foot sliding when standing or stepping round each other (body turns into the sidestep).
 - `b5aac7adf3e` Junction turns: eased entry (steering winds on), speed from the tightest point (right turns 0.42 g -> 0.26 g), turning-across cars hold oncoming lanes until clear.
 - `707cd241b59` Body lean on the suspension (bends, braking), smooth heading through turns (48-point paths).
+- `36e00495cb7` Cloud Shadows: cumulus cast shadows on the scene (Cumulus panel).
 - `359e47be9fc` Cumulus lighting fitted to a path-traced reference (`tests/python/cumulus_reference.py`); default Density 0.4.
 - `34dbda90c94` Cirrus have their own Wind Speed; with Evolution cumulus form and dissolve as they drift.
 - `91e1d401d21` Clouds Time Lapse setting; Evolution also forms and dissolves cumulus.
