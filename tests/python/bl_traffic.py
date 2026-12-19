@@ -848,6 +848,28 @@ class PresetTest(unittest.TestCase):
         self.assertEqual(len(TR.LAST["juncs"][0].arms), 3)
         self.assertTrue(TR.LAST["wcross"] and all(cx["junction"] is not None for cx in TR.LAST["wcross"]))
 
+    def test_walk_lines_follow_the_road_width(self):
+        """Widening the road of a ready street moves its walk lines out, and narrowing it back."""
+        for kind in ('STREET', 'CROSSROADS', 'TEE'):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            from mathutils import Vector
+            made = TR.add_preset(bpy.context, kind, Vector((0, 0, 0)))
+            walks = [o for o in made if o.traffic_walk.enabled]
+
+            def points():
+                return [q.co.xyz for o in walks for q in o.data.splines[0].points]
+            before = points()
+            for lanes in (3, 1):
+                for o in made:
+                    if o.traffic_road.enabled:
+                        o.traffic_road.lanes = lanes
+                TR.rebuild_all(bpy.context.scene)
+                far = max((a - b).length for a, b in zip(before, points()))
+                if lanes == 3:
+                    self.assertGreater(far, 5.0, kind)
+                else:
+                    self.assertLess(far, 0.01, kind)
+
     def test_roundabout(self):
         have = self.build('ROUNDABOUT')
         self.assertEqual(len(TR.LAST["juncs"]), 1)
