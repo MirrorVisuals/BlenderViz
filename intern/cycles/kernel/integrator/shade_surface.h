@@ -71,6 +71,9 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
         sd->flag = (sd->flag & ~SD_SHADER_FLAGS) |
                    kernel_data_fetch(shaders, section.cap_shader).flags;
       }
+      /* Caps are not in the light distribution, so emission from them is never sampled as a light:
+       * looking up its probability would read outside of the light tree. */
+      sd->flag &= ~(SD_MIS_FRONT | SD_MIS_BACK);
     }
   }
 }

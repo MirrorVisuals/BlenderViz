@@ -311,9 +311,11 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
 
   object->set_visibility(visibility);
 
-  /* Light objects have the shadow catcher flag on by default, which lights ignore. The Cylinder
-   * light is a mesh, as a shadow catcher it would not emit. */
-  object->set_is_shadow_catcher(!object_is_light(b_ob) &&
+  /* Light objects have the shadow catcher flag on by default: for lights it means that they light
+   * shadow catchers. The Cylinder light is a mesh, as a shadow catcher it would not emit. */
+  const bool is_cylinder_light = object_is_light(b_ob) && object->get_geometry() &&
+                                 object->get_geometry()->is_mesh();
+  object->set_is_shadow_catcher(!is_cylinder_light &&
                                 ((b_ob.visibility_flag & blender::OB_SHADOW_CATCHER) != 0 ||
                                  (b_parent->visibility_flag & blender::OB_SHADOW_CATCHER) != 0));
 
