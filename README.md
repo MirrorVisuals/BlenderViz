@@ -11,8 +11,8 @@ An experimental fork of **Blender 5.3.1** that brings a modifier workflow famili
 DCCs to Blender: editable modeling levels in the modifier stack, UVW Projection and Unwrap
 modifiers, a solid Extrude Manifold, a Slice Plane, camera tilt correction, a frame buffer with
 interactive render and Light Mix, mesh and cylinder lights, sun caustics, architectural
-sections, decals, direct spline drawing (Bezier Line), a floor generator, and a few more
-rendering extras, for architectural visualization.
+sections, decals, direct spline drawing (Bezier Line), a floor generator, a batch camera renderer, and a
+few more rendering extras, for architectural visualization.
 Experimental and unofficial: not affiliated with the Blender Foundation.
 
 **Versions** (all on the [Releases page](https://github.com/MirrorVisuals/BlenderViz/releases)):
@@ -161,7 +161,7 @@ options are in the tool settings), **Add > Curve**, and **Shift+Alt+L** for a li
   Center and Close Ends exclude each other.
 - **Shapes** show the same placement grid on the surface as the Line, with Depth, Orientation
   and Snap To in the header.
-- The old **maxline** extension is not loaded any more in BlenderViz (it would add everything
+- The extension it started as is not loaded any more in BlenderViz (it would add everything
   twice): it can be uninstalled.
 
 ### Floor Generator
@@ -329,7 +329,7 @@ takes one back.
 ### Lighting toolbar, Light Lister and Camera Lister, as in other DCCs
 
 One-click buttons in the 3D Viewport header (Object Mode), like the lighting toolbars of
-3ds Max, Maya and Cinema 4D renderers. They are also in the sidebar's **Lighting** tab, and
+other DCCs. They are also in the sidebar's **Lighting** tab, and
 **View > Lighting Toolbar** hides them.
 
 - **Camera from View:** a camera that sees what the viewport sees: position, direction and
@@ -441,6 +441,51 @@ sidebars, and in a Light Mix button of the Image Editor header.
 - **From the Light Mix add-on:** Import Light Mix Add-on Mix takes over its settings and
   removes its compositor nodes. Disable the add-on afterwards.
 
+### Cycles: Sky clouds
+
+World Properties > Clouds (or the Sky Texture node, Single and Multiple Scattering): cirrus as
+part of the physical sky, with no objects or volumes, so it renders noise-free and at once.
+
+- **Photo clouds:** real clouds, taken from a photo of the sky, lit by this sky's sun (the same
+  clouds at noon, golden hour or sunset). Seven come with BlenderViz (six from Sentinel-2
+  satellite images, one from a CC0 Poly Haven HDRI); **From HDRI** makes a cloud map out of any HDRI with clouds (the clear sky is
+  told apart from the clouds by how much of its blue they hide), packed into the file.
+  **Density**, **Photo Shading** (how much of the photo's own light and shade they keep),
+  **Rotation**, **Edge Softness** (a gradual falloff instead of cut-out edges) and **Edge
+  Detail** (noise only along the edges, so they fray into wisps), and **Detail** with **Detail
+  Size**: fine noise on the cloud layer for close-ups,
+  finer than the photo, that never adds clouds to clear sky and fades out where it would be
+  smaller than a pixel. The sun's glare in the photo is filled with matching clouds from beside
+  it. Cloud maps of your own go in `scripts/presets/cycles/cloud_maps`.
+- **Procedural cirrus** (no cloud map) as a thin layer about 9 km up, curving with the Earth: the clouds crowd together
+  toward the horizon and fade into its haze, as in photos. Detail smaller than a pixel is left
+  out, so the horizon doesn't shimmer.
+- **Shapes:** long torn bands along the wind with fibres combed through them, or with **Dapple**
+  small cloudlets in rows (cirrocumulus, "mackerel sky"). **Amount**, **Density**, **Wind
+  Direction**, **Fibre Angle**, **Turbulence** (bends and hooks), **Scale**, **Altitude**,
+  **Offset** (animate it for wind) and **Seed**.
+- **Lit by the sky's sun as seen from the clouds:** white at noon, golden at sunset, still lit
+  just after the sun has set. Ice crystals make them glow toward the sun; the sky above lights
+  them from all sides. Thicker parts turn a little grey, and they dim the sun behind them.
+- Cycles only (EEVEE shows the sky without them).
+
+### Cycles: Texture Randomizer
+
+A shader node (Add > Texture > Texture Randomizer) placed before a texture: it gives the
+texture coordinates a random offset, rotation, scale and flip, so repeated objects, boards,
+tiles or the repeats of a tiled texture don't all look the same.
+
+- **Randomize by** (any combination): Object (each object and instance), Object Index (pass
+  index), Element (each unconnected part, such as the boards of the Floor Generator), Face ID
+  (material index), Particle, and Stochastic Tiling (each UV tile). A **Seed** changes them all.
+- **U/V Offset, Rotation, U/V Scale %:** a From and To range, and Steps for set values (Rotation
+  0° to 360° in 4 steps: quarter turns). Separate V Scale, or one scale for both. Random Flip U
+  and V.
+- **Tile Blend** (with Stochastic Tiling): an Image Texture connected to it blends the edges
+  between the tiles, so the seams don't show (it reads the image up to four times).
+- A **Random** output (0 to 1, per element/object/tile) to vary colors as well.
+- Cycles only, also with Open Shading Language. EEVEE uses the coordinates unchanged.
+
 ### Cycles: Mesh Light and Cylinder Light
 
 - **Mesh Light** (Object > Mesh Light, Cycles): any mesh, curve or text object becomes a light.
@@ -533,6 +578,25 @@ the material.
   be baked or exported, but the edge is only as fine as the mesh. Also outputs the Distance and
   the closest Position on the target.
 
+### Batch Camera Renderer
+
+Render setups rendered one after the other: 3D Viewport sidebar > Batch Render, Render >
+Batch Camera Renderer, or Render Properties. Built in from the Batch Camera Renderer add-on
+(files made with it keep their setups; the add-on is no longer loaded and can be removed).
+
+- **Per setup:** camera, view layer, world, single frame or animation, aspect ratio and
+  resolution presets, and objects to exclude. Selecting a setup shows it in the viewport.
+- **Collections:** a checklist of all collections of the scene. Unchecked ones are not
+  rendered in that setup (nor their child collections) and are hidden in the viewport while
+  the setup is active. Shift-click keeps only that collection. No extra view layers needed.
+- **Light Mix:** a Light Mix setup saved in the file, or a `.json` exported from Light Mix,
+  applied to the setup's view layer for its render (and shown when the setup is selected).
+  The mix of the view layer is put back after the batch.
+- **Output:** a folder with optional setup, date and view layer sub-folders, file names with
+  the setup, camera and view layer, and Save Passes (a file per pass, or a multilayer EXR).
+- Duplicate, reorder and hide setups; the batch renders the visible ones and shows the status
+  of each. From a script, `bpy.ops.bcr.batch_render()` renders them without a window.
+
 ### 360 Tour Editor: panoramas as a web virtual tour
 
 Editor Type menu > **360 Tour Editor**. A node editor for web virtual tours made from any 2:1
@@ -614,6 +678,13 @@ neither SketchUp nor its SDK is needed.
   scene's Unit Scale, so a model keeps its size in a scene where one unit is a millimeter.
 - Everything goes in a collection named after the file, under an empty that moves it all.
   The import options are remembered between sessions.
+
+### Outliner: Sort Collections
+
+With **Sort Alphabetically** on, the collections are sorted by name too, at every level, with
+numbers in natural order (Floor 2 before Floor 10); they stay above the objects. **Sort
+Collections** (Outliner filter menu, on by default) turns that off to keep your own order of
+the collections.
 
 ### Preferences: Scene Selector Position
 
