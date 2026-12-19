@@ -281,14 +281,14 @@ ccl_device_noinline int svm_node_tex_sky(KernelGlobals kg,
          * sqrt(elevation / 90 degrees) / 2 + 1/2; x goes around, so a ring at any x averages). */
         CirrusAmbient ambient;
         float3 above = 2.0f * make_float3(kernel_image_interp(
-                                  kg, sd, nishita.texture_id, dual2(make_float2(0.5f, 1.0f))));
+                                  kg, sd, nishita.texture_id, dual2(make_float2(0.5f, 1.0f)), IMAGE_MISSING_RGBA));
         float3 horizon = zero_float3();
         for (int k = 0; k < 6; k++) {
           const float x = (float(k) + 0.5f) / 6.0f;
           above += make_float3(kernel_image_interp(
-              kg, sd, nishita.texture_id, dual2(make_float2(x, 0.8118f)))); /* 35 degrees */
+              kg, sd, nishita.texture_id, dual2(make_float2(x, 0.8118f)), IMAGE_MISSING_RGBA)); /* 35 degrees */
           horizon += make_float3(kernel_image_interp(
-              kg, sd, nishita.texture_id, dual2(make_float2(x, 0.5913f)))); /* 3 degrees */
+              kg, sd, nishita.texture_id, dual2(make_float2(x, 0.5913f)), IMAGE_MISSING_RGBA)); /* 3 degrees */
         }
         ambient.above = above * (1.0f / 8.0f);
         /* The air near the horizon; the sunlit ground is added with the clouds' sun. */
@@ -304,7 +304,7 @@ ccl_device_noinline int svm_node_tex_sky(KernelGlobals kg,
           const float de = M_PI_2_F - sph.x;
           const float hy = copysignf(sqrtf(fabsf(de) * M_2_PI_F), de) * 0.5f + 0.5f;
           clear_sky = xyz_to_rgb_clamped(
-              kg, make_float3(kernel_image_interp(kg, sd, nishita.texture_id, dual2(make_float2(hx, hy)))));
+              kg, make_float3(kernel_image_interp(kg, sd, nishita.texture_id, dual2(make_float2(hx, hy)), IMAGE_MISSING_RGBA)));
         }
         if (clouds) {
           rgb = sky_cirrus(kg, sd, path_flag, *clouds, view, sun_dir, rgb, ambient);

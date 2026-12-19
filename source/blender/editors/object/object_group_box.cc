@@ -10,9 +10,9 @@
  * members be picked one by one. Double-click opens, Escape closes, Explode removes it.
  */
 
-#include "BLI_listbase.h"
+#include "BLI_listbase.hh"
 #include "BLI_listbase_iterator.hh"
-#include "BLI_math_matrix.h"
+#include "BLI_math_matrix_c.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_set.hh"
 #include "BLI_vector.hh"

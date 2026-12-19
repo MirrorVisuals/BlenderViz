@@ -2015,7 +2015,7 @@ static wmOperatorStatus object_light_place_exec(bContext *C, wmOperator *op)
 
   if (place == VIZ_LIGHT_PLACE_VIEW && rv3d) {
     Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
-    ED_view3d_to_object(depsgraph, ob, rv3d->ofs, rv3d->viewquat, rv3d->dist);
+    ED_view3d_to_object(depsgraph, ob, rv3d->ofs, rv3d->viewquat, rv3d->dist, rv3d->camroll);
   }
 
   DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
@@ -2110,7 +2110,7 @@ static wmOperatorStatus object_camera_add_from_view_exec(bContext *C, wmOperator
       cam->clip_start = 0.01f;
       cam->clip_end = v3d->clip_end;
     }
-    ED_view3d_to_object(depsgraph, ob, rv3d->ofs, rv3d->viewquat, dist);
+    ED_view3d_to_object(depsgraph, ob, rv3d->ofs, rv3d->viewquat, dist, rv3d->camroll);
   }
 
   if (RNA_boolean_get(op->ptr, "set_active")) {
@@ -2144,7 +2144,7 @@ static PointerRNA viz_world_cycles_ptr(World *wo)
   PointerRNA wptr = RNA_id_pointer_create(&wo->id);
   PropertyRNA *prop = RNA_struct_find_property(&wptr, "cycles");
   if (prop == nullptr || RNA_property_type(prop) != PROP_POINTER) {
-    return PointerRNA_NULL;
+    return {};
   }
   return RNA_property_pointer_get(&wptr, prop);
 }
@@ -2163,7 +2163,7 @@ static Object *viz_world_dome_object(World *wo)
 
 static bNode *viz_find_node(bNodeTree *ntree, const int type)
 {
-  for (bNode *node = static_cast<bNode *>(ntree->nodes.first); node; node = node->next) {
+  for (bNode *node = static_cast<bNode *>(ntree->nodes.first()); node; node = node->next) {
     if (node->type_legacy == type) {
       return node;
     }

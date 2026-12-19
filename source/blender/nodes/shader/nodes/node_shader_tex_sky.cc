@@ -11,6 +11,8 @@
 #include "sky_hosek.h"
 #include "sky_nishita.h"
 
+#include "BKE_scene.hh"
+#include "BKE_context.hh"
 #include "BKE_texture.h"
 
 #include "RNA_access.hh"
@@ -30,7 +32,7 @@ static void node_declare(NodeDeclarationBuilder &b)
   b.add_output<decl::Color>("Color"_ustr).no_muted_links();
 }
 
-static void node_shader_buts_tex_sky(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
+static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA *ptr)
 {
   layout.prop(ptr, "sky_type", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
 

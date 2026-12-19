@@ -241,7 +241,7 @@ Geometry *BlenderSync::sync_geometry(BObjectInfo &b_ob_info,
       PointCloud *pointcloud = static_cast<PointCloud *>(geom);
       sync_pointcloud(pointcloud, b_ob_info);
     }
-    else if (GS(b_ob_info.object_data->name) == blender::ID_LA) {
+    else if (b_ob_info.object_data->id_type() == blender::ID_LA) {
       sync_light_cylinder_mesh(b_ob_info, static_cast<Mesh *>(geom));
     }
     else {
@@ -283,7 +283,7 @@ void BlenderSync::sync_geometry_motion(BObjectInfo &b_ob_info,
   }
 
   /* Nothing to do for lights (the Cylinder light's mesh doesn't deform). */
-  if (geom->is_light() || GS(b_ob_info.object_data->name) == blender::ID_LA) {
+  if (geom->is_light() || b_ob_info.object_data->id_type() == blender::ID_LA) {
     return;
   }
 

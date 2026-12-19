@@ -28,16 +28,16 @@
 #include "DNA_view3d_types.h"
 
 #include "BLI_kdopbvh.hh"
-#include "BLI_math_geom.h"
-#include "BLI_math_matrix.h"
+#include "BLI_math_geom_c.hh"
+#include "BLI_math_matrix_c.hh"
 #include "BLI_math_matrix.hh"
-#include "BLI_math_rotation.h"
-#include "BLI_math_vector.h"
+#include "BLI_math_rotation_c.hh"
+#include "BLI_math_vector_c.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_rand.hh"
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 #include "BLI_set.hh"
-#include "BLI_time.h"
+#include "BLI_time.hh"
 #include "BLI_vector.hh"
 
 #include "BLT_translation.hh"
@@ -800,7 +800,7 @@ static bool drop_spray_hit(
     bContext *C, PhysicsDrop &pd, const float2 &mval, float3 &r_loc, float3 &r_normal)
 {
   Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
-  const View3D *v3d = static_cast<const View3D *>(pd.area->spacedata.first);
+  const View3D *v3d = reinterpret_cast<const View3D *>(pd.area->spacedata.first());
 
   float3 ray_start, ray_dir;
   if (!ED_view3d_win_to_ray_clipped(depsgraph, pd.region, v3d, mval, ray_start, ray_dir, true)) {

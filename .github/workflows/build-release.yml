@@ -197,7 +197,7 @@ jobs:
           name: BlenderViz ${{ github.ref_name }}
           files: dist/*
           body: |
-            BlenderViz ${{ github.ref_name }}: an experimental fork of Blender 5.2.5 LTS for archviz.
+            BlenderViz ${{ github.ref_name }}: an experimental fork of Blender 5.3.1 for archviz.
 
             Downloads:
             - **Windows** (x64): unzip and run `blender.exe`.

@@ -943,7 +943,7 @@ class MeshBlendNode : public ShaderNode {
   {
     return true;
   }
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return KERNEL_FEATURE_NODE_RAYTRACE;
   }

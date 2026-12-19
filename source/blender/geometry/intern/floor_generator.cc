@@ -23,11 +23,11 @@
 #include "BLI_function_ref.hh"
 #include "BLI_map.hh"
 #include "BLI_math_base.hh"
-#include "BLI_math_constants.h"
+#include "BLI_math_constants.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_noise.hh"
 #include "BLI_offset_indices.hh"
-#include "BLI_polyfill_2d.h"
+#include "BLI_polyfill_2d.hh"
 #include "BLI_set.hh"
 #include "BLI_vector.hh"
 

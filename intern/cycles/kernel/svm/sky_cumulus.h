@@ -39,7 +39,7 @@ ccl_device_inline float4 cumulus_slice(KernelGlobals kg,
   const float size = float(CUMULUS_NOISE_TILE * CUMULUS_NOISE_GRID);
   const float u = (float(col * CUMULUS_NOISE_TILE) + 1.0f + x * float(CUMULUS_NOISE_RES)) / size;
   const float v = (float(row * CUMULUS_NOISE_TILE) + 1.0f + y * float(CUMULUS_NOISE_RES)) / size;
-  return kernel_image_interp(kg, sd, id, dual2(make_float2(u, v)));
+  return kernel_image_interp(kg, sd, id, dual2(make_float2(u, v)), IMAGE_MISSING_RGBA);
 }
 
 /* The noise volume at `p`, in repeats of the volume (it tiles). */
@@ -88,7 +88,7 @@ ccl_device_inline float4 cumulus_les_slice(KernelGlobals kg,
                   float(CUMULUS_LES_TILE * CUMULUS_LES_COLS);
   const float v = (float(row * CUMULUS_LES_TILE) + 1.0f + y * float(CUMULUS_LES_RES)) /
                   float(CUMULUS_LES_TILE * rows);
-  return kernel_image_interp(kg, sd, id, dual2(make_float2(u, v)));
+  return kernel_image_interp(kg, sd, id, dual2(make_float2(u, v)), IMAGE_MISSING_RGBA);
 }
 
 /* The four moments at (x, y) in tiles and `zl` in levels above the base (0..NZ). */
@@ -157,7 +157,7 @@ ccl_device_inline float cumulus_stamp_slice(KernelGlobals kg,
                   float(CUMULUS_STAMP_TILE * CUMULUS_STAMP_COLS);
   const float y = (float(row * CUMULUS_STAMP_TILE) + 1.0f + v * float(CUMULUS_STAMP_RES)) /
                   float(CUMULUS_STAMP_TILE * rows);
-  const float4 t = kernel_image_interp(kg, sd, id, dual2(make_float2(x, y)));
+  const float4 t = kernel_image_interp(kg, sd, id, dual2(make_float2(x, y)), IMAGE_MISSING_RGBA);
   const int ch = k % 4;
   return (ch == 0) ? t.x : (ch == 1) ? t.y : (ch == 2) ? t.z : t.w;
 }

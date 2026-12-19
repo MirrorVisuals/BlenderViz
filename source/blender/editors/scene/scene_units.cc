@@ -14,8 +14,8 @@
 
 #include "DNA_scene_types.h"
 
-#include "BLI_string.h"
-#include "BLI_utildefines.h"
+#include "BLI_string.hh"
+#include "BLI_utildefines.hh"
 
 #include <fmt/format.h>
 

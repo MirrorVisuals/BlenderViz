@@ -1301,7 +1301,7 @@ ccl_device void surface_shader_eval(KernelGlobals kg,
       if (decal != -1) {
         decal_layer_end(kg, sd, decal, &decal_state);
       }
-      if (!use_decals || (sd->flag & SD_CACHE_MISS)) {
+      if (!use_decals || (sd->runtime_flag & SR_CACHE_MISS)) {
         break;
       }
       decal = decal_layer_begin(kg, sd, &decal_state);

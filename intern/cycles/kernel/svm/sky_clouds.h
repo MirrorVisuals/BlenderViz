@@ -465,7 +465,7 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
                                  const float3 sky_rgb,
                                  const CirrusAmbient &ambient)
 {
-  const float4 m = kernel_image_interp(kg, sd, c.map_id, dual2(cirrus_map_uv(c, dir)));
+  const float4 m = kernel_image_interp(kg, sd, c.map_id, dual2(cirrus_map_uv(c, dir)), IMAGE_MISSING_RGBA);
   /* Photos are unreliable right at the horizon (haze, land): fade out there. */
   const float horizon = cirrus_smoothstep(0.0f, 0.04f, dir.z);
   float a = cirrus_map_opacity(c, m) * horizon;
@@ -493,7 +493,7 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
       const float angle = float(i) * (M_PI_F / 3.0f) + (outer ? 0.0f : M_PI_F / 6.0f);
       const float r = outer ? radius : 0.5f * radius;
       const float3 d = normalize(dir + (tu * cosf(angle) + tv * sinf(angle)) * r);
-      const float4 ms = kernel_image_interp(kg, sd, c.map_id, dual2(cirrus_map_uv(c, d)));
+      const float4 ms = kernel_image_interp(kg, sd, c.map_id, dual2(cirrus_map_uv(c, d)), IMAGE_MISSING_RGBA);
       const float s = cirrus_map_opacity(c, ms) * horizon;
       const float w = outer ? 0.6f : 1.0f;
       sum += s * w;
@@ -599,7 +599,7 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
     else {
       const float3 dir_sun = normalize(dir + toward * (0.006f / toward_len));
       a_sun = cirrus_map_opacity(
-          c, kernel_image_interp(kg, sd, c.map_id, dual2(cirrus_map_uv(c, dir_sun))));
+          c, kernel_image_interp(kg, sd, c.map_id, dual2(cirrus_map_uv(c, dir_sun)), IMAGE_MISSING_RGBA));
     }
     relief = clamp(1.0f + 2.0f * (a - a_sun), 0.6f, 1.3f);
   }

@@ -15,7 +15,7 @@
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
-#include "BLI_math_constants.h"
+#include "BLI_math_constants.hh"
 
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"

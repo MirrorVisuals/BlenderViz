@@ -28,7 +28,7 @@
 #include "BLI_kdopbvh.hh"
 #include "BLI_kdtree.hh"
 #include "BLI_map.hh"
-#include "BLI_math_color.h"
+#include "BLI_math_color_c.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_noise.hh"
@@ -50,6 +50,7 @@
 #include "DNA_screen_types.h"
 
 #include "BKE_attribute.hh"
+#include "BKE_bvh.hh"
 #include "BKE_bvhutils.hh"
 #include "BKE_camera.h"
 #include "BKE_collection.hh"
@@ -834,8 +835,7 @@ struct RuleEval {
   float noise_size = 10.0f;
   float noise_seed = 0.0f;
   /** Object distance: a mesh's surface, a curve's points, or the origin. */
-  bke::BVHTreeFromMesh tree_data;
-  const BVHTree *tree = nullptr;
+  const bke::bvh::Tree *tree = nullptr;
   float4x4 local_from_scatter;
   float4x4 scatter_from_local;
   struct KDTreeFree {
@@ -850,17 +850,9 @@ struct RuleEval {
   float object_distance(const float3 &p) const
   {
     if (tree) {
-      BVHTreeNearest nearest;
-      nearest.index = -1;
-      nearest.dist_sq = FLT_MAX;
       const float3 co = math::transform_point(local_from_scatter, p);
-      BLI_bvhtree_find_nearest(tree,
-                               co,
-                               &nearest,
-                               tree_data.nearest_callback,
-                               const_cast<bke::BVHTreeFromMesh *>(&tree_data));
-      if (nearest.index != -1) {
-        return math::distance(p, math::transform_point(scatter_from_local, float3(nearest.co)));
+      if (const std::optional<bke::bvh::ClosestPointResult> nearest = tree->closest_point(co)) {
+        return math::distance(p, math::transform_point(scatter_from_local, nearest->position));
       }
     }
     if (kdtree) {
@@ -946,12 +938,10 @@ static Vector<RuleEval> build_rules(const ScatterModifierData &smd,
       if (ob->type == OB_MESH) {
         if (const Mesh *mesh = evaluated_mesh(ob)) {
           if (mesh->faces_num > 0) {
-            rule.tree_data = mesh->bvh_corner_tris();
-            rule.tree = rule.tree_data.tree;
+            rule.tree = &mesh->bvh_tris();
           }
           else if (mesh->verts_num > 0) {
-            rule.tree_data = mesh->bvh_verts();
-            rule.tree = rule.tree_data.tree;
+            rule.tree = &mesh->bvh_verts();
           }
         }
       }
@@ -2521,7 +2511,7 @@ static void modify_geometry_set(ModifierData *md,
 
   const int display = for_render ? MOD_SCATTER_DISPLAY_FULL : smd->display_mode;
   if (display == MOD_SCATTER_DISPLAY_POINTS) {
-    PointCloud *points = BKE_pointcloud_new_nomain(kept.size());
+    PointCloud *points = BKE_pointcloud_new_nomain(PointCloudType::Points, kept.size());
     MutableSpan<float3> positions = points->positions_for_write();
     bke::SpanAttributeWriter<float> radii =
         points->attributes_for_write().lookup_or_add_for_write_only_span<float>(

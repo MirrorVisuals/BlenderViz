@@ -2284,7 +2284,7 @@ void BlenderSync::sync_mesh_lights(blender::Depsgraph &b_depsgraph, bool update_
               blender::ID *,
               b_id)
   {
-    if (GS(b_id->name) != blender::ID_OB) {
+    if (b_id->id_type() != blender::ID_OB) {
       continue;
     }
     blender::Object &b_ob = blender::id_cast<blender::Object &>(*b_id);

@@ -80,7 +80,7 @@ ccl_device float decal_setup(KernelGlobals kg,
   }
 
   /* The outward normal of the surface, whichever side is seen. */
-  const float3 N = (sd->flag & SD_BACKFACING) ? -sd->N : sd->N;
+  const float3 N = (sd->runtime_flag & SR_BACKFACING) ? -sd->N : sd->N;
 
   float3 dPdx, dPdy;
   decal_dP(sd, &dPdx, &dPdy);
@@ -194,6 +194,11 @@ ccl_device_inline void decal_attribute_convert(const float3 f, ccl_private float
 ccl_device_inline void decal_attribute_convert(const float3 f, ccl_private float4 &r)
 {
   r = make_float4(f.x, f.y, f.z, 0.0f);
+}
+ccl_device_inline void decal_attribute_convert(const float3 f, ccl_private Quaternion &r)
+{
+  /* Decals have no rotation attributes, only needed to compile for every type. */
+  r = make_quaternion(0.0f, f.x, f.y, f.z);
 }
 
 template<typename T>
@@ -372,13 +377,13 @@ ccl_device int decal_layer_begin(KernelGlobals kg,
     }
     state->first_closure = sd->num_closure;
     state->coverage = coverage;
-    state->emission = (sd->flag & SD_EMISSION) ? sd->closure_emission_background : zero_spectrum();
+    state->emission = (sd->runtime_flag & SR_EMISSION) ? sd->closure_emission_background : zero_spectrum();
     state->transparent_extinction = sd->closure_transparent_extinction;
-    state->transparent = (sd->flag & SD_TRANSPARENT) != 0;
+    state->transparent = (sd->runtime_flag & SR_TRANSPARENT) != 0;
 
     /* The decal material adds its own emission and transparency, and its own transparent
      * closure. */
-    sd->flag &= ~(SD_EMISSION | SD_TRANSPARENT);
+    sd->runtime_flag &= ~(SR_EMISSION | SR_TRANSPARENT);
     sd->closure_emission_background = zero_spectrum();
     sd->closure_transparent_extinction = zero_spectrum();
     sd->shader = (sd->shader & ~SHADER_MASK) | decal.shader;
@@ -424,23 +429,23 @@ ccl_device void decal_layer_end(KernelGlobals kg,
     sc->sample_weight *= under_average;
   }
 
-  const Spectrum decal_emission = (sd->flag & SD_EMISSION) ? sd->closure_emission_background :
+  const Spectrum decal_emission = (sd->runtime_flag & SR_EMISSION) ? sd->closure_emission_background :
                                                              zero_spectrum();
   const Spectrum emission = state->emission * under + decal_emission * coverage;
   sd->closure_emission_background = emission;
   if (!is_zero(emission)) {
-    sd->flag |= SD_EMISSION;
+    sd->runtime_flag |= SR_EMISSION;
   }
   else {
-    sd->flag &= ~SD_EMISSION;
+    sd->runtime_flag &= ~SR_EMISSION;
   }
 
   sd->closure_transparent_extinction = state->transparent_extinction * under;
   if (state->transparent) {
-    sd->flag |= SD_TRANSPARENT;
+    sd->runtime_flag |= SR_TRANSPARENT;
   }
   else {
-    sd->flag &= ~SD_TRANSPARENT;
+    sd->runtime_flag &= ~SR_TRANSPARENT;
   }
 
   sd->shader = (sd->shader & ~SHADER_MASK) | state->shader;

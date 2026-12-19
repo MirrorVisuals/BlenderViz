@@ -198,6 +198,34 @@ box = render("box")
 check(brightness(box(*CENTER)) < 0.05 * roof, "the box cuts the roof away inside it, the room stays shadowed")
 check(abs(brightness(box(1.5, 0.3)) - roof) < 0.05 * roof, "outside the box the roof is kept")
 
+print("Glowing caps")
+# Bounced light that hits a glowing cap: the cap is not a light of the scene, looking it up in the
+# light tree used to crash the render (CPU) or the GPU kernel.
+cs.section_shape = 'PLANE'
+section.location = (0, 0, 3)
+section.rotation_euler = (0.0, 0.0, 0.0)
+glow = capmat.node_tree.nodes["Principled BSDF"]
+glow.inputs["Emission Color"].default_value = (0.2, 1.0, 0.2, 1.0)
+glow.inputs["Emission Strength"].default_value = 5.0
+cs.section_cap_mode = 'CUSTOM'
+cs.section_affect_lighting = False
+bpy.ops.mesh.primitive_plane_add(size=3.0, location=(0, 0, 6), rotation=(3.14159, 0, 0))
+bpy.context.object.visible_camera = False
+bpy.context.object.visible_shadow = False
+lamp = bpy.data.materials.new("Lamp")
+lamp.use_nodes = True
+lamp.node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value = 1.0
+bpy.context.object.data.materials.append(lamp)
+# A steep board beside the room that is not cut, so that light bounces from it down to the caps.
+cs.section_targets.add().object = room
+bpy.ops.mesh.primitive_plane_add(size=2.0, location=(2.6, 0, 4.0), rotation=(0, -1.2, 0))
+scene.cycles.max_bounces = 4
+scene.cycles.samples = 64
+glowing = render("glowing")
+glow_cap = glowing(*WALL)
+check(glow_cap[1] > 4.0 and glow_cap[1] > 3.0 * glow_cap[0],
+      "glowing cap: renders with bounced light (%.3f, %.3f, %.3f)" % glow_cap)
+
 bpy.ops.cycles.section_clean_all()
 check(not any(ob.cycles.is_section for ob in scene.objects), "Clean All removes the sections")
 

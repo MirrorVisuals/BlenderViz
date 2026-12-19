@@ -42,19 +42,18 @@
 #include "BKE_scene.hh"
 
 #include "BLI_array.hh"
-#include "BLI_fileops.h"
 #include "BLI_fileops.hh"
 #include "BLI_listbase_iterator.hh"
 #include "BLI_map.hh"
-#include "BLI_math_color.h"
+#include "BLI_math_color_c.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_quaternion.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_path_utils.hh"
-#include "BLI_string.h"
+#include "BLI_string.hh"
 #include "BLI_function_ref.hh"
 #include "BLI_task.hh"
-#include "BLI_utildefines.h"
+#include "BLI_utildefines.hh"
 
 #include "DEG_depsgraph.hh"
 #include "RE_pipeline.h"
@@ -190,7 +189,7 @@ static ImageKind save_ibuf(ImBuf *ibuf, const ImageKind format, Vector<uint8_t> 
 /** The image's own file bytes (packed or on disk), when it has any. */
 static ImageKind original_bytes(Main *bmain, Image *image, Vector<uint8_t> &r_data)
 {
-  if (const ImagePackedFile *ipf = static_cast<const ImagePackedFile *>(image->packedfiles.first)) {
+  if (const ImagePackedFile *ipf = static_cast<const ImagePackedFile *>(image->packedfiles.first())) {
     if (ipf->packedfile && ipf->packedfile->data) {
       r_data = Vector<uint8_t>(Span<uint8_t>(static_cast<const uint8_t *>(ipf->packedfile->data),
                                              ipf->packedfile->size));
@@ -280,7 +279,7 @@ static ImageKind web_image_bytes(Main *bmain,
     return want_hdr ? kind != ImageKind::Unknown : ELEM(kind, ImageKind::Png, ImageKind::Jpeg);
   };
 
-  if (const ImagePackedFile *ipf = static_cast<const ImagePackedFile *>(image->packedfiles.first)) {
+  if (const ImagePackedFile *ipf = static_cast<const ImagePackedFile *>(image->packedfiles.first())) {
     if (ipf->packedfile && ipf->packedfile->data) {
       const Span<uint8_t> data(static_cast<const uint8_t *>(ipf->packedfile->data),
                                ipf->packedfile->size);
@@ -332,7 +331,7 @@ static const bNodeLink *resolve_link(const bNodeSocket *socket)
     if (link->fromnode->type_legacy != NODE_REROUTE) {
       return link;
     }
-    socket = static_cast<const bNodeSocket *>(link->fromnode->inputs.first);
+    socket = static_cast<const bNodeSocket *>(link->fromnode->inputs.first());
   }
   return nullptr;
 }

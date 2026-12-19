@@ -18,8 +18,8 @@
 #include "DNA_node_types.h"
 #include "DNA_object_types.h"
 
-#include "BLI_math_vector.h"
-#include "BLI_string.h"
+#include "BLI_math_vector_c.hh"
+#include "BLI_string.hh"
 #include "BLI_vector.hh"
 
 #include "BLT_translation.hh"
@@ -70,10 +70,10 @@ struct Graph {
   }
 
   /** The `nth` input (or output) called `name`. */
-  static bNodeSocket *socket(ListBase &sockets, const char *name, const int nth = 0)
+  static bNodeSocket *socket(ListBaseT<bNodeSocket> &sockets, const char *name, const int nth = 0)
   {
     int found = 0;
-    for (bNodeSocket *sock = static_cast<bNodeSocket *>(sockets.first); sock; sock = sock->next) {
+    for (bNodeSocket *sock = static_cast<bNodeSocket *>(sockets.first()); sock; sock = sock->next) {
       if (STREQ(sock->name, name) || STREQ(sock->identifier, name)) {
         if (found++ == nth) {
           return sock;
@@ -346,7 +346,7 @@ static float3 material_preset_build(const bContext *C, Main *bmain, Material *ma
 
   Graph g{C, ntree, nullptr};
   bNode *bsdf = nullptr;
-  for (bNode *node = static_cast<bNode *>(ntree->nodes.first); node; node = node->next) {
+  for (bNode *node = static_cast<bNode *>(ntree->nodes.first()); node; node = node->next) {
     if (node->type_legacy == SH_NODE_OUTPUT_MATERIAL) {
       g.output = node;
     }

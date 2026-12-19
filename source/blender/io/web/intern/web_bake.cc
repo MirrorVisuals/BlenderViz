@@ -18,12 +18,12 @@
 
 #include "BLI_function_ref.hh"
 #include "BLI_hash.hh"
-#include "BLI_listbase.h"
+#include "BLI_listbase.hh"
 #include "BLI_listbase_iterator.hh"
-#include "BLI_math_color.h"
+#include "BLI_math_color_c.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
-#include "BLI_string.h"
+#include "BLI_string.hh"
 #include "BLI_task.hh"
 
 #include "DNA_color_types.h"
@@ -108,7 +108,7 @@ static const bNodeLink *feeding_link(const bNodeSocket *socket)
     if (link->fromnode->type_legacy != NODE_REROUTE) {
       return link;
     }
-    socket = static_cast<const bNodeSocket *>(link->fromnode->inputs.first);
+    socket = static_cast<const bNodeSocket *>(link->fromnode->inputs.first());
   }
   return nullptr;
 }
@@ -213,7 +213,7 @@ class ImageSampler {
   {
     ImageUser iuser{};
     BKE_imageuser_default(&iuser);
-    if (const ImageTile *tile = static_cast<const ImageTile *>(image->tiles.first)) {
+    if (const ImageTile *tile = static_cast<const ImageTile *>(image->tiles.first())) {
       iuser.tile = tile->tile_number;
     }
     ibuf_ = BKE_image_acquire_ibuf(image, &iuser, &lock_);

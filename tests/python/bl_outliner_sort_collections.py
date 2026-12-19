@@ -24,9 +24,10 @@ check(len(spaces) > 0, "the startup file has Outliners")
 space = spaces[0]
 check(hasattr(space, "use_sort_collections"), "the Outliner has Sort Collections")
 check(space.use_sort_collections, "on by default")
-check(space.use_sort_alpha, "Sort Alphabetically on by default, as in Blender")
+# Blender 5.3 starts with Sort: Custom, collections are only sorted with Sort: Alphabetical.
+space.sort_method = 'ALPHA'
 space.use_sort_collections = False
-check(not space.use_sort_collections and space.use_sort_alpha,
+check(not space.use_sort_collections and space.sort_method == 'ALPHA',
       "can be turned off on its own, Sort Alphabetically stays on")
 space.use_sort_collections = True
 check(space.use_sort_collections, "and on again")

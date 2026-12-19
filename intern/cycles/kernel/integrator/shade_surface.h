@@ -42,10 +42,6 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
 
   shader_setup_from_ray(kg, sd, &ray, &isect);
 
-#ifdef __SPECTRAL__
-  shader_setup_wavelength(kg, sd, state);
-#endif
-
   /* Sections: the cap is on the section, facing the ray, instead of the back face that was hit
    * (see kernel/geom/section.h). */
   if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SECTION_CAP) {
@@ -72,11 +68,18 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
       const KernelSection section = kernel_data_fetch(sections, cap);
       if (section.cap_mode == SECTION_CAP_CUSTOM && section.cap_shader >= 0) {
         sd->shader = (sd->shader & ~SHADER_MASK) | section.cap_shader;
-        sd->flag = (sd->flag & ~SD_SHADER_FLAGS) |
-                   kernel_data_fetch(shaders, section.cap_shader).flags;
+        sd->shader_flag = kernel_data_fetch(shaders, section.cap_shader).flags;
       }
+      /* Caps are not in the light distribution, so emission from them is never sampled as a light:
+       * looking up its probability would read outside of the light tree. */
+      sd->shader_flag &= ~(SD_MIS_FRONT | SD_MIS_BACK);
     }
   }
+
+  /* After the material of a section cap was chosen. */
+#ifdef __SPECTRAL__
+  shader_setup_wavelength(kg, sd, state);
+#endif
 }
 
 /* Sections: a cap of a flat or lit color instead of the material of the object. */

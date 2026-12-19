@@ -8,10 +8,14 @@
 
 #define DNA_DEPRECATED_ALLOW
 
+/* Define macros in `DNA_genfile.h`. */
+#define DNA_GENFILE_VERSIONING_MACROS
+
 #include <fmt/format.h>
 
 #include "NOD_geometry_nodes_srna.hh"
 
+#include "DNA_genfile.h"
 #include "DNA_ID.h"
 #include "DNA_brush_types.h"
 #include "DNA_camera_types.h"
