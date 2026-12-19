@@ -114,6 +114,11 @@ def _get_default_output_path():
         return str(Path.home() / "BlenderRender") + os.sep
 
 
+def _file_part(name):
+    """A setup or camera name without the characters a file name can't have."""
+    return "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name)
+
+
 def _resolve_output_path(raw_path):
     """Resolve a path, handling empty and // notation safely."""
     if not raw_path or raw_path.isspace():
@@ -425,20 +430,20 @@ class BCR_OT_RefreshPassNodes(Operator):
 
         base_path = _resolve_output_path(props.output_path)
         if props.use_setup_folder:
-            base_path = os.path.join(base_path, setup.name)
+            base_path = os.path.join(base_path, _file_part(setup.name))
         if props.use_date_folder:
             date_str = datetime.date.today().strftime("%Y-%m-%d")
             base_path = os.path.join(base_path, date_str)
         if props.use_viewlayer_folder:
-            base_path = os.path.join(base_path, setup.view_layer_name)
+            base_path = os.path.join(base_path, _file_part(setup.view_layer_name))
 
         # Build name prefix (same as file naming)
         parts = []
         if props.include_setup_name:
-            parts.append(setup.name)
-        parts.append(setup.camera.name)
+            parts.append(_file_part(setup.name))
+        parts.append(_file_part(setup.camera.name))
         if props.include_view_layer:
-            parts.append(setup.view_layer_name)
+            parts.append(_file_part(setup.view_layer_name))
         name_prefix = "_".join(parts) + "_"
 
         # Enable compositing
@@ -1285,6 +1290,7 @@ class BCR_OT_BatchRender(Operator):
     _originals = {}
     _ray_vis_backup = {}
     _errors = []
+    _used_names = set()   # files of this batch, so that no setup overwrites another
     _done_count = 0
     _orig_shading = {}
     _collection_backup = {}
@@ -1436,22 +1442,32 @@ class BCR_OT_BatchRender(Operator):
         # Build output path: base / [setup] / [date] / [view_layer] /
         base_path = _resolve_output_path(props.output_path)
         if props.use_setup_folder:
-            base_path = os.path.join(base_path, setup.name)
+            base_path = os.path.join(base_path, _file_part(setup.name))
         if props.use_date_folder:
             date_str = datetime.date.today().strftime("%Y-%m-%d")
             base_path = os.path.join(base_path, date_str)
         if props.use_viewlayer_folder:
-            base_path = os.path.join(base_path, setup.view_layer_name)
+            base_path = os.path.join(base_path, _file_part(setup.view_layer_name))
 
         os.makedirs(base_path, exist_ok=True)
 
         parts = []
         if props.include_setup_name:
-            parts.append(setup.name)
-        parts.append(setup.camera.name)
+            parts.append(_file_part(setup.name))
+        parts.append(_file_part(setup.camera.name))
         if props.include_view_layer:
-            parts.append(setup.view_layer_name)
+            parts.append(_file_part(setup.view_layer_name))
         auto_name = "_".join(parts) + "_"
+        # Setups that would write the same files (one camera in several setups) get the setup name too.
+        used = self._used_names
+        if os.path.normcase(os.path.join(base_path, auto_name)) in used:
+            unique = auto_name if props.include_setup_name else "%s_%s" % (_file_part(setup.name), auto_name)
+            stem, number = unique, 2
+            while os.path.normcase(os.path.join(base_path, unique)) in used:
+                unique = "%s%d_" % (stem, number)
+                number += 1
+            auto_name = unique
+        used.add(os.path.normcase(os.path.join(base_path, auto_name)))
         scene.render.filepath = os.path.join(base_path, auto_name)
         scene.render.use_file_extension = True
 
@@ -1614,6 +1630,7 @@ class BCR_OT_BatchRender(Operator):
             return {'CANCELLED'}
         self._save_originals(context)
         self._errors = []
+        self._used_names = set()
         self._done_count = 0
         self._collection_backup = {}
         self._light_mix_backup = {}
@@ -1679,6 +1696,7 @@ class BCR_OT_BatchRender(Operator):
         self._save_originals(context)
         self._current = -1
         self._errors = []
+        self._used_names = set()
         self._done_count = 0
         self._phase = 'SETUP'
         self._orig_shading = {}
@@ -1902,7 +1920,7 @@ class BCR_PT_SidebarPanel(Panel):
         if props.setups and 0 <= props.active_index < len(props.setups):
             setup = props.setups[props.active_index]
             if props.use_setup_folder:
-                resolved = os.path.join(resolved, setup.name)
+                resolved = os.path.join(resolved, _file_part(setup.name))
             if props.use_date_folder:
                 resolved = os.path.join(resolved, datetime.date.today().strftime("%Y-%m-%d"))
             if props.use_viewlayer_folder:
@@ -1931,10 +1949,10 @@ class BCR_PT_SidebarPanel(Panel):
             cam_name = setup.camera.name if setup.camera else "Camera"
             parts = []
             if props.include_setup_name:
-                parts.append(setup.name)
+                parts.append(_file_part(setup.name))
             parts.append(cam_name)
             if props.include_view_layer:
-                parts.append(setup.view_layer_name)
+                parts.append(_file_part(setup.view_layer_name))
             preview = "_".join(parts) + "_####"
             preview_row = name_box.row()
             preview_row.enabled = False

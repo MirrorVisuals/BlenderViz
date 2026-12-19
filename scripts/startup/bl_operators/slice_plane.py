@@ -125,7 +125,8 @@ def slice_bmesh(bm, matrix_world, planes, *, mode='SLICE', use_fill=False, thres
             if isinstance(ele, bmesh.types.BMVert) and ele.is_valid:
                 ele[vert_layer] = 1
 
-    cut_edges = [e for e in cut_edges if e.is_valid]
+    # Planes in the same place cut the same edges: each one once.
+    cut_edges = [e for e in dict.fromkeys(cut_edges) if e.is_valid]
 
     if mode == 'SPLIT' and cut_edges:
         result = bmesh.ops.split_edges(bm, edges=cut_edges)

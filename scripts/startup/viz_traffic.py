@@ -10,6 +10,7 @@ each way overtake and move back, signalling first. Cars are simple boxes for now
 """
 import array
 import bisect
+import functools
 import math
 import os
 import random
@@ -1129,18 +1130,81 @@ class Line:
 
 # ---------------------------------------------------------------- settings
 
-_PENDING = {"scene": None}
+# The name of the scene to build (not the scene itself: undo and opening a file free it).
+_PENDING = {"scene": ""}
+# True while this module steps through the undo history itself.
+_STEPPING = [False]
 
 
 def _rebuild_later():
-    sc = _PENDING["scene"]
-    _PENDING["scene"] = None
+    sc = bpy.data.scenes.get(_PENDING["scene"])
+    _PENDING["scene"] = ""
+    if sc is None:
+        return None
     try:
-        if sc is not None:
-            rebuild_all(sc)
+        rebuild_all(sc)
     except Exception as e:
         print("traffic:", e)
+    sc.traffic_stale = False
+    # The build happens after the undo step of the setting itself, so it needs a step of its own: undo
+    # reuses the data it believes unchanged, and would mix the old and the new build (and crash).
+    _undo_op("undo_push", message="Update Traffic")
     return None
+
+
+def _undo_op(name, **kw):
+    wm = bpy.context.window_manager
+    if not wm or not wm.windows:
+        return
+    try:
+        with bpy.context.temp_override(window=bpy.context.window or wm.windows[0]):
+            op = getattr(bpy.ops.ed, name)
+            if op.poll():
+                op(**kw)
+    except RuntimeError as e:
+        print("traffic:", e)
+
+
+def _step_again(name):
+    _STEPPING[0] = True
+    try:
+        # Several settings changed quickly each have their step, and one build after them.
+        for _i in range(64):
+            if not any(s.traffic_stale for s in bpy.data.scenes):
+                break
+            before = _UNDO_COUNT[0]
+            _undo_op(name)
+            if before == _UNDO_COUNT[0]:            # nothing left to step through
+                break
+    finally:
+        _STEPPING[0] = False
+    return None
+
+
+_UNDO_COUNT = [0]
+
+
+def _after_undo_step(name):
+    _UNDO_COUNT[0] += 1
+    if bpy.app.timers.is_registered(_rebuild_later):      # what it was going to build was undone
+        bpy.app.timers.unregister(_rebuild_later)
+    _PENDING["scene"] = ""
+    if _STEPPING[0] or bpy.app.background:
+        return
+    # A state between a setting and its build: go on to the one before (or after) it, so that one
+    # undo takes back both.
+    if any(s.traffic_stale for s in bpy.data.scenes):
+        bpy.app.timers.register(functools.partial(_step_again, name), first_interval=0.0)
+
+
+@bpy.app.handlers.persistent
+def _after_undo(*_args):
+    _after_undo_step("undo")
+
+
+@bpy.app.handlers.persistent
+def _after_redo(*_args):
+    _after_undo_step("redo")
 
 
 def _upd(self, context):
@@ -1154,9 +1218,11 @@ def _upd(self, context):
         except Exception as e:
             print("traffic:", e)
         return
-    if _PENDING["scene"] is None:
+    # Opening a file drops the timer, so ask for the timer itself.
+    if not bpy.app.timers.is_registered(_rebuild_later):
         bpy.app.timers.register(_rebuild_later, first_interval=0.4)
-    _PENDING["scene"] = context.scene
+    _PENDING["scene"] = context.scene.name
+    context.scene.traffic_stale = True
 
 
 class TrafficCrossing(bpy.types.PropertyGroup):
@@ -3803,6 +3869,48 @@ def auto_junctions(scene):
                 have.append(p.copy())
 
 
+def _keep_beside(ob, road, at, signs):
+    """Remember that a walk line of a ready street runs beside the road (or through the zebras of the
+    junction when `road` is None), so that it moves out when the road gets wider. `signs`: per point,
+    which way x and y go."""
+    ob["traffic_beside"] = [float(v) for s in signs for v in s]
+    ob["traffic_beside_at"] = float(at)
+    if road is not None:
+        ob["traffic_beside_road"] = road
+
+
+def follow_roads(scene, juncs):
+    """Move the walk lines of the ready streets along with the width of their roads."""
+    for ob in scene.objects:
+        signs = ob.get("traffic_beside")
+        if signs is None or ob.type != 'CURVE' or not ob.traffic_walk.enabled or ob.mode == 'EDIT':
+            continue
+        points = [q for sp in ob.data.splines if sp.type == 'POLY' for q in sp.points]
+        if len(points) * 2 != len(signs):          # drawn differently since: it is the user's line now
+            continue
+        if "traffic_beside_road" in ob:
+            road = ob["traffic_beside_road"]
+            if road is None or not road.traffic_road.enabled:
+                continue
+            at = half_width(road.traffic_road) + 2.0
+        else:
+            m = ob.matrix_world
+            mid = sum((m @ q.co.xyz for q in points), Vector()) / len(points)
+            J = min(juncs, key=lambda J: (J.at.to_2d() - mid.to_2d()).length, default=None)
+            if J is None or J.R <= 0.0 or (J.at.to_2d() - mid.to_2d()).length > 80.0:
+                continue
+            at = J.R + 1.5
+        by = at - ob["traffic_beside_at"]
+        if abs(by) < 1e-4:
+            continue
+        for i, q in enumerate(points):
+            q.co.x += signs[2 * i] * by
+            q.co.y += signs[2 * i + 1] * by
+        ob["traffic_beside_at"] = at
+        ob.data.update_tag()
+        bpy.context.view_layer.update()
+
+
 def rebuild_all(scene=None):
     """Build every road, junction, light and car of the scene again."""
     global _BUSY
@@ -3814,6 +3922,7 @@ def rebuild_all(scene=None):
         if scene.traffic_auto_junctions:
             auto_junctions(scene)
         roads, juncs, cuts = layout(scene)
+        follow_roads(scene, juncs)
         lines, wcross = make_walklines(scene, roads, cuts)
         keep = set()
         for curve, line in roads:
@@ -4313,6 +4422,7 @@ def add_preset(context, kind, at):
                               ("Walk Zebra", [(-100, -e - 1.5), (30, -e - 1.5), (30, e + 1.5), (100, e + 1.5)])):
                 ob = _line_curve(name, pts, at)
                 ob.traffic_walk.enabled = True
+                _keep_beside(ob, car, e, [(0.0, 1.0 if y > 0.0 else -1.0) for _x, y in pts])
                 made.append(ob)
         else:
             a = _line_curve("Road A", [(-100, 0), (100, 0)], at)
@@ -4355,6 +4465,8 @@ def add_preset(context, kind, at):
         for name, pts in lines:
             ob = _line_curve(name, pts, at)
             ob.traffic_walk.enabled = True
+            _keep_beside(ob, None, d, [(x / d if abs(x) == d else 0.0, y / d if abs(y) == d else 0.0)
+                                       for x, y in pts])
             made.append(ob)
     finally:
         _BUSY = False
@@ -4610,6 +4722,10 @@ def register():
     bpy.types.Object.traffic_junction = PointerProperty(type=TrafficJunction)
     bpy.types.Object.traffic_walk = PointerProperty(type=TrafficWalk)
     bpy.types.Object.traffic_light = PointerProperty(type=TrafficLight)
+    bpy.types.Scene.traffic_stale = BoolProperty(
+        options={'HIDDEN'}, description="A setting changed and the traffic is not built again yet")
+    bpy.app.handlers.undo_post.append(_after_undo)
+    bpy.app.handlers.redo_post.append(_after_redo)
     bpy.types.Scene.traffic_auto_junctions = BoolProperty(
         name="Junctions Where Lines Cross", default=True, update=_upd,
         description="Make a junction wherever car lines cross or one ends on another")
@@ -4643,6 +4759,9 @@ def register():
 
 
 def unregister():
+    bpy.app.handlers.undo_post.remove(_after_undo)
+    bpy.app.handlers.redo_post.remove(_after_redo)
+    del bpy.types.Scene.traffic_stale
     del bpy.types.Scene.traffic_auto_junctions
     del bpy.types.Scene.traffic_bus_model
     del bpy.types.Scene.traffic_bus_flip

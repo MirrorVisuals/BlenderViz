@@ -9,12 +9,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
+from mathutils.geometry import delaunay_2d_cdt
 
 import ezdxf
 from ezdxf import colors as ezcolors
 from ezdxf import path as ezpath
-from ezdxf.math import Vec3
+from ezdxf.math import Vec2, Vec3
+from ezdxf.math.triangulation import mapbox_earcut_2d
+from ezdxf.path import nesting
 
 # --------------------------------------------------------------------------
 # constants
@@ -50,6 +53,48 @@ IGNORED_TYPES = frozenset({
 })
 
 MAX_XREF_DEPTH = 4
+
+
+#: Hatch outlines with more points than this are filled by Blender's own triangulation: ezdxf's, in
+#: Python, can take hours on them.
+MAX_EARCUT_POINTS = 400
+
+
+def _triangulate(paths, max_sagitta: float):
+    """Like `ezdxf.path.triangulate`, but fast with detailed outlines."""
+    for polygon in nesting.group_paths(ezpath.single_paths(paths)):
+        rings = [Vec2.list(p.flattening(max_sagitta, 16)) for p in polygon]
+        if sum(map(len, rings)) <= MAX_EARCUT_POINTS:
+            yield from mapbox_earcut_2d(rings[0], rings[1:])
+        else:
+            yield from _triangulate_detailed(rings)
+
+
+def _triangulate_detailed(rings):
+    points: list[Vec2] = []
+    edges: list[tuple[int, int]] = []
+    for ring in rings:
+        if len(ring) > 1 and ring[0].isclose(ring[-1]):
+            ring = ring[:-1]
+        if len(ring) < 3:
+            continue
+        first = len(points)
+        points.extend(ring)
+        edges.extend((i, i + 1) for i in range(first, len(points) - 1))
+        edges.append((len(points) - 1, first))
+    if not points:
+        return
+    # Blender's vectors are single precision: work near the origin, and return the original points.
+    x0, y0 = min(p.x for p in points), min(p.y for p in points)
+    size = max(max(p.x for p in points) - x0, max(p.y for p in points) - y0)
+    if size <= 0.0:
+        return
+    coords = [Vector(((p.x - x0) / size, (p.y - y0) / size)) for p in points]
+    # 2: triangles inside the outlines, without the holes.
+    verts, _edges, faces, source, _oe, _of = delaunay_2d_cdt(coords, edges, [], 2, 1e-7, True)
+    out = [points[ids[0]] if ids else Vec2(v.x * size + x0, v.y * size + y0) for v, ids in zip(verts, source)]
+    for face in faces:
+        yield tuple(out[i] for i in face)
 
 
 # --------------------------------------------------------------------------
@@ -700,7 +745,7 @@ class DXFImporter:
         elevation = paths[0].start.z
         added = 0
         try:
-            triangles = ezpath.triangulate(paths, max_sagitta=self.sagitta_for(world))
+            triangles = _triangulate(paths, self.sagitta_for(world))
         except Exception:
             triangles = []
         for triangle in triangles:

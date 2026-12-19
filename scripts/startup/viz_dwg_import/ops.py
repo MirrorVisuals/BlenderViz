@@ -321,7 +321,14 @@ class DWG_OT_import(Operator, ImportHelper):
             """DWG goes through the converter, DXF is read directly."""
             target = Path(target)
             if target.suffix.lower() == ".dxf":
-                return ezdxf.readfile(str(target))
+                try:
+                    return ezdxf.readfile(str(target))
+                except ValueError:
+                    with tempfile.TemporaryDirectory(prefix="dxfimp_") as tmp:
+                        fixed = _with_decimal_points(target, Path(tmp) / target.name)
+                        if fixed is None:
+                            raise
+                        return ezdxf.readfile(str(fixed))
             with tempfile.TemporaryDirectory(prefix="dwgimp_") as tmp:
                 dxf_path = oda.convert_to_dxf(
                     target, tmp,
@@ -338,6 +345,29 @@ class DWG_OT_import(Operator, ImportHelper):
         elapsed = time.perf_counter() - started
         importer.messages.append(f"{path.name} imported in {elapsed:.1f}s.")
         return stats, importer.messages, importer.applied_offset_world
+
+
+# Group codes whose value is a floating point number.
+_FLOAT_CODES = frozenset((*range(10, 60), *range(110, 150), *range(210, 240), *range(460, 470), *range(1010, 1060)))
+
+
+def _with_decimal_points(source: Path, target: Path) -> Path | None:
+    """Some programs write DXF numbers with a decimal comma. Writes a copy of the drawing with points;
+    None when there are no such numbers (or the file isn't a text DXF)."""
+    lines = source.read_bytes().split(b"\n")
+    changed = False
+    for i in range(0, len(lines) - 1, 2):
+        try:
+            code = int(lines[i])
+        except ValueError:
+            return None
+        if code in _FLOAT_CODES and lines[i + 1].count(b",") == 1:
+            lines[i + 1] = lines[i + 1].replace(b",", b".")
+            changed = True
+    if not changed:
+        return None
+    target.write_bytes(b"\n".join(lines))
+    return target
 
 
 def _dedupe(items):
