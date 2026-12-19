@@ -24,6 +24,11 @@ EXCLUDE_MODULE_PATHS = {
 
     # These tests which run stand-alone and aren't imported as modules.
     os.path.join("bl_pkg", "tests"),
+
+    # BlenderViz: bundled libraries have optional parts that need modules we don't ship.
+    "_vendor",
+    # Data of the Scatter library, with the script that makes it.
+    "viz_scatter_setups",
 }
 
 # Some modules need to add to the `sys.path`.
@@ -101,7 +106,7 @@ def load_modules():
     for script_path in paths:
         for mod_dir in sys.path:
             if mod_dir.startswith(script_path):
-                if not mod_dir.startswith(EXCLUDE_MODULE_DIRS):
+                if not mod_dir.startswith(EXCLUDE_MODULE_DIRS) and os.path.basename(mod_dir) != "_vendor":
                     if mod_dir not in module_paths:
                         if os.path.exists(mod_dir):
                             module_paths.append(mod_dir)

@@ -1888,7 +1888,9 @@ class BCR_PT_SidebarPanel(Panel):
         # ── Global output ──
         out_box = layout.box()
         out_box.label(text="Output", icon='FILE_FOLDER')
-        out_box.prop(props, "output_path", text="Path")
+        # Empty is the default folder. It is not stored in the scene, custom properties of scenes are
+        # exported (glTF).
+        out_box.prop(props, "output_path", text="Path", placeholder=_get_default_output_path())
 
         folder_row = out_box.row(align=True)
         folder_row.prop(props, "use_setup_folder", icon='PREFERENCES')
@@ -2047,28 +2049,15 @@ classes = (
 )
 
 
-@bpy.app.handlers.persistent
-def _bcr_load_handler(dummy):
-    """Auto-fix output path after file load."""
-    for scene in bpy.data.scenes:
-        if hasattr(scene, 'bcr'):
-            props = scene.bcr
-            if not props.output_path or (props.output_path.startswith("//") and not bpy.data.filepath):
-                props.output_path = _get_default_output_path()
-
-
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.bcr = PointerProperty(type=BCR_SceneProperties)
-    bpy.app.handlers.load_post.append(_bcr_load_handler)
     bpy.types.TOPBAR_MT_render.append(_draw_render_menu)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_render.remove(_draw_render_menu)
-    if _bcr_load_handler in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.remove(_bcr_load_handler)
     del bpy.types.Scene.bcr
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

@@ -45,24 +45,28 @@ static void add_range(PanelDeclarationBuilder &panel,
                       const float to,
                       const PropertySubType subtype,
                       const char *description,
-                      const bool available = true)
+                      const bool available = true,
+                      const std::function<void(bNode &)> &make_available = [](bNode & /*node*/) {})
 {
   const std::string prefix = name;
   panel.add_input<decl::Float>(UString(prefix + " From"))
       .default_value(from)
       .subtype(subtype)
       .available(available)
+      .make_available(make_available)
       .description(std::string("Smallest ") + description);
   panel.add_input<decl::Float>(UString(prefix + " To"))
       .default_value(to)
       .subtype(subtype)
       .available(available)
+      .make_available(make_available)
       .description(std::string("Largest ") + description);
   panel.add_input<decl::Float>(UString(prefix + " Steps"))
       .default_value(0.0f)
       .min(0.0f)
       .max(1000.0f)
       .available(available)
+      .make_available(make_available)
       .description(
           "Number of values from From to To (a full turn of rotation leaves out To). 0: any "
           "value in between");
@@ -88,6 +92,7 @@ static void sh_node_tex_randomizer_declare(NodeDeclarationBuilder &b)
       .max(1.0f)
       .subtype(PROP_FACTOR)
       .available(modes & TEX_RANDOMIZER_STOCHASTIC)
+      .make_available([](bNode &node) { node.custom1 |= TEX_RANDOMIZER_STOCHASTIC; })
       .description(
           "Blend the edges between UV tiles, in an Image Texture connected to the Vector output");
 
@@ -106,7 +111,8 @@ static void sh_node_tex_randomizer_declare(NodeDeclarationBuilder &b)
             100.0f,
             PROP_PERCENTAGE,
             "size of the texture along V",
-            options & TEX_RANDOMIZER_V_SCALE);
+            options & TEX_RANDOMIZER_V_SCALE,
+            [](bNode &node) { node.custom2 |= TEX_RANDOMIZER_V_SCALE; });
 
   b.add_output<decl::Vector>("Vector"_ustr).description("Randomized texture coordinates");
   b.add_output<decl::Float>("Random"_ustr)
