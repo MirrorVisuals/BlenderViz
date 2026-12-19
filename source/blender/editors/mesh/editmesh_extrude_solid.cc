@@ -38,12 +38,12 @@
 
 #include "BLI_array.hh"
 #include "BLI_map.hh"
-#include "BLI_math_geom.h"
-#include "BLI_math_vector.h"
+#include "BLI_math_geom_c.hh"
+#include "BLI_math_vector_c.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_set.hh"
-#include "BLI_string.h"
-#include "BLI_time.h"
+#include "BLI_string.hh"
+#include "BLI_time.hh"
 #include "BLI_vector.hh"
 #include "BLI_vector_set.hh"
 
@@ -886,7 +886,7 @@ static wmOperatorStatus edbm_extrude_manifold_resolve_exec(bContext *C, wmOperat
     no_solver |= result == SolidResult::NoSolver;
     if (result == SolidResult::Done && em->selectmode != SCE_SELECT_FACE) {
       /* In face select mode the selection set on the faces is already complete. */
-      EDBM_selectmode_flush(em);
+      EDBM_selectmode_flush(em->bm, em->selectmode);
     }
     else if (!is_solid && use_automerge_and_split && em->bm->totvertsel != 0) {
       /* Blender's Extrude Manifold: merge and split where the moved geometry lands. */
@@ -894,7 +894,7 @@ static wmOperatorStatus edbm_extrude_manifold_resolve_exec(bContext *C, wmOperat
       EDBM_automerge_and_split(
           obedit, true, true, true, BM_ELEM_SELECT, scene->toolsettings->doublimit);
       if (has_face_sel && (em->selectmode == SCE_SELECT_FACE)) {
-        EDBM_selectmode_flush_ex(em, SCE_SELECT_EDGE);
+        EDBM_selectmode_flush_ex(em->bm, SCE_SELECT_EDGE);
       }
     }
     timer.mark("merge/flush");

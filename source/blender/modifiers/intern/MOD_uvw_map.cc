@@ -21,7 +21,7 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_types.hh"
-#include "BLI_string.h"
+#include "BLI_string.hh"
 
 #include "BLT_translation.hh"
 
@@ -529,7 +529,7 @@ void draw_settings(ui::Layout &layout,
 
   layout.prop(ptr, "gizmo_object", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   const PointerRNA gizmo_ptr = RNA_pointer_get(ptr, "gizmo_object");
-  const bool has_object = !RNA_pointer_is_null(&gizmo_ptr);
+  const bool has_object = bool(gizmo_ptr);
   col = &layout.column(false);
   col->active_set(!has_object);
   col->prop(ptr, "gizmo_location", UI_ITEM_NONE, std::nullopt, ICON_NONE);
