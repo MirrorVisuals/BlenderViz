@@ -699,6 +699,8 @@ def _read_attr_named(ar, r):
             return r.f64()
         if t == 0x07:
             return r.u8()
+        if t == 0x08:
+            return tuple(r.raw(4))   # colour (RGBA)
         if t == 0x09:
             return r.u32()           # time_t
         if t == 0x0A:
@@ -791,7 +793,8 @@ def _texture_block(ar, r):
         r.pos -= 1
         _preamble(ar, r)
         s, n, dib = ar.read_object(r, expect='CDib')
-        if not (isinstance(dib, dict) and dib.get('k') == 'dib'):
+        # A null reference: the material has a texture whose image was never stored.
+        if n is not None and not (isinstance(dib, dict) and dib.get('k') == 'dib'):
             raise LegacyParseError(f"texture object is not a dib {r.ctx()}")
     # optional u32 between the dib and the 2 x f64 applied size
     marker = r.data.find(_STR_MARKER, r.pos, r.pos + 28)
@@ -812,7 +815,7 @@ def _texture_block(ar, r):
     # or by alpha 0xFF on the stored colour.
     colorized = bool(blob[4]) or avg[3] == 0xFF
     return {'rgba': tuple(avg[:4]), 'opacity': opacity, 'use_opacity': use_op,
-            'tex_dib': s, 'tex_data': dib['data'] if s is None else None,
+            'tex_dib': s, 'tex_data': dib['data'] if s is None and dib else None,
             'tex_w': w, 'tex_h': h, 'tex_file': fname,
             'colorized': colorized}
 

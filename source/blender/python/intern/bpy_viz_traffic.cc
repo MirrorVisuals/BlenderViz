@@ -1969,7 +1969,8 @@ struct Sim {
 
   void start_line_crossing(Ped &p, int xi)
   {
-    const Xref &cx = xrefs[xi];
+    /* A copy: #junction_xref below can grow #xrefs, which would leave a reference dangling. */
+    const Xref cx = xrefs[xi];
     const WLine &wl = wlines[p.walk.index];
     const int d = p.dir;
     const double entry = d > 0 ? cx.in : cx.out;

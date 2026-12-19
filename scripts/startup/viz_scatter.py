@@ -43,6 +43,9 @@ def current_scatter(context):
     if mod is not None:
         return ob, mod
     pinned = getattr(context.scene, "scatter_target", None)
+    # A deleted object is kept alive by this pointer alone.
+    if pinned is not None and context.view_layer.objects.get(pinned.name) != pinned:
+        return None, None
     mod = scatter_modifier(pinned)
     if mod is not None:
         return pinned, mod
