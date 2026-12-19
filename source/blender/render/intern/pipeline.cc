@@ -874,7 +874,7 @@ void RE_InitState(Render *re,
       }
     }
   }
-  else if (RE_render_keep_result_get() && re->result && re->result->layers.first &&
+  else if (RE_render_keep_result_get() && re->result && re->result->layers.first() &&
            !had_freestyle && !(re->r.mode & R_EDGE_FRS) &&
            ((re->result->rectx == re->rectx && re->result->recty == re->recty) ||
             render_result_is_kept_uncropped(re)))

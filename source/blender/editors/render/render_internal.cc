@@ -1035,7 +1035,7 @@ static std::string screen_render_get_description(bContext * /*C*/,
 
 static bool render_stop_poll(bContext *C)
 {
-  return WM_jobs_has_running_type(CTX_wm_manager(C), WM_JOB_TYPE_RENDER);
+  return WM_jobs_has_running(CTX_wm_manager(C), nullptr, WM_JOB_TYPE_RENDER);
 }
 
 static wmOperatorStatus render_stop_exec(bContext *C, wmOperator *op)

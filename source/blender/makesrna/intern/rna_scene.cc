@@ -3041,7 +3041,6 @@ void rna_LightMix_update(Main *bmain, Scene * /*active_scene*/, PointerRNA *ptr)
   }
   for (Image &image : bmain->images) {
     if (image.type == IMA_TYPE_R_RESULT) {
-      BKE_image_partial_update_mark_full_update(&image);
       WM_main_add_notifier(NC_IMAGE | NA_EDITED, &image);
     }
   }

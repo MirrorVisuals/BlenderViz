@@ -373,7 +373,7 @@ bool render_result_is_kept_uncropped(const Render *re)
     return false;
   }
   return re->result->rectx == re->winx && re->result->recty == re->winy &&
-         re->result->layers.first != nullptr;
+         re->result->layers.first() != nullptr;
 }
 
 void render_result_passes_allocated_ensure(RenderResult *rr)
@@ -1464,7 +1464,7 @@ bool RE_render_result_light_mix(RenderResult *rr, const Scene *scene, const bool
             const RenderPass *normal = light_mix_guide_pass(rl, *group_pass, "Denoising Normal");
             light_mix_denoise_pass(*group_pass, albedo, normal);
             group_pass->light_mix_denoised = true;
-            group_pass->ibuf->userflags |= IB_DISPLAY_BUFFER_INVALID;
+            IMB_partial_update_mark_full(group_pass->ibuf);
           }
 #else
           UNUSED_VARS(use_denoise);
@@ -1505,7 +1505,7 @@ bool RE_render_result_light_mix(RenderResult *rr, const Scene *scene, const bool
           }
         }
       });
-      rpass.ibuf->userflags |= IB_DISPLAY_BUFFER_INVALID;
+      IMB_partial_update_mark_full(rpass.ibuf);
       changed = true;
     }
   }
