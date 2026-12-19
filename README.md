@@ -12,11 +12,18 @@ DCCs to Blender: editable modeling levels in the modifier stack, UVW Projection 
 modifiers, a solid Extrude Manifold, a Slice Plane, camera tilt correction, a frame buffer with
 interactive render and Light Mix, mesh and cylinder lights, sun caustics, architectural
 sections, decals, direct spline drawing (Bezier Line), a floor generator, and a few more
-rendering extras, for architectural visualization. Branch: `blenderviz-5.3`.
+rendering extras, for architectural visualization.
 Experimental and unofficial: not affiliated with the Blender Foundation.
 
-What is different from Blender 5.3.1
-------------------------------------
+**Versions** (all on the [Releases page](https://github.com/MirrorVisuals/BlenderViz/releases)):
+
+| BlenderViz | Based on | Branch |
+| --- | --- | --- |
+| **v0.4.0 and newer** | **Blender 5.3.1** | `blenderviz-5.3` |
+| v0.1.0 to v0.3.0 | Blender 5.2.5 LTS | `edit-poly-stack` |
+
+What is different from Blender
+-----------------------------
 
 ### Stable element IDs
 

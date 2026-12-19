@@ -194,7 +194,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          name: BlenderViz ${{ github.ref_name }}
+          name: BlenderViz ${{ github.ref_name }} (Blender 5.3.1)
           files: dist/*
           body: |
             BlenderViz ${{ github.ref_name }}: an experimental fork of Blender 5.3.1 for archviz.

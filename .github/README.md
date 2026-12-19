@@ -12,11 +12,18 @@ Blender: editable modeling levels in the modifier stack, UVW Map and Unwrap modi
 Extrude Manifold, a Slice Plane, camera tilt correction, a V-Ray style frame buffer with
 interactive render and Light Mix, mesh and cylinder lights, quick sun caustics, architectural
 sections, decals, 3ds Max style spline drawing (Max Line), a floor generator, a batch camera
-renderer, and a few more rendering extras, for architectural visualization. Branch: `blenderviz-5.3`.
+renderer, and a few more rendering extras, for architectural visualization.
 Experimental and unofficial: not affiliated with the Blender Foundation.
 
-What is different from Blender 5.3.1
-------------------------------------
+**Versions** (all on the [Releases page](https://github.com/MirrorVisuals/BlenderViz/releases)):
+
+| BlenderViz | Based on | Branch |
+| --- | --- | --- |
+| **v0.4.0 and newer** | **Blender 5.3.1** | `blenderviz-5.3` |
+| v0.1.0 to v0.3.0 | Blender 5.2.5 LTS | `edit-poly-stack` |
+
+What is different from Blender
+-----------------------------
 
 ### Stable element IDs
 
