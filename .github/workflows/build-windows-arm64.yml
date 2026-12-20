@@ -32,6 +32,18 @@ jobs:
           submodules: false
           fetch-depth: 1
 
+      - name: CUDA kernels from the x64 release
+        shell: bash
+        run: |
+          set -e
+          mkdir -p ../x64/k
+          n="BlenderViz-$KERNELS_TAG-windows-x64"
+          curl -fsSL --retry 3 -o "../x64/$n.zip" "https://github.com/$GITHUB_REPOSITORY/releases/download/$KERNELS_TAG/$n.zip"
+          echo "$KERNELS_SHA256 *../x64/$n.zip" | sha256sum -c
+          unzip -q -j "../x64/$n.zip" "$n/*/scripts/addons_core/cycles/lib/kernel_*" -d ../x64/k
+          ls -la ../x64/k
+          test -s ../x64/k/kernel_sm_120.cubin.zst
+
       - name: Large source files (LFS) and prebuilt libraries
         shell: bash
         run: |
@@ -87,13 +99,9 @@ jobs:
         run: |
           set -e
           name="BlenderViz-arm64-test-windows-arm64"
-          mkdir -p dist ../x64
+          mkdir -p dist
           src=$(dirname "$(find ../build/bin -maxdepth 2 -name blender.exe | head -1)")
           mv "$src" "dist/$name"
-          z="BlenderViz-$KERNELS_TAG-windows-x64.zip"
-          curl -fL --retry 3 -o "../x64/$z" "https://github.com/$GITHUB_REPOSITORY/releases/download/$KERNELS_TAG/$z"
-          echo "$KERNELS_SHA256 *../x64/$z" | sha256sum -c
-          7z e -y -o../x64/k "../x64/$z" "*/addons_core/cycles/lib/kernel_*" > /dev/null
           lib=$(echo dist/$name/*/scripts/addons_core/cycles)/lib
           mkdir -p "$lib"; cp ../x64/k/kernel_* "$lib/"; ls -la "$lib"
           (cd dist && 7z a -tzip -mx=5 "$name.zip" "$name" > /dev/null)
