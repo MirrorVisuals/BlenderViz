@@ -161,6 +161,22 @@ tube.data.energy = 2 * POWER
 doubled = render("cylinder_double")
 check(abs(doubled / cylinder - 2.0) < 0.12, "twice the power, twice the light (%.3f)" % (doubled / cylinder))
 
+print("Edits with Persistent Data")
+hide(tube)
+hide(twin, False)
+scene.render.use_persistent_data = True
+before = render("mesh_persistent")
+twin.cycles.mesh_light_power = 3 * POWER
+twin.update_tag()
+after = render("mesh_persistent_power")
+check(abs(after / before - 3.0) < 0.2, "three times the power, three times the light (%.3f)" % (after / before))
+twin.cycles.mesh_light_color = (0, 0, 0)
+twin.update_tag()
+check(render("mesh_persistent_color") < 0.01 * after, "black color, no light")
+twin.cycles.mesh_light_color = (1, 1, 1)
+twin.update_tag()
+scene.render.use_persistent_data = False
+
 print("Light Mix sees Mesh Lights as lights")
 from cycles import light_mix  # noqa: E402 (the add-on is loaded with Blender)
 twin.hide_render = False

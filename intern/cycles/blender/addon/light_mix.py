@@ -169,13 +169,22 @@ def emission_sockets(ntree):
                 yield node, color, strength
 
 
+def _socket_is_zero(socket):
+    """True for a socket without a link whose value (or color) is zero."""
+    if socket is None or socket.is_linked:
+        return False
+    value = socket.default_value
+    if isinstance(value, (int, float)):
+        return value <= 0.0
+    return max(value[:3]) <= 0.0
+
+
 def _material_is_emissive(material):
     if material is None or material.node_tree is None:
         return False
-    for node, _color, strength in emission_sockets(material.node_tree):
-        if node.bl_idname == "ShaderNodeEmission":
-            return True
-        if strength is not None and (strength.is_linked or strength.default_value > 0.0):
+    for _node, color, strength in emission_sockets(material.node_tree):
+        # A black color gives no light, whatever the strength (and the other way round).
+        if not _socket_is_zero(color) and not _socket_is_zero(strength):
             return True
     return False
 

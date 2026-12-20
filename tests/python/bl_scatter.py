@@ -1380,6 +1380,47 @@ try:
     rock_item.use_direction = False
     check(all(u.dot(Vector((0, 0, 1))) > 0.999 for u in ups("Dir Rock")),
           "turned off again: the scatter's Direction (straight up)")
+
+    print("A scatter inside its own item collection")
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    bpy.ops.mesh.primitive_plane_add(size=6)
+    ground = bpy.context.object
+    loop_items = bpy.data.collections.new("Loop Items")
+    scene.collection.children.link(loop_items)
+    cube = make_tree("Loop Cube", 0.2, 0.1, (0, 0, 0))
+    scene.collection.objects.unlink(cube)
+    loop_items.objects.link(cube)
+
+    def loop_scatter(name):
+        ob = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+        scene.collection.objects.link(ob)
+        m = ob.modifiers.new("Scatter", 'SCATTER')
+        m.surface_add(object=ground)
+        m.item_add(collection=loop_items)
+        m.density = 1
+        return ob
+
+    first = loop_scatter("Loop A")
+    outside = len([n for n, _m in instances(first) if n == "Loop Cube"])
+    loop_items.objects.link(first)
+    names = [n for n, _m in instances(first)]
+    check(outside > 5 and names.count("Loop Cube") == outside and "Loop A" not in names,
+          "it leaves itself out, the other items stay (%d of %d)" % (names.count("Loop Cube"), outside))
+    second = loop_scatter("Loop B")
+    loop_items.objects.link(second)
+    counts = [[n for n, _m in instances(ob)].count("Loop Cube") for ob in (first, second)]
+    check(counts == [outside, outside], "two scatters in their own collection (%s)" % counts)
+    bpy.context.view_layer.objects.active = first
+    for ob in scene.objects:
+        ob.select_set(ob == first)
+    bpy.ops.object.convert(target='MESH', keep_original=True)
+    check(first.modifiers and len([ob for ob in scene.objects if not ob.modifiers]) > 2,
+          "converted with Keep Original")
+    pair = [loop_scatter("Pair A"), loop_scatter("Pair B")]
+    for ob, other in (pair, pair[::-1]):
+        ob.modifiers[0].item_add(object=other)
+    check(all(len(instances(ob)) > 0 for ob in pair), "two scatters with each other as items")
 except Exception:
     check(False, "the test ran to the end:\n" + traceback.format_exc())
 

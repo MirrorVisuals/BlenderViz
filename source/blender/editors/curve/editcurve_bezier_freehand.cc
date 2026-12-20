@@ -363,7 +363,8 @@ static bool fit_stroke(const Span<float3> points,
 
 /** The last stroke, so the redo panel can fit it again with other settings. */
 struct FreehandStroke {
-  Vector<float3> points;
+  /** Raw allocator: this is freed at exit, after the guarded allocator is gone. */
+  Vector<float3, 0, RawAllocator> points;
   std::string anchor;
   std::optional<float3> normal;
   /** World units per pixel where the stroke was drawn (the tolerance is in pixels). */
@@ -541,7 +542,8 @@ static void freehand_store(FreehandData *fd, wmOperator *op)
       any = true;
     }
   }
-  last_stroke.points = fd->samples;
+  last_stroke.points.clear();
+  last_stroke.points.extend(fd->samples);
   last_stroke.anchor = anchor ? anchor->id.name + 2 : "";
   last_stroke.normal.reset();
   if (any && math::length_squared(total) > 1e-12f) {

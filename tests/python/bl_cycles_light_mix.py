@@ -381,6 +381,15 @@ glow.use_nodes = True
 glow.node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value = 5.0
 bpy.ops.mesh.primitive_cube_add()
 bpy.context.object.data.materials.append(glow)
+for name, strength, color in (("Black Emission", 1.0, (0, 0, 0, 1)), ("No Strength", 0.0, (1, 1, 1, 1))):
+    dark = bpy.data.materials.new(name)
+    dark.use_nodes = True
+    inputs = dark.node_tree.nodes["Principled BSDF"].inputs
+    inputs["Emission Color"].default_value = color
+    inputs["Emission Strength"].default_value = strength
+    bpy.ops.mesh.primitive_cube_add()
+    bpy.context.object.data.materials.append(dark)
+bpy.context.view_layer.objects.active = bpy.data.objects["Cube"]
 scene.world = bpy.data.worlds.new("World")
 settings = scene.cycles_light_mix
 settings.naming_mode = 'AUTO'
@@ -392,6 +401,7 @@ check(all(bpy.data.objects[n].lightgroup == "Lamp" for n in ("Lamp", "Lamp.001",
       "every linked duplicate is assigned")
 check("Spot" in names and "A" in names and "B" in names, "lights with their own data get their own group")
 check("Glow" in names, "emissive objects are grouped per material")
+check("Black_Emission" not in names and "No_Strength" not in names, "materials that give no light get no group")
 check("World" in names and scene.world.lightgroup == "World", "the world gets a group")
 check(view_layer.use_light_mix, "scanning turns Light Mix on")
 
@@ -415,6 +425,14 @@ check(all(abs(lg.mix_value - 1.0) < 1e-6 for lg in view_layer.lightgroups) and v
 bpy.ops.cycles.light_mix_clear_all()
 check(len(view_layer.lightgroups) == 0, "Clear All removes the light groups")
 check(not any(ob.lightgroup for ob in bpy.data.objects) and not scene.world.lightgroup, "and their assignments")
+
+print("Denoise in a new file")
+bpy.ops.wm.read_homefile(use_factory_startup=True)
+fresh = bpy.context.view_layer
+fresh.use_light_mix = True
+fresh.use_light_mix_denoise = True
+fresh.light_mix_exposure = 1.0
+check(fresh.use_light_mix_denoise, "Denoise Light Groups stays on when the master changes")
 
 if failures:
     print("\n%d FAILED:" % len(failures))

@@ -166,6 +166,14 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
 
         /* Geometry (mesh, hair, volume). */
         if (can_have_geometry) {
+          /* Mesh Light: the emission comes from the object's settings, and its power is spread
+           * over the surface area. */
+          if ((updated_transform || updated_shading || updated_geometry) &&
+              object_is_mesh_light(*b_ob))
+          {
+            shader_map.set_recalc(b_ob);
+          }
+
           if (updated_transform || updated_shading) {
             object_map.set_recalc(b_ob);
           }

@@ -27,11 +27,13 @@
 #include "BLI_bounds.hh"
 #include "BLI_kdopbvh.hh"
 #include "BLI_kdtree.hh"
+#include "BLI_listbase_iterator.hh"
 #include "BLI_map.hh"
 #include "BLI_math_color_c.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_noise.hh"
+#include "BLI_set.hh"
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
 
@@ -794,12 +796,108 @@ struct ItemInfo {
   float weight = 0.0f;
   int reference = -1;
   int lod_reference = -1;
+  /** The objects to use of a collection that also holds the scatter itself. */
+  std::optional<Vector<Object *>> collection_objects;
 };
 
-static std::optional<Bounds<float3>> collection_bounds(Collection *collection)
+static bool instances_object(const Object &ob, const Object &target, Set<const Object *> &visited);
+
+static bool is_or_instances_object(const Object *ob,
+                                   const Object &target,
+                                   Set<const Object *> &visited)
+{
+  return ob != nullptr && (ob == &target || instances_object(*ob, target, visited));
+}
+
+static bool collection_instances_object(Collection *collection,
+                                        const Object &target,
+                                        Set<const Object *> &visited)
+{
+  if (collection == nullptr) {
+    return false;
+  }
+  FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (collection, ob) {
+    if (is_or_instances_object(ob, target, visited)) {
+      return true;
+    }
+  }
+  FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
+  return false;
+}
+
+/** True when \a ob shows \a target through scatters or collection instances. Takes original
+ * objects: with a dependency cycle the evaluated ones may not be there yet. */
+static bool instances_object(const Object &ob, const Object &target, Set<const Object *> &visited)
+{
+  if (ob.modifiers.is_empty() && ob.instance_collection == nullptr) {
+    return false;
+  }
+  if (!visited.add(&ob)) {
+    return false;
+  }
+  if ((ob.transflag & OB_DUPLICOLLECTION) &&
+      collection_instances_object(ob.instance_collection, target, visited))
+  {
+    return true;
+  }
+  for (const ModifierData &md : ob.modifiers) {
+    if (md.type != eModifierType_Scatter) {
+      continue;
+    }
+    const ScatterModifierData &smd = reinterpret_cast<const ScatterModifierData &>(md);
+    for (const ScatterItem &item : Span(smd.items, smd.items_num)) {
+      if (is_or_instances_object(item.object, target, visited) ||
+          is_or_instances_object(item.lod_object, target, visited) ||
+          collection_instances_object(item.collection, target, visited))
+      {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** True when scattering \a ob on \a self would never end: it is \a self, or it shows it. */
+static bool leads_back_to(const Object *ob, const Object *self)
+{
+  Set<const Object *> visited;
+  return is_or_instances_object(DEG_get_original(ob), *DEG_get_original(self), visited);
+}
+
+/** The visible objects of the collection that can be scattered, when some of them lead back to the
+ * scatter itself. Nothing when the whole collection can be used. */
+static std::optional<Vector<Object *>> collection_without_self(Collection *collection,
+                                                               const Object *self,
+                                                               const eEvaluationMode mode)
+{
+  Set<const Object *> excluded;
+  FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (collection, ob) {
+    if (leads_back_to(ob, self)) {
+      excluded.add(ob);
+    }
+  }
+  FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
+  if (excluded.is_empty()) {
+    return std::nullopt;
+  }
+  Vector<Object *> objects;
+  FOREACH_COLLECTION_VISIBLE_OBJECT_RECURSIVE_BEGIN (collection, ob, mode) {
+    if (!excluded.contains(ob)) {
+      objects.append(ob);
+    }
+  }
+  FOREACH_COLLECTION_VISIBLE_OBJECT_RECURSIVE_END;
+  return objects;
+}
+
+static std::optional<Bounds<float3>> collection_bounds(
+    Collection *collection, const std::optional<Vector<Object *>> &only)
 {
   std::optional<Bounds<float3>> result;
   FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (collection, ob) {
+    if (only && !only->contains(ob)) {
+      continue;
+    }
     if (const std::optional<Bounds<float3>> b = BKE_object_boundbox_get(ob)) {
       for (const int k : IndexRange(8)) {
         const float3 corner((k & 1) ? b->max.x : b->min.x,
@@ -1723,6 +1821,10 @@ static void modify_geometry_set(ModifierData *md,
     const ScatterItem &src = smd->items[i];
     ItemInfo &info = items[i];
     std::optional<Bounds<float3>> bounds;
+    if (src.object && src.object != self && leads_back_to(src.object, self)) {
+      /* Two scatters with each other as items. */
+      continue;
+    }
     if (src.object && src.object != self) {
       bounds = BKE_object_boundbox_get(src.object);
       /* Sun lamps light the whole scene from a direction: copies of one only add up, and Cycles
@@ -1731,8 +1833,10 @@ static void modify_geometry_set(ModifierData *md,
                      reinterpret_cast<const Light *>(src.object->data)->type == LA_SUN);
     }
     else if (src.collection) {
-      bounds = collection_bounds(src.collection);
-      info.valid = true;
+      info.collection_objects = collection_without_self(
+          src.collection, self, DEG_get_mode(ctx->depsgraph));
+      bounds = collection_bounds(src.collection, info.collection_objects);
+      info.valid = !info.collection_objects || !info.collection_objects->is_empty();
     }
     if (!info.valid) {
       continue;
@@ -2550,7 +2654,7 @@ static void modify_geometry_set(ModifierData *md,
           bke::InstanceReference(bke::GeometrySet::from_mesh(box)));
     }
     else if (display == MOD_SCATTER_DISPLAY_PROXY) {
-      if (src.lod_object && src.lod_object != self) {
+      if (src.lod_object && !leads_back_to(src.lod_object, self)) {
         /* The item's own low version is the best stand-in. */
         items[i].reference = instances->add_reference(bke::InstanceReference(*src.lod_object));
       }
@@ -2564,10 +2668,26 @@ static void modify_geometry_set(ModifierData *md,
     else if (src.object && src.object != self) {
       items[i].reference = instances->add_reference(bke::InstanceReference(*src.object));
     }
+    else if (src.collection && items[i].collection_objects) {
+      const Span<Object *> objects = *items[i].collection_objects;
+      std::unique_ptr<bke::Instances> parts = std::make_unique<bke::Instances>();
+      parts->resize(objects.size());
+      MutableSpan<int> part_handles = parts->reference_handles_for_write();
+      MutableSpan<float4x4> part_transforms = parts->transforms_for_write();
+      for (const int k : objects.index_range()) {
+        part_handles[k] = parts->add_reference(bke::InstanceReference(*objects[k]));
+        part_transforms[k] = objects[k]->object_to_world();
+        part_transforms[k].location() -= float3(src.collection->instance_offset);
+      }
+      items[i].reference = instances->add_reference(
+          bke::InstanceReference(bke::GeometrySet::from_instances(std::move(parts))));
+    }
     else if (src.collection) {
       items[i].reference = instances->add_reference(bke::InstanceReference(*src.collection));
     }
-    if (display == MOD_SCATTER_DISPLAY_FULL && src.lod_object && src.lod_object != self) {
+    if (display == MOD_SCATTER_DISPLAY_FULL && src.lod_object &&
+        !leads_back_to(src.lod_object, self))
+    {
       items[i].lod_reference = instances->add_reference(bke::InstanceReference(*src.lod_object));
     }
   }

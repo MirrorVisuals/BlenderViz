@@ -2813,7 +2813,7 @@ void BKE_view_layer_light_mix_ensure(ViewLayer *view_layer)
   copy_v3_fl(view_layer->light_mix_color, 1.0f);
   view_layer->light_mix_value = 1.0f;
   view_layer->light_mix_exposure = 0.0f;
-  view_layer->light_mix_flag = VIEW_LAYER_LIGHT_MIX_INITIALIZED;
+  view_layer->light_mix_flag |= VIEW_LAYER_LIGHT_MIX_INITIALIZED;
 }
 
 ViewLayer *BKE_view_layer_find_with_lightgroup(Scene *scene, const ViewLayerLightgroup *lightgroup)
