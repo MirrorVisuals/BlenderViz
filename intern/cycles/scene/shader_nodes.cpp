@@ -974,8 +974,8 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
   /* The sun at the base and at the top of the layer: low sunlight crosses more air to reach the
    * base, so at sunset the bottoms of tall clouds glow redder than their tops. */
   float sun[3], sun_top[3];
-  sun_irradiance_at(altitude + base, sun);
-  sun_irradiance_at(altitude + base + thickness, sun_top);
+  cloud_light_at(altitude + base, sun);
+  cloud_light_at(altitude + base + thickness, sun_top);
   const float size = max(cumulus_size, 0.05f);
   /* The light, fitted to a path-traced volume (tests/python/cumulus_reference.py); for fitting,
    * BLENDERVIZ_CUMULUS_LIGHT="ss,ms,a,b,depth,amb,g,low" overrides it. */
@@ -1046,7 +1046,7 @@ SVMNodeTexSkyCloudsData SkyTextureNode::clouds_data()
    * horizon). Halving the height made that dip far deeper, so the clouds were dark and brown at
    * sunset instead of glowing. */
   float sun[3];
-  sun_irradiance_at(cloud_altitude, sun);
+  cloud_light_at(cloud_altitude, sun);
 
   const float eye = altitude / 1000.0f;
   const float h = max(cloud_altitude / 1000.0f - eye, 0.0f);
@@ -1086,8 +1086,154 @@ SVMNodeTexSkyCloudsData SkyTextureNode::clouds_data()
   };
 }
 
+/* BlenderViz: the night sky (kernel/svm/sky_night.h). */
+
+bool SkyTextureNode::has_moon() const
+{
+  return use_night && use_moon && moon_elevation > -get_moon_diameter() &&
+         (sky_type == NODE_SKY_SINGLE_SCATTERING || sky_type == NODE_SKY_MULTIPLE_SCATTERING);
+}
+
+float SkyTextureNode::get_moon_diameter() const
+{
+  return fmaxf(moon_size, 0.0005f);
+}
+
+/* Moonlight compared to sunlight. A thin crescent gives far less light than its width: the moon
+ * reflects best straight back. */
+float SkyTextureNode::moon_scale() const
+{
+  const float lit = 0.5f - 0.5f * cosf(M_2PI_F * moon_phase);
+  return max(moon_strength, 0.0f) / 300.0f * powf(max(lit, 0.0f), 1.5f);
+}
+
+bool SkyTextureNode::moon_is_guided() const
+{
+  /* With the sun up the moonlight does not count. */
+  return has_moon() && moon_scale() > 0.0f && sun_elevation < -4.0f * M_PI_F / 180.0f;
+}
+
+void SkyTextureNode::moon_irradiance_at(const float height, float xyz[3])
+{
+  /* The light of a sun in the place of the moon. */
+  const float size = 0.0095f;
+  float bottom[3], top[3];
+  if (sky_type == NODE_SKY_MULTIPLE_SCATTERING) {
+    SKY_multiple_scattering_precompute_sun(
+        moon_elevation, size, height, air_density, aerosol_density, ozone_density, bottom, top);
+  }
+  else {
+    SKY_single_scattering_precompute_sun(
+        moon_elevation, size, height, air_density, aerosol_density, bottom, top);
+  }
+  const float scale = 0.5f * M_2PI_F * (1.0f - cosf(size * 0.5f));
+  for (int i = 0; i < 3; i++) {
+    xyz[i] = (bottom[i] + top[i]) * scale;
+  }
+}
+
+bool SkyTextureNode::moon_lights_clouds(const float height)
+{
+  if (!has_moon()) {
+    return false;
+  }
+  float sun[3], moon[3];
+  sun_irradiance_at(height, sun);
+  moon_irradiance_at(height, moon);
+  return moon[1] * moon_scale() > sun[1];
+}
+
+/* What lights the clouds: the sun, or at night the moon. The same one for all of the clouds. */
+void SkyTextureNode::cloud_light_at(const float height, float xyz[3])
+{
+  if (moon_lights_clouds(cloud_altitude)) {
+    moon_irradiance_at(height, xyz);
+    for (int i = 0; i < 3; i++) {
+      xyz[i] *= moon_scale();
+    }
+    return;
+  }
+  sun_irradiance_at(height, xyz);
+}
+
+SVMNodeTexSkyNightData SkyTextureNode::night_data()
+{
+  SVMNodeTexSkyNightData n = {};
+  /* 0 by day to 1 at night. */
+  const float down = clamp((-sun_elevation * 180.0f / M_PI_F - 3.0f) / 11.0f, 0.0f, 1.0f);
+  n.night = down * down * (3.0f - 2.0f * down);
+  n.earth_radius = 6360.0f + altitude / 1000.0f;
+  n.seed = uint(night_seed);
+  n.star_strength = use_stars ? max(star_strength, 0.0f) : 0.0f;
+  n.star_amount = clamp(star_amount, 0.0f, 1.0f);
+  n.star_size = 0.0004f * max(star_size, 0.01f);
+  n.milky_strength = use_milky_way ? 0.13f * max(milky_way_strength, 0.0f) : 0.0f;
+
+  /* The core is 12 degrees up, in the direction of the rotation; the band rises from it. */
+  const float azimuth = M_PI_2_F - star_rotation;
+  const float up = 12.0f * M_PI_F / 180.0f;
+  const float3 center = make_float3(
+      cosf(up) * cosf(azimuth), cosf(up) * sinf(azimuth), sinf(up));
+  const float3 side = make_float3(-sinf(azimuth), cosf(azimuth), 0.0f);
+  const float3 over = cross(center, side);
+  const float3 pole = over * cosf(star_tilt) + side * sinf(star_tilt);
+  n.pole_x = pole.x;
+  n.pole_y = pole.y;
+  n.pole_z = pole.z;
+  n.center_x = center.x;
+  n.center_y = center.y;
+  n.center_z = center.z;
+
+  const float glow = 0.0035f * max(night_glow, 0.0f);
+  n.glow_r = 0.45f * glow;
+  n.glow_g = 0.62f * glow;
+  n.glow_b = 1.0f * glow;
+
+  n.moon_sky_id = -1;
+  if (has_moon()) {
+    n.moon_elevation = moon_elevation;
+    n.moon_rotation = moon_rotation;
+    n.moon_half_angle = get_moon_diameter() * 0.5f;
+    float light[3];
+    moon_irradiance_at(altitude, light);
+    /* An even disc: the same light whatever its size. */
+    const float solid_angle = M_2PI_F * (1.0f - cosf(n.moon_half_angle));
+    const float disc = moon_scale() / solid_angle;
+    n.moon_x = light[0] * disc;
+    n.moon_y = light[1] * disc;
+    n.moon_z = light[2] * disc;
+    /* Seen through the same air as the sun: low down it is dimmer and redder (a sun high up in
+     * clear air gives about 130). */
+    const float face = 1.6f * max(moon_brightness, 0.0f) / 130.0f;
+    n.moon_face_x = light[0] * face;
+    n.moon_face_y = light[1] * face;
+    n.moon_face_z = light[2] * face;
+    const float angle = M_2PI_F * moon_phase;
+    n.moon_light_x = sinf(angle);
+    n.moon_light_z = -cosf(angle);
+    const float lit = 0.5f - 0.5f * cosf(angle);
+    n.moon_halo = 0.5f * lit * n.night * clamp(aerosol_density, 0.0f, 4.0f);
+    n.moon_guided = moon_is_guided() ? 1 : 0;
+    n.moon_clouds = moon_lights_clouds(cloud_altitude) ? 1 : 0;
+    n.moon_sky_id = moon_handle.empty() ? -1 : int(moon_handle.kernel_id());
+    n.moon_sky = moon_scale();
+  }
+
+  n.aurora_strength = use_aurora ? max(aurora_strength, 0.0f) : 0.0f;
+  n.aurora_amount = clamp(aurora_amount, 0.0f, 1.0f);
+  n.aurora_direction = aurora_direction;
+  n.aurora_red = clamp(aurora_red, 0.0f, 1.0f);
+  n.aurora_time = aurora_time;
+  return n;
+}
+
 float SkyTextureNode::get_sun_average_radiance()
 {
+  if (moon_is_guided()) {
+    float light[3];
+    moon_irradiance_at(altitude, light);
+    return (light[0] + light[1] + light[2]) / 3.0f * moon_scale() * 4.0f * M_1_PI_F;
+  }
   const float angular_diameter = get_sun_size();
   float pix_bottom[3];
   float pix_top[3];
@@ -1195,6 +1341,32 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_BOOLEAN(use_cloud_shadows, "Cloud Shadows", false);
   SOCKET_FLOAT(cumulus_evolution, "Cumulus Evolution", 0.0f);
   SOCKET_FLOAT(cloud_time, "Cloud Time", 0.0f);
+  /* BlenderViz: night sky. */
+  SOCKET_BOOLEAN(use_night, "Use Night", false);
+  SOCKET_BOOLEAN(use_stars, "Use Stars", false);
+  SOCKET_BOOLEAN(use_milky_way, "Use Milky Way", false);
+  SOCKET_BOOLEAN(use_moon, "Use Moon", false);
+  SOCKET_BOOLEAN(use_aurora, "Use Aurora", false);
+  SOCKET_INT(night_seed, "Night Seed", 0);
+  SOCKET_FLOAT(star_strength, "Star Strength", 1.0f);
+  SOCKET_FLOAT(star_amount, "Star Amount", 0.6f);
+  SOCKET_FLOAT(star_size, "Star Size", 1.0f);
+  SOCKET_FLOAT(milky_way_strength, "Milky Way Strength", 1.0f);
+  SOCKET_FLOAT(star_rotation, "Star Rotation", 0.0f);
+  SOCKET_FLOAT(star_tilt, "Star Tilt", 60.0f * M_PI_F / 180.0f);
+  SOCKET_FLOAT(moon_strength, "Moon Strength", 1.0f);
+  SOCKET_FLOAT(moon_brightness, "Moon Brightness", 1.0f);
+  SOCKET_FLOAT(moon_size, "Moon Size", 0.53f * M_PI_F / 180.0f);
+  SOCKET_FLOAT(moon_phase, "Moon Phase", 0.5f);
+  SOCKET_FLOAT(moon_elevation, "Moon Elevation", 30.0f * M_PI_F / 180.0f);
+  SOCKET_FLOAT(moon_rotation, "Moon Rotation", 30.0f * M_PI_F / 180.0f);
+  SOCKET_FLOAT(aurora_strength, "Aurora Strength", 1.0f);
+  SOCKET_FLOAT(aurora_amount, "Aurora Amount", 0.5f);
+  SOCKET_FLOAT(aurora_direction, "Aurora Direction", 0.0f);
+  SOCKET_FLOAT(aurora_red, "Aurora Red", 0.5f);
+  SOCKET_FLOAT(night_glow, "Night Glow", 1.0f);
+  SOCKET_FLOAT(aurora_time, "Aurora Time", 0.0f);
+  SOCKET_BOOLEAN(aurora_moves, "Aurora Moves", false);
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);
   SOCKET_OUT_COLOR(color, "Color");
 
@@ -1237,9 +1409,12 @@ void SkyTextureNode::simplify_settings(Scene * /* scene */)
 
   sun_elevation = new_sun_elevation;
   sun_rotation = new_sun_rotation;
+  /* The moon turns the same way around as the sun. */
+  moon_rotation = M_2PI_F - (moon_rotation - M_2PI_F * floorf(moon_rotation * M_1_2PI_F));
 
   if (is_modified()) {
     handle.clear();
+    moon_handle.clear();
   }
 }
 
@@ -1283,6 +1458,16 @@ void SkyTextureNode::compile(SVMCompiler &compiler)
                                                             ozone_density);
       handle = image_manager->add_image(std::move(loader), impar);
     }
+    if (has_moon() && moon_scale() > 0.0f && moon_handle.empty()) {
+      moon_handle = image_manager->add_image(
+          make_unique<SkyLoader>(sky_type == NODE_SKY_MULTIPLE_SCATTERING,
+                                 moon_elevation,
+                                 altitude,
+                                 air_density,
+                                 aerosol_density,
+                                 ozone_density),
+          impar);
+    }
   }
 
   const SVMStackOffset vector_offset = tex_mapping.compile_begin(compiler, vector_in, nullptr);
@@ -1294,6 +1479,7 @@ void SkyTextureNode::compile(SVMCompiler &compiler)
                       nishita;
   const bool cumulus = use_cumulus && cumulus_density > 0.0f && cumulus_coverage > 0.0f &&
                        nishita;
+  const bool night = use_night && nishita;
   if (cumulus && cumulus_handle.empty()) {
     ImageParams noise_params;
     noise_params.interpolation = INTERPOLATION_LINEAR;
@@ -1327,6 +1513,8 @@ void SkyTextureNode::compile(SVMCompiler &compiler)
                         .out_offset = compiler.output("Color"),
                         .use_clouds = uint8_t(clouds),
                         .use_cumulus = uint8_t(cumulus),
+                        .use_night = uint8_t(night),
+                        ._pad = {0, 0, 0},
                     });
   if (sky_type == NODE_SKY_PREETHAM || sky_type == NODE_SKY_HOSEK) {
     SVMNodeTexSkyPreethamData preetham_data = {};
@@ -1360,6 +1548,9 @@ void SkyTextureNode::compile(SVMCompiler &compiler)
     }
     if (cumulus) {
       compiler.add_node_data(cumulus_data());
+    }
+    if (night) {
+      compiler.add_node_data(night_data());
     }
   }
 

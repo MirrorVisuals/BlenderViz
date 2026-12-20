@@ -2719,6 +2719,34 @@ struct NodeTexSky {
    * the camera). */
   char use_cloud_shadows = 0;
   char _pad_wind[3] = {};
+  /** BlenderViz: night sky (Single and Multiple Scattering). */
+  char use_night = 0;
+  char use_night_sun_down = 0;
+  char use_stars = 0;
+  char use_milky_way = 0;
+  char use_moon = 0;
+  char use_aurora = 0;
+  char _pad_night[2] = {};
+  int night_seed = 0;
+  float star_strength = 0;
+  float star_amount = 0;
+  float star_size = 0;
+  float milky_way_strength = 0;
+  float star_rotation = 0;
+  float star_tilt = 0;
+  float moon_strength = 0;
+  float moon_brightness = 0;
+  float moon_size = 0;
+  float moon_phase = 0;
+  float moon_elevation = 0;
+  float moon_rotation = 0;
+  float aurora_strength = 0;
+  float aurora_amount = 0;
+  float aurora_direction = 0;
+  float aurora_red = 0;
+  float aurora_speed = 0;
+  float night_glow = 0;
+  char _pad_night2[4] = {};
 };
 
 struct NodeTexImage {

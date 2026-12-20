@@ -1138,6 +1138,41 @@ static ShaderNode *add_node(Scene *scene,
     sky->set_air_density(storage.air_density);
     sky->set_aerosol_density(storage.aerosol_density);
     sky->set_ozone_density(storage.ozone_density);
+    /* BlenderViz: night sky. */
+    sky->set_use_night(storage.use_night);
+    if (storage.use_night && storage.use_night_sun_down) {
+      /* Far below the horizon: no light from the sun at all. */
+      sky->set_sun_elevation(-M_PI_F / 3.0f);
+      sky->set_sun_disc(false);
+    }
+    sky->set_use_stars(storage.use_stars);
+    sky->set_use_milky_way(storage.use_milky_way);
+    sky->set_use_moon(storage.use_moon);
+    sky->set_use_aurora(storage.use_aurora);
+    sky->set_night_seed(storage.night_seed);
+    sky->set_star_strength(storage.star_strength);
+    sky->set_star_amount(storage.star_amount);
+    sky->set_star_size(storage.star_size);
+    sky->set_milky_way_strength(storage.milky_way_strength);
+    sky->set_star_rotation(storage.star_rotation);
+    sky->set_star_tilt(storage.star_tilt);
+    sky->set_moon_strength(storage.moon_strength);
+    sky->set_moon_brightness(storage.moon_brightness);
+    sky->set_moon_size(storage.moon_size);
+    sky->set_moon_phase(storage.moon_phase);
+    sky->set_moon_elevation(storage.moon_elevation);
+    sky->set_moon_rotation(storage.moon_rotation);
+    sky->set_aurora_strength(storage.aurora_strength);
+    sky->set_aurora_amount(storage.aurora_amount);
+    sky->set_aurora_direction(storage.aurora_direction);
+    sky->set_aurora_red(storage.aurora_red);
+    sky->set_night_glow(storage.night_glow);
+    const bool aurora_moves = storage.use_night && storage.use_aurora &&
+                              storage.aurora_speed > 0.0f;
+    sky->set_aurora_moves(aurora_moves);
+    sky->set_aurora_time(aurora_moves ? BKE_scene_frame_get(&b_scene) * b_scene.r.frs_sec_base /
+                                            float(b_scene.r.frs_sec) * storage.aurora_speed :
+                                        0.0f);
     sky->set_use_clouds(storage.use_clouds);
     sky->set_cloud_amount(storage.cloud_amount);
     sky->set_cloud_density(storage.cloud_density);

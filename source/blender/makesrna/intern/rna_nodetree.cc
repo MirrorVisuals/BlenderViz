@@ -4289,6 +4289,29 @@ static void rna_ShaderNodeTexSky_clouds_update(Main *bmain, Scene *scene, Pointe
     sky->cumulus_thickness = 2200.0f;
     sky->cumulus_density = 0.4f;
   }
+  if (sky->use_night && sky->moon_size == 0.0f) {
+    sky->use_night_sun_down = 1;
+    sky->use_stars = 1;
+    sky->use_moon = 1;
+    sky->star_strength = 1.0f;
+    sky->star_amount = 0.6f;
+    sky->star_size = 1.0f;
+    sky->milky_way_strength = 1.0f;
+    sky->star_rotation = 0.0f;
+    sky->star_tilt = DEG2RADF(60.0f);
+    sky->moon_strength = 1.0f;
+    sky->moon_brightness = 1.0f;
+    sky->moon_size = DEG2RADF(0.53f);
+    sky->moon_phase = 0.5f;
+    sky->moon_elevation = DEG2RADF(30.0f);
+    sky->moon_rotation = DEG2RADF(30.0f);
+    sky->aurora_strength = 1.0f;
+    sky->aurora_amount = 0.5f;
+    sky->aurora_direction = 0.0f;
+    sky->aurora_red = 0.5f;
+    sky->aurora_speed = 1.0f;
+    sky->night_glow = 1.0f;
+  }
   if (sky->cloud_time_lapse == 0.0f) {
     sky->cloud_time_lapse = 1.0f;
   }
@@ -5956,6 +5979,212 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_float_default(prop, 0.4f);
   RNA_def_property_ui_text(
       prop, "Density", "Thickness of the cloud material: low is soft and see-through");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  /* BlenderViz: night sky. */
+  prop = RNA_def_property(srna, "use_night", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_night", 1);
+  RNA_def_property_ui_text(prop,
+                           "Night Sky",
+                           "Stars, the Milky Way, the moon and the aurora (Cycles)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeTexSky_clouds_update");
+
+  prop = RNA_def_property(srna, "use_night_sun_down", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_night_sun_down", 1);
+  RNA_def_property_ui_text(prop,
+                           "Hide Sun",
+                           "Night whatever the Sun Elevation is. Off: the night fades in as "
+                           "the sun goes below the horizon, for dusk");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_stars", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_stars", 1);
+  RNA_def_property_ui_text(prop,
+                           "Stars",
+                           "Stars in the sky");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_milky_way", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_milky_way", 1);
+  RNA_def_property_ui_text(prop,
+                           "Milky Way",
+                           "The band of the Milky Way");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_moon", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_moon", 1);
+  RNA_def_property_ui_text(prop,
+                           "Moon",
+                           "A moon that lights the scene");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_aurora", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_aurora", 1);
+  RNA_def_property_ui_text(prop,
+                           "Aurora",
+                           "Northern lights, moving as the animation plays");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "night_seed", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 0, 100000);
+  RNA_def_property_ui_text(prop, "Seed", "Other stars and another aurora");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "star_strength", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.00f, 100.00f);
+  RNA_def_property_ui_range(prop, 0.00f, 5.00f, 10, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Strength",
+                           "Brightness of the stars");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "star_amount", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.00f, 1.00f);
+  RNA_def_property_float_default(prop, 0.6f);
+  RNA_def_property_ui_text(prop,
+                           "Amount",
+                           "How many stars there are");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "star_size", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.10f, 20.00f);
+  RNA_def_property_ui_range(prop, 0.50f, 5.00f, 10, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Size",
+                           "Size of the stars (never smaller than a pixel)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "milky_way_strength", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.00f, 100.00f);
+  RNA_def_property_ui_range(prop, 0.00f, 5.00f, 10, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Strength",
+                           "Brightness of the Milky Way");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "star_rotation", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_float_default(prop, 0.0f);
+  RNA_def_property_ui_text(prop,
+                           "Rotation",
+                           "Turn the stars and the Milky Way around the vertical");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "star_tilt", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_float_default(prop, DEG2RADF(60.0f));
+  RNA_def_property_ui_text(prop,
+                           "Tilt",
+                           "Angle of the Milky Way to the horizon (90 degrees: straight up)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "moon_strength", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.00f, 1000.00f);
+  RNA_def_property_ui_range(prop, 0.00f, 10.00f, 10, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Light",
+                           "Strength of the moonlight on the scene, the sky and the clouds (1: "
+                           "a 300th of the sun, far brighter than in nature, so it shows "
+                           "without changing the exposure)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "moon_brightness", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.00f, 1000.00f);
+  RNA_def_property_ui_range(prop, 0.00f, 10.00f, 10, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Disc Brightness",
+                           "How bright the moon itself looks; the light it casts stays the "
+                           "same");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "moon_size", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_range(prop, DEG2RADF(0.1f), DEG2RADF(40.0f));
+  RNA_def_property_ui_range(prop, DEG2RADF(0.1f), DEG2RADF(10.0f), 10, 2);
+  RNA_def_property_float_default(prop, DEG2RADF(0.53f));
+  RNA_def_property_ui_text(prop,
+                           "Size",
+                           "Angular diameter of the moon (in nature 0.53 degrees); the light "
+                           "it casts stays the same");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "moon_phase", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.00f, 1.00f);
+  RNA_def_property_float_default(prop, 0.5f);
+  RNA_def_property_ui_text(prop,
+                           "Phase",
+                           "0: new moon, 0.25: first quarter, 0.5: full moon, 0.75: last "
+                           "quarter; the light follows");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "moon_elevation", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_range(prop, -M_PI_2, M_PI_2);
+  RNA_def_property_float_default(prop, DEG2RADF(30.0f));
+  RNA_def_property_ui_text(prop,
+                           "Elevation",
+                           "Height of the moon above the horizon");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "moon_rotation", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_float_default(prop, DEG2RADF(30.0f));
+  RNA_def_property_ui_text(prop,
+                           "Rotation",
+                           "Direction of the moon around the vertical");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "aurora_strength", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.00f, 1000.00f);
+  RNA_def_property_ui_range(prop, 0.00f, 5.00f, 10, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Strength",
+                           "Brightness of the aurora");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "aurora_amount", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.00f, 1.00f);
+  RNA_def_property_float_default(prop, 0.5f);
+  RNA_def_property_ui_text(prop,
+                           "Amount",
+                           "How much of the sky the curtains fill");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "aurora_direction", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_float_default(prop, 0.0f);
+  RNA_def_property_ui_text(prop,
+                           "Direction",
+                           "Direction the curtains run");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "aurora_red", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.00f, 1.00f);
+  RNA_def_property_float_default(prop, 0.5f);
+  RNA_def_property_ui_text(prop,
+                           "Red",
+                           "Red tops and pink lower edges, as in strong auroras (0: only "
+                           "green)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "aurora_speed", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.00f, 100.00f);
+  RNA_def_property_ui_range(prop, 0.00f, 20.00f, 10, 1);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Speed",
+                           "How fast the curtains move as the animation plays (1: as in "
+                           "nature, 0: still)");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "night_glow", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.00f, 1000.00f);
+  RNA_def_property_ui_range(prop, 0.00f, 10.00f, 10, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Sky Glow",
+                           "Faint light of the night air itself, so the sky is never quite "
+                           "black");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   /* Legacy parameters. */

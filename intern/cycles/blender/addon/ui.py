@@ -1954,6 +1954,29 @@ def _cloud_map_preset_items(_self, _context):
     return items or [('NONE', "No cloud maps", "")]
 
 
+def world_add_sky(context):
+    """Make the world a physical sky: a new Sky Texture into the Background."""
+    scene = context.scene
+    world = scene.world
+    if world is None:
+        world = bpy.data.worlds.new("World")
+        scene.world = world
+    tree = world.node_tree
+    output = next((n for n in tree.nodes if n.bl_idname == "ShaderNodeOutputWorld"), None)
+    if output is None:
+        output = tree.nodes.new("ShaderNodeOutputWorld")
+    background = next((n for n in tree.nodes if n.bl_idname == "ShaderNodeBackground"), None)
+    if background is None:
+        background = tree.nodes.new("ShaderNodeBackground")
+        background.location = output.location.x - 200, output.location.y
+        tree.links.new(background.outputs["Background"], output.inputs["Surface"])
+    sky = tree.nodes.new("ShaderNodeTexSky")
+    sky.sky_type = 'MULTIPLE_SCATTERING'
+    sky.location = background.location.x - 240, background.location.y
+    tree.links.new(sky.outputs["Color"], background.inputs["Color"])
+    return sky
+
+
 class CYCLES_OT_world_sky_clouds_add(Operator):
     """Make the world a physical sky with clouds (a Sky Texture into the Background)"""
     bl_idname = "cycles.world_sky_clouds_add"
@@ -1961,24 +1984,7 @@ class CYCLES_OT_world_sky_clouds_add(Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        scene = context.scene
-        world = scene.world
-        if world is None:
-            world = bpy.data.worlds.new("World")
-            scene.world = world
-        tree = world.node_tree
-        output = next((n for n in tree.nodes if n.bl_idname == "ShaderNodeOutputWorld"), None)
-        if output is None:
-            output = tree.nodes.new("ShaderNodeOutputWorld")
-        background = next((n for n in tree.nodes if n.bl_idname == "ShaderNodeBackground"), None)
-        if background is None:
-            background = tree.nodes.new("ShaderNodeBackground")
-            background.location = output.location.x - 200, output.location.y
-            tree.links.new(background.outputs["Background"], output.inputs["Surface"])
-        sky = tree.nodes.new("ShaderNodeTexSky")
-        sky.sky_type = 'MULTIPLE_SCATTERING'
-        sky.location = background.location.x - 240, background.location.y
-        tree.links.new(sky.outputs["Color"], background.inputs["Color"])
+        sky = world_add_sky(context)
         sky.use_clouds = True
         # Clouds from a photo: Cirrus Streaks (or the first sky there is), as a light veil.
         presets = cloud_map_presets()
@@ -2337,6 +2343,105 @@ class CYCLES_WORLD_PT_cumulus(CyclesButtonsPanel, Panel):
         col = layout.column(align=True)
         col.prop(sky, "cloud_offset", text="Offset")
         col.prop(sky, "cloud_seed", text="Seed")
+
+
+class CYCLES_OT_world_night_sky_add(Operator):
+    """Make the world a physical sky at night (a Sky Texture into the Background)"""
+    bl_idname = "cycles.world_night_sky_add"
+    bl_label = "Add Night Sky"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        world_add_sky(context).use_night = True
+        return {'FINISHED'}
+
+
+class CYCLES_WORLD_PT_night(CyclesButtonsPanel, Panel):
+    bl_label = "Night Sky"
+    bl_context = "world"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world and CyclesButtonsPanel.poll(context)
+
+    def draw_header(self, context):
+        sky = world_sky_node(context.world)
+        if sky:
+            self.layout.prop(sky, "use_night", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        sky = world_sky_node(context.world)
+        if sky is None:
+            layout.operator("cycles.world_night_sky_add", icon='OUTLINER_OB_LIGHT')
+            return
+        layout.active = sky.use_night
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        col = layout.column(align=True)
+        col.prop(sky, "use_night_sun_down")
+        if not sky.use_night_sun_down:
+            col.prop(sky, "sun_elevation")
+            if sky.sun_elevation > -0.06:
+                col.label(text="Stars show when the sun is below the horizon", icon='INFO')
+        col.prop(sky, "night_glow")
+        col.prop(sky, "night_seed")
+
+
+class CyclesNightSubPanel(CyclesButtonsPanel):
+    bl_context = "world"
+    bl_parent_id = "CYCLES_WORLD_PT_night"
+    toggle = ""
+    settings = ()
+
+    @classmethod
+    def poll(cls, context):
+        return context.world and world_sky_node(context.world) and CyclesButtonsPanel.poll(context)
+
+    def draw_header(self, context):
+        sky = world_sky_node(context.world)
+        self.layout.active = sky.use_night
+        self.layout.prop(sky, self.toggle, text="")
+
+    def draw(self, context):
+        layout = self.layout
+        sky = world_sky_node(context.world)
+        layout.active = sky.use_night and getattr(sky, self.toggle)
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        for group in self.settings:
+            col = layout.column(align=True)
+            for name in group:
+                col.prop(sky, name)
+
+
+class CYCLES_WORLD_PT_night_moon(CyclesNightSubPanel, Panel):
+    bl_label = "Moon"
+    toggle = "use_moon"
+    settings = (
+        ("moon_strength", "moon_brightness"),
+        ("moon_size", "moon_phase"),
+        ("moon_elevation", "moon_rotation"),
+    )
+
+
+class CYCLES_WORLD_PT_night_stars(CyclesNightSubPanel, Panel):
+    bl_label = "Stars"
+    toggle = "use_stars"
+    settings = (("star_strength", "star_amount", "star_size"), ("star_rotation", "star_tilt"))
+
+
+class CYCLES_WORLD_PT_night_milky_way(CyclesNightSubPanel, Panel):
+    bl_label = "Milky Way"
+    toggle = "use_milky_way"
+    settings = (("milky_way_strength",), ("star_rotation", "star_tilt"))
+
+
+class CYCLES_WORLD_PT_night_aurora(CyclesNightSubPanel, Panel):
+    bl_label = "Aurora"
+    toggle = "use_aurora"
+    settings = (("aurora_strength", "aurora_amount", "aurora_red"), ("aurora_direction", "aurora_speed"))
 
 
 class CYCLES_WORLD_PT_volume(CyclesButtonsPanel, Panel):
@@ -3290,6 +3395,12 @@ classes = (
     CYCLES_OT_world_cloud_map_from_satellite,
     CYCLES_WORLD_PT_clouds,
     CYCLES_WORLD_PT_cumulus,
+    CYCLES_OT_world_night_sky_add,
+    CYCLES_WORLD_PT_night,
+    CYCLES_WORLD_PT_night_moon,
+    CYCLES_WORLD_PT_night_stars,
+    CYCLES_WORLD_PT_night_milky_way,
+    CYCLES_WORLD_PT_night_aurora,
     CYCLES_WORLD_PT_volume,
     CYCLES_WORLD_PT_mist,
     CYCLES_WORLD_PT_dome_light,

@@ -798,9 +798,11 @@ struct SVMNodeTexSky {
   SVMStackOffset dir_offset;
   SVMStackOffset out_offset;
   /* BlenderViz: #SVMNodeTexSkyCloudsData follows the Nishita data, then
-   * #SVMNodeTexSkyCumulusData. */
+   * #SVMNodeTexSkyCumulusData, then #SVMNodeTexSkyNightData. */
   uint8_t use_clouds;
   uint8_t use_cumulus;
+  uint8_t use_night;
+  uint8_t _pad[3];
 };
 static_assert(alignof(SVMNodeTexSky) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSky) % sizeof(uint) == 0);
@@ -947,6 +949,59 @@ struct SVMNodeTexSkyCumulusData {
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);
+
+/* BlenderViz: Sky Texture night sky (kernel/svm/sky_night.h). */
+struct SVMNodeTexSkyNightData {
+  /* How much of the night shows: 1 at night, 0 by day (the moon shows by day too). */
+  float night;
+  float earth_radius;
+  uint seed;
+  float star_strength;
+  float star_amount;
+  /* Angular radius of a star. */
+  float star_size;
+  float milky_strength;
+  /* The frame of the stars: the pole and the core of the Milky Way. */
+  float pole_x;
+  float pole_y;
+  float pole_z;
+  float center_x;
+  float center_y;
+  float center_z;
+  /* Glow of the night air (RGB). */
+  float glow_r;
+  float glow_g;
+  float glow_b;
+  /* The moon; half angle 0: none. `moon_*`: radiance of the even disc that lights the scene
+   * (XYZ), `moon_face_*`: the disc as it is seen (XYZ). */
+  float moon_elevation;
+  float moon_rotation;
+  float moon_half_angle;
+  float moon_x;
+  float moon_y;
+  float moon_z;
+  float moon_face_x;
+  float moon_face_y;
+  float moon_face_z;
+  /* Where the light on its face comes from (z: from the viewer). */
+  float moon_light_x;
+  float moon_light_z;
+  float moon_halo;
+  /* The moon is sampled as a light, in the place of the sun. */
+  int moon_guided;
+  /* The clouds are lit by the moon, not the sun. */
+  int moon_clouds;
+  /* The sky in moonlight: the same table as by day, with the moon as its sun; -1: none. */
+  int moon_sky_id;
+  float moon_sky;
+  float aurora_strength;
+  float aurora_amount;
+  float aurora_direction;
+  float aurora_red;
+  float aurora_time;
+};
+static_assert(alignof(SVMNodeTexSkyNightData) <= alignof(uint));
+static_assert(sizeof(SVMNodeTexSkyNightData) % sizeof(uint) == 0);
 
 /* NODE_RGB_RAMP
  * Only covers the fixed header; variable-length table data follows. */

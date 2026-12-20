@@ -9,6 +9,7 @@
 #include "kernel/svm/node_types.h"
 #include "kernel/svm/sky_clouds.h"
 #include "kernel/svm/sky_cumulus.h"
+#include "kernel/svm/sky_night.h"
 #include "kernel/svm/types.h"
 #include "kernel/svm/util.h"
 
@@ -185,6 +186,29 @@ ccl_device float3 sky_radiance_nishita(KernelGlobals kg,
   return xyz_to_rgb_clamped(kg, xyz);
 }
 
+/* BlenderViz: the clear sky (XYZ) from the table of the sun, plus that of the moon. `x_sun` and
+ * `x_moon` go around from the light's direction, `y` is sqrt(elevation / 90 degrees) / 2 + 1/2. */
+ccl_device float3 sky_table(KernelGlobals kg,
+                            ccl_private ShaderData *sd,
+                            const uint sun_id,
+                            const ccl_global SVMNodeTexSkyNightData *night,
+                            const float x_sun,
+                            const float x_moon,
+                            const float y)
+{
+  float3 xyz = make_float3(
+      kernel_image_interp(kg, sd, sun_id, dual2(make_float2(x_sun, y)), IMAGE_MISSING_RGBA));
+  if (night && night->moon_sky_id >= 0) {
+    xyz += make_float3(kernel_image_interp(kg,
+                                           sd,
+                                           uint(night->moon_sky_id),
+                                           dual2(make_float2(x_moon, y)),
+                                           IMAGE_MISSING_RGBA)) *
+           night->moon_sky;
+  }
+  return xyz;
+}
+
 ccl_device_noinline int svm_node_tex_sky(KernelGlobals kg,
                                          ccl_private ShaderData *sd,
                                          const uint32_t path_flag,
@@ -260,8 +284,8 @@ ccl_device_noinline int svm_node_tex_sky(KernelGlobals kg,
     rgb = sky_radiance_nishita(
         kg, sd, dir, path_flag, pixel_bottom, pixel_top, sky_data, nishita.texture_id);
 
-    /* BlenderViz: cirrus clouds, and cumulus below them. */
-    if (node.use_clouds || node.use_cumulus) {
+    /* BlenderViz: cirrus clouds, cumulus below them, and the night sky behind both. */
+    if (node.use_clouds || node.use_cumulus || node.use_night) {
       const ccl_global SVMNodeTexSkyCloudsData *clouds = nullptr;
       if (node.use_clouds) {
         clouds = reinterpret_cast<const ccl_global SVMNodeTexSkyCloudsData *>(
@@ -274,38 +298,64 @@ ccl_device_noinline int svm_node_tex_sky(KernelGlobals kg,
             &kernel_data_fetch(svm_nodes, offset));
         offset += sizeof(SVMNodeTexSkyCumulusData) / sizeof(uint);
       }
-      if (dir.z > 0.0f) {
-        const float3 sun_dir = spherical_to_direction(nishita.sun_elevation - M_PI_2_F,
-                                                      nishita.sun_rotation - M_PI_2_F);
+      const ccl_global SVMNodeTexSkyNightData *night = nullptr;
+      if (node.use_night) {
+        night = reinterpret_cast<const ccl_global SVMNodeTexSkyNightData *>(
+            &kernel_data_fetch(svm_nodes, offset));
+        offset += sizeof(SVMNodeTexSkyNightData) / sizeof(uint);
+      }
+
+      const float3 view = normalize(dir);
+      const float2 sph = direction_to_spherical(view);
+      const float view_elevation = M_PI_2_F - sph.x;
+      const float view_y = copysignf(sqrtf(fabsf(view_elevation) * M_2_PI_F), view_elevation) *
+                               0.5f +
+                           0.5f;
+      const float view_x = fractf((-sph.y - M_PI_2_F + nishita.sun_rotation) * M_1_2PI_F);
+      float moon_x = 0.0f;
+      float3 moon_dir = make_float3(0.0f, 0.0f, 1.0f);
+      if (night) {
+        moon_x = fractf((-sph.y - M_PI_2_F + night->moon_rotation) * M_1_2PI_F);
+        moon_dir = spherical_to_direction(night->moon_elevation - M_PI_2_F,
+                                          night->moon_rotation - M_PI_2_F);
+        if (night->moon_sky_id >= 0) {
+          rgb += xyz_to_rgb_clamped(
+              kg,
+              make_float3(kernel_image_interp(kg,
+                                              sd,
+                                              uint(night->moon_sky_id),
+                                              dual2(make_float2(moon_x, view_y)),
+                                              IMAGE_MISSING_RGBA)) *
+                  night->moon_sky);
+        }
+        if (view_elevation > nishita.earth_intersection_angle) {
+          rgb = sky_night(kg, sd, path_flag, *night, view, moon_dir, rgb);
+        }
+      }
+
+      if ((clouds || cumulus) && dir.z > 0.0f) {
+        const float3 sun_dir = (night && night->moon_clouds) ?
+                                   moon_dir :
+                                   spherical_to_direction(nishita.sun_elevation - M_PI_2_F,
+                                                          nishita.sun_rotation - M_PI_2_F);
         /* Light around the clouds, from the same table as the sky itself (its y is
          * sqrt(elevation / 90 degrees) / 2 + 1/2; x goes around, so a ring at any x averages). */
         CirrusAmbient ambient;
-        float3 above = 2.0f * make_float3(kernel_image_interp(
-                                  kg, sd, nishita.texture_id, dual2(make_float2(0.5f, 1.0f)), IMAGE_MISSING_RGBA));
+        float3 above = 2.0f * sky_table(kg, sd, nishita.texture_id, night, 0.5f, 0.5f, 1.0f);
         float3 horizon = zero_float3();
         for (int k = 0; k < 6; k++) {
           const float x = (float(k) + 0.5f) / 6.0f;
-          above += make_float3(kernel_image_interp(
-              kg, sd, nishita.texture_id, dual2(make_float2(x, 0.8118f)), IMAGE_MISSING_RGBA)); /* 35 degrees */
-          horizon += make_float3(kernel_image_interp(
-              kg, sd, nishita.texture_id, dual2(make_float2(x, 0.5913f)), IMAGE_MISSING_RGBA)); /* 3 degrees */
+          above += sky_table(kg, sd, nishita.texture_id, night, x, x, 0.8118f);   /* 35 degrees */
+          horizon += sky_table(kg, sd, nishita.texture_id, night, x, x, 0.5913f); /* 3 degrees */
         }
         ambient.above = above * (1.0f / 8.0f);
         /* The air near the horizon; the sunlit ground is added with the clouds' sun. */
         ambient.below = horizon * (1.0f / 6.0f);
-        const float3 view = normalize(dir);
         /* The haze in front of the cumulus is the clear sky in that direction (not the cirrus
          * behind them, nor the sun's disc): the light the air itself scatters, which at sunset is
          * the bright glow along the horizon, so far clouds melt into it instead of going dark. */
-        float3 clear_sky;
-        {
-          const float2 sph = direction_to_spherical(view);
-          const float hx = fractf((-sph.y - M_PI_2_F + nishita.sun_rotation) * M_1_2PI_F);
-          const float de = M_PI_2_F - sph.x;
-          const float hy = copysignf(sqrtf(fabsf(de) * M_2_PI_F), de) * 0.5f + 0.5f;
-          clear_sky = xyz_to_rgb_clamped(
-              kg, make_float3(kernel_image_interp(kg, sd, nishita.texture_id, dual2(make_float2(hx, hy)), IMAGE_MISSING_RGBA)));
-        }
+        const float3 clear_sky = xyz_to_rgb_clamped(
+            kg, sky_table(kg, sd, nishita.texture_id, night, view_x, moon_x, view_y));
         if (clouds) {
           rgb = sky_cirrus(kg, sd, path_flag, *clouds, view, sun_dir, rgb, ambient);
         }

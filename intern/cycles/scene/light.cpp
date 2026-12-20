@@ -1276,7 +1276,9 @@ void LightManager::device_update_background(Device *device,
     }
     if (node->type == SkyTextureNode::get_node_type()) {
       SkyTextureNode *sky = (SkyTextureNode *)node;
-      if (sky->get_sun_disc()) {
+      /* BlenderViz: at night the moon, sampled just like the sun. */
+      const bool moon = sky->moon_is_guided();
+      if (sky->get_sun_disc() || moon) {
         /* Ensure that the input coordinates aren't transformed before they reach the node.
          * If that is the case, the logic used for sampling the Sun's location does not work
          * and we have to fall back to map-based sampling. */
@@ -1293,15 +1295,16 @@ void LightManager::device_update_background(Device *device,
         }
 
         /* Determine Sun direction from lat/long and texture mapping. */
-        const float latitude = sky->get_sun_elevation();
-        const float longitude = sky->get_sun_rotation() + M_PI_2_F;
+        const float latitude = moon ? sky->get_moon_elevation() : sky->get_sun_elevation();
+        const float longitude = (moon ? sky->get_moon_rotation() : sky->get_sun_rotation()) +
+                                M_PI_2_F;
         float3 sun_direction = make_float3(
             cosf(latitude) * cosf(longitude), cosf(latitude) * sinf(longitude), sinf(latitude));
         const Transform sky_transform = transform_inverse(sky->tex_mapping.compute_transform());
         sun_direction = transform_direction(&sky_transform, sun_direction);
 
         /* Pack Sun direction and size. */
-        const float half_angle = sky->get_sun_size() * 0.5f;
+        const float half_angle = (moon ? sky->get_moon_diameter() : sky->get_sun_size()) * 0.5f;
         kbackground->sun = make_float4(sun_direction, half_angle);
 
         /* Empirical value */

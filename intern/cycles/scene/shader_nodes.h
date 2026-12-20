@@ -232,11 +232,39 @@ class SkyTextureNode : public TextureNode {
   NODE_SOCKET_API(bool, use_cloud_shadows)
   NODE_SOCKET_API(float, cumulus_evolution)
   NODE_SOCKET_API(float, cloud_time)
-  /* Wind or shape change: the sky changes with the scene time. */
+  /* BlenderViz: night sky (kernel/svm/sky_night.h). */
+  NODE_SOCKET_API(bool, use_night)
+  NODE_SOCKET_API(bool, use_stars)
+  NODE_SOCKET_API(bool, use_milky_way)
+  NODE_SOCKET_API(bool, use_moon)
+  NODE_SOCKET_API(bool, use_aurora)
+  NODE_SOCKET_API(int, night_seed)
+  NODE_SOCKET_API(float, star_strength)
+  NODE_SOCKET_API(float, star_amount)
+  NODE_SOCKET_API(float, star_size)
+  NODE_SOCKET_API(float, milky_way_strength)
+  NODE_SOCKET_API(float, star_rotation)
+  NODE_SOCKET_API(float, star_tilt)
+  NODE_SOCKET_API(float, moon_strength)
+  NODE_SOCKET_API(float, moon_brightness)
+  NODE_SOCKET_API(float, moon_size)
+  NODE_SOCKET_API(float, moon_phase)
+  NODE_SOCKET_API(float, moon_elevation)
+  NODE_SOCKET_API(float, moon_rotation)
+  NODE_SOCKET_API(float, aurora_strength)
+  NODE_SOCKET_API(float, aurora_amount)
+  NODE_SOCKET_API(float, aurora_direction)
+  NODE_SOCKET_API(float, aurora_red)
+  NODE_SOCKET_API(float, night_glow)
+  /* Scene time of the aurora (s). */
+  NODE_SOCKET_API(float, aurora_time)
+  NODE_SOCKET_API(bool, aurora_moves)
+  /* Wind, shape change or a moving aurora: the sky changes with the scene time. */
   bool is_animated() const
   {
-    return use_clouds_or_cumulus() && (cloud_wind_speed > 0.0f || cirrus_wind_speed > 0.0f ||
-                                       cumulus_evolution > 0.0f);
+    return (use_clouds_or_cumulus() && (cloud_wind_speed > 0.0f || cirrus_wind_speed > 0.0f ||
+                                        cumulus_evolution > 0.0f)) ||
+           (use_night && use_aurora && aurora_moves);
   }
   bool use_clouds_or_cumulus() const
   {
@@ -244,6 +272,8 @@ class SkyTextureNode : public TextureNode {
   }
   NODE_SOCKET_API(float3, vector)
   ImageHandle handle;
+  /* The sky lit by the moon. */
+  ImageHandle moon_handle;
   /* The noise the cumulus are carved from. */
   ImageHandle cumulus_handle;
   /* The simulated cumulus field, and the file it is read from (set by the host application). */
@@ -273,6 +303,16 @@ class SkyTextureNode : public TextureNode {
   SVMNodeTexSkyCloudsData clouds_data();
   SVMNodeTexSkyCumulusData cumulus_data();
   float2 wind_drift(float speed) const;
+  /* The moon, with the night sky on and the moon above the horizon. */
+  bool has_moon() const;
+  /* The moon takes the place of the sun as the light that is sampled. */
+  bool moon_is_guided() const;
+  bool moon_lights_clouds(float height);
+  float get_moon_diameter() const;
+  float moon_scale() const;
+  void moon_irradiance_at(float height, float xyz[3]);
+  void cloud_light_at(float height, float xyz[3]);
+  SVMNodeTexSkyNightData night_data();
   /* Sun irradiance (XYZ) at `height` (m above sea level). */
   void sun_irradiance_at(float height, float xyz[3]);
 };

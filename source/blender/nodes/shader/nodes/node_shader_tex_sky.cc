@@ -68,6 +68,53 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA
       col.prop(ptr, "ozone_density", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
     }
 
+    /* BlenderViz: night sky. */
+    layout.prop(ptr, "use_night", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+    if (RNA_boolean_get(ptr, "use_night")) {
+      if (BKE_scene_uses_blender_eevee(CTX_data_scene(C))) {
+        layout.label(RPT_("The night sky is not available in EEVEE"), ICON_ERROR);
+      }
+      layout.prop(ptr, "use_night_sun_down", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      layout.prop(ptr, "night_glow", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      layout.prop(ptr, "use_stars", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      if (RNA_boolean_get(ptr, "use_stars")) {
+        ui::Layout &col = layout.column(true);
+        col.prop(ptr, "star_strength", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "star_amount", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "star_size", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      }
+      layout.prop(ptr, "use_milky_way", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      if (RNA_boolean_get(ptr, "use_milky_way")) {
+        ui::Layout &col = layout.column(true);
+        col.prop(ptr, "milky_way_strength", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      }
+      if (RNA_boolean_get(ptr, "use_stars") || RNA_boolean_get(ptr, "use_milky_way")) {
+        ui::Layout &col = layout.column(true);
+        col.prop(ptr, "star_rotation", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "star_tilt", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      }
+      layout.prop(ptr, "use_moon", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      if (RNA_boolean_get(ptr, "use_moon")) {
+        ui::Layout &col = layout.column(true);
+        col.prop(ptr, "moon_strength", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "moon_brightness", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "moon_size", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "moon_phase", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "moon_elevation", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "moon_rotation", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      }
+      layout.prop(ptr, "use_aurora", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      if (RNA_boolean_get(ptr, "use_aurora")) {
+        ui::Layout &col = layout.column(true);
+        col.prop(ptr, "aurora_strength", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "aurora_amount", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "aurora_direction", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "aurora_red", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "aurora_speed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+      }
+      layout.prop(ptr, "night_seed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+    }
+
     /* BlenderViz: cumulus clouds. */
     layout.prop(ptr, "use_cumulus", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
     if (RNA_boolean_get(ptr, "use_cumulus")) {
@@ -171,6 +218,28 @@ static void node_shader_init_tex_sky(bNodeTree * /*ntree*/, bNode *node)
   tex->cumulus_density = 0.4f;
   tex->cloud_density2 = 0.0f;
   tex->cloud_cell_size = 0.0f;
+  /* BlenderViz: the night sky is off, these for when it is turned on. */
+  tex->use_night_sun_down = 1;
+  tex->use_stars = 1;
+  tex->use_moon = 1;
+  tex->star_strength = 1.0f;
+  tex->star_amount = 0.6f;
+  tex->star_size = 1.0f;
+  tex->milky_way_strength = 1.0f;
+  tex->star_rotation = 0.0f;
+  tex->star_tilt = DEG2RADF(60.0f);
+  tex->moon_strength = 1.0f;
+  tex->moon_brightness = 1.0f;
+  tex->moon_size = DEG2RADF(0.53f);
+  tex->moon_phase = 0.5f;
+  tex->moon_elevation = DEG2RADF(30.0f);
+  tex->moon_rotation = DEG2RADF(30.0f);
+  tex->aurora_strength = 1.0f;
+  tex->aurora_amount = 0.5f;
+  tex->aurora_direction = 0.0f;
+  tex->aurora_red = 0.5f;
+  tex->aurora_speed = 1.0f;
+  tex->night_glow = 1.0f;
   node->storage = tex;
 }
 
