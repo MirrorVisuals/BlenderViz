@@ -1,0 +1,124 @@
+# Test build of BlenderViz for Windows on ARM (arm64). Not part of a release.
+#
+# Runs on a push to the branch "ci-arm64". The download is under the run's Artifacts.
+#
+# GPU kernels: the CUDA kernel files hold GPU code only and do not depend on the CPU, so the ones
+# from the Windows x64 release built from the same Cycles source are used (KERNELS_* below).
+# Update them when the Cycles kernel changes.
+
+name: Windows ARM64 test build
+
+on:
+  push:
+    branches: ["ci-arm64"]
+
+permissions:
+  contents: read
+
+env:
+  KERNELS_TAG: v0.4.1
+  KERNELS_SHA256: 76b0d2c7a09c1a54731679b1e0fd408f69dea168eaaec6b94190dbc4bf5b8c20
+
+jobs:
+  build:
+    name: Windows ARM64
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          lfs: false
+          submodules: false
+          fetch-depth: 1
+
+      - name: Large source files (LFS) and prebuilt libraries
+        shell: bash
+        run: |
+          git lfs install
+          git config lfs.url https://projects.blender.org/blender/blender.git/info/lfs
+          git lfs pull --exclude="tests/**"
+          git config submodule.lib/windows_arm64.update checkout
+          git submodule update --init lib/windows_arm64
+          du -sh lib/windows_arm64 || true
+
+      # Blender supports only clang on Windows ARM64, see make.bat and configure_ninja.cmd.
+      - name: Configure
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSDIR=%%i"
+          echo %VSDIR%
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" arm64 || exit /b 1
+          set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
+          clang-cl --version || exit /b 1
+          set CC=clang-cl
+          set CXX=clang-cl
+          set CFLAGS=-m64
+          set CXXFLAGS=-m64
+          cmake -S . -B ..\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_CYCLES_DEVICE_CUDA=ON -DWITH_CYCLES_CUDA_BINARIES=OFF -DWITH_CYCLES_DEVICE_OPTIX=OFF -DWITH_BUILDINFO=OFF > ..\configure.log 2>&1
+          set RC=%ERRORLEVEL%
+          type ..\configure.log
+          exit /b %RC%
+
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" arm64 || exit /b 1
+          set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
+          cmake --build ..\build --target install -- -k 40 > ..\build.log 2>&1
+          set RC=%ERRORLEVEL%
+          powershell -NoProfile -Command "Get-Content ..\build.log -Tail 200"
+          exit /b %RC%
+
+      - name: Report errors as annotations
+        if: failure()
+        shell: bash
+        run: |
+          for f in ../configure.log ../build.log; do
+            [ -f "$f" ] || continue
+            msg=$( (grep -E -A4 "CMake Error|error C[0-9]+|error:|FAILED:|fatal error|undefined symbol" "$f" | head -60; echo '--- last lines ---'; tail -25 "$f") | cut -c1-300)
+            msg="${msg//'%'/'%25'}"; msg="${msg//$'\r'/}"; msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=$(basename $f)::$msg"
+          done
+
+      - name: Package
+        shell: bash
+        run: |
+          set -e
+          name="BlenderViz-arm64-test-windows-arm64"
+          mkdir -p dist ../x64
+          src=$(dirname "$(find ../build/bin -maxdepth 2 -name blender.exe | head -1)")
+          mv "$src" "dist/$name"
+          z="BlenderViz-$KERNELS_TAG-windows-x64.zip"
+          curl -fL --retry 3 -o "../x64/$z" "https://github.com/$GITHUB_REPOSITORY/releases/download/$KERNELS_TAG/$z"
+          echo "$KERNELS_SHA256 *../x64/$z" | sha256sum -c
+          7z e -y -o../x64/k "../x64/$z" "*/addons_core/cycles/lib/kernel_*" > /dev/null
+          lib=$(echo dist/$name/*/scripts/addons_core/cycles)/lib
+          mkdir -p "$lib"; cp ../x64/k/kernel_* "$lib/"; ls -la "$lib"
+          (cd dist && 7z a -tzip -mx=5 "$name.zip" "$name" > /dev/null)
+          ls -la dist
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-test
+          path: dist/*.zip
+          compression-level: 0
+          retention-days: 14
+
+      # CPU only: the runner has no NVIDIA GPU.
+      - name: Start it and run the BlenderViz tests
+        shell: bash
+        run: |
+          B=dist/BlenderViz-arm64-test-windows-arm64/blender.exe; mkdir -p ../t
+          "$B" -b --factory-startup --python-expr "import bpy,platform; print('SMOKE OK', bpy.app.version_string, platform.machine())" | tee ../t/smoke.txt
+          ok=0; bad=""
+          for t in tests/python/bl_cycles_{area_light_full_visible_surface,camera_tilt_correction,decals,light_attenuation,light_mix,material_caustics,mesh_light,sections,sky_clouds,sun_caustics,texture_randomizer}.py \
+                   tests/python/bl_{viz_roundtrip,traffic,people,scatter,scatter_library,skp_import,slice_plane,ivy,floor_generator,batch_render,node_edit_mode,modifier_edit_mode,modifier_unwrap,modifier_uvw_projection,physics_drop,bezier_line}.py; do
+            n=$(basename $t .py); rc=0
+            timeout 900 "$B" -b --factory-startup --python-exit-code 1 --python "$t" > ../t/$n.txt 2>&1 || rc=$?
+            if [ $rc = 0 ]; then ok=$((ok+1)); else bad="$bad%0A$n (exit $rc): $(grep -E 'Error|FAIL' ../t/$n.txt | tail -2 | tr -d '\r' | tr '\n' ' ' | cut -c1-250 || true)"; fi
+          done
+          echo "::notice title=BlenderViz tests on ARM64::$(grep 'SMOKE' ../t/smoke.txt | tr -d '\r'). Passed: $ok. Failed:${bad:- none}"
+          grep -q 'SMOKE OK' ../t/smoke.txt
