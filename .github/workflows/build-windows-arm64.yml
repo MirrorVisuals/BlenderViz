@@ -40,7 +40,9 @@ jobs:
           n="BlenderViz-$KERNELS_TAG-windows-x64"
           curl -fsSL --retry 3 -o "../x64/$n.zip" "https://github.com/$GITHUB_REPOSITORY/releases/download/$KERNELS_TAG/$n.zip"
           echo "$KERNELS_SHA256 *../x64/$n.zip" | sha256sum -c
-          unzip -q -j "../x64/$n.zip" "$n/*/scripts/addons_core/cycles/lib/kernel_*" -d ../x64/k
+          # Windows' own tar reads zip files; unzip is not installed on this runner.
+          (cd ../x64 && /c/Windows/System32/tar.exe -xf "$n.zip" "$n/*/scripts/addons_core/cycles/lib/kernel_*")
+          mv ../x64/$n/*/scripts/addons_core/cycles/lib/kernel_* ../x64/k/
           ls -la ../x64/k
           test -s ../x64/k/kernel_sm_120.cubin.zst
 
