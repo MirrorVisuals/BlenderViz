@@ -22,9 +22,17 @@ struct SkyAurora {
   float amount;
   float direction;
   float red;
-  float time;
+  /* Along and across (with a Sky Loop, #sky_loop_motion). */
+  float2 time;
   uint seed;
 };
+
+/* Noise moving at `vx`, `vy` per second of the aurora's time `t`. */
+float sky_night_noise_moving(float x, float y, float2 t, float vx, float vy, uint seed)
+{
+  float2 m = sky_loop_move(t, float2(vx, vy));
+  return sky_noise(x + m.x, y + m.y, seed);
+}
 
 float3 sky_srgb_to_linear(float3 c)
 {
@@ -167,13 +175,13 @@ float sky_night_aurora_curtain(const SkyAurora &n, float x, float y, bool detail
   float ca = cos(n.direction);
   float sa = sin(n.direction);
   float a = x * ca + y * sa;
-  float t = n.time;
+  float2 t = n.time;
   /* Folds: large slow ones and tighter ones that travel along the curtain. */
   float b = y * ca - x * sa;
-  b += 85.0f * sky_noise(a / 260.0f + t * 0.010f, b / 420.0f, n.seed + 21u);
-  b += 26.0f * sky_noise(a / 62.0f - t * 0.035f, b / 130.0f + t * 0.012f, n.seed + 22u);
+  b += 85.0f * sky_night_noise_moving(a / 260.0f, b / 420.0f, t, 0.010f, 0.0f, n.seed + 21u);
+  b += 26.0f * sky_night_noise_moving(a / 62.0f, b / 130.0f, t, -0.035f, 0.012f, n.seed + 22u);
   if (detail) {
-    b += 7.0f * sky_noise(a / 17.0f + t * 0.08f, b / 50.0f, n.seed + 23u);
+    b += 7.0f * sky_night_noise_moving(a / 17.0f, b / 50.0f, t, 0.08f, 0.0f, n.seed + 23u);
   }
 
   float spacing = 150.0f;
@@ -191,15 +199,18 @@ float sky_night_aurora_curtain(const SkyAurora &n, float x, float y, bool detail
     }
     float shift = 37.0f * k;
     /* Where along the curtain it is lit, slowly changing. */
-    float lit = 0.5f + 0.75f * sky_noise(a / 230.0f + shift, t * 0.006f + shift, n.seed + 25u);
+    float lit = 0.5f + 0.75f * sky_night_noise_moving(
+                                   a / 230.0f + shift, shift, t, 0.0f, 0.006f, n.seed + 25u);
     float on = sky_smoothstep(1.0f - n.amount - 0.18f, 1.0f - n.amount + 0.22f, lit);
     if (on <= 0.0f) {
       continue;
     }
     /* Rays: streaks along the field lines, the same at every height. */
-    float ray = 0.5f + 0.9f * sky_noise(a / 21.0f + t * 0.05f, shift + t * 0.02f, n.seed + 26u);
+    float ray = 0.5f +
+                0.9f * sky_night_noise_moving(a / 21.0f, shift, t, 0.05f, 0.02f, n.seed + 26u);
     if (detail) {
-      ray *= 0.75f + 0.8f * sky_noise(a / 5.0f - t * 0.16f, shift + t * 0.05f, n.seed + 27u);
+      ray *= 0.75f +
+             0.8f * sky_night_noise_moving(a / 5.0f, shift, t, -0.16f, 0.05f, n.seed + 27u);
     }
     sum += sheet * on * clamp(ray, 0.06f, 1.4f);
   }
@@ -255,7 +266,7 @@ void node_tex_sky_night(float3 co,
                         float3 moon_face,
                         float3 moon_dir,
                         float4 phase_aurora, /* light on the moon x z, aurora strength, amount */
-                        float3 aurora_settings, /* direction, red, speed */
+                        float4 aurora_settings, /* direction, red, speed, loop length (frames) */
                         sampler2D milky_map,
                         sampler2D moon_map,
                         [[resource_table]] KernelGlobals &kg,
@@ -304,7 +315,8 @@ void node_tex_sky_night(float3 co,
       aurora.amount = phase_aurora.w;
       aurora.direction = aurora_settings.x;
       aurora.red = aurora_settings.y;
-      aurora.time = aurora_settings.z * seconds;
+      float period = aurora_settings.w * scene_frame_duration_uniform(kg);
+      aurora.time = sky_loop_motion(aurora_settings.z, seconds, period);
       aurora.seed = seed;
       night += sky_night_aurora(aurora, dir, settings.z, sharp) * air;
     }

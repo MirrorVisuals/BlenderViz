@@ -122,6 +122,7 @@ void MaterialModule::begin_sync()
 
   inst_.uniform_data.data.scene.time = material_time;
   inst_.uniform_data.data.scene.frame = material_frame;
+  inst_.uniform_data.data.scene.frame_duration = float(FRA2TIME(1.0));
 
   queued_shaders_count = 0;
   queued_textures_count = 0;

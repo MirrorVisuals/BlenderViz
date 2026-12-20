@@ -437,6 +437,8 @@ struct SkyState {
   }
 };
 
+static float sky_loop_frames(const NodeTexSky &sky);
+
 static bool link_night(GPUMaterial *mat,
                        const SkyState &state,
                        GPUNodeLink *co,
@@ -490,9 +492,10 @@ static bool link_night(GPUMaterial *mat,
   const float aurora = sky.use_aurora ? std::max(sky.aurora_strength, 0.0f) : 0.0f;
   const float4 phase_aurora(
       sinf(phase), -cosf(phase), aurora, std::clamp(sky.aurora_amount, 0.0f, 1.0f));
-  const float3 aurora_settings(sky.aurora_direction,
+  const float4 aurora_settings(sky.aurora_direction,
                                std::clamp(sky.aurora_red, 0.0f, 1.0f),
-                               std::max(sky.aurora_speed, 0.0f));
+                               std::max(sky.aurora_speed, 0.0f),
+                               sky_loop_frames(sky));
   if (night > 0.0f && aurora > 0.0f && aurora_settings.z > 0.0f) {
     GPU_material_flag_set(mat, GPU_MATFLAG_SCENE_TIME);
   }
@@ -536,6 +539,18 @@ static bool link_night(GPUMaterial *mat,
                   GPU_kernel_globals(),
                   GPU_shading_data(),
                   color);
+}
+
+/** Sky Loop: its length in frames, 0 without. */
+static float sky_loop_frames(const NodeTexSky &sky)
+{
+  return sky.use_loop ? float(std::max(sky.loop_frames, 2)) : 0.0f;
+}
+
+/** Sky Loop: its length (frames) and 1 for a Repeating Sky. */
+static float4 sky_loop(const NodeTexSky &sky, const bool can_repeat)
+{
+  return float4(sky_loop_frames(sky), (can_repeat && sky.loop_wind == 1) ? 1.0f : 0.0f, 0, 0);
 }
 
 /** Position of a cloud layer in xy and how far the wind moves it per second in zw (km). */
@@ -600,6 +615,7 @@ static bool link_cirrus(GPUMaterial *mat,
                     GPU_uniform(air),
                     GPU_uniform(map1),
                     GPU_uniform(&edge_detail),
+                    GPU_uniform(sky_loop(sky, false)),
                     GPU_uniform(state.ambient_above),
                     GPU_uniform(state.ambient_below),
                     GPU_uniform(state.to_rgb.r),
@@ -626,6 +642,7 @@ static bool link_cirrus(GPUMaterial *mat,
                   GPU_uniform(air),
                   GPU_uniform(map1),
                   GPU_uniform(&edge_detail),
+                  GPU_uniform(sky_loop(sky, true)),
                   GPU_uniform(state.ambient_above),
                   GPU_uniform(state.ambient_below),
                   GPU_uniform(state.to_rgb.r),
@@ -690,6 +707,7 @@ static bool link_cumulus(GPUMaterial *mat,
       GPU_uniform(offset),
       GPU_uniform(air),
       GPU_uniform(shape2),
+      GPU_uniform(sky_loop(sky, true)),
       GPU_uniform(state.ambient_above),
       GPU_uniform(state.ambient_below),
       GPU_uniform(state.to_rgb.r),

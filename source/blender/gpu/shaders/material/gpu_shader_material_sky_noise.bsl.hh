@@ -127,3 +127,68 @@ float sky_pixel_size(float3 dir)
   return 0.01f;
 #endif
 }
+
+/* BlenderViz: Sky Loop (`period` in seconds, 0: none). Where in the loop `seconds` is (0..1). */
+float sky_loop_phase(float seconds, float period)
+{
+  return (period > 0.0f) ? fract(seconds / period) : 0.0f;
+}
+
+/* How far something moving at `rate` per second has gone (x along the way it moves, y across it):
+ * along a line, or with a loop round a circle at the same speed, back where it started after each
+ * loop. */
+float2 sky_loop_motion(float rate, float seconds, float period)
+{
+  if (period <= 0.0f) {
+    return float2(rate * seconds, 0.0f);
+  }
+  float radius = rate * period / (2.0f * M_PI);
+  float angle = 2.0f * M_PI * fract(seconds / period);
+  return float2(radius * sin(angle), radius * (1.0f - cos(angle)));
+}
+
+/* A motion (#sky_loop_motion) in a direction `v`. */
+float2 sky_loop_move(float2 m, float2 v)
+{
+  return v * m.x + float2(-v.y, v.x) * m.y;
+}
+
+/* With a Repeating Sky: along the wind it repeats every loop of it (`shift` is one loop of the
+ * wind backward), each repeat turning into the next over its last 40%, along a wavy line. The
+ * shift of `q` onto the first repeat, and how far into the joint it is (0..1). */
+float sky_loop_band(float2 q, float height, float2 shift, float2 &r_shift)
+{
+  float length2 = dot(shift, shift);
+  float across = (q.x * shift.y - q.y * shift.x) / length2;
+  float along = -dot(q, shift) / length2 +
+                0.2f * sky_noise(across * 2.0f, 0.5f + height * 0.8f, 977u);
+  float i = floor(along);
+  r_shift = shift * i;
+  return sky_smoothstep(0.6f, 1.0f, along - i);
+}
+
+/* Two clouds joined: `a` dissolves (from its edges, as clouds do) while `b` forms. */
+float sky_loop_join(float a, float b, float s)
+{
+  /* Each thins (its edges go first) and fades. */
+  return max(max(a - 0.3f * s, 0.0f) * (1.0f - s), max(b - 0.3f * (1.0f - s), 0.0f) * s);
+}
+
+/* The wind through a loop. `wind` is how it moves per second, `loop` the period and (y) 1 for a
+ * Repeating Sky. Where the layer is, one loop of the wind backward, the cross-fade. */
+void sky_loop_wind(float4 offset,
+                   float4 loop,
+                   float seconds,
+                   float2 &r_offset,
+                   float2 &r_shift,
+                   float &r_fade,
+                   bool &r_repeat)
+{
+  float period = loop.x;
+  bool moving = period > 0.0f && dot(offset.zw, offset.zw) > 0.0f;
+  float u = sky_loop_phase(seconds, period);
+  r_offset = offset.xy + offset.zw * ((period > 0.0f) ? u * period : seconds);
+  r_shift = -offset.zw * period;
+  r_repeat = moving && loop.y > 0.5f;
+  r_fade = (moving && !r_repeat) ? u * u * (3.0f - 2.0f * u) : 0.0f;
+}

@@ -291,6 +291,14 @@ ccl_device float3 night_moon_face(KernelGlobals kg,
   return color * (albedo * (fminf(shade, 1.5f) + 0.006f));
 }
 
+/* Noise moving at `vx`, `vy` per second of the aurora's time `t` (see #sky_loop_move). */
+ccl_device_inline float night_noise_moving(
+    const float x, const float y, const float2 t, const float vx, const float vy, const uint seed)
+{
+  const float2 m = sky_loop_move(t, make_float2(vx, vy));
+  return cirrus_noise(x + m.x, y + m.y, seed);
+}
+
 /* How bright the curtains of the aurora are at a point (km) seen from above. */
 ccl_device float night_aurora_curtain(const ccl_global SVMNodeTexSkyNightData &n,
                                       const float x,
@@ -300,13 +308,13 @@ ccl_device float night_aurora_curtain(const ccl_global SVMNodeTexSkyNightData &n
   const float ca = cosf(n.aurora_direction);
   const float sa = sinf(n.aurora_direction);
   const float a = x * ca + y * sa;
-  const float t = n.aurora_time;
+  const float2 t = make_float2(n.aurora_time, n.aurora_ts);
   /* Folds: large slow ones and tighter ones that travel along the curtain. */
   float b = y * ca - x * sa;
-  b += 85.0f * cirrus_noise(a / 260.0f + t * 0.010f, b / 420.0f, n.seed + 21u);
-  b += 26.0f * cirrus_noise(a / 62.0f - t * 0.035f, b / 130.0f + t * 0.012f, n.seed + 22u);
+  b += 85.0f * night_noise_moving(a / 260.0f, b / 420.0f, t, 0.010f, 0.0f, n.seed + 21u);
+  b += 26.0f * night_noise_moving(a / 62.0f, b / 130.0f, t, -0.035f, 0.012f, n.seed + 22u);
   if (detail) {
-    b += 7.0f * cirrus_noise(a / 17.0f + t * 0.08f, b / 50.0f, n.seed + 23u);
+    b += 7.0f * night_noise_moving(a / 17.0f, b / 50.0f, t, 0.08f, 0.0f, n.seed + 23u);
   }
 
   const float spacing = 150.0f;
@@ -325,16 +333,16 @@ ccl_device float night_aurora_curtain(const ccl_global SVMNodeTexSkyNightData &n
     const float shift = 37.0f * k;
     /* Where along the curtain it is lit, slowly changing. */
     const float lit = 0.5f +
-                      0.75f * cirrus_noise(a / 230.0f + shift, t * 0.006f + shift, n.seed + 25u);
+                      0.75f * night_noise_moving(a / 230.0f + shift, shift, t, 0.0f, 0.006f, n.seed + 25u);
     const float on = cirrus_smoothstep(
         1.0f - n.aurora_amount - 0.18f, 1.0f - n.aurora_amount + 0.22f, lit);
     if (on <= 0.0f) {
       continue;
     }
     /* Rays: streaks along the field lines, the same at every height. */
-    float ray = 0.5f + 0.9f * cirrus_noise(a / 21.0f + t * 0.05f, shift + t * 0.02f, n.seed + 26u);
+    float ray = 0.5f + 0.9f * night_noise_moving(a / 21.0f, shift, t, 0.05f, 0.02f, n.seed + 26u);
     if (detail) {
-      ray *= 0.75f + 0.8f * cirrus_noise(a / 5.0f - t * 0.16f, shift + t * 0.05f, n.seed + 27u);
+      ray *= 0.75f + 0.8f * night_noise_moving(a / 5.0f, shift, t, -0.16f, 0.05f, n.seed + 27u);
     }
     sum += sheet * on * clamp(ray, 0.06f, 1.4f);
   }

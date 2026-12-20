@@ -1191,6 +1191,16 @@ static ShaderNode *add_node(Scene *scene,
     const bool aurora_moves = storage.use_night && storage.use_aurora &&
                               storage.aurora_speed > 0.0f;
     sky->set_aurora_moves(aurora_moves);
+    sky->set_aurora_speed(storage.aurora_speed);
+    /* BlenderViz: the loop, in seconds of animation. */
+    const float frame_seconds = b_scene.r.frs_sec_base / float(b_scene.r.frs_sec);
+    const bool clouds_move = storage.cloud_wind_speed > 0.0f || storage.cirrus_wind_speed > 0.0f ||
+                             storage.cumulus_evolution > 0.0f;
+    const bool looping = storage.use_loop && (clouds_move || aurora_moves);
+    sky->set_loop_period(looping ? float(max(storage.loop_frames, 2)) * frame_seconds : 0.0f);
+    sky->set_loop_time(looping ? BKE_scene_frame_get(&b_scene) * frame_seconds : 0.0f);
+    sky->set_loop_wind(storage.loop_wind);
+    sky->set_cloud_time_lapse(max(storage.cloud_time_lapse, 1.0f));
     sky->set_aurora_time(aurora_moves ? BKE_scene_frame_get(&b_scene) * b_scene.r.frs_sec_base /
                                             float(b_scene.r.frs_sec) * storage.aurora_speed :
                                         0.0f);

@@ -117,6 +117,37 @@ ccl_device_inline float cirrus_smoothstep(const float a, const float b, const fl
   return t * t * (3.0f - 2.0f * t);
 }
 
+/* BlenderViz: Sky Loop. A motion `m` (x along the way it moves, y across it: with a loop it goes
+ * round a circle, back where it started after each loop) in a direction `v`. */
+ccl_device_inline float2 sky_loop_move(const float2 m, const float2 v)
+{
+  return v * m.x + make_float2(-v.y, v.x) * m.y;
+}
+
+/* With a Repeating Sky: along the wind it repeats every loop of it (`shift` is one loop of the
+ * wind backward), each repeat turning into the next over its last 40%, along a wavy line. The
+ * shift of `q` onto the first repeat, and how far into the joint it is (0..1). */
+ccl_device float sky_loop_band(const float2 q,
+                               const float height,
+                               const float2 shift,
+                               ccl_private float2 *r_shift)
+{
+  const float length2 = dot(shift, shift);
+  const float across = (q.x * shift.y - q.y * shift.x) / length2;
+  const float along = -dot(q, shift) / length2 +
+                      0.2f * cirrus_noise(across * 2.0f, 0.5f + height * 0.8f, 977u);
+  const float i = floorf(along);
+  *r_shift = shift * i;
+  return cirrus_smoothstep(0.6f, 1.0f, along - i);
+}
+
+/* Two clouds joined: `a` dissolves (from its edges, as clouds do) while `b` forms. */
+ccl_device_inline float sky_loop_join(const float a, const float b, const float s)
+{
+  /* Each thins (its edges go first) and fades. */
+  return fmaxf(fmaxf(a - 0.3f * s, 0.0f) * (1.0f - s), fmaxf(b - 0.3f * (1.0f - s), 0.0f) * s);
+}
+
 /* Density (0..1) of the cirrus layer at layer position x, y (km); `footprint` is the size of a
  * pixel there (km). */
 ccl_device float cirrus_density(const ccl_global SVMNodeTexSkyCloudsData &c,
@@ -207,8 +238,8 @@ ccl_device float cirrus_density(const ccl_global SVMNodeTexSkyCloudsData &c,
       const float length = 0.45f + 0.35f * h;
       const float width = 0.3f + 0.12f * h2;
       const float dist = sqrtf(sqr(across / width) + sqr((along - center) / length));
-      lets = fmaxf(lets, cirrus_smoothstep(1.05f, 0.2f, dist + erosion) * present *
-                                   (0.6f + 0.4f * h2));
+      lets = fmaxf(lets,
+                   cirrus_smoothstep(1.05f, 0.2f, dist + erosion) * present * (0.6f + 0.4f * h2));
     }
     /* Rows smaller than a few pixels blur into their average. */
     const float rows_seen = saturatef(period / (3.0f * fp) - 1.0f);
@@ -220,6 +251,33 @@ ccl_device float cirrus_density(const ccl_global SVMNodeTexSkyCloudsData &c,
   }
 
   return saturatef(shape * resolved + average * (1.0f - resolved));
+}
+
+/* The cirrus density with Sky Loop: cross-faded with the clouds one loop of the wind back, or a
+ * sky that repeats along the wind. */
+ccl_device float cirrus_density_loop(const ccl_global SVMNodeTexSkyCloudsData &c,
+                                     float x,
+                                     float y,
+                                     const float footprint)
+{
+  const float2 shift = make_float2(c.loop_shift_x, c.loop_shift_y);
+  float w = c.loop_w;
+  if (c.loop_repeat) {
+    float2 band;
+    w = sky_loop_band(make_float2(x + c.offset_x, y + c.offset_y), 0.0f, shift, &band);
+    x += band.x;
+    y += band.y;
+    const float d = (w < 0.999f) ? cirrus_density(c, x, y, footprint) : 0.0f;
+    if (w <= 0.0f) {
+      return d;
+    }
+    return sky_loop_join(d, cirrus_density(c, x + shift.x, y + shift.y, footprint), w);
+  }
+  const float d = cirrus_density(c, x, y, footprint);
+  if (w <= 0.0f) {
+    return d;
+  }
+  return mix(d, cirrus_density(c, x + shift.x, y + shift.y, footprint), w);
 }
 
 /* Light around the clouds (XYZ radiance): the sky above them, and below them the air near the
@@ -307,16 +365,19 @@ ccl_device float3 cirrus_light(KernelGlobals kg,
  * horizon at the edge, angle from the zenith proportional to the distance from the middle. Up in
  * the image is +Y (north) and right +X, turned by the wind direction. */
 ccl_device_inline float2 cirrus_map_uv(const ccl_global SVMNodeTexSkyCloudsData &c,
-                                       float3 dir)
+                                       float3 dir,
+                                       const float2 shift)
 {
   /* Moved by the wind: the point where the ray meets the cloud layer slides along the layer,
    * then is seen from the eye again (the map shows the sky from one spot). */
-  if ((c.offset_x != 0.0f || c.offset_y != 0.0f) && c.altitude > 0.0f && dir.z > 0.0f) {
+  if ((c.offset_x + shift.x != 0.0f || c.offset_y + shift.y != 0.0f) && c.altitude > 0.0f &&
+      dir.z > 0.0f)
+  {
     const float earth = c.earth_radius;
     const float h = c.altitude;
     const float b = earth * dir.z;
     const float t = -b + sqrtf(b * b + 2.0f * earth * h + h * h);
-    float3 p = dir * t + make_float3(c.offset_x, c.offset_y, 0.0f);
+    float3 p = dir * t + make_float3(c.offset_x + shift.x, c.offset_y + shift.y, 0.0f);
     /* Back onto the layer (a sphere around the Earth's centre). */
     const float3 centre = make_float3(0.0f, 0.0f, -earth);
     p = centre + normalize(p - centre) * (earth + h);
@@ -443,7 +504,8 @@ ccl_device float sky_cirrocumulus(const ccl_global SVMNodeTexSkyCloudsData &c,
   const float op = sheet + (veil - sheet) * distant;
 
   /* Light: each cloudlet is a little dome, brighter on its sun side. */
-  const float2 sun_h = make_float2(sun_dir.x * ca + sun_dir.y * sa, -sun_dir.x * sa + sun_dir.y * ca);
+  const float2 sun_h = make_float2(sun_dir.x * ca + sun_dir.y * sa,
+                                   -sun_dir.x * sa + sun_dir.y * ca);
   const float sun_len = len(sun_h);
   if (sun_len > 1e-4f) {
     const float lit = -(off.x * sun_h.x + off.y * sun_h.y) / sun_len;
@@ -463,9 +525,11 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
                                  const float3 dir,
                                  const float3 sun_dir,
                                  const float3 sky_rgb,
-                                 const CirrusAmbient &ambient)
+                                 const CirrusAmbient &ambient,
+                                 const float2 shift)
 {
-  const float4 m = kernel_image_interp(kg, sd, c.map_id, dual2(cirrus_map_uv(c, dir)), IMAGE_MISSING_RGBA);
+  const float4 m = kernel_image_interp(
+      kg, sd, c.map_id, dual2(cirrus_map_uv(c, dir, shift)), IMAGE_MISSING_RGBA);
   /* Photos are unreliable right at the horizon (haze, land): fade out there. */
   const float horizon = cirrus_smoothstep(0.0f, 0.04f, dir.z);
   float a = cirrus_map_opacity(c, m) * horizon;
@@ -493,7 +557,8 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
       const float angle = float(i) * (M_PI_F / 3.0f) + (outer ? 0.0f : M_PI_F / 6.0f);
       const float r = outer ? radius : 0.5f * radius;
       const float3 d = normalize(dir + (tu * cosf(angle) + tv * sinf(angle)) * r);
-      const float4 ms = kernel_image_interp(kg, sd, c.map_id, dual2(cirrus_map_uv(c, d)), IMAGE_MISSING_RGBA);
+      const float4 ms = kernel_image_interp(
+          kg, sd, c.map_id, dual2(cirrus_map_uv(c, d, shift)), IMAGE_MISSING_RGBA);
       const float s = cirrus_map_opacity(c, ms) * horizon;
       const float w = outer ? 0.6f : 1.0f;
       sum += s * w;
@@ -535,8 +600,8 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
     const float footprint = t * pixel_angle / fmaxf(cos_incidence, 0.05f);
     const float ca = cosf(c.direction);
     const float sa = sinf(c.direction);
-    const float x = dir.x * t + c.offset_x;
-    const float y = dir.y * t + c.offset_y;
+    const float x = dir.x * t + c.offset_x + shift.x;
+    const float y = dir.y * t + c.offset_y + shift.y;
     const float size = 0.15f * c.scale;
     const float u = (x * ca + y * sa) / size;
     const float v = (-x * sa + y * ca) / size;
@@ -559,8 +624,8 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
     const float ca = cosf(c.direction);
     const float sa = sinf(c.direction);
     const float size = 0.3f * c.scale;
-    const float x = dir.x * t + c.offset_x;
-    const float y = dir.y * t + c.offset_y;
+    const float x = dir.x * t + c.offset_x + shift.x;
+    const float y = dir.y * t + c.offset_y + shift.y;
     const float n = cirrus_fbm(
         (x * ca + y * sa) / size, (-x * sa + y * ca) / size, 4, c.seed + 91u, footprint / size);
     /* Fray: thin the edge where the noise is low, a little wisp outward where it is high. */
@@ -599,7 +664,9 @@ ccl_device float3 sky_cirrus_map(KernelGlobals kg,
     else {
       const float3 dir_sun = normalize(dir + toward * (0.006f / toward_len));
       a_sun = cirrus_map_opacity(
-          c, kernel_image_interp(kg, sd, c.map_id, dual2(cirrus_map_uv(c, dir_sun)), IMAGE_MISSING_RGBA));
+          c,
+          kernel_image_interp(
+              kg, sd, c.map_id, dual2(cirrus_map_uv(c, dir_sun, shift)), IMAGE_MISSING_RGBA));
     }
     relief = clamp(1.0f + 2.0f * (a - a_sun), 0.6f, 1.3f);
   }
@@ -631,7 +698,23 @@ ccl_device float3 sky_cirrus(KernelGlobals kg,
   }
 
   if (c.map_id >= 0) {
-    return sky_cirrus_map(kg, sd, path_flag, c, dir, sun_dir, sky_rgb, ambient);
+    const float3 map = sky_cirrus_map(
+        kg, sd, path_flag, c, dir, sun_dir, sky_rgb, ambient, zero_float2());
+    if (c.loop_w <= 0.0f) {
+      return map;
+    }
+    /* Sky Loop: a map does not repeat, its clouds always cross-fade. */
+    return mix(map,
+               sky_cirrus_map(kg,
+                              sd,
+                              path_flag,
+                              c,
+                              dir,
+                              sun_dir,
+                              sky_rgb,
+                              ambient,
+                              make_float2(c.loop_shift_x, c.loop_shift_y)),
+               c.loop_w);
   }
 
   /* Where the view ray meets the layer: a sphere around the Earth, `altitude` above the eye. */
@@ -651,7 +734,7 @@ ccl_device float3 sky_cirrus(KernelGlobals kg,
   const bool camera = pixel_angle < 0.005f;
   const float footprint = t * pixel_angle / fmaxf(cos_incidence, 0.05f);
 
-  const float density = cirrus_density(c, lx, ly, footprint);
+  const float density = cirrus_density_loop(c, lx, ly, footprint);
   if (density <= 0.0f) {
     return sky_rgb;
   }
@@ -668,7 +751,7 @@ ccl_device float3 sky_cirrus(KernelGlobals kg,
     const float sun_h_len = len(sun_h);
     if (sun_h_len > 1e-4f) {
       const float step = 0.06f * c.scale;
-      const float toward_sun = cirrus_density(
+      const float toward_sun = cirrus_density_loop(
           c, lx + sun_h.x / sun_h_len * step, ly + sun_h.y / sun_h_len * step, footprint);
       relief = clamp(1.0f + 2.5f * (density - toward_sun), 0.55f, 1.35f);
     }

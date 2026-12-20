@@ -2451,6 +2451,30 @@ class CYCLES_WORLD_PT_night_aurora(CyclesNightSubPanel, Panel):
     settings = (("aurora_strength", "aurora_amount", "aurora_red"), ("aurora_direction", "aurora_speed"))
 
 
+class CYCLES_WORLD_PT_sky_loop(SkyButtonsPanel, Panel):
+    bl_label = "Sky Loop"
+    bl_context = "world"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.world and world_sky_node(context.world) and SkyButtonsPanel.poll(context)
+
+    def draw_header(self, context):
+        self.layout.prop(world_sky_node(context.world), "use_loop", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        sky = world_sky_node(context.world)
+        layout.active = sky.use_loop
+        layout.prop(sky, "loop_frames")
+        layout.prop(sky, "loop_wind")
+        scene = context.scene
+        start = scene.frame_start
+        layout.label(text="Frame %d is the same as frame %d" % (start + sky.loop_frames, start), icon='INFO')
+
+
 class CYCLES_WORLD_PT_volume(CyclesButtonsPanel, Panel):
     bl_label = "Volume"
     bl_translation_context = i18n_contexts.id_id
@@ -3408,6 +3432,7 @@ classes = (
     CYCLES_WORLD_PT_night_stars,
     CYCLES_WORLD_PT_night_milky_way,
     CYCLES_WORLD_PT_night_aurora,
+    CYCLES_WORLD_PT_sky_loop,
     CYCLES_WORLD_PT_volume,
     CYCLES_WORLD_PT_mist,
     CYCLES_WORLD_PT_dome_light,

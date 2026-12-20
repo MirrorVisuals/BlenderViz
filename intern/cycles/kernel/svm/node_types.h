@@ -880,6 +880,12 @@ struct SVMNodeTexSkyCloudsData {
   /* Cloud map: size of procedural cirrocumulus cells (km); the map's blue is then where they
    * are. 0: the blue is their shapes. */
   float cell_size;
+  /* BlenderViz: Sky Loop. The wind of one loop backward (km), cross-faded in by `loop_w`, or with
+   * `loop_repeat` a sky that repeats along it. */
+  float loop_shift_x;
+  float loop_shift_y;
+  float loop_w;
+  int loop_repeat;
 };
 static_assert(alignof(SVMNodeTexSkyCloudsData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCloudsData) % sizeof(uint) == 0);
@@ -946,6 +952,15 @@ struct SVMNodeTexSkyCumulusData {
   float amb_low;
   /* Cloud Shadows: the clouds seen from the shading point (the ray's origin), not the origin. */
   int use_eye;
+  /* BlenderViz: Sky Loop. The shape change across `evolve` (it goes round a circle in a loop),
+   * the lifetimes (`life_n` of them in a loop, 0: no loop, -1: a short loop, round a circle). */
+  float evolve_s;
+  float life_t;
+  float life_n;
+  float loop_shift_x;
+  float loop_shift_y;
+  float loop_w;
+  int loop_repeat;
 };
 static_assert(alignof(SVMNodeTexSkyCumulusData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCumulusData) % sizeof(uint) == 0);
@@ -999,6 +1014,8 @@ struct SVMNodeTexSkyNightData {
   float aurora_direction;
   float aurora_red;
   float aurora_time;
+  /* BlenderViz: Sky Loop, the aurora goes round a circle: its time across the way it moves. */
+  float aurora_ts;
   /* Maps of the Milky Way (equirectangular, celestial) and of the moon; -1: generated. */
   int milky_id;
   int moon_id;

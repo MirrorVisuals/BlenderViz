@@ -966,6 +966,46 @@ float2 SkyTextureNode::wind_drift(const float speed) const
   return make_float2(d * cosf(cloud_direction), d * sinf(cloud_direction));
 }
 
+/* BlenderViz: Sky Loop. Where in the loop the scene time is (0..1). */
+static float sky_loop_phase(const float time, const float period)
+{
+  return time / period - floorf(time / period);
+}
+
+/* Something moving at `rate` per second through a loop: round a circle at the same speed, back
+ * where it started after each loop (x along the way it moves, y across it). */
+static float2 sky_loop_motion(const float rate, const float time, const float period)
+{
+  const float radius = rate * period / M_2PI_F;
+  const float angle = M_2PI_F * sky_loop_phase(time, period);
+  return make_float2(radius * sinf(angle), radius * (1.0f - cosf(angle)));
+}
+
+/* The wind through a loop, for a layer moving at `speed` (m/s): where the layer is, one loop of the
+ * wind backward, and how the loop closes. */
+template<typename T>
+static void sky_loop_wind(T &data,
+                          const float speed,
+                          const float time_lapse,
+                          const float direction,
+                          const float2 offset,
+                          const float time,
+                          const float period,
+                          const bool repeat)
+{
+  const float rate = max(speed, 0.0f) * time_lapse;
+  const float2 way = make_float2(cosf(direction), sinf(direction));
+  const float u = sky_loop_phase(time, period);
+  const float2 position = (offset + way * (rate * u * period)) / 1000.0f;
+  const float2 shift = -way * (rate * period / 1000.0f);
+  data.offset_x = position.x;
+  data.offset_y = position.y;
+  data.loop_shift_x = shift.x;
+  data.loop_shift_y = shift.y;
+  data.loop_repeat = (rate > 0.0f && repeat) ? 1 : 0;
+  data.loop_w = (rate > 0.0f && !repeat) ? u * u * (3.0f - 2.0f * u) : 0.0f;
+}
+
 /* BlenderViz: the cumulus clouds (kernel/svm/sky_cumulus.h). */
 SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
 {
@@ -992,7 +1032,7 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
            &light[6],
            &light[7]);
   }
-  return SVMNodeTexSkyCumulusData{
+  SVMNodeTexSkyCumulusData data{
       .sun_x = sun[0],
       .sun_y = sun[1],
       .sun_z = sun[2],
@@ -1034,6 +1074,26 @@ SVMNodeTexSkyCumulusData SkyTextureNode::cumulus_data()
       .amb_low = light[7],
       .use_eye = use_cloud_shadows ? 1 : 0,
   };
+  data.life_t = data.evolve * 1.33f;
+  if (loop_period > 0.0f) {
+    sky_loop_wind(data,
+                  cloud_wind_speed,
+                  cloud_time_lapse,
+                  cloud_direction,
+                  make_float2(cloud_offset_x, cloud_offset_y),
+                  loop_time,
+                  loop_period,
+                  loop_wind == 1);
+    const float rate = max(cumulus_evolution, 0.0f) * cloud_time_lapse / 1200.0f;
+    const float2 evolve = sky_loop_motion(rate, loop_time, loop_period);
+    data.evolve = evolve.x;
+    data.evolve_s = evolve.y;
+    /* Whole lifetimes in a loop, or for a short loop round a circle. */
+    const float lives = 1.33f * rate * loop_period;
+    data.life_n = (lives >= 1.5f) ? roundf(lives) : -1.0f;
+    data.life_t = (lives >= 1.5f) ? sky_loop_phase(loop_time, loop_period) * data.life_n : 0.0f;
+  }
+  return data;
 }
 
 /* BlenderViz: the cirrus clouds (kernel/svm/sky_clouds.h). */
@@ -1054,7 +1114,7 @@ SVMNodeTexSkyCloudsData SkyTextureNode::clouds_data()
   const float rayleigh = air_density * 8.0f * (1.0f - expf(-h / 8.0f));
   const float mie = aerosol_density * 0.0233f * 1.2f * (1.0f - expf(-h / 1.2f));
 
-  return SVMNodeTexSkyCloudsData{
+  SVMNodeTexSkyCloudsData data{
       .sun_x = sun[0],
       .sun_y = sun[1],
       .sun_z = sun[2],
@@ -1084,6 +1144,18 @@ SVMNodeTexSkyCloudsData SkyTextureNode::clouds_data()
       .layer2 = max(cloud_density2, 0.0f),
       .cell_size = max(cloud_cell_size, 0.0f) / 1000.0f,
   };
+  if (loop_period > 0.0f) {
+    /* A map does not repeat: its clouds always cross-fade. */
+    sky_loop_wind(data,
+                  cirrus_wind_speed,
+                  cloud_time_lapse,
+                  cloud_direction,
+                  make_float2(cloud_offset_x, cloud_offset_y),
+                  loop_time,
+                  loop_period,
+                  loop_wind == 1 && cloud_handle.empty());
+  }
+  return data;
 }
 
 /* BlenderViz: the night sky (kernel/svm/sky_night.h). */
@@ -1224,6 +1296,12 @@ SVMNodeTexSkyNightData SkyTextureNode::night_data()
   n.aurora_direction = aurora_direction;
   n.aurora_red = clamp(aurora_red, 0.0f, 1.0f);
   n.aurora_time = aurora_time;
+  n.aurora_ts = 0.0f;
+  if (loop_period > 0.0f && aurora_moves) {
+    const float2 t = sky_loop_motion(max(aurora_speed, 0.0f), loop_time, loop_period);
+    n.aurora_time = t.x;
+    n.aurora_ts = t.y;
+  }
   n.milky_id = milky_map_handle.empty() ? -1 : int(milky_map_handle.kernel_id());
   n.moon_id = moon_map_handle.empty() ? -1 : int(moon_map_handle.kernel_id());
   return n;
@@ -1343,6 +1421,11 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_BOOLEAN(use_cloud_shadows, "Cloud Shadows", false);
   SOCKET_FLOAT(cumulus_evolution, "Cumulus Evolution", 0.0f);
   SOCKET_FLOAT(cloud_time, "Cloud Time", 0.0f);
+  SOCKET_FLOAT(loop_period, "Loop Period", 0.0f);
+  SOCKET_FLOAT(loop_time, "Loop Time", 0.0f);
+  SOCKET_FLOAT(cloud_time_lapse, "Cloud Time Lapse", 1.0f);
+  SOCKET_INT(loop_wind, "Loop Wind", 0);
+  SOCKET_FLOAT(aurora_speed, "Aurora Speed", 1.0f);
   /* BlenderViz: night sky. */
   SOCKET_BOOLEAN(use_night, "Use Night", false);
   SOCKET_BOOLEAN(use_stars, "Use Stars", false);

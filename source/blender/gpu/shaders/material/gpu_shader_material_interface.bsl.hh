@@ -408,6 +408,12 @@ void scene_time_uniforms([[resource_table]] KernelGlobals & /*kg*/,
 {
 }
 
+/* BlenderViz: seconds per frame. */
+float scene_frame_duration_uniform([[resource_table]] KernelGlobals & /*kg*/)
+{
+  return 1.0f / 24.0f;
+}
+
 /* Shadow Ray-cast Node. */
 
 void node_shadow_raycast_impl([[resource_table]] KernelGlobals & /*kg*/,

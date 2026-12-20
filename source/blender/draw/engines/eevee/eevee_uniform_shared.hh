@@ -54,7 +54,8 @@ struct [[host_shared]] ShadowSceneData {
 struct [[host_shared]] SceneData {
   float time;
   float frame;
-  uint _pad0;
+  /* BlenderViz: seconds per frame (Sky Loop). */
+  float frame_duration;
   uint _pad1;
 };
 

@@ -1118,6 +1118,13 @@ void scene_time_uniforms(KernelGlobals &kg, float &seconds, float &frame)
   frame = uni.uniform_buf.scene.frame;
 }
 
+/* BlenderViz: seconds per frame. */
+float scene_frame_duration_uniform(KernelGlobals &kg)
+{
+  const eevee::Uniform &uni = kg.uniforms;
+  return uni.uniform_buf.scene.frame_duration;
+}
+
 void light_iter_init(KernelGlobals &kg,
                      const ShadingData &sd,
                      eevee::light::VisibleLightIterator &iter)

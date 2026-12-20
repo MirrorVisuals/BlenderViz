@@ -34,6 +34,14 @@ struct SkyCumulus {
   /* Shape change with the scene time, and (1) clouds that form and dissolve. */
   float evolve;
   float life;
+  /* Sky Loop: the shape change across `evolve` (round a circle), the lifetimes (`life_n` of them
+   * in a loop, 0: no loop, -1: a short loop, round a circle), the wind. */
+  float evolve_s;
+  float life_t;
+  float life_n;
+  float2 loop_shift;
+  float loop_fade;
+  bool loop_repeat;
 };
 
 /* What the slow noises say about a place, the same at every height. */
@@ -49,14 +57,21 @@ struct SkyCumulusPlace {
 
 /* A noise that changes over time (`t` in lifetimes of a cloud) without moving: two noises
  * cross-faded, a new one each lifetime, kept at the same contrast. */
-float sky_cumulus_life(float x, float y, float t, uint seed)
+float sky_cumulus_life(float x, float y, float t, uint seed, float n)
 {
   float i = floor(t);
   float f = t - i;
   float w = f * f * (3.0f - 2.0f * f);
   uint k = uint(int(i));
+  uint k1 = k + 1u;
+  if (n > 0.0f) {
+    /* Sky Loop: `n` lifetimes, then the first again. */
+    k = uint(int(i - n * floor(i / n)));
+    k1 = (k + 1u) % uint(n);
+  }
+  /* The noise a lifetime fades into is the one the next starts with. */
   float n0 = sky_fbm(x, y, 2, seed + k * 131u, 1e-6f);
-  float n1 = sky_fbm(x + 3.7f, y - 1.9f, 2, seed + (k + 1u) * 131u, 1e-6f);
+  float n1 = sky_fbm(x, y, 2, seed + k1 * 131u, 1e-6f);
   return mix(n0, n1, w) / sqrt(square(1.0f - w) + w * w);
 }
 
@@ -82,29 +97,33 @@ SkyCumulusPlace sky_cumulus_place(const SkyCumulus &c, float2 p)
                (0.45f * tile);
   /* Clusters: a slow mask gathers the clouds into groups with open sky between them. */
   float gs = 8.3f * sqrt(k);
+  float2 evolve = float2(c.evolve, c.evolve_s);
+  float2 groups_move = sky_loop_move(evolve, float2(-0.4f, 0.3f));
   place.groups = saturate(
       0.5f +
-      0.6f * sky_fbm(
-                 p.x / gs - 0.4f * c.evolve, p.y / gs + 0.3f * c.evolve, 2, c.seed + 540u, 1e-6f));
+      0.6f * sky_fbm(p.x / gs + groups_move.x, p.y / gs + groups_move.y, 2, c.seed + 540u, 1e-6f));
   /* Toward Coverage 1 the groups and clear patches close up into an overcast deck. */
   place.closed = sky_smoothstep(0.85f, 1.0f, c.coverage);
   place.clusters = c.clusters * (1.0f - place.closed);
   float cov = c.coverage + place.clusters * (place.groups - 0.5f) * 1.3f;
   if (c.clusters < 1.0f) {
     /* A little more or less cloudy from region to region. */
-    float wc = sky_fbm(p.x / (4.3f * tile) + 0.3f * c.evolve,
-                       p.y / (4.3f * tile) - 0.2f * c.evolve,
-                       2,
-                       c.seed + 520u,
-                       1e-6f);
+    float2 wc_move = sky_loop_move(evolve, float2(0.3f, -0.2f));
+    float wc = sky_fbm(
+        p.x / (4.3f * tile) + wc_move.x, p.y / (4.3f * tile) + wc_move.y, 2, c.seed + 520u, 1e-6f);
     cov += 0.3f * wc * (1.0f - c.clusters) * (1.0f - place.closed);
   }
   cov = saturate(cov);
   /* With Evolution each cloud lives about 15 minutes: a mask carried with the wind, a few clouds
    * across, grows clouds in one place and dissolves them in another. */
   if (c.life > 0.0f) {
-    float lv = sky_cumulus_life(
-        p.x / (0.35f * tile), p.y / (0.35f * tile), c.evolve * 1.33f, c.seed + 560u);
+    float lx = p.x / (0.35f * tile);
+    float ly = p.y / (0.35f * tile);
+    /* A short Sky Loop (under one and a half lifetimes) goes round a circle instead. */
+    float lv = (c.life_n >= 0.0f) ?
+                   sky_cumulus_life(lx, ly, c.life_t, c.seed + 560u, c.life_n) :
+                   sky_fbm(
+                       lx + 1.33f * c.evolve, ly + 1.33f * c.evolve_s, 2, c.seed + 560u, 1e-6f);
     cov = saturate(cov + 0.55f * lv * (1.0f - place.closed));
   }
   place.coverage = cov;
@@ -158,7 +177,7 @@ float sky_cumulus_density(const SkyCumulus &c,
   /* Perlin-Worley heaps, a few hundred metres to a kilometre across. The shapes change with the
    * scene time (`evolve`): the noise slides through them upward. */
   float size = 1.6f * kv;
-  float3 q = float3(moved, p.z - c.evolve * size) / size;
+  float3 q = float3(moved + float2(c.evolve_s * size, 0.0f), p.z - c.evolve * size) / size;
   float4 s = textureLod(shapes, q, 0.0f);
   float base = saturate(sky_remap(s.x - 0.3f * (1.0f - s.y), 0.15f, 0.65f));
   /* A closed deck has no gaps between the heaps: they sit on a continuous layer. */
@@ -202,6 +221,39 @@ float sky_cumulus_distance_to(float dz, float height, float earth)
   return (-dz + sqrt(dz * dz + 4.0f * a * height)) / (2.0f * a);
 }
 
+/* The density with Sky Loop: cross-faded with the clouds one loop of the wind back, or a sky that
+ * repeats along the wind. */
+float sky_cumulus_density_loop(const SkyCumulus &c,
+                               const SkyCumulusPlace &place,
+                               sampler3D shapes,
+                               sampler2D field,
+                               float3 p,
+                               bool detail,
+                               float blur)
+{
+  if (c.loop_repeat) {
+    float2 band;
+    float s = sky_loop_band(p.xy, p.z, c.loop_shift, band);
+    float3 p0 = p + float3(band, 0.0f);
+    SkyCumulusPlace place0 = (band.x == 0.0f && band.y == 0.0f) ? place :
+                                                                  sky_cumulus_place(c, p0.xy);
+    float d = sky_cumulus_density(c, place0, shapes, field, p0, detail, blur);
+    if (s > 0.0f) {
+      float3 p1 = p0 + float3(c.loop_shift, 0.0f);
+      SkyCumulusPlace place1 = sky_cumulus_place(c, p1.xy);
+      d = sky_loop_join(d, sky_cumulus_density(c, place1, shapes, field, p1, detail, blur), s);
+    }
+    return d;
+  }
+  float d = sky_cumulus_density(c, place, shapes, field, p, detail, blur);
+  if (c.loop_fade <= 0.0f) {
+    return d;
+  }
+  float3 p1 = p + float3(c.loop_shift, 0.0f);
+  SkyCumulusPlace place1 = sky_cumulus_place(c, p1.xy);
+  return mix(d, sky_cumulus_density(c, place1, shapes, field, p1, detail, blur), c.loop_fade);
+}
+
 [[node]]
 void node_tex_sky_cumulus(float3 co,
                           float4 sky_color,
@@ -213,6 +265,7 @@ void node_tex_sky_cumulus(float3 co,
                           float4 offset,  /* And how it moves per second. */
                           float4 air,
                           float4 shape2, /* Seed, clusters, evolution per second, life. */
+                          float4 loop,   /* Length (frames), Repeating Sky. */
                           float3 ambient_above,
                           float3 ambient_below,
                           float3 to_r,
@@ -241,13 +294,30 @@ void node_tex_sky_cumulus(float3 co,
   c.thickness = shape1.y;
   c.sigma = shape1.z;
   c.tile = shape1.w;
-  c.offset = offset.xy + offset.zw * seconds;
+  float period = loop.x * scene_frame_duration_uniform(kg);
+  sky_loop_wind(offset,
+                float4(period, loop.yzw),
+                seconds,
+                c.offset,
+                c.loop_shift,
+                c.loop_fade,
+                c.loop_repeat);
   c.rayleigh = air.xyz;
   c.mie = air.w;
   c.seed = uint(int(shape2.x));
   c.clusters = shape2.y;
-  c.evolve = shape2.z * seconds;
+  float2 evolve = sky_loop_motion(shape2.z, seconds, period);
+  c.evolve = evolve.x;
+  c.evolve_s = evolve.y;
   c.life = shape2.w;
+  c.life_t = 1.33f * c.evolve;
+  c.life_n = 0.0f;
+  if (period > 0.0f) {
+    /* Whole lifetimes in a loop, or for a short loop round a circle. */
+    float lives = 1.33f * shape2.z * period;
+    c.life_n = (lives >= 1.5f) ? round(lives) : -1.0f;
+    c.life_t = (lives >= 1.5f) ? sky_loop_phase(seconds, period) * c.life_n : 0.0f;
+  }
 
   float t0 = sky_cumulus_distance_to(dir.z, c.base, c.earth);
   /* Far away the layer is a thin line in the haze. */
@@ -293,7 +363,8 @@ void node_tex_sky_cumulus(float3 co,
     p += float3(c.offset, 0.0f);
     SkyCumulusPlace place = sky_cumulus_place(c, p.xy);
     /* Edges no sharper than a step can resolve. */
-    float rho = sky_cumulus_density(c, place, shapes, field, p, camera && t < 60.0f, 0.7f * dt);
+    float rho = sky_cumulus_density_loop(
+        c, place, shapes, field, p, camera && t < 60.0f, 0.7f * dt);
     if (rho < 1e-3f) {
       continue;
     }
@@ -306,7 +377,7 @@ void node_tex_sky_cumulus(float3 co,
       float ld = 0.015f + 1.985f * f * f;
       float3 q = p + light_dir * ld;
       SkyCumulusPlace q_place = sky_cumulus_place(c, q.xy);
-      od += sky_cumulus_density(
+      od += sky_cumulus_density_loop(
                 c, q_place, shapes, field, q, camera && j < 2 && t < 30.0f, 0.5f * (ld - prev)) *
             c.sigma * (ld - prev);
       prev = ld;
@@ -330,9 +401,9 @@ void node_tex_sky_cumulus(float3 co,
     float3 up1 = p + float3(0.0f, 0.0f, 0.12f);
     float3 up2 = p + float3(0.0f, 0.0f, 0.45f);
     float3 down = p - float3(0.0f, 0.0f, 0.15f);
-    float od_up = sky_cumulus_density(c, place, shapes, field, up1, false, 0.05f) * 0.2f;
-    od_up += sky_cumulus_density(c, place, shapes, field, up2, false, 0.1f) * 0.5f;
-    float od_down = sky_cumulus_density(c, place, shapes, field, down, false, 0.05f) * 0.25f;
+    float od_up = sky_cumulus_density_loop(c, place, shapes, field, up1, false, 0.05f) * 0.2f;
+    od_up += sky_cumulus_density_loop(c, place, shapes, field, up2, false, 0.1f) * 0.5f;
+    float od_down = sky_cumulus_density_loop(c, place, shapes, field, down, false, 0.05f) * 0.25f;
     float occ_up = 0.1f + 0.9f * exp(-0.2f * od_up * c.sigma);
     float occ_down = 0.25f + 0.75f * exp(-0.12f * od_down * c.sigma);
     float3 amb = amb_top * ((0.45f + 0.55f * hn) * occ_up) +

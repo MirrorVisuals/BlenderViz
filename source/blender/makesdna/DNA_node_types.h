@@ -2718,7 +2718,11 @@ struct NodeTexSky {
   /** The cumulus seen from each point of the scene: they cast shadows on it (and shift with
    * the camera). */
   char use_cloud_shadows = 0;
-  char _pad_wind[3] = {};
+  /** BlenderViz: the clouds and the aurora come back to where they were every `loop_frames`
+   * frames; the wind by a cross-fade (0) or a sky that repeats along it (1). */
+  char use_loop = 0;
+  char loop_wind = 0;
+  char _pad_wind[1] = {};
   /** BlenderViz: night sky (Single and Multiple Scattering). */
   char use_night = 0;
   char use_night_sun_down = 0;
@@ -2746,7 +2750,7 @@ struct NodeTexSky {
   float aurora_red = 0;
   float aurora_speed = 0;
   float night_glow = 0;
-  char _pad_night2[4] = {};
+  int loop_frames = 0;
 };
 
 struct NodeTexImage {

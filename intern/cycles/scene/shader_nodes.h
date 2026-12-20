@@ -232,6 +232,12 @@ class SkyTextureNode : public TextureNode {
   NODE_SOCKET_API(bool, use_cloud_shadows)
   NODE_SOCKET_API(float, cumulus_evolution)
   NODE_SOCKET_API(float, cloud_time)
+  /* BlenderViz: the loop (s, 0: none), the scene time (s), time lapse and how the wind loops. */
+  NODE_SOCKET_API(float, loop_period)
+  NODE_SOCKET_API(float, loop_time)
+  NODE_SOCKET_API(float, cloud_time_lapse)
+  NODE_SOCKET_API(int, loop_wind)
+  NODE_SOCKET_API(float, aurora_speed)
   /* BlenderViz: night sky (kernel/svm/sky_night.h). */
   NODE_SOCKET_API(bool, use_night)
   NODE_SOCKET_API(bool, use_stars)

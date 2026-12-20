@@ -26,6 +26,11 @@ struct SkyCirrus {
   float dapple;
   float comb;
   float2 offset;
+  /* Sky Loop: one loop of the wind backward, cross-faded in by `loop_fade`, or a sky that repeats
+   * along it. */
+  float2 loop_shift;
+  float loop_fade;
+  bool loop_repeat;
   /* Optical depth of the air between the eye and the clouds (straight up), and the part of the
    * sky's light that comes from there. */
   float3 extinction;
@@ -244,6 +249,32 @@ float sky_cirrus_layer_noise(const SkyCirrus &c, float3 dir, float size, float p
   return sky_fbm((x * ca + y * sa) / size, (-x * sa + y * ca) / size, 4, seed, footprint / size);
 }
 
+/* The density with Sky Loop: cross-faded with the clouds one loop of the wind back, or a sky that
+ * repeats along the wind. */
+float sky_cirrus_density_loop(const SkyCirrus &c, float px, float py, float footprint)
+{
+  float w = c.loop_fade;
+  float x = px;
+  float y = py;
+  if (c.loop_repeat) {
+    float2 band;
+    w = sky_loop_band(float2(x, y) + c.offset, 0.0f, c.loop_shift, band);
+    x += band.x;
+    y += band.y;
+    float d = (w < 0.999f) ? sky_cirrus_density(c, x, y, footprint) : 0.0f;
+    if (w <= 0.0f) {
+      return d;
+    }
+    return sky_loop_join(
+        d, sky_cirrus_density(c, x + c.loop_shift.x, y + c.loop_shift.y, footprint), w);
+  }
+  float d = sky_cirrus_density(c, x, y, footprint);
+  if (w <= 0.0f) {
+    return d;
+  }
+  return mix(d, sky_cirrus_density(c, x + c.loop_shift.x, y + c.loop_shift.y, footprint), w);
+}
+
 SkyCirrus sky_cirrus_settings(float4 sun,
                               float4 shape1,
                               float4 shape2,
@@ -251,6 +282,8 @@ SkyCirrus sky_cirrus_settings(float4 sun,
                               float4 air,
                               float4 map1,
                               float edge_detail,
+                              float4 loop,
+                              [[resource_table]] KernelGlobals &kg,
                               float seconds)
 {
   SkyCirrus c;
@@ -264,7 +297,8 @@ SkyCirrus sky_cirrus_settings(float4 sun,
   c.turbulence = shape2.y;
   c.dapple = shape2.z;
   c.comb = shape2.w;
-  c.offset = offset.xy + offset.zw * seconds;
+  float4 loop_seconds = float4(loop.x * scene_frame_duration_uniform(kg), loop.yzw);
+  sky_loop_wind(offset, loop_seconds, seconds, c.offset, c.loop_shift, c.loop_fade, c.loop_repeat);
   c.extinction = air.xyz;
   c.below = air.w;
   c.seed = uint(int(map1.x));
@@ -286,6 +320,7 @@ void node_tex_sky_cirrus(float3 co,
                          float4 air,
                          float4 map1,
                          float edge_detail,
+                         float4 loop, /* length (frames), Repeating Sky */
                          float3 ambient_above,
                          float3 ambient_below,
                          float3 to_r,
@@ -303,12 +338,13 @@ void node_tex_sky_cirrus(float3 co,
   float seconds = 0.0f;
   float frame = 0.0f;
   scene_time_uniforms(kg, seconds, frame);
-  SkyCirrus c = sky_cirrus_settings(sun, shape1, shape2, offset, air, map1, edge_detail, seconds);
+  SkyCirrus c = sky_cirrus_settings(
+      sun, shape1, shape2, offset, air, map1, edge_detail, loop, kg, seconds);
 
   float t = sky_cirrus_distance(c, dir);
   float cos_incidence = (c.earth * dir.z + t) / (c.earth + c.altitude);
   float footprint = t * pixel / max(cos_incidence, 0.05f);
-  float density = sky_cirrus_density(c, dir.x * t, dir.y * t, footprint);
+  float density = sky_cirrus_density_loop(c, dir.x * t, dir.y * t, footprint);
   if (density <= 0.0f) {
     return;
   }
@@ -323,7 +359,7 @@ void node_tex_sky_cirrus(float3 co,
   float sun_len = length(light_dir.xy);
   if (pixel < 0.005f && sun_len > 1e-4f) {
     float2 to_sun = light_dir.xy * (0.06f * c.scale / sun_len);
-    float toward_sun = sky_cirrus_density(
+    float toward_sun = sky_cirrus_density_loop(
         c, dir.x * t + to_sun.x, dir.y * t + to_sun.y, footprint);
     relief = clamp(1.0f + 2.5f * (density - toward_sun), 0.55f, 1.35f);
   }
@@ -343,37 +379,19 @@ void node_tex_sky_cirrus(float3 co,
 
 /* Clouds from a cloud map, made from a photo of real clouds: their shapes (with the perspective of
  * the photo), lit by this sky's sun. */
-[[node]]
-void node_tex_sky_cirrus_map(float3 co,
-                             float4 sky_color,
-                             float3 light_dir,
-                             float4 sun,
-                             float4 shape1,
-                             float4 shape2,
-                             float4 offset,
-                             float4 air,
-                             float4 map1,
-                             float edge_detail,
-                             float3 ambient_above,
-                             float3 ambient_below,
-                             float3 to_r,
-                             float3 to_g,
-                             float3 to_b,
-                             sampler2D cloud_map,
-                             [[resource_table]] KernelGlobals &kg,
-                             float4 &color)
+/* The clouds of a cloud map seen in `dir`. */
+float3 sky_cirrus_map_shade(const SkyCirrus &c,
+                            float3 dir,
+                            float pixel,
+                            float4 sky_color,
+                            float3 light_dir,
+                            float3 ambient_above,
+                            float3 ambient_below,
+                            float3 to_r,
+                            float3 to_g,
+                            float3 to_b,
+                            sampler2D cloud_map)
 {
-  color = sky_color;
-  float3 dir = normalize(co);
-  float pixel = clamp(sky_pixel_size(dir), 1e-5f, 0.05f);
-  if (dir.z <= 1e-4f) {
-    return;
-  }
-  float seconds = 0.0f;
-  float frame = 0.0f;
-  scene_time_uniforms(kg, seconds, frame);
-  SkyCirrus c = sky_cirrus_settings(sun, shape1, shape2, offset, air, map1, edge_detail, seconds);
-
   float4 m = textureLod(cloud_map, sky_cirrus_map_uv(c, dir), 0.0f);
   /* Photos are unreliable right at the horizon (haze, land): fade out there. */
   float horizon = sky_smoothstep(0.0f, 0.04f, dir.z);
@@ -424,7 +442,7 @@ void node_tex_sky_cirrus_map(float3 co,
     slope *= 1.0f / (3.0f * radius);
   }
   if (a <= 0.0f && edge <= 0.0f) {
-    return;
+    return sky_color.rgb;
   }
 
   /* Detail finer than the photo: noise that thins the clouds and varies their thickness, never
@@ -442,7 +460,7 @@ void node_tex_sky_cirrus_map(float3 co,
                  0.6f * c.edge_detail * edge * max(n, 0.0f) * (1.0f - a));
   }
   if (a <= 0.0f) {
-    return;
+    return sky_color.rgb;
   }
 
   float tau = -log(max(1.0f - a, 1e-4f));
@@ -471,16 +489,80 @@ void node_tex_sky_cirrus_map(float3 co,
     /* Square root: the sunlight takes the relief squared, the photo's shading not. */
     relief *= sqrt(clamp(1.0f + c.map_shading * (2.0f * shade - 1.0f), 0.3f, 2.0f));
   }
-  color.rgb = sky_cirrus_light(c,
-                               dir,
-                               light_dir,
-                               sky_color.rgb,
-                               ambient_above,
-                               ambient_below,
-                               to_r,
-                               to_g,
-                               to_b,
-                               alpha,
-                               tau,
-                               relief);
+  return sky_cirrus_light(c,
+                          dir,
+                          light_dir,
+                          sky_color.rgb,
+                          ambient_above,
+                          ambient_below,
+                          to_r,
+                          to_g,
+                          to_b,
+                          alpha,
+                          tau,
+                          relief);
+}
+
+[[node]]
+void node_tex_sky_cirrus_map(float3 co,
+                             float4 sky_color,
+                             float3 light_dir,
+                             float4 sun,
+                             float4 shape1,
+                             float4 shape2,
+                             float4 offset,
+                             float4 air,
+                             float4 map1,
+                             float edge_detail,
+                             float4 loop, /* length (frames), Repeating Sky */
+                             float3 ambient_above,
+                             float3 ambient_below,
+                             float3 to_r,
+                             float3 to_g,
+                             float3 to_b,
+                             sampler2D cloud_map,
+                             [[resource_table]] KernelGlobals &kg,
+                             float4 &color)
+{
+  color = sky_color;
+  float3 dir = normalize(co);
+  float pixel = clamp(sky_pixel_size(dir), 1e-5f, 0.05f);
+  if (dir.z <= 1e-4f) {
+    return;
+  }
+  float seconds = 0.0f;
+  float frame = 0.0f;
+  scene_time_uniforms(kg, seconds, frame);
+  SkyCirrus c = sky_cirrus_settings(
+      sun, shape1, shape2, offset, air, map1, edge_detail, loop, kg, seconds);
+
+  color.rgb = sky_cirrus_map_shade(c,
+                                   dir,
+                                   pixel,
+                                   sky_color,
+                                   light_dir,
+                                   ambient_above,
+                                   ambient_below,
+                                   to_r,
+                                   to_g,
+                                   to_b,
+                                   cloud_map);
+  if (c.loop_fade > 0.0f) {
+    /* Sky Loop: a map does not repeat, its clouds always cross-fade. */
+    SkyCirrus back = c;
+    back.offset += c.loop_shift;
+    color.rgb = mix(color.rgb,
+                    sky_cirrus_map_shade(back,
+                                         dir,
+                                         pixel,
+                                         sky_color,
+                                         light_dir,
+                                         ambient_above,
+                                         ambient_below,
+                                         to_r,
+                                         to_g,
+                                         to_b,
+                                         cloud_map),
+                    c.loop_fade);
+  }
 }

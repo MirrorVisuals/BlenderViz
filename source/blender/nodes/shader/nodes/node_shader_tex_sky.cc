@@ -237,6 +237,7 @@ static void node_shader_init_tex_sky(bNodeTree * /*ntree*/, bNode *node)
   tex->aurora_red = 0.5f;
   tex->aurora_speed = 1.0f;
   tex->night_glow = 1.0f;
+  tex->loop_frames = 250;
   node->storage = tex;
 }
 
