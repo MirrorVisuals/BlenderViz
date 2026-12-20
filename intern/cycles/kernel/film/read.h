@@ -395,7 +395,13 @@ ccl_device_inline void film_get_pass_pixel_combined(
   float3 color = make_float3(in[0], in[1], in[2]);
 
   /* Light Mix: the combined pass has every light group once, add each again with its weight minus
-   * one. Light group passes are filtered and scaled as the combined pass. */
+   * one. Light group passes are filtered and scaled as the combined pass.
+   *
+   * When the combined pass is denoised and the light groups are not, they do not match exactly:
+   * there can be less light in the combined pass than in the light groups. Then scale the groups
+   * down to it, or dimming a strong light leaves black or colored pixels (negative light). */
+  const float3 combined = color;
+  float3 groups_sum = zero_float3();
   for (int i = 0; i < kfilm_convert->light_mix_num; i++) {
     const int offset = kfilm_convert->light_mix_offset[i];
     if (offset == PASS_UNUSED) {
@@ -405,7 +411,23 @@ ccl_device_inline void film_get_pass_pixel_combined(
     const float3 weight = make_float3(kfilm_convert->light_mix_weight[i * 3 + 0],
                                       kfilm_convert->light_mix_weight[i * 3 + 1],
                                       kfilm_convert->light_mix_weight[i * 3 + 2]);
-    color += (weight - one_float3()) * make_float3(in_group[0], in_group[1], in_group[2]);
+    const float3 group = make_float3(in_group[0], in_group[1], in_group[2]);
+    color += (weight - one_float3()) * group;
+    groups_sum += group;
+  }
+  if (kfilm_convert->light_mix_num > 0) {
+    /* With `groups_sum` more than `combined`: the mix of the groups, scaled to the light there is.
+     * `color - combined + groups_sum` is the sum of the weighted groups. */
+    const float3 mixed = color - combined + groups_sum;
+    if (combined.x >= 0.0f && groups_sum.x > combined.x) {
+      color.x = mixed.x * (combined.x / groups_sum.x);
+    }
+    if (combined.y >= 0.0f && groups_sum.y > combined.y) {
+      color.y = mixed.y * (combined.y / groups_sum.y);
+    }
+    if (combined.z >= 0.0f && groups_sum.z > combined.z) {
+      color.z = mixed.z * (combined.z / groups_sum.z);
+    }
   }
   color *= scale_exposure;
 

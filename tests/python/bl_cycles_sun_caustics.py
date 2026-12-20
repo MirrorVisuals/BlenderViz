@@ -150,6 +150,42 @@ water.hide_render = False
 check(point_mean < 0.05 * point_lit, "a point light is still shadowed by the water (%.4f of %.4f)" %
       (point_mean, point_lit))
 
+print("Seen through the water, with a bright sun")
+point.hide_render = True
+sun.hide_render = False
+water.visible_camera = True
+# Through the water to the floor, without light that bounces between them.
+scene.cycles.max_bounces = 1
+sun_data.energy = 600.0
+scene.cycles.sample_clamp_indirect = 0.0
+bright, bright_spread = render("bright_no_clamp")
+scene.cycles.sample_clamp_indirect = 10.0
+clamped, clamped_spread = render("bright_clamp")
+check(bright_spread > 0.15 * bright, "the pattern is seen through the water (spread %.2f of %.2f)" %
+      (bright_spread, bright))
+check(clamped_spread > 0.9 * bright_spread and clamped > 0.9 * bright,
+      "Clamp Indirect does not cut it off (spread %.2f of %.2f)" % (clamped_spread, clamped))
+
+print("Moving water with motion blur")
+sun_data.energy = 3.0
+water.visible_camera = False
+scene.cycles.max_bounces = 0
+still, still_spread = render("still")
+water.shape_key_add(name="Basis")
+key = water.shape_key_add(name="Wave")
+for v in key.data:
+    v.co.z *= 1.02
+key.value = 0.0
+key.keyframe_insert("value", frame=0)
+key.value = 1.0
+key.keyframe_insert("value", frame=2)
+scene.frame_set(1)
+scene.render.use_motion_blur = True
+moving, moving_spread = render("moving")
+check(moving_spread > 0.8 * still_spread and 0.9 * still < moving < 1.1 * still,
+      "the pattern stays (spread %.4f of %.4f, still %.4f)" % (moving_spread, moving, still_spread))
+scene.render.use_motion_blur = False
+
 if failures:
     print("\n%d FAILED:" % len(failures))
     for f in failures:

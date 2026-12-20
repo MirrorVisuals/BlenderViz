@@ -309,6 +309,9 @@ enum PathRayFlag : uint32_t {
   PATH_RAY_SECTION_CAP = (1U << 28U),
   /* Sections: the ray (or shadow ray) starts on the cap of a section. */
   PATH_RAY_SECTION_FROM_CAP = (1U << 29U),
+
+  /* Sun Caustics: the shadow ray went through a Sun Caustics surface. */
+  PATH_RAY_SHADOW_SUN_CAUSTICS = (1U << 30U),
 };
 
 // 8bit enum, just in case we need to move more variables in it

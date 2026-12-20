@@ -1497,11 +1497,25 @@ bool RE_render_result_light_mix(RenderResult *rr, const Scene *scene, const bool
         for (const int64_t i : range) {
           float *out = pixels + i * 4;
           copy_v4_v4(out, base + i * 4);
-          for (const Group &group : groups) {
-            const float *in = group.pixels + i * group.channels;
-            out[0] += (group.weight[0] - 1.0f) * in[0];
-            out[1] += (group.weight[1] - 1.0f) * in[1];
-            out[2] += (group.weight[2] - 1.0f) * in[2];
+          /* The light groups are denoised on their own (or not at all), so they do not match the
+           * denoised Combined pass exactly: it can have less light than the groups. Then scale
+           * the groups down to it, or dimming a strong light leaves black or colored pixels
+           * (negative light). */
+          for (int c = 0; c < 3; c++) {
+            const float combined = out[c];
+            float groups_sum = 0.0f;
+            float mixed = 0.0f;
+            for (const Group &group : groups) {
+              const float in = group.pixels[i * group.channels + c];
+              groups_sum += in;
+              mixed += group.weight[c] * in;
+            }
+            if (combined >= 0.0f && groups_sum > combined) {
+              out[c] = mixed * (combined / groups_sum);
+            }
+            else {
+              out[c] = combined + (mixed - groups_sum);
+            }
           }
         }
       });

@@ -112,7 +112,12 @@ ccl_device_inline float3 sun_caustics_normal(KernelGlobals kg,
                                                const float v,
                                                const float3 L)
 {
-  float3 N = triangle_smooth_normal(kg, sd->Ng, sd->object, sd->object_flag, sd->prim, u, v);
+  /* Deforming water with motion blur: the normals at the time of the ray. */
+  float3 N = (sd->type == PRIMITIVE_MOTION_TRIANGLE) ?
+                 motion_triangle_smooth_normal(
+                     kg, sd->Ng, sd->object, sd->prim, u, v, sd->time) :
+                 triangle_smooth_normal(
+                     kg, sd->Ng, sd->object, sd->object_flag, sd->prim, u, v);
   if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
     object_normal_transform(kg, sd, &N);
   }
@@ -145,7 +150,7 @@ ccl_device float sun_caustics_focus(KernelGlobals kg,
                                       const float height,
                                       const float eta)
 {
-  if (sd->type != PRIMITIVE_TRIANGLE || !(sd->shader & SHADER_SMOOTH_NORMAL)) {
+  if (!(sd->type & PRIMITIVE_TRIANGLE) || !(sd->shader & SHADER_SMOOTH_NORMAL)) {
     return 1.0f;
   }
 
@@ -288,6 +293,9 @@ ccl_device_inline TransparentShadowEvalResult integrate_transparent_surface_shad
   /* Compute transparency from closures. */
   /* Sun Caustics: the light that the surface refracts, instead of its shadow. */
   const float caustics = sun_caustics_transmission(kg, shadow_sd, &ray, isect.t);
+  if (caustics >= 0.0f) {
+    INTEGRATOR_STATE_WRITE(state, shadow_path, flag) |= PATH_RAY_SHADOW_SUN_CAUSTICS;
+  }
   const Spectrum transparency = (caustics >= 0.0f) ?
                                     make_spectrum(caustics) :
                                     surface_shader_transparency(shadow_sd);

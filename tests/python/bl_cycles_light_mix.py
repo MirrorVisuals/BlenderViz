@@ -253,6 +253,20 @@ if getattr(bpy.app.build_options, "openimagedenoise", True):
     clean = roughness(result_pixels("denoise_on"), size)
     check(clean < noisy * 0.8, "a render with it on mixes clean light groups (%.4f < %.4f)" % (clean, noisy))
 
+    # The denoised Combined pass and the light groups do not match exactly: dimming the strong
+    # light must not leave negative (black or colored) pixels.
+    for use_denoise in (False, True):
+        reset()
+        view_layer.use_light_mix_denoise = use_denoise
+        bpy.ops.render.render()
+        group_a.mix_exposure = -6.0
+        group_b.mix_exposure = -6.0
+        px = result_pixels("denoise_dim_%d" % use_denoise)
+        lowest = min(min(px[i:i + 3]) for i in range(0, len(px), 4))
+        check(lowest >= 0.0, "dimmed lights leave no negative pixels, Denoise Light Groups %s (lowest %.4f)" %
+              ("on" if use_denoise else "off", lowest))
+    reset()
+
     view_layer.use_light_mix_denoise = False
     bpy.data.objects.remove(occluder)
     for name in ("A", "B"):

@@ -499,10 +499,19 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
 {
   /* The throughput for shadow paths already contains the light shader evaluation. */
   Spectrum contribution = INTEGRATOR_STATE(state, shadow_path, throughput);
-  film_clamp_light(kg,
-                   &contribution,
-                   INTEGRATOR_STATE(state, shadow_path, bounce),
-                   INTEGRATOR_STATE(state, shadow_path, camera_weight));
+  int clamp_bounce = INTEGRATOR_STATE(state, shadow_path, bounce);
+  if ((INTEGRATOR_STATE(state, shadow_path, flag) & PATH_RAY_SHADOW_SUN_CAUSTICS) &&
+      INTEGRATOR_STATE(state, shadow_path, diffuse_bounce) == 0 &&
+      INTEGRATOR_STATE(state, shadow_path, glossy_bounce) == 0 &&
+      !(INTEGRATOR_STATE(state, shadow_path, flag) & PATH_RAY_DIFFUSE_ANCESTOR) &&
+      !(INTEGRATOR_STATE(state, shadow_path, visibility) & PATH_RAY_VISIBILITY_VOLUME_SCATTER))
+  {
+    /* Sun Caustics seen through the water: the light of the sun, without noise. Clamp it as direct
+     * light, the indirect clamp would cut the pattern off with the bright sun of the sky. */
+    clamp_bounce = 0;
+  }
+  film_clamp_light(
+      kg, &contribution, clamp_bounce, INTEGRATOR_STATE(state, shadow_path, camera_weight));
 
   ccl_global float *buffer = film_pass_pixel_render_buffer_shadow(kg, state, render_buffer);
 
