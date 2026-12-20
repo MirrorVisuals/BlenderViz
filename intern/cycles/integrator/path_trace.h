@@ -122,6 +122,9 @@ class PathTrace {
   bool set_light_mix(const LightMix &light_mix);
   LightMix get_light_mix() const;
 
+  /* True for the viewport, where the Light Mix is applied before denoising. */
+  bool use_denoised_light_mix() const;
+
   /* Update the display from the render buffers as they are, without rendering, for example after
    * the Light Mix changed. To be called from the thread that renders, between renders. */
   void refresh_display();
@@ -309,6 +312,8 @@ class PathTrace {
   mutable thread_mutex light_mix_mutex_;
   LightMix light_mix_;
   LightMix light_mix_display_;
+  /* Light Mix which is in the denoised combined pass. */
+  LightMix light_mix_denoised_;
 
 #if defined(WITH_PATH_GUIDING)
   /* Guiding related attributes */

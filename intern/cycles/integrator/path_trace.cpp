@@ -670,6 +670,12 @@ void PathTrace::denoise(const RenderWork &render_work)
 
   const double start_time = time_dt();
 
+  /* In the viewport the Light Mix is applied before denoising: the light groups are not denoised,
+   * mixing them with the denoised image would bring their noise back. Final renders keep the
+   * denoised pass as rendered, the mix is applied to the render result. */
+  const LightMix light_mix = use_denoised_light_mix() ? get_light_mix() : LightMix();
+  denoiser_->set_light_mix(light_mix);
+
   RenderBuffers *buffer_to_denoise = nullptr;
   bool allow_inplace_modification = false;
 
@@ -706,6 +712,7 @@ void PathTrace::denoise(const RenderWork &render_work)
                                 device_scene_->data.integrator.pixel_jitter))
   {
     render_state_.has_denoised_result = true;
+    light_mix_denoised_ = light_mix;
   }
 
   render_scheduler_.report_denoise_time(render_work, time_dt() - start_time);
@@ -792,6 +799,11 @@ LightMix PathTrace::get_light_mix() const
   return light_mix_;
 }
 
+bool PathTrace::use_denoised_light_mix() const
+{
+  return display_ && !output_driver_;
+}
+
 void PathTrace::refresh_display()
 {
   if (get_num_samples_in_buffer() == 0) {
@@ -815,6 +827,18 @@ void PathTrace::update_display(const RenderWork &render_work)
   {
     const thread_scoped_lock lock(light_mix_mutex_);
     light_mix_display_ = light_mix_;
+  }
+  if (use_denoised_light_mix() && render_work.display.use_denoised_result &&
+      has_denoised_result())
+  {
+    if (light_mix_denoised_ != light_mix_display_) {
+      /* The mix changed since the image was denoised. */
+      RenderWork denoise_work = render_work;
+      denoise_work.tile.denoise = true;
+      denoise(denoise_work);
+    }
+    /* Already in the denoised pass. */
+    light_mix_display_ = LightMix();
   }
   for (auto &&path_trace_work : path_trace_works_) {
     path_trace_work->set_light_mix(&light_mix_display_);

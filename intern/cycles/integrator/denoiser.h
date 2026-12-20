@@ -11,6 +11,7 @@
 
 #include "device/denoise.h"
 #include "device/device.h"
+#include "integrator/light_mix.h"
 #include "util/unique_ptr.h"
 
 CCL_NAMESPACE_BEGIN
@@ -112,6 +113,17 @@ class Denoiser {
    *   and access to this device happen. */
   Device *get_denoiser_device() const;
 
+  /* Light Mix to apply to the noisy combined pass before it is denoised, so that the denoised
+   * combined pass has the mix. Empty to denoise the combined pass as rendered. */
+  void set_light_mix(const LightMix &light_mix)
+  {
+    light_mix_ = light_mix;
+  }
+  const LightMix &get_light_mix() const
+  {
+    return light_mix_;
+  }
+
   std::function<bool(void)> is_cancelled_cb;
 
   bool is_cancelled() const
@@ -133,6 +145,7 @@ class Denoiser {
   Device *denoiser_device_;
   bool denoise_kernels_are_loaded_;
   DenoiseParams params_;
+  LightMix light_mix_;
 };
 
 CCL_NAMESPACE_END

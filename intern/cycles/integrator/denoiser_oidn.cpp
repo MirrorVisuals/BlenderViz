@@ -249,17 +249,20 @@ class OIDNDenoiseContext {
   OIDNPass read_input_pass(OIDNPass &oidn_input_pass, const OIDNPass &oidn_output_pass)
   {
     const bool use_compositing = oidn_input_pass.use_compositing;
+    const bool use_light_mix = is_light_mix_used(oidn_input_pass);
 
     /* Simple case: no compositing is involved, no scaling is needed.
      * The pass pixels will be referenced as-is, without extra processing. */
-    if (!use_compositing && !is_pass_scale_needed(oidn_input_pass)) {
+    if (!use_compositing && !use_light_mix && !is_pass_scale_needed(oidn_input_pass)) {
       return oidn_input_pass;
     }
 
     float *buffer_data = render_buffers_->buffer.data();
     float *pass_data = buffer_data + oidn_output_pass.offset;
 
-    PassAccessor::Destination destination(pass_data, 3);
+    /* The Light Mix is applied when reading the combined pass with its alpha. The alpha of the
+     * output is written after denoising. */
+    PassAccessor::Destination destination(pass_data, use_light_mix ? 4 : 3);
     destination.pixel_stride = buffer_params_.pass_stride;
 
     read_pass_pixels(oidn_input_pass, destination);
@@ -277,6 +280,9 @@ class OIDNDenoiseContext {
     pass_access_info.type = oidn_pass.type;
     pass_access_info.mode = oidn_pass.mode;
     pass_access_info.offset = oidn_pass.offset;
+    if (is_light_mix_used(oidn_pass)) {
+      pass_access_info.light_mix = &denoiser_->get_light_mix();
+    }
 
     /* Denoiser operates on passes which are used to calculate the approximation, and is never used
      * on the approximation. The latter is not even possible because OIDN does not support
@@ -442,7 +448,8 @@ class OIDNDenoiseContext {
     float *buffer_data = render_buffers_->buffer.data();
 
     const bool has_pass_sample_count = (pass_sample_count_ != PASS_UNUSED);
-    const bool need_scale = has_pass_sample_count || oidn_input_pass.use_compositing;
+    const bool need_scale = has_pass_sample_count || oidn_input_pass.use_compositing ||
+                            is_light_mix_used(oidn_input_pass);
 
     for (int y = 0; y < height; ++y) {
       float *buffer_row = buffer_data + buffer_offset + y * row_stride;
@@ -477,6 +484,11 @@ class OIDNDenoiseContext {
         }
       }
     }
+  }
+
+  bool is_light_mix_used(const OIDNPass &oidn_pass) const
+  {
+    return oidn_pass.type == PASS_COMBINED && !denoiser_->get_light_mix().empty();
   }
 
   bool is_pass_scale_needed(OIDNPass &oidn_pass) const
