@@ -5,7 +5,8 @@
 #pragma once
 
 /* BlenderViz: the night sky of the Sky Texture: stars, the Milky Way, the moon and the aurora,
- * behind the clouds. Everything is generated, there are no images.
+ * behind the clouds. The Milky Way and the face of the moon are maps (or generated, without the
+ * files), the rest is generated.
  *
  * Small sharp things (stars, the face of the moon) are only there for rays that look straight at
  * the sky (camera, mirrors, clear glass: #PATH_RAY_MIS_SKIP). For the light the sky casts, the
@@ -149,8 +150,29 @@ ccl_device float4 night_milky_way(const float3 q)
   return make_float4(color, clamp((0.6f * band + 0.4f * wide) * through, 0.0f, 1.0f));
 }
 
-ccl_device_inline float moon_mare(
-    const float3 p, const float lat, const float lon, const float radius)
+/* The same from the map of the real one. */
+ccl_device float4 night_milky_way_map(KernelGlobals kg,
+                                      ccl_private ShaderData *sd,
+                                      const int map_id,
+                                      const float3 q)
+{
+  /* From galactic to celestial coordinates (J2000), which the map is in: its middle is at right
+   * ascension 0, which increases to the left. */
+  const float3 e = make_float3(-0.0548756f, -0.8734371f, -0.4838350f) * q.x +
+                   make_float3(0.4941094f, -0.4448296f, 0.7469822f) * q.y +
+                   make_float3(-0.8676661f, -0.1980764f, 0.4559838f) * q.z;
+  const float2 uv = make_float2(fractf(0.5f - atan2f(e.y, e.x) * M_1_2PI_F),
+                                0.5f + safe_asinf(e.z) * M_1_PI_F);
+  const float3 c = max(
+      make_float3(kernel_image_interp(kg, sd, uint(map_id), dual2(uv), IMAGE_MISSING_RGBA)),
+      zero_float3());
+  return make_float4(c * 3.4f, cirrus_smoothstep(0.02f, 0.12f, c.y));
+}
+
+ccl_device_inline float moon_mare(const float3 p,
+                                  const float lat,
+                                  const float lon,
+                                  const float radius)
 {
   const float3 c = make_float3(cosf(lat) * sinf(lon), sinf(lat), cosf(lat) * cosf(lon));
   const float d = len(p - c) / radius;
@@ -179,39 +201,58 @@ ccl_device_inline float moon_rays(const float3 p,
 
 /* The face of the moon, at `u`, `v` (-1..1 across the disc, v up): how bright it is, lit from
  * `light` (z to the viewer). */
-ccl_device float night_moon_face(const float u, const float v, const float3 light)
+ccl_device float3 night_moon_face(KernelGlobals kg,
+                                  ccl_private ShaderData *sd,
+                                  const int map_id,
+                                  const float u,
+                                  const float v,
+                                  const float3 light)
 {
   const float z = sqrtf(fmaxf(1.0f - u * u - v * v, 0.0f));
   const float3 p = make_float3(u, v, z);
-  const float3 warp = make_float3(noise_fbm(p * 3.1f, 6.0f, 0.68f, 2.0f, true) - 0.5f,
-                                  noise_fbm(p * 3.1f + 7.0f, 6.0f, 0.68f, 2.0f, true) - 0.5f,
-                                  0.0f);
-  const float3 m = p + warp * 0.75f;
+  float3 color = one_float3();
+  float mare = 0.0f;
+  float albedo = 1.0f;
+  if (map_id >= 0) {
+    const float2 uv = make_float2(0.5f + atan2f(p.x, p.z) * M_1_2PI_F,
+                                  0.5f + safe_asinf(p.y) * M_1_PI_F);
+    color = color_srgb_to_linear_v3(saturate(
+        make_float3(kernel_image_interp(kg, sd, uint(map_id), dual2(uv), IMAGE_MISSING_RGBA))));
+    mare = 1.0f - cirrus_smoothstep(0.25f, 0.5f, color.y);
+    /* A little more contrast, for tone mapping takes some away. */
+    color *= 1.9f * powf(fmaxf(color.y, 1e-4f) * 1.8f, 0.3f);
+  }
+  else {
+    const float3 warp = make_float3(noise_fbm(p * 3.1f, 6.0f, 0.68f, 2.0f, true) - 0.5f,
+                                    noise_fbm(p * 3.1f + 7.0f, 6.0f, 0.68f, 2.0f, true) - 0.5f,
+                                    0.0f);
+    const float3 m = p + warp * 0.75f;
 
-  /* The dark seas, where they are on the near side (latitude, longitude, radius in radians). */
-  float mare = moon_mare(m, 0.58f, -0.28f, 0.33f);              /* Imbrium. */
-  mare = fmaxf(mare, moon_mare(m, 0.49f, 0.30f, 0.20f));        /* Serenitatis. */
-  mare = fmaxf(mare, moon_mare(m, 0.15f, 0.54f, 0.25f));        /* Tranquillitatis. */
-  mare = fmaxf(mare, moon_mare(m, 0.30f, 1.03f, 0.14f));        /* Crisium. */
-  mare = fmaxf(mare, moon_mare(m, -0.14f, 0.89f, 0.19f));       /* Fecunditatis. */
-  mare = fmaxf(mare, moon_mare(m, -0.26f, 0.61f, 0.11f));       /* Nectaris. */
-  mare = fmaxf(mare, moon_mare(m, -0.36f, -0.28f, 0.22f) * 0.8f);  /* Nubium. */
-  mare = fmaxf(mare, moon_mare(m, -0.42f, -0.68f, 0.13f));      /* Humorum. */
-  mare = fmaxf(mare, moon_mare(m, 0.32f, -0.98f, 0.36f) * 0.9f);  /* Procellarum. */
-  mare = fmaxf(mare, moon_mare(m, 0.0f, -0.75f, 0.28f) * 0.9f);
-  mare = fmaxf(mare, moon_mare(m, 0.12f, -0.50f, 0.18f) * 0.7f);  /* Insularum. */
-  mare = fmaxf(mare, moon_mare(m, 0.23f, 0.07f, 0.09f) * 0.7f);   /* Vaporum. */
-  mare = fmaxf(mare, moon_mare(m, 0.98f, -0.2f, 0.14f) * 0.6f);   /* Frigoris. */
-  mare = fmaxf(mare, moon_mare(m, 0.97f, 0.3f, 0.12f) * 0.6f);
+    /* The dark seas, where they are on the near side (latitude, longitude, radius in radians). */
+    mare = moon_mare(m, 0.58f, -0.28f, 0.33f);                      /* Imbrium. */
+    mare = fmaxf(mare, moon_mare(m, 0.49f, 0.30f, 0.20f));          /* Serenitatis. */
+    mare = fmaxf(mare, moon_mare(m, 0.15f, 0.54f, 0.25f));          /* Tranquillitatis. */
+    mare = fmaxf(mare, moon_mare(m, 0.30f, 1.03f, 0.14f));          /* Crisium. */
+    mare = fmaxf(mare, moon_mare(m, -0.14f, 0.89f, 0.19f));         /* Fecunditatis. */
+    mare = fmaxf(mare, moon_mare(m, -0.26f, 0.61f, 0.11f));         /* Nectaris. */
+    mare = fmaxf(mare, moon_mare(m, -0.36f, -0.28f, 0.22f) * 0.8f); /* Nubium. */
+    mare = fmaxf(mare, moon_mare(m, -0.42f, -0.68f, 0.13f));        /* Humorum. */
+    mare = fmaxf(mare, moon_mare(m, 0.32f, -0.98f, 0.36f) * 0.9f);  /* Procellarum. */
+    mare = fmaxf(mare, moon_mare(m, 0.0f, -0.75f, 0.28f) * 0.9f);
+    mare = fmaxf(mare, moon_mare(m, 0.12f, -0.50f, 0.18f) * 0.7f); /* Insularum. */
+    mare = fmaxf(mare, moon_mare(m, 0.23f, 0.07f, 0.09f) * 0.7f);  /* Vaporum. */
+    mare = fmaxf(mare, moon_mare(m, 0.98f, -0.2f, 0.14f) * 0.6f);  /* Frigoris. */
+    mare = fmaxf(mare, moon_mare(m, 0.97f, 0.3f, 0.12f) * 0.6f);
 
-  const float mottle = noise_fbm(p * 9.0f, 5.0f, 0.65f, 2.1f, true) - 0.5f;
-  float albedo = mix(0.95f, 0.34f, mare * (0.85f + 1.1f * mottle)) * (1.0f + 0.7f * mottle);
+    const float mottle = noise_fbm(p * 9.0f, 5.0f, 0.65f, 2.1f, true) - 0.5f;
+    albedo = mix(0.95f, 0.34f, mare * (0.85f + 1.1f * mottle)) * (1.0f + 0.7f * mottle);
 
-  float rays = moon_rays(p, -0.75f, -0.19f, 1.25f);             /* Tycho. */
-  rays = fmaxf(rays, 0.7f * moon_rays(p, 0.17f, -0.35f, 0.42f)); /* Copernicus. */
-  rays = fmaxf(rays, 0.6f * moon_rays(p, 0.14f, -0.66f, 0.28f)); /* Kepler. */
-  rays = fmaxf(rays, 0.8f * moon_rays(p, 0.41f, -0.83f, 0.16f)); /* Aristarchus. */
-  albedo += 0.3f * rays;
+    float rays = moon_rays(p, -0.75f, -0.19f, 1.25f);              /* Tycho. */
+    rays = fmaxf(rays, 0.7f * moon_rays(p, 0.17f, -0.35f, 0.42f)); /* Copernicus. */
+    rays = fmaxf(rays, 0.6f * moon_rays(p, 0.14f, -0.66f, 0.28f)); /* Kepler. */
+    rays = fmaxf(rays, 0.8f * moon_rays(p, 0.41f, -0.83f, 0.16f)); /* Aristarchus. */
+    albedo += 0.3f * rays;
+  }
 
   /* Craters, fewer on the seas: they tilt the surface, which shows where the light is low. */
   float3 slope = zero_float3();
@@ -247,7 +288,7 @@ ccl_device float night_moon_face(const float u, const float v, const float3 ligh
   const float shade = mix(lit, 1.0f, 0.55f * cirrus_smoothstep(0.6f, 1.0f, light.z)) *
                       cirrus_smoothstep(-0.03f, 0.05f, smooth_light);
   /* Earthshine on the dark side. */
-  return albedo * (fminf(shade, 1.5f) + 0.006f);
+  return color * (albedo * (fminf(shade, 1.5f) + 0.006f));
 }
 
 /* How bright the curtains of the aurora are at a point (km) seen from above. */
@@ -283,8 +324,10 @@ ccl_device float night_aurora_curtain(const ccl_global SVMNodeTexSkyNightData &n
     }
     const float shift = 37.0f * k;
     /* Where along the curtain it is lit, slowly changing. */
-    const float lit = 0.5f + 0.75f * cirrus_noise(a / 230.0f + shift, t * 0.006f + shift, n.seed + 25u);
-    const float on = cirrus_smoothstep(1.0f - n.aurora_amount - 0.18f, 1.0f - n.aurora_amount + 0.22f, lit);
+    const float lit = 0.5f +
+                      0.75f * cirrus_noise(a / 230.0f + shift, t * 0.006f + shift, n.seed + 25u);
+    const float on = cirrus_smoothstep(
+        1.0f - n.aurora_amount - 0.18f, 1.0f - n.aurora_amount + 0.22f, lit);
     if (on <= 0.0f) {
       continue;
     }
@@ -354,8 +397,7 @@ ccl_device float3 sky_night(KernelGlobals kg,
 
   /* Air in front: near the horizon stars fade, and get redder. */
   const float mass = 1.0f / (fmaxf(dir.z, 0.0f) + 0.025f);
-  const float3 air = make_float3(
-      expf(-0.06f * mass), expf(-0.085f * mass), expf(-0.135f * mass));
+  const float3 air = make_float3(expf(-0.06f * mass), expf(-0.085f * mass), expf(-0.135f * mass));
 
   float3 night = zero_float3();
   if (n.night > 0.0f) {
@@ -364,9 +406,11 @@ ccl_device float3 sky_night(KernelGlobals kg,
     if (n.star_strength > 0.0f || n.milky_strength > 0.0f) {
       const float3 pole = make_float3(n.pole_x, n.pole_y, n.pole_z);
       const float3 center = make_float3(n.center_x, n.center_y, n.center_z);
-      const float3 q = make_float3(dot(dir, center), dot(dir, cross(pole, center)), dot(dir, pole));
+      const float3 q = make_float3(
+          dot(dir, center), dot(dir, cross(pole, center)), dot(dir, pole));
       if (n.milky_strength > 0.0f) {
-        const float4 milky = night_milky_way(q);
+        const float4 milky = (n.milky_id >= 0) ? night_milky_way_map(kg, sd, n.milky_id, q) :
+                                                 night_milky_way(q);
         distant += make_float3(milky) * n.milky_strength;
         density *= 1.0f + 0.6f * milky.w;
       }
@@ -392,9 +436,12 @@ ccl_device float3 sky_night(KernelGlobals kg,
         const float3 right = safe_normalize(cross(moon_dir, make_float3(0.0f, 0.0f, 1.0f)));
         const float3 up = cross(right, moon_dir);
         const float inv = 1.0f / sinf(n.moon_half_angle);
-        const float face = night_moon_face(dot(dir, right) * inv,
-                                           dot(dir, up) * inv,
-                                           make_float3(n.moon_light_x, 0.0f, n.moon_light_z));
+        const float3 face = night_moon_face(kg,
+                                            sd,
+                                            n.moon_id,
+                                            dot(dir, right) * inv,
+                                            dot(dir, up) * inv,
+                                            make_float3(n.moon_light_x, 0.0f, n.moon_light_z));
         /* It hides the stars behind it. */
         night = xyz_to_rgb_clamped(kg, make_float3(n.moon_face_x, n.moon_face_y, n.moon_face_z)) *
                 face;
@@ -406,7 +453,8 @@ ccl_device float3 sky_night(KernelGlobals kg,
     else if (n.moon_halo > 0.0f) {
       /* The glow around it, in thin haze. */
       const float r = angle / n.moon_half_angle;
-      const float halo = n.moon_halo * (0.05f / (1.0f + sqr(r * 0.45f)) + 0.012f * expf(-angle * 9.0f));
+      const float halo = n.moon_halo *
+                         (0.05f / (1.0f + sqr(r * 0.45f)) + 0.012f * expf(-angle * 9.0f));
       night += xyz_to_rgb_clamped(kg, make_float3(n.moon_face_x, n.moon_face_y, n.moon_face_z)) *
                halo;
     }

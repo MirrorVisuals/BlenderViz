@@ -1204,7 +1204,7 @@ SVMNodeTexSkyNightData SkyTextureNode::night_data()
     n.moon_z = light[2] * disc;
     /* Seen through the same air as the sun: low down it is dimmer and redder (a sun high up in
      * clear air gives about 130). */
-    const float face = 1.6f * max(moon_brightness, 0.0f) / 130.0f;
+    const float face = 0.9f * max(moon_brightness, 0.0f) / 130.0f;
     n.moon_face_x = light[0] * face;
     n.moon_face_y = light[1] * face;
     n.moon_face_z = light[2] * face;
@@ -1224,6 +1224,8 @@ SVMNodeTexSkyNightData SkyTextureNode::night_data()
   n.aurora_direction = aurora_direction;
   n.aurora_red = clamp(aurora_red, 0.0f, 1.0f);
   n.aurora_time = aurora_time;
+  n.milky_id = milky_map_handle.empty() ? -1 : int(milky_map_handle.kernel_id());
+  n.moon_id = moon_map_handle.empty() ? -1 : int(moon_map_handle.kernel_id());
   return n;
 }
 

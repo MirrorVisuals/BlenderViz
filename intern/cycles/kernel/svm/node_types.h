@@ -999,6 +999,9 @@ struct SVMNodeTexSkyNightData {
   float aurora_direction;
   float aurora_red;
   float aurora_time;
+  /* Maps of the Milky Way (equirectangular, celestial) and of the moon; -1: generated. */
+  int milky_id;
+  int moon_id;
 };
 static_assert(alignof(SVMNodeTexSkyNightData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyNightData) % sizeof(uint) == 0);

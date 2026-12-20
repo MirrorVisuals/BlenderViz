@@ -1167,6 +1167,27 @@ static ShaderNode *add_node(Scene *scene,
     sky->set_aurora_direction(storage.aurora_direction);
     sky->set_aurora_red(storage.aurora_red);
     sky->set_night_glow(storage.night_glow);
+    if (storage.use_night) {
+      /* The maps that come with BlenderViz. */
+      static const string night_dir = []() {
+        const std::optional<std::string> dir = blender::BKE_appdir_folder_id(
+            blender::BLENDER_SYSTEM_SCRIPTS, "presets/cycles/night_sky");
+        return dir ? *dir : string();
+      }();
+      ImageParams params;
+      params.interpolation = INTERPOLATION_CUBIC;
+      params.extension = EXTENSION_REPEAT;
+      params.alpha_type = IMAGE_ALPHA_IGNORE;
+      params.colorspace = u_colorspace_data;
+      const string milky_path = path_join(night_dir, "milky_way.exr");
+      if (storage.use_milky_way && !night_dir.empty() && path_exists(milky_path)) {
+        sky->milky_map_handle = scene->image_manager->add_image(milky_path, params);
+      }
+      const string moon_path = path_join(night_dir, "moon.jpg");
+      if (storage.use_moon && !night_dir.empty() && path_exists(moon_path)) {
+        sky->moon_map_handle = scene->image_manager->add_image(moon_path, params);
+      }
+    }
     const bool aurora_moves = storage.use_night && storage.use_aurora &&
                               storage.aurora_speed > 0.0f;
     sky->set_aurora_moves(aurora_moves);

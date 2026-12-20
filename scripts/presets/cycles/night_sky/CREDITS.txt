@@ -1,0 +1,8 @@
+Maps used by the Night Sky of the Sky Texture.
+
+milky_way.exr: from "Deep Star Maps 2020" (milkyway_2020_4k.exr, recompressed),
+NASA/Goddard Space Flight Center Scientific Visualization Studio.
+Gaia DR2: ESA/Gaia/DPAC. https://svs.gsfc.nasa.gov/4851/
+
+moon.jpg: from "CGI Moon Kit" (lroc_color_2k.jpg),
+NASA's Scientific Visualization Studio. https://svs.gsfc.nasa.gov/4720/

@@ -274,6 +274,9 @@ class SkyTextureNode : public TextureNode {
   ImageHandle handle;
   /* The sky lit by the moon. */
   ImageHandle moon_handle;
+  /* Maps of the Milky Way and the moon (set by the host application); empty: generated. */
+  ImageHandle milky_map_handle;
+  ImageHandle moon_map_handle;
   /* The noise the cumulus are carved from. */
   ImageHandle cumulus_handle;
   /* The simulated cumulus field, and the file it is read from (set by the host application). */

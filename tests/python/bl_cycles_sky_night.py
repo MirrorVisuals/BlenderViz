@@ -128,6 +128,16 @@ check(0.2 < half / full < 0.6, "a half moon gives less (%.2f)" % (half / full))
 sky.moon_phase = 0.5
 face = render(45, 16, lens=400, yaw=90)
 check(finite(face) and 0.2 < max(face) < 6.0, "the moon itself is not blown out (%.2f)" % max(face))
+def patch(px, u, v, size=3):
+    """Average green around a point of the disc (-1..1, v up); the disc is 4 degrees wide."""
+    radius = math.tan(math.radians(2.0)) * 400 / 36 * WIDTH
+    cx, cy = WIDTH / 2 + u * radius, HEIGHT / 2 + v * radius
+    return sum(px[(int(cy + j) * WIDTH + int(cx + i)) * 4 + 1]
+               for j in range(-size, size + 1) for i in range(-size, size + 1)) / (2 * size + 1) ** 2
+
+
+check(patch(face, -0.23, 0.53) < 0.75 * patch(face, 0.1, -0.6),
+      "its dark seas are in the north-west, bright highlands in the south")
 sky.moon_phase = 0.25
 quarter = render(45, 16, lens=400, yaw=90)
 left = right = 0.0
