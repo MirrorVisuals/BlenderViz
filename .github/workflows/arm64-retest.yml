@@ -1,0 +1,42 @@
+# Runs chosen tests again on the last Windows ARM64 test build, without building.
+name: Windows ARM64 retest
+
+on:
+  push:
+    branches: ["ci-arm64-retest"]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  BUILD_RUN: "50652690844"
+
+jobs:
+  test:
+    name: Windows ARM64 retest
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          lfs: false
+          fetch-depth: 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-arm64-test
+          path: dl
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+      - name: People test
+        shell: bash
+        run: |
+          mkdir -p app t; (cd app && /c/Windows/System32/tar.exe -xf ../dl/*.zip)
+          B=$(ls -d app/*/)blender.exe; ls -la app/*/ | grep -iE "pdb|blender" || true
+          note() { m=$(cat); m="${m//'%'/'%25'}"; m="${m//$'\r'/}"; m="${m//$'\n'/'%0A'}"; echo "::notice title=$1::$m"; }
+          for i in 1 2 3; do
+            rm -f "$TEMP"/*.crash.txt; rc=0
+            timeout 400 "$B" -b --factory-startup --python-exit-code 1 --python tests/python/bl_people.py > t/$i.txt 2>&1 || rc=$?
+            (echo "exit $rc"; tail -25 t/$i.txt | cut -c1-200) | note "output $i"
+            [ $i = 1 ] && (ls "$TEMP"/*.crash.txt; cat "$TEMP"/*.crash.txt | grep -v "^0x.*\(ntdll\|KERNEL\)" | head -90 | cut -c1-220) 2>&1 | note "crash $i" || true
+          done
