@@ -34,9 +34,10 @@ jobs:
           mkdir -p app t; (cd app && /c/Windows/System32/tar.exe -xf ../dl/*.zip)
           B=$(ls -d app/*/)blender.exe; ls -la app/*/ | grep -iE "pdb|blender" || true
           note() { m=$(cat); m="${m//'%'/'%25'}"; m="${m//$'\r'/}"; m="${m//$'\n'/'%0A'}"; echo "::notice title=$1::$m"; }
-          for i in 1 2 3; do
-            rm -f "$TEMP"/*.crash.txt; rc=0
-            timeout 400 "$B" -b --factory-startup --python-exit-code 1 --python tests/python/bl_people.py > t/$i.txt 2>&1 || rc=$?
-            (echo "exit $rc"; tail -25 t/$i.txt | cut -c1-200) | note "output $i"
-            [ $i = 1 ] && (ls "$TEMP"/*.crash.txt; cat "$TEMP"/*.crash.txt | grep -v "^0x.*\(ntdll\|KERNEL\)" | head -90 | cut -c1-220) 2>&1 | note "crash $i" || true
+          # Each test of the file in its own Blender, so that one crash does not hide the others.
+          for n in $(grep -oE "def test_[a-z_]+" tests/python/bl_people.py | cut -c5-); do
+            sed -E "s/^( +)def test_/\1def off_test_/; s/def off_$n\(/def $n(/" tests/python/bl_people.py > tests/python/one.py; rc=0
+            timeout 300 "$B" -b --factory-startup --python-exit-code 1 --python tests/python/one.py > t/$n.txt 2>&1 || rc=$?
+            echo "$n exit $rc $(grep -E '^Ran |PEOPLE_TESTS|EXCEPTION' t/$n.txt | tr -d '\r' | tr '\n' ' ')" >> t/sum.txt
           done
+          note "people tests one by one" < t/sum.txt
