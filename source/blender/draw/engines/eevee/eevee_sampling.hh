@@ -84,6 +84,12 @@ class Sampling {
 
  public:
   Sampling(Instance &inst, ClampData &clamp_data) : inst_(inst), clamp_data_(clamp_data) {};
+
+  /** BlenderViz: the world may need a lower threshold than its setting (moonlight). */
+  void sun_threshold_set(float threshold)
+  {
+    clamp_data_.sun_threshold = threshold;
+  }
   ~Sampling() {};
 
   void init(const Scene *scene);

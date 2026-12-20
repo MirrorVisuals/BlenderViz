@@ -1,0 +1,129 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * BlenderViz: noise and small helpers of the night sky and the clouds of the Sky Texture. The same
+ * as in the Cycles kernel (`kernel/svm/sky_clouds.h`), so both engines draw the same sky.
+ */
+
+#pragma once
+
+#include "gpu_shader_common_hash.bsl.hh"
+#include "gpu_shader_math_base.bsl.hh"
+#include "gpu_shader_math_constants.bsl.hh"
+
+uint sky_hash(float x, float y, uint s)
+{
+  uint h = (uint(int(x)) * 0x8da6b343u) ^ (uint(int(y)) * 0xd8163841u) ^ (s * 0xcb1ab31fu);
+  h ^= h >> 16u;
+  h *= 0x7feb352du;
+  h ^= h >> 15u;
+  h *= 0x846ca68bu;
+  h ^= h >> 16u;
+  return h;
+}
+
+float sky_unit(uint h)
+{
+  return float(h >> 8u) * (1.0f / 16777216.0f);
+}
+
+/* A random number per pixel (and per sample: the view is shifted a little each time). */
+float sky_jitter(float3 dir)
+{
+  return sky_unit(
+      hash_uint3(floatBitsToUint(dir.x), floatBitsToUint(dir.y), floatBitsToUint(dir.z)));
+}
+
+float sky_fade(float t)
+{
+  return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+float sky_grad(uint hash, float dx, float dy)
+{
+  /* One of 8 directions. */
+  uint h = hash & 7u;
+  if (h < 2u) {
+    return ((h & 1u) != 0u) ? dx : -dx;
+  }
+  if (h < 4u) {
+    return (h == 2u) ? dy : -dy;
+  }
+  return 0.70710678f * ((((h & 1u) != 0u) ? dx : -dx) + (((h & 2u) != 0u) ? dy : -dy));
+}
+
+/* Gradient noise, about -1..1. */
+float sky_noise(float x, float y, uint s)
+{
+  float ix = floor(x);
+  float iy = floor(y);
+  float fx = x - ix;
+  float fy = y - iy;
+  float n00 = sky_grad(sky_hash(ix, iy, s), fx, fy);
+  float n10 = sky_grad(sky_hash(ix + 1.0f, iy, s), fx - 1.0f, fy);
+  float n01 = sky_grad(sky_hash(ix, iy + 1.0f, s), fx, fy - 1.0f);
+  float n11 = sky_grad(sky_hash(ix + 1.0f, iy + 1.0f, s), fx - 1.0f, fy - 1.0f);
+  return 1.414f * mix(mix(n00, n10, sky_fade(fx)), mix(n01, n11, sky_fade(fx)), sky_fade(fy));
+}
+
+/* Octaves fade out where they are smaller than the footprint of a pixel (in noise units), and are
+ * then not evaluated at all. */
+float sky_fbm(float x, float y, int octaves, uint s, float footprint)
+{
+  float total = 0.0f;
+  float amp = 1.0f;
+  float norm = 0.0f;
+  float freq = 1.0f;
+  for (int o = 0; o < octaves; o++) {
+    float w = saturate(1.0f / (freq * 2.5f * footprint) - 1.0f);
+    if (w > 0.0f) {
+      /* Turn each octave's lattice, so stretched noise doesn't line up with it in bands. */
+      float ang = 0.6f + 1.7f * float(o);
+      float co = cos(ang);
+      float so = sin(ang);
+      total += amp * w *
+               sky_noise((x * co - y * so) * freq + 13.1f * float(o),
+                         (x * so + y * co) * freq - 7.7f * float(o),
+                         s + uint(o));
+    }
+    norm += amp;
+    amp *= 0.5f;
+    freq *= 2.0f;
+  }
+  return total / norm;
+}
+
+float sky_smoothstep(float a, float b, float x)
+{
+  float t = saturate((x - a) / (b - a));
+  return t * t * (3.0f - 2.0f * t);
+}
+
+float sky_remap(float x, float a, float b)
+{
+  return (x - a) / (b - a);
+}
+
+float sky_phase_hg(float cos_t, float g)
+{
+  float g2 = g * g;
+  float d = 1.0f + g2 - 2.0f * g * cos_t;
+  return (1.0f - g2) / (4.0f * M_PI * d * sqrt(d));
+}
+
+float3 sky_xyz_to_rgb(float3 xyz, float3 xyz_to_r, float3 xyz_to_g, float3 xyz_to_b)
+{
+  return max(float3(dot(xyz_to_r, xyz), dot(xyz_to_g, xyz), dot(xyz_to_b, xyz)), float3(0.0f));
+}
+
+/* Angle between this pixel's direction and the next one's. */
+float sky_pixel_size(float3 dir)
+{
+#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
+  return 0.5f * (length(gpu_dfdx(dir)) + length(gpu_dfdy(dir)));
+#else
+  return 0.01f;
+#endif
+}

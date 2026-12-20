@@ -2242,13 +2242,18 @@ class CYCLES_OT_world_cloud_map_from_satellite(Operator):
         return {'FINISHED'}
 
 
-class CYCLES_WORLD_PT_clouds(CyclesButtonsPanel, Panel):
+class SkyButtonsPanel(CyclesButtonsPanel):
+    """Parts of the Sky Texture that both Cycles and EEVEE draw."""
+    COMPAT_ENGINES = {'CYCLES', 'BLENDER_EEVEE'}
+
+
+class CYCLES_WORLD_PT_clouds(SkyButtonsPanel, Panel):
     bl_label = "Clouds"
     bl_context = "world"
 
     @classmethod
     def poll(cls, context):
-        return context.world and CyclesButtonsPanel.poll(context)
+        return context.world and SkyButtonsPanel.poll(context)
 
     def draw_header(self, context):
         sky = world_sky_node(context.world)
@@ -2309,13 +2314,13 @@ class CYCLES_WORLD_PT_clouds(CyclesButtonsPanel, Panel):
         col.prop(sky, "sun_size", text="Sun Disc Size")
 
 
-class CYCLES_WORLD_PT_cumulus(CyclesButtonsPanel, Panel):
+class CYCLES_WORLD_PT_cumulus(SkyButtonsPanel, Panel):
     bl_label = "Cumulus"
     bl_context = "world"
 
     @classmethod
     def poll(cls, context):
-        return context.world and world_sky_node(context.world) and CyclesButtonsPanel.poll(context)
+        return context.world and world_sky_node(context.world) and SkyButtonsPanel.poll(context)
 
     def draw_header(self, context):
         self.layout.prop(world_sky_node(context.world), "use_cumulus", text="")
@@ -2334,7 +2339,9 @@ class CYCLES_WORLD_PT_cumulus(CyclesButtonsPanel, Panel):
         col = layout.column(align=True)
         col.prop(sky, "cumulus_altitude")
         col.prop(sky, "cumulus_thickness")
-        layout.prop(sky, "use_cloud_shadows")
+        # EEVEE draws the clouds on the sky only.
+        if context.engine == 'CYCLES':
+            layout.prop(sky, "use_cloud_shadows")
         col = layout.column(align=True)
         col.prop(sky, "cloud_wind_speed")
         col.prop(sky, "cloud_direction", text="Wind Direction")
@@ -2356,14 +2363,14 @@ class CYCLES_OT_world_night_sky_add(Operator):
         return {'FINISHED'}
 
 
-class CYCLES_WORLD_PT_night(CyclesButtonsPanel, Panel):
+class CYCLES_WORLD_PT_night(SkyButtonsPanel, Panel):
     bl_label = "Night Sky"
     bl_context = "world"
     bl_options = {'DEFAULT_CLOSED'}
 
     @classmethod
     def poll(cls, context):
-        return context.world and CyclesButtonsPanel.poll(context)
+        return context.world and SkyButtonsPanel.poll(context)
 
     def draw_header(self, context):
         sky = world_sky_node(context.world)
@@ -2389,7 +2396,7 @@ class CYCLES_WORLD_PT_night(CyclesButtonsPanel, Panel):
         col.prop(sky, "night_seed")
 
 
-class CyclesNightSubPanel(CyclesButtonsPanel):
+class CyclesNightSubPanel(SkyButtonsPanel):
     bl_context = "world"
     bl_parent_id = "CYCLES_WORLD_PT_night"
     toggle = ""
@@ -2397,7 +2404,7 @@ class CyclesNightSubPanel(CyclesButtonsPanel):
 
     @classmethod
     def poll(cls, context):
-        return context.world and world_sky_node(context.world) and CyclesButtonsPanel.poll(context)
+        return context.world and world_sky_node(context.world) and SkyButtonsPanel.poll(context)
 
     def draw_header(self, context):
         sky = world_sky_node(context.world)

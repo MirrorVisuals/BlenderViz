@@ -6,13 +6,14 @@
  * \ingroup shdnodes
  */
 
+#include "node_shader_tex_sky_extras.hh"
 #include "node_shader_util.hh"
 #include "node_util.hh"
 #include "sky_hosek.h"
 #include "sky_nishita.h"
 
-#include "BKE_scene.hh"
-#include "BKE_context.hh"
+#include "BLI_math_vector_c.hh"
+
 #include "BKE_texture.h"
 
 #include "RNA_access.hh"
@@ -32,7 +33,7 @@ static void node_declare(NodeDeclarationBuilder &b)
   b.add_output<decl::Color>("Color"_ustr).no_muted_links();
 }
 
-static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA *ptr)
+static void node_shader_buts_tex_sky(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
 {
   layout.prop(ptr, "sky_type", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
 
@@ -71,9 +72,6 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA
     /* BlenderViz: night sky. */
     layout.prop(ptr, "use_night", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
     if (RNA_boolean_get(ptr, "use_night")) {
-      if (BKE_scene_uses_blender_eevee(CTX_data_scene(C))) {
-        layout.label(RPT_("The night sky is not available in EEVEE"), ICON_ERROR);
-      }
       layout.prop(ptr, "use_night_sun_down", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       layout.prop(ptr, "night_glow", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       layout.prop(ptr, "use_stars", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
@@ -136,9 +134,6 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA
     /* BlenderViz: cirrus clouds. */
     layout.prop(ptr, "use_clouds", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
     if (RNA_boolean_get(ptr, "use_clouds")) {
-      if (BKE_scene_uses_blender_eevee(CTX_data_scene(C))) {
-        layout.label(RPT_("Clouds are not available in EEVEE"), ICON_ERROR);
-      }
       layout.prop(ptr, "cloud_map", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       if (RNA_pointer_get(ptr, "cloud_map").data != nullptr) {
         /* Clouds from a photo. */
@@ -150,10 +145,12 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext *C, PointerRNA
         col.prop(ptr, "cloud_direction", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         col.prop(ptr, "cirrus_wind_speed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         ui::Layout &col2 = layout.column(true);
-        col2.prop(ptr, "cloud_edge_softness", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col2.prop(
+            ptr, "cloud_edge_softness", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         col2.prop(ptr, "cloud_edge_detail", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         col2.prop(ptr, "cloud_detail", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
-        col2.prop(ptr, "cloud_scale", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Detail Size"), ICON_NONE);
+        col2.prop(
+            ptr, "cloud_scale", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Detail Size"), ICON_NONE);
         col2.prop(ptr, "cloud_seed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         return;
       }
@@ -410,6 +407,24 @@ static int node_shader_gpu_tex_sky(GPUMaterial *mat,
                           GPU_uniform(xyz_to_rgb.r),
                           GPU_uniform(xyz_to_rgb.g),
                           GPU_uniform(xyz_to_rgb.b));
+  }
+
+  /* BlenderViz: night sky and clouds. */
+  if (tex_sky_has_extras(*tex)) {
+    float elevation = tex->sun_elevation;
+    float rotation = tex->sun_rotation;
+    if (tex->use_night && tex->use_night_sun_down) {
+      /* Far below the horizon: no light from the sun at all. */
+      elevation = -float(M_PI) / 3.0f;
+    }
+    sky_simplify_elevation_rotation(elevation, rotation);
+    XYZ_to_RGB xyz_to_rgb;
+    get_XYZ_to_RGB_for_gpu(&xyz_to_rgb);
+    SkyXYZToRGB to_rgb;
+    copy_v3_v3(to_rgb.r, xyz_to_rgb.r);
+    copy_v3_v3(to_rgb.g, xyz_to_rgb.g);
+    copy_v3_v3(to_rgb.b, xyz_to_rgb.b);
+    return tex_sky_gpu_link_extras(mat, *node, elevation, rotation, to_rgb, in, out);
   }
 
   /* Nishita */

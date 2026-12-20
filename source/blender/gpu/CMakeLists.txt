@@ -709,6 +709,7 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_shader_to_rgba.bsl.hh
   shaders/material/gpu_shader_material_shadow_raycast.bsl.hh
   shaders/material/gpu_shader_material_sheen.bsl.hh
+  shaders/material/gpu_shader_material_sky_noise.bsl.hh
   shaders/material/gpu_shader_material_squeeze.bsl.hh
   shaders/material/gpu_shader_material_subsurface_scattering.bsl.hh
   shaders/material/gpu_shader_material_tangent.bsl.hh
@@ -721,6 +722,9 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_tex_magic.bsl.hh
   shaders/material/gpu_shader_material_tex_noise.bsl.hh
   shaders/material/gpu_shader_material_tex_sky.bsl.hh
+  shaders/material/gpu_shader_material_tex_sky_cirrus.bsl.hh
+  shaders/material/gpu_shader_material_tex_sky_cumulus.bsl.hh
+  shaders/material/gpu_shader_material_tex_sky_night.bsl.hh
   shaders/material/gpu_shader_material_tex_voronoi.bsl.hh
   shaders/material/gpu_shader_material_tex_wave.bsl.hh
   shaders/material/gpu_shader_material_tex_white_noise.bsl.hh

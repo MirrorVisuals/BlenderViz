@@ -100,6 +100,9 @@ struct GPUMaterial {
   bool has_volume_output = false;
   bool has_displacement_output = false;
 
+  /* BlenderViz: see #GPU_material_moonlight_set. */
+  float2 moonlight = float2(0.0f);
+
   std::string name;
 
   GPUMaterial(eGPUMaterialEngine engine) : engine(engine) {};
@@ -307,6 +310,39 @@ void GPU_materials_free(Main *bmain)
   BKE_material_defaults_free_gpu();
 }
 
+struct SharedTexture {
+  std::string name;
+  gpu::Texture *texture;
+};
+
+/* Pointers, for the materials keep the address of `texture`. */
+static Vector<std::unique_ptr<SharedTexture>> &shared_textures()
+{
+  static Vector<std::unique_ptr<SharedTexture>> textures;
+  return textures;
+}
+
+gpu::Texture **GPU_material_shared_texture(const char *name, FunctionRef<gpu::Texture *()> create)
+{
+  static Mutex mutex;
+  std::scoped_lock lock(mutex);
+  for (std::unique_ptr<SharedTexture> &item : shared_textures()) {
+    if (item->name == name) {
+      return &item->texture;
+    }
+  }
+  shared_textures().append(std::make_unique<SharedTexture>(SharedTexture{name, create()}));
+  return &shared_textures().last()->texture;
+}
+
+void GPU_material_shared_textures_free()
+{
+  for (std::unique_ptr<SharedTexture> &item : shared_textures()) {
+    GPU_texture_free(item->texture);
+  }
+  shared_textures().clear_and_shrink();
+}
+
 const char *GPU_material_get_name(GPUMaterial *material)
 {
   return material->name.c_str();
@@ -388,6 +424,16 @@ bool GPU_material_has_displacement_output(GPUMaterial *mat)
 bool GPU_material_flag_get(const GPUMaterial *mat, eGPUMaterialFlag flag)
 {
   return (mat->flag & flag) != 0;
+}
+
+void GPU_material_moonlight_set(GPUMaterial *mat, const float2 moonlight)
+{
+  mat->moonlight = moonlight;
+}
+
+float2 GPU_material_moonlight_get(const GPUMaterial *mat)
+{
+  return mat->moonlight;
 }
 
 eGPUMaterialFlag GPU_material_flag(const GPUMaterial *mat)

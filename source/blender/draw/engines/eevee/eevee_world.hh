@@ -44,6 +44,9 @@ class World {
   /* Used to detect if world change. */
   blender::World *prev_original_world = nullptr;
 
+  /* BlenderViz: scene time of the last sync, for skies that move. */
+  float prev_time_ = -1.0f;
+
   /* Used when the scene doesn't have a world. */
   blender::World *default_world_ = nullptr;
 
@@ -86,6 +89,8 @@ class World {
   }
 
   float sun_threshold();
+  /** BlenderViz: have the moon of a night sky extracted as a light, as the sun is. */
+  void sync_moonlight(GPUMaterial *gpumat, const bNodeTree &ntree);
 
   float sun_angle()
   {

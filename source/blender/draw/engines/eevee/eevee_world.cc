@@ -9,6 +9,7 @@
 #include "BKE_lib_id.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
+#include "BKE_scene.hh"
 #include "DEG_depsgraph_query.hh"
 #include "NOD_shader.h"
 
@@ -56,6 +57,41 @@ float World::sun_threshold()
     sun_threshold *= inst_.v3d->shading.studiolight_intensity;
   }
   return sun_threshold;
+}
+
+void World::sync_moonlight(GPUMaterial *gpumat, const bNodeTree &ntree)
+{
+  const float threshold = sun_threshold();
+  const float2 moonlight = GPU_material_moonlight_get(gpumat);
+  if (threshold <= 0.0f || moonlight.x <= 0.0f) {
+    return;
+  }
+  /* The strength of the background the sky is linked to. */
+  float strength = -1.0f;
+  for (const bNode &node : ntree.nodes) {
+    if (node.type_legacy != SH_NODE_BACKGROUND) {
+      continue;
+    }
+    const bNodeSocket *color = bke::node_find_socket(node, SOCK_IN, "Color"_ustr);
+    const bNodeSocket *value = bke::node_find_socket(node, SOCK_IN, "Strength"_ustr);
+    if (color && color->link && color->link->fromnode->type_legacy == SH_NODE_TEX_SKY && value &&
+        !value->link)
+    {
+      strength = value->default_value_typed<bNodeSocketValueFloat>()->value;
+      break;
+    }
+  }
+  if (strength <= 0.0f) {
+    return;
+  }
+  /* The moon is 300 times dimmer than the sun, close to the usual threshold, and the sky shader
+   * draws it at least 2.5 pixels wide when it is captured. Take out all but a few percent of it.
+   * The sky itself stays far below that, and so does the aurora. */
+  const float pixel = 2.0f / (inst_.scene->eevee.gi_cubemap_resolution / 2);
+  const float radius = math::max(moonlight.y, 2.5f * pixel);
+  const float radiance = moonlight.x / (float(M_PI) * square_f(radius));
+  inst_.sampling.sun_threshold_set(
+      math::min(threshold, math::max(0.04f * radiance, 0.3f) * strength));
 }
 
 void World::sync()
@@ -127,6 +163,20 @@ void World::sync()
     return;
   }
   is_ready_ = true;
+
+  sync_moonlight(gpumat, *ntree);
+
+  /* BlenderViz: a sky that moves (aurora, clouds in the wind) also changes the light it casts. */
+  Scene *scene = inst_.scene;
+  const float time = float(FRA2TIME(BKE_scene_frame_get(scene)));
+  if (assign_if_different(prev_time_, time) && !has_update &&
+      GPU_material_flag_get(gpumat, GPU_MATFLAG_SCENE_TIME))
+  {
+    inst_.light_probes.sync_world(bl_world, true);
+    if (inst_.is_viewport()) {
+      inst_.sampling.reset();
+    }
+  }
 
   inst_.manager->register_layer_attributes(gpumat);
 

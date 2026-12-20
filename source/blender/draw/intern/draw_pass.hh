@@ -1197,6 +1197,9 @@ inline void PassBase<T>::material_set(Manager &manager,
       /* Sky */
       bind_texture(tex->sampler_name, *tex->sky, tex->sampler_state);
     }
+    else if (tex->shared) {
+      bind_texture(tex->sampler_name, *tex->shared, tex->sampler_state);
+    }
   }
 
   gpu::UniformBuf *ubo = GPU_material_uniform_buffer_get(material);

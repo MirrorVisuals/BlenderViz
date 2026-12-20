@@ -144,6 +144,9 @@
 #include "gpu_shader_material_tex_magic.bsl.hh"                /* IWYU pragma: export */
 #include "gpu_shader_material_tex_noise.bsl.hh"                /* IWYU pragma: export */
 #include "gpu_shader_material_tex_sky.bsl.hh"                  /* IWYU pragma: export */
+#include "gpu_shader_material_tex_sky_cirrus.bsl.hh"           /* IWYU pragma: export */
+#include "gpu_shader_material_tex_sky_cumulus.bsl.hh"          /* IWYU pragma: export */
+#include "gpu_shader_material_tex_sky_night.bsl.hh"            /* IWYU pragma: export */
 #include "gpu_shader_material_tex_voronoi.bsl.hh"              /* IWYU pragma: export */
 #include "gpu_shader_material_tex_wave.bsl.hh"                 /* IWYU pragma: export */
 #include "gpu_shader_material_tex_white_noise.bsl.hh"          /* IWYU pragma: export */

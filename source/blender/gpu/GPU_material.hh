@@ -13,6 +13,7 @@
 
 #include "BLI_assert.hh"
 #include "BLI_enum_flags.hh"
+#include "BLI_function_ref.hh"
 #include "BLI_math_base_c.hh"
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector_types.hh"
@@ -205,6 +206,12 @@ bool GPU_material_has_volume_output(GPUMaterial *mat);
 bool GPU_material_has_displacement_output(GPUMaterial *mat);
 
 bool GPU_material_flag_get(const GPUMaterial *mat, eGPUMaterialFlag flag);
+/**
+ * BlenderViz: the moon of a night sky, when it is the main light: the light it gives (irradiance)
+ * and its angular radius. Zero without one.
+ */
+void GPU_material_moonlight_set(GPUMaterial *mat, float2 moonlight);
+float2 GPU_material_moonlight_get(const GPUMaterial *mat);
 
 uint64_t GPU_material_uuid_get(GPUMaterial *mat);
 
@@ -367,6 +374,9 @@ struct GPUMaterialTexture {
   bool iuser_available;
   gpu::Texture **colorband;
   gpu::Texture **sky;
+  /** BlenderViz: a texture shared by all materials, see #GPU_material_shared_texture. */
+  gpu::Texture **shared;
+  bool shared_is_3d;
   char sampler_name[32];       /* Name of sampler in GLSL. */
   char tiled_mapping_name[32]; /* Name of tile mapping sampler in GLSL. */
   int users;
@@ -661,7 +671,20 @@ GPUNodeLink *GPU_image_sky(GPUMaterial *mat,
                            const float *pixels,
                            float *layer,
                            GPUSamplerState sampler_state);
+/** BlenderViz: one more layer (of the same size) for the texture of #GPU_image_sky. */
+void GPU_image_sky_add_layer(GPUMaterial *mat, const float *pixels, float *layer);
 GPUNodeLink *GPU_color_band(GPUMaterial *mat, int size, float *pixels, float *r_row);
+/**
+ * BlenderViz: a texture that is the same for all materials (data that comes with Blender). It is
+ * made by \a create when first used, and then kept until Blender exits. Must be called with a GPU
+ * context active, as node GPU functions are.
+ */
+gpu::Texture **GPU_material_shared_texture(const char *name, FunctionRef<gpu::Texture *()> create);
+GPUNodeLink *GPU_image_shared(GPUMaterial *mat,
+                              gpu::Texture **texture,
+                              bool is_3d,
+                              GPUSamplerState sampler_state);
+void GPU_material_shared_textures_free();
 
 /**
  * Create an implementation defined differential calculation of a float function.

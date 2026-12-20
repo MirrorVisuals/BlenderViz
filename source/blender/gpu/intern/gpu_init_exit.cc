@@ -10,6 +10,7 @@
 
 #include "GPU_batch.hh"
 #include "GPU_init_exit.hh" /* interface */
+#include "GPU_material.hh"
 #include "GPU_pass.hh"
 
 #include "intern/gpu_private.hh"
@@ -51,6 +52,7 @@ void GPU_exit()
   GPU_pass_cache_free();
 
   BKE_material_defaults_free_gpu();
+  GPU_material_shared_textures_free();
   GPU_shader_free_builtin_shaders();
 
   gpu_backend_delete_resources();

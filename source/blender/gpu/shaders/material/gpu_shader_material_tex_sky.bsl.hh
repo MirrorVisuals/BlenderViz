@@ -217,3 +217,68 @@ void node_tex_sky_nishita(float3 co,
 
   color = float4(rgb, 1.0f);
 }
+
+/* BlenderViz: the sky with a second table for the sky in moonlight, for the night sky and the
+ * clouds. Also returns the clear sky, without the Sun disc. */
+[[node]]
+void node_tex_sky_nishita_moonlit(float3 co,
+                                  float sun_rotation,
+                                  float3 xyz_to_r,
+                                  float3 xyz_to_g,
+                                  float3 xyz_to_b,
+                                  float3 sun_pixel_bottom,
+                                  float3 sun_pixel_top,
+                                  float4 sun_params,
+                                  float2 moon, /* Rotation, and how bright its sky is. */
+                                  sampler2DArray ima,
+                                  float layer,
+                                  float moon_layer,
+                                  float4 &color,
+                                  float3 &clear_sky)
+{
+  node_tex_sky_nishita(co,
+                       1.0f,
+                       sun_rotation,
+                       xyz_to_r,
+                       xyz_to_g,
+                       xyz_to_b,
+                       sun_pixel_bottom,
+                       sun_pixel_top,
+                       sun_params,
+                       ima,
+                       layer,
+                       color);
+  float4 no_disc = float4(sun_params.x, -1.0f, sun_params.zw);
+  float4 clear;
+  node_tex_sky_nishita(co,
+                       1.0f,
+                       sun_rotation,
+                       xyz_to_r,
+                       xyz_to_g,
+                       xyz_to_b,
+                       sun_pixel_bottom,
+                       sun_pixel_top,
+                       no_disc,
+                       ima,
+                       layer,
+                       clear);
+  if (moon.y > 0.0f) {
+    float4 moonlit;
+    node_tex_sky_nishita(co,
+                         1.0f,
+                         moon.x,
+                         xyz_to_r,
+                         xyz_to_g,
+                         xyz_to_b,
+                         sun_pixel_bottom,
+                         sun_pixel_top,
+                         no_disc,
+                         ima,
+                         moon_layer,
+                         moonlit);
+    color.rgb += moonlit.rgb * moon.y;
+    clear.rgb += moonlit.rgb * moon.y;
+  }
+  color.rgb = max(color.rgb, float3(0.0f));
+  clear_sky = max(clear.rgb, float3(0.0f));
+}

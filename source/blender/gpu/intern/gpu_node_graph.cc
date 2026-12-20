@@ -727,14 +727,17 @@ static GPUMaterialTexture *gpu_node_graph_add_texture(GPUNodeGraph *graph,
                                                       gpu::Texture **colorband,
                                                       gpu::Texture **sky,
                                                       bool is_tiled,
-                                                      GPUSamplerState sampler_state)
+                                                      GPUSamplerState sampler_state,
+                                                      gpu::Texture **shared = nullptr,
+                                                      bool shared_is_3d = false)
 {
   /* Find existing texture. */
   int num_textures = 0;
   GPUMaterialTexture *tex = graph->textures.first();
   for (; tex; tex = tex->next) {
     if (tex->ima == ima && tex->colorband == colorband && tex->sky == sky &&
-        tex->sampler_state == sampler_state && gpu_image_user_match(tex, iuser))
+        tex->shared == shared && tex->sampler_state == sampler_state &&
+        gpu_image_user_match(tex, iuser))
     {
       break;
     }
@@ -751,6 +754,8 @@ static GPUMaterialTexture *gpu_node_graph_add_texture(GPUNodeGraph *graph,
     }
     tex->colorband = colorband;
     tex->sky = sky;
+    tex->shared = shared;
+    tex->shared_is_3d = shared_is_3d;
     tex->sampler_state = sampler_state;
     SNPRINTF(tex->sampler_name, "samp%d", num_textures);
     if (is_tiled) {
@@ -916,6 +921,24 @@ GPUNodeLink *GPU_image_sky(GPUMaterial *mat,
   link->link_type = GPU_NODE_LINK_IMAGE_SKY;
   link->texture = gpu_node_graph_add_texture(
       graph, nullptr, nullptr, nullptr, sky, false, sampler_state);
+  return link;
+}
+
+void GPU_image_sky_add_layer(GPUMaterial *mat, const float *pixels, float *layer)
+{
+  gpu_material_sky_texture_layer_set(mat, GPU_SKY_WIDTH, GPU_SKY_HEIGHT, pixels, layer);
+}
+
+GPUNodeLink *GPU_image_shared(GPUMaterial *mat,
+                              gpu::Texture **texture,
+                              const bool is_3d,
+                              GPUSamplerState sampler_state)
+{
+  GPUNodeGraph *graph = gpu_material_node_graph(mat);
+  GPUNodeLink *link = gpu_node_link_create();
+  link->link_type = GPU_NODE_LINK_IMAGE;
+  link->texture = gpu_node_graph_add_texture(
+      graph, nullptr, nullptr, nullptr, nullptr, false, sampler_state, texture, is_3d);
   return link;
 }
 
