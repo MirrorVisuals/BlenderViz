@@ -310,10 +310,10 @@ jobs:
 
             Downloads:
             - **Windows** (x64): unzip and run `blender.exe`.
-            - **Windows on ARM** (arm64, for example Snapdragon laptops): unzip and run `blender.exe`. GPU rendering on ARM is untested.
+            - **Windows on ARM** (arm64): unzip and run `blender.exe`. GPU rendering on ARM is untested.
             - **Linux** (x64): unpack and run `./blender`.
             - **macOS** (Apple Silicon): unzip and move Blender.app to Applications. The app is not signed: the first time, right-click it and choose Open, or run `xattr -cr /Applications/Blender.app`.
 
             GPU rendering in Cycles: NVIDIA CUDA on Windows and Linux (RTX 20 to RTX 50 series), Metal on macOS. OptiX, AMD HIP and Intel oneAPI are not included.
-            Built and tested mainly on Windows; Linux and macOS are less tested.
+            Built and tested mainly on Windows; Linux, macOS and Windows on ARM are less tested.
             Licence: GNU GPL v3, like Blender. Not affiliated with the Blender Foundation.
