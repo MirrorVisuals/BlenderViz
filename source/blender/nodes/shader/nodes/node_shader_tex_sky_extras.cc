@@ -54,8 +54,9 @@ static std::string sky_data_file(const char *folder, const char *name)
   return BLI_exists(path) ? path : "";
 }
 
-/** A map, its numbers as they are in the file; black if it is not there. */
-static gpu::Texture *sky_map_create(const char *name, const std::string &path)
+/** A map, its numbers as they are in the file; black if it is not there. `shrink` halves its
+ * size that many times (averaging the pixels). */
+static gpu::Texture *sky_map_create(const char *name, const std::string &path, const int shrink = 0)
 {
   ImBuf *ibuf = nullptr;
   if (!path.empty()) {
@@ -90,6 +91,22 @@ static gpu::Texture *sky_map_create(const char *name, const std::string &path)
   }
   if (ibuf) {
     IMB_freeImBuf(ibuf);
+  }
+  for (int step = 0; step < shrink && size.x >= 2 && size.y >= 2; step++) {
+    const int2 half = size / 2;
+    Array<float4> smaller(int64_t(half.x) * half.y);
+    threading::parallel_for(IndexRange(half.y), 64, [&](const IndexRange rows) {
+      for (const int64_t y : rows) {
+        for (int x = 0; x < half.x; x++) {
+          const int64_t a = (2 * y) * size.x + 2 * x;
+          const int64_t b = a + size.x;
+          smaller[y * half.x + x] = (pixels[a] + pixels[a + 1] + pixels[b] + pixels[b + 1]) *
+                                    0.25f;
+        }
+      }
+    });
+    pixels = std::move(smaller);
+    size = half;
   }
   return GPU_texture_create_2d(name,
                                size.x,
@@ -500,14 +517,20 @@ static bool link_night(GPUMaterial *mat,
     GPU_material_flag_set(mat, GPU_MATFLAG_SCENE_TIME);
   }
 
+  /* The Milky Way at the chosen size: each its own texture. */
+  static const char *milky_names[3] = {"sky_milky_way", "sky_milky_way_8k", "sky_milky_way_4k"};
+  const int milky_shrink = std::clamp(int(sky.milky_way_resolution), 0, 2);
+
   /* Only loaded once they are used. */
-  auto map = [&](const bool use, const char *name, const char *file) {
+  auto map = [&](const bool use, const char *name, const char *file, const int shrink = 0) {
     gpu::Texture **texture = use ?
                                  GPU_material_shared_texture(
                                      name,
                                      [&]() {
                                        return sky_map_create(
-                                           name, sky_data_file("presets/cycles/night_sky", file));
+                                           name,
+                                           sky_data_file("presets/cycles/night_sky", file),
+                                           shrink);
                                      }) :
                                  GPU_material_shared_texture("sky_no_map", []() {
                                    return sky_map_create("sky_no_map", "");
@@ -534,7 +557,10 @@ static bool link_night(GPUMaterial *mat,
                   GPU_uniform(state.moon_direction),
                   GPU_uniform(phase_aurora),
                   GPU_uniform(aurora_settings),
-                  map(sky.use_milky_way, "sky_milky_way", "milky_way.exr"),
+                  map(sky.use_milky_way,
+                      milky_names[milky_shrink],
+                      "milky_way.exr",
+                      milky_shrink),
                   map(sky.use_moon, "sky_moon", "moon.jpg"),
                   GPU_kernel_globals(),
                   GPU_shading_data(),

@@ -6088,6 +6088,19 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_ui_text(prop, "Strength", "Brightness of the Milky Way");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
+  static const EnumPropertyItem milky_way_resolution_items[] = {
+      {0, "16K", 0, "16K", "The full map, sharpest (about 1 GB of memory)"},
+      {1, "8K", 0, "8K", "Half the size (about 256 MB of memory)"},
+      {2, "4K", 0, "4K", "A quarter of the size, the softest (about 64 MB of memory)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "milky_way_resolution", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "milky_way_resolution");
+  RNA_def_property_enum_items(prop, milky_way_resolution_items);
+  RNA_def_property_ui_text(
+      prop, "Resolution", "Size of the Milky Way map: smaller uses less memory and loads faster");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
   prop = RNA_def_property(srna, "star_rotation", PROP_FLOAT, PROP_ANGLE);
   RNA_def_property_float_default(prop, 0.0f);
   RNA_def_property_ui_text(

@@ -117,6 +117,14 @@ ccl_device_inline float cirrus_smoothstep(const float a, const float b, const fl
   return t * t * (3.0f - 2.0f * t);
 }
 
+/* How much of the light behind a cloud is the disc of the sun or the moon: only what is far
+ * brighter than `limit`, the light the cloud is lit with. */
+ccl_device_inline float sky_disc_gate(const float3 sky, const float3 limit)
+{
+  const float ratio = reduce_max(sky) / fmaxf(reduce_max(limit), 1e-12f);
+  return cirrus_smoothstep(20.0f, 200.0f, ratio);
+}
+
 /* BlenderViz: Sky Loop. A motion `m` (x along the way it moves, y across it: with a loop it goes
  * round a circle, back where it started after each loop) in a direction `v`. */
 ccl_device_inline float2 sky_loop_move(const float2 m, const float2 v)
@@ -356,7 +364,10 @@ ccl_device float3 cirrus_light(KernelGlobals kg,
    * from beyond the clouds), so the haze in front is less than the share of air below them. */
   const float haze = 0.5f * c.below;
   /* Behind a dense patch the sun's disc is hidden, not just dimmed. */
-  const float3 no_disc = min(sky_rgb, xyz_to_rgb_clamped(kg, ambient.above) * 1.5f);
+  const float3 limit = xyz_to_rgb_clamped(kg, ambient.above) * 1.5f;
+  /* Only a light far brighter than that is the disc: the night sky behind stays (a dark rim
+   * at the edges otherwise). */
+  const float3 no_disc = mix(sky_rgb, min(sky_rgb, limit), sky_disc_gate(sky_rgb, limit));
   const float3 behind = mix(sky_rgb, no_disc, cirrus_smoothstep(0.25f, 0.6f, alpha));
   return behind * (haze + (1.0f - haze) * (1.0f - alpha)) + cloud_rgb * alpha * t_air;
 }

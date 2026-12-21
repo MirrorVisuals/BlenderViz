@@ -2730,7 +2730,9 @@ struct NodeTexSky {
   char use_milky_way = 0;
   char use_moon = 0;
   char use_aurora = 0;
-  char _pad_night[2] = {};
+  /** Milky Way map: 0 the full 16K, 1 half (8K), 2 a quarter (4K). */
+  char milky_way_resolution = 0;
+  char _pad_night[1] = {};
   int night_seed = 0;
   float star_strength = 0;
   float star_amount = 0;

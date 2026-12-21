@@ -1181,7 +1181,9 @@ static ShaderNode *add_node(Scene *scene,
       params.colorspace = u_colorspace_data;
       const string milky_path = path_join(night_dir, "milky_way.exr");
       if (storage.use_milky_way && !night_dir.empty() && path_exists(milky_path)) {
-        sky->milky_map_handle = scene->image_manager->add_image(milky_path, params);
+        ImageParams milky_params = params;
+        milky_params.max_size = 16384 >> std::clamp(int(storage.milky_way_resolution), 0, 2);
+        sky->milky_map_handle = scene->image_manager->add_image(milky_path, milky_params);
       }
       const string moon_path = path_join(night_dir, "moon.jpg");
       if (storage.use_moon && !night_dir.empty() && path_exists(moon_path)) {

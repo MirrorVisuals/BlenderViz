@@ -43,6 +43,8 @@ class ImageParams {
   ImageAlphaType alpha_type = IMAGE_ALPHA_AUTO;
   ustring colorspace;
   float frame = 0.0f;
+  /* Largest width or height to load it at (0: as large as it is); halved until it fits. */
+  int max_size = 0;
 
   ImageParams() : colorspace(u_colorspace_scene_linear) {}
 
@@ -50,7 +52,8 @@ class ImageParams {
   {
     return (animated == other.animated && interpolation == other.interpolation &&
             extension == other.extension && alpha_type == other.alpha_type &&
-            colorspace == other.colorspace && frame == other.frame);
+            colorspace == other.colorspace && frame == other.frame &&
+            max_size == other.max_size);
   }
 };
 

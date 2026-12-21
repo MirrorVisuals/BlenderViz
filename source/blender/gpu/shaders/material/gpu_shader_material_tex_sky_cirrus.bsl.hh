@@ -195,7 +195,10 @@ float3 sky_cirrus_light(const SkyCirrus &c,
    * in front glows with the sky's light. */
   float haze = 0.5f * c.below;
   /* Behind a dense patch the sun's disc is hidden, not just dimmed. */
-  float3 no_disc = min(sky_rgb, sky_xyz_to_rgb(ambient_above, to_r, to_g, to_b) * 1.5f);
+  float3 limit = sky_xyz_to_rgb(ambient_above, to_r, to_g, to_b) * 1.5f;
+  /* Only a light far brighter than that is the disc: the night sky behind stays (a dark rim
+   * at the edges otherwise). */
+  float3 no_disc = mix(sky_rgb, min(sky_rgb, limit), sky_disc_gate(sky_rgb, limit));
   float3 behind = mix(sky_rgb, no_disc, sky_smoothstep(0.25f, 0.6f, alpha));
   return behind * (haze + (1.0f - haze) * (1.0f - alpha)) + cloud_rgb * alpha * t_air;
 }

@@ -101,6 +101,14 @@ float sky_smoothstep(float a, float b, float x)
   return t * t * (3.0f - 2.0f * t);
 }
 
+/* How much of the light behind a cloud is the disc of the sun or the moon: only what is far
+ * brighter than `limit`, the light the cloud is lit with. */
+float sky_disc_gate(float3 sky, float3 limit)
+{
+  float ratio = max(max(sky.x, sky.y), sky.z) / max(max(max(limit.x, limit.y), limit.z), 1e-12f);
+  return sky_smoothstep(20.0f, 200.0f, ratio);
+}
+
 float sky_remap(float x, float a, float b)
 {
   return (x - a) / (b - a);

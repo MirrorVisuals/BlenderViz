@@ -85,6 +85,7 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext * /*C*/, Point
       if (RNA_boolean_get(ptr, "use_milky_way")) {
         ui::Layout &col = layout.column(true);
         col.prop(ptr, "milky_way_strength", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
+        col.prop(ptr, "milky_way_resolution", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       }
       if (RNA_boolean_get(ptr, "use_stars") || RNA_boolean_get(ptr, "use_milky_way")) {
         ui::Layout &col = layout.column(true);

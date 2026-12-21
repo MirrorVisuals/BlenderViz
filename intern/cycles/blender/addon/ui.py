@@ -2442,7 +2442,7 @@ class CYCLES_WORLD_PT_night_stars(CyclesNightSubPanel, Panel):
 class CYCLES_WORLD_PT_night_milky_way(CyclesNightSubPanel, Panel):
     bl_label = "Milky Way"
     toggle = "use_milky_way"
-    settings = (("milky_way_strength",), ("star_rotation", "star_tilt"))
+    settings = (("milky_way_strength", "milky_way_resolution"), ("star_rotation", "star_tilt"))
 
 
 class CYCLES_WORLD_PT_night_aurora(CyclesNightSubPanel, Panel):

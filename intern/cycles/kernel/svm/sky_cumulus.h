@@ -789,8 +789,10 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   const float3 haze = clear_sky;
   /* Behind cloud the sun's disc is hidden; only thin edges let it glow through. The cirrus
    * behind stays (it is brighter than the clear sky only where lit). */
-  const float3 no_disc = min(sky_rgb,
-                             max(clear_sky, xyz_to_rgb_clamped(kg, ambient.above)) * 1.5f);
+  const float3 limit = max(clear_sky, xyz_to_rgb_clamped(kg, ambient.above)) * 1.5f;
+  /* Only a light far brighter than that is the disc: the night sky behind stays (a dark rim
+   * at the edges otherwise). */
+  const float3 no_disc = mix(sky_rgb, min(sky_rgb, limit), sky_disc_gate(sky_rgb, limit));
   const float3 behind = mix(no_disc, sky_rgb, cirrus_smoothstep(0.6f, 0.95f, transmittance));
   /* Far clouds lose their contrast into the haze of the horizon (at sunset its glow). */
   float fade_far = 1.0f - expf(-dist / 70.0f);

@@ -438,8 +438,10 @@ void node_tex_sky_cumulus(float3 co,
   float3 cloud_rgb = sky_xyz_to_rgb(light, to_r, to_g, to_b);
   float3 sky_rgb = sky_color.rgb;
   /* Behind cloud the sun's disc is hidden; only thin edges let it glow through. */
-  float3 no_disc = min(sky_rgb,
-                       max(clear_sky, sky_xyz_to_rgb(ambient_above, to_r, to_g, to_b)) * 1.5f);
+  float3 limit = max(clear_sky, sky_xyz_to_rgb(ambient_above, to_r, to_g, to_b)) * 1.5f;
+  /* Only a light far brighter than that is the disc: the night sky behind stays (a dark rim
+   * at the edges otherwise). */
+  float3 no_disc = mix(sky_rgb, min(sky_rgb, limit), sky_disc_gate(sky_rgb, limit));
   float3 behind = mix(no_disc, sky_rgb, sky_smoothstep(0.6f, 0.95f, transmittance));
   /* Far clouds lose their contrast into the haze of the horizon (at sunset its glow). */
   float3 cloud_far = mix(cloud_rgb, clear_sky, 0.75f * (1.0f - exp(-dist / 70.0f)));

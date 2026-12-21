@@ -22,6 +22,15 @@
 
 CCL_NAMESPACE_BEGIN
 
+/* The size limit of an image: the scene's and its own, the smaller one (0 for none). */
+static int image_size_limit(const int scene_limit, const int image_limit)
+{
+  if (scene_limit > 0 && image_limit > 0) {
+    return std::min(scene_limit, image_limit);
+  }
+  return std::max(scene_limit, image_limit);
+}
+
 /* Image Handle */
 
 ImageHandle::ImageHandle() = default;
@@ -503,7 +512,7 @@ void ImageManager::device_load_image(Device *device,
 
   if (use_texture_cache && img->metadata.has_tiles_and_mipmaps && img->metadata.tile_size) {
     /* Apply texture size limit by skipping the highest mip levels. */
-    const int texture_limit = scene->params.texture_limit;
+    const int texture_limit = image_size_limit(scene->params.texture_limit, img->params.max_size);
     img->miplevel_offset = 0;
     while (texture_limit > 0 && max_dim > texture_limit) {
       img->miplevel_offset++;
@@ -516,7 +525,7 @@ void ImageManager::device_load_image(Device *device,
   else {
     /* Compute texture resolution scale factor from texture size limit. */
     float texture_resolution = scene->params.texture_resolution;
-    const int texture_limit = scene->params.texture_limit;
+    const int texture_limit = image_size_limit(scene->params.texture_limit, img->params.max_size);
     if (texture_limit > 0 && max_dim > texture_limit) {
       texture_resolution = std::min(texture_resolution, float(texture_limit) / float(max_dim));
     }
