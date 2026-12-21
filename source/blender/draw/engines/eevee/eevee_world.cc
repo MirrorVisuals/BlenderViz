@@ -77,7 +77,7 @@ void World::sync_moonlight(GPUMaterial *gpumat, const bNodeTree &ntree)
     if (color && color->link && color->link->fromnode->type_legacy == SH_NODE_TEX_SKY && value &&
         !value->link)
     {
-      strength = value->default_value_typed<bNodeSocketValueFloat>()->value;
+      strength = static_cast<const bNodeSocketValueFloat *>(value->default_value)->value;
       break;
     }
   }
