@@ -1,4 +1,4 @@
-﻿# Build BlenderViz for Windows, Linux and macOS.
+﻿# Build BlenderViz for Windows (x64 and ARM64), Linux and macOS.
 #
 # - Push a tag "v*" (for example v0.1.0): builds all three and makes a DRAFT release with the
 #   downloads. Check it on the Releases page and press Publish when it is good.
@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 env:
   # NVIDIA GPUs from the RTX 20 series to the RTX 50 series, plus PTX for newer cards.
@@ -179,10 +180,118 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  # Windows on ARM. Blender supports only clang there. It builds at the same time as the others;
+  # the CUDA kernel files hold GPU code only, so at the end it takes them from the Windows x64 build.
+  windows-arm64:
+    name: Windows ARM64
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          lfs: false
+          submodules: false
+          fetch-depth: 1
+
+      - name: Large source files (LFS) and prebuilt libraries
+        shell: bash
+        run: |
+          git lfs install
+          git config lfs.url https://projects.blender.org/blender/blender.git/info/lfs
+          git lfs pull --exclude="tests/**"
+          git config submodule.lib/windows_arm64.update checkout
+          git submodule update --init lib/windows_arm64
+          du -sh lib/windows_arm64 || true
+
+      - name: Configure
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" arm64 || exit /b 1
+          set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
+          clang-cl --version || exit /b 1
+          set CC=clang-cl
+          set CXX=clang-cl
+          set CFLAGS=-m64
+          set CXXFLAGS=-m64
+          cmake -S . -B ..\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_CYCLES_DEVICE_CUDA=ON -DWITH_CYCLES_CUDA_BINARIES=OFF -DWITH_CYCLES_DEVICE_OPTIX=OFF -DWITH_BUILDINFO=OFF > ..\configure.log 2>&1
+          set RC=%ERRORLEVEL%
+          type ..\configure.log
+          exit /b %RC%
+
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" arm64 || exit /b 1
+          set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
+          cmake --build ..\build --target install -- -k 40 > ..\build.log 2>&1
+          set RC=%ERRORLEVEL%
+          powershell -NoProfile -Command "Get-Content ..\build.log -Tail 200"
+          exit /b %RC%
+
+      - name: Report errors as annotations
+        if: failure()
+        shell: bash
+        run: |
+          for f in ../configure.log ../build.log; do
+            [ -f "$f" ] || continue
+            msg=$( (grep -E -A4 "CMake Error|error C[0-9]+|error:|FAILED:|fatal error|undefined symbol" "$f" | head -60; echo '--- last lines ---'; tail -25 "$f") | cut -c1-300)
+            msg="${msg//'%'/'%25'}"; msg="${msg//$'\r'/}"; msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=$(basename $f)::$msg"
+          done
+
+      - name: Wait for the Windows x64 build
+        shell: bash
+        run: |
+          for i in $(seq 120); do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '[.artifacts[] | select(.name == "windows-x64")] | length')
+            [ "$n" != "0" ] && exit 0
+            st=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.name == "Windows x64") | .status + " " + (.conclusion // "")')
+            case "$st" in "completed "*) echo "::error::Windows x64 ended without a download ($st)"; exit 1;; esac
+            sleep 60
+          done
+          exit 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: ../x64
+
+      - name: Package
+        shell: bash
+        run: |
+          set -e
+          ver="${GITHUB_REF_NAME//\//-}"
+          x64="BlenderViz-${ver}-windows-x64"
+          name="BlenderViz-${ver}-windows-arm64"
+          # Windows' own tar reads zip files; unzip is not installed on this runner.
+          (cd ../x64 && /c/Windows/System32/tar.exe -xf "$x64.zip" "$x64/*/scripts/addons_core/cycles/lib/kernel_*")
+          mkdir -p dist
+          src=$(dirname "$(find ../build/bin -maxdepth 2 -name blender.exe | head -1)")
+          mv "$src" "dist/$name"
+          lib=$(echo dist/$name/*/scripts/addons_core/cycles)/lib
+          mkdir -p "$lib"; cp ../x64/$x64/*/scripts/addons_core/cycles/lib/kernel_* "$lib/"; ls -la "$lib"
+          test -s "$lib/kernel_sm_120.cubin.zst"
+          "dist/$name/blender.exe" -b --factory-startup --python-expr "import bpy, platform; print('SMOKE OK', bpy.app.version_string, platform.machine())"
+          (cd dist && 7z a -tzip -mx=5 "$name.zip" "$name" > /dev/null)
+          rm -rf "dist/$name"; ls -la dist
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          path: dist/*.zip
+          compression-level: 0
+          retention-days: 14
+
   release:
     name: Draft release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, windows-arm64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -201,6 +310,7 @@ jobs:
 
             Downloads:
             - **Windows** (x64): unzip and run `blender.exe`.
+            - **Windows on ARM** (arm64, for example Snapdragon laptops): unzip and run `blender.exe`. GPU rendering on ARM is untested.
             - **Linux** (x64): unpack and run `./blender`.
             - **macOS** (Apple Silicon): unzip and move Blender.app to Applications. The app is not signed: the first time, right-click it and choose Open, or run `xattr -cr /Applications/Blender.app`.
 
