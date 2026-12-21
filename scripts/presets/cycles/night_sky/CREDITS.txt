@@ -1,6 +1,6 @@
 Maps used by the Night Sky of the Sky Texture.
 
-milky_way.exr: from "Deep Star Maps 2020" (milkyway_2020_4k.exr, recompressed),
+milky_way.exr: from "Deep Star Maps 2020" (milkyway_2020_16k.exr, recompressed),
 NASA/Goddard Space Flight Center Scientific Visualization Studio.
 Gaia DR2: ESA/Gaia/DPAC. https://svs.gsfc.nasa.gov/4851/
 
