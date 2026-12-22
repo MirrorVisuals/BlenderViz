@@ -27,6 +27,7 @@
 #include "BLI_math_vector.hh"
 #include "BLI_noise.hh"
 #include "BLI_offset_indices.hh"
+#include "BLI_ordered_edge.hh"
 #include "BLI_polyfill_2d.hh"
 #include "BLI_set.hh"
 #include "BLI_vector.hh"
@@ -44,11 +45,17 @@ namespace blender::geometry {
 namespace floor_gen {
 
 using Poly = Vector<float2, 8>;
+/**
+ * The pattern starts at the object's origin, which can be kilometers from the floor (a site in
+ * map coordinates): it is laid out in double precision. The boards are then cut in single
+ * precision, around a point of the floor.
+ */
+using PatternPoly = Vector<double2, 8>;
 
 /** Stop adding boards past this, with a warning (a too small board size for the floor). */
 static constexpr int64_t MAX_BOARDS = 4000000;
 
-static float cross2(const float2 &a, const float2 &b)
+template<typename T> static T cross2(const VecBase<T, 2> &a, const VecBase<T, 2> &b)
 {
   return a.x * b.y - a.y * b.x;
 }
@@ -59,48 +66,58 @@ static float2 rotate2(const float2 &p, const float angle)
   return float2(p.x * c - p.y * s, p.x * s + p.y * c);
 }
 
+static double2 rotate2(const double2 &p, const double angle)
+{
+  const double c = std::cos(angle), s = std::sin(angle);
+  return double2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
 static float2 perp(const float2 &v)
 {
   return float2(-v.y, v.x);
 }
 
-static float poly_area(const Span<float2> poly)
+/** Relative to its first point: the products of large coordinates have no precision left. */
+template<typename T, int64_t N> static T poly_area(const Vector<VecBase<T, 2>, N> &poly)
 {
-  float area = 0.0f;
-  for (const int i : poly.index_range()) {
-    area += cross2(poly[i], poly[(i + 1) % poly.size()]);
+  T area = T(0);
+  for (const int i : poly.index_range().drop_front(1)) {
+    area += cross2(poly[i] - poly[0], poly[(i + 1) % poly.size()] - poly[0]);
   }
-  return area * 0.5f;
+  return area * T(0.5);
 }
 
-static Poly rect_poly(const float x0, const float y0, const float x1, const float y1)
+static PatternPoly rect_poly(const double x0, const double y0, const double x1, const double y1)
 {
-  return Poly({float2(x0, y0), float2(x1, y0), float2(x1, y1), float2(x0, y1)});
+  return PatternPoly({double2(x0, y0), double2(x1, y0), double2(x1, y1), double2(x0, y1)});
 }
 
 /** Clip `subject` by the convex, counter-clockwise polygon `clipper` (Sutherland-Hodgman). */
-static Poly clip_convex(const Span<float2> subject, const Span<float2> clipper)
+template<typename T>
+static Vector<VecBase<T, 2>, 8> clip_convex(const Span<VecBase<T, 2>> subject,
+                                            const Span<VecBase<T, 2>> clipper)
 {
-  Poly out(subject);
-  Poly in;
+  using T2 = VecBase<T, 2>;
+  Vector<T2, 8> out(subject);
+  Vector<T2, 8> in;
   for (const int i : clipper.index_range()) {
     if (out.is_empty()) {
       break;
     }
-    const float2 a = clipper[i];
-    const float2 edge = clipper[(i + 1) % clipper.size()] - a;
+    const T2 a = clipper[i];
+    const T2 edge = clipper[(i + 1) % clipper.size()] - a;
     in = std::move(out);
     out.clear();
     for (const int j : in.index_range()) {
-      const float2 p = in[j];
-      const float2 q = in[(j + 1) % in.size()];
-      const float sp = cross2(edge, p - a);
-      const float sq = cross2(edge, q - a);
-      if (sp >= 0.0f) {
+      const T2 p = in[j];
+      const T2 q = in[(j + 1) % in.size()];
+      const T sp = cross2(edge, p - a);
+      const T sq = cross2(edge, q - a);
+      if (sp >= T(0)) {
         out.append(p);
       }
-      if ((sp >= 0.0f) != (sq >= 0.0f)) {
-        const float t = sp / (sp - sq);
+      if ((sp >= T(0)) != (sq >= T(0))) {
+        const T t = sp / (sp - sq);
         out.append(p + (q - p) * t);
       }
     }
@@ -167,8 +184,8 @@ static float random_in_range(const FloorRandomRange &range, const float r)
 
 /** A board of the pattern, in pattern space. */
 struct PatternBoard {
-  Poly poly;
-  float2 center;
+  PatternPoly poly;
+  double2 center;
   /** Unit vector along the board's length. */
   float2 axis;
   /** Identifies the board, for its random values. */
@@ -180,7 +197,7 @@ struct PatternBoard {
 
 struct PatternContext {
   const FloorGeneratorParams &params;
-  float2 lo, hi;
+  double2 lo, hi;
   uint32_t seed;
   FunctionRef<void(PatternBoard &&)> emit;
   bool overflow = false;
@@ -191,7 +208,7 @@ struct PatternContext {
     return noise::hash_to_float(a, b, channel ^ (seed * 0x9E3779B9u));
   }
 
-  void add(Poly poly, const float2 axis, const uint32_t key, const float uv_l, const float uv_w)
+  void add(PatternPoly poly, const float2 axis, const uint32_t key, const float uv_l, const float uv_w)
   {
     if (overflow) {
       return;
@@ -200,21 +217,20 @@ struct PatternContext {
       overflow = true;
       return;
     }
-    /* Clipped boards can repeat a point (a corner on the clip line), which the inset can't use. In
-     * float, a few meters from the origin, the copies are up to about 1e-6 apart. */
+    /* Clipped boards can repeat a point (a corner on the clip line), which the inset can't use. */
     for (int i = poly.size() - 1; i >= 0 && poly.size() >= 3; i--) {
-      if (math::distance_squared(poly[i], poly[(i + 1) % poly.size()]) < 1e-10f) {
+      if (math::distance_squared(poly[i], poly[(i + 1) % poly.size()]) < 1e-10) {
         poly.remove(i);
       }
     }
     if (poly.size() < 3) {
       return;
     }
-    float2 center(0.0f);
-    for (const float2 &p : poly) {
+    double2 center(0.0);
+    for (const double2 &p : poly) {
       center += p;
     }
-    center /= float(poly.size());
+    center /= double(poly.size());
     this->emit(PatternBoard{std::move(poly), center, axis, key, uv_l, uv_w});
   }
 };
@@ -225,17 +241,17 @@ static uint32_t key2(const int a, const int b, const uint32_t salt)
 }
 
 /** Positions of consecutive random sizes from 0, covering lo..hi (both directions). */
-static void walk_sizes(const float lo,
-                       const float hi,
-                       const float start,
-                       FunctionRef<float(int)> size_of,
-                       FunctionRef<void(int, float, float)> fn)
+static void walk_sizes(const double lo,
+                       const double hi,
+                       const double start,
+                       FunctionRef<double(int)> size_of,
+                       FunctionRef<void(int, double, double)> fn)
 {
   const int max_steps = 4000000;
   /* Forwards from start. */
-  float x = start;
+  double x = start;
   for (int i = 0, steps = 0; x < hi && steps < max_steps; i++, steps++) {
-    const float s = size_of(i);
+    const double s = size_of(i);
     if (x + s > lo) {
       fn(i, x, x + s);
     }
@@ -244,7 +260,7 @@ static void walk_sizes(const float lo,
   /* Backwards. */
   x = start;
   for (int i = -1, steps = 0; x > lo && steps < max_steps; i--, steps++) {
-    const float s = size_of(i);
+    const double s = size_of(i);
     if (x - s < hi) {
       fn(i, x - s, x);
     }
@@ -255,16 +271,16 @@ static void walk_sizes(const float lo,
 static void pattern_rows(PatternContext &ctx, const bool stacked)
 {
   const FloorGeneratorParams &p = ctx.params;
-  const float scale = p.scale;
-  const float min_size = 1e-4f;
+  const double scale = p.scale;
+  const double min_size = 1e-4;
   auto width_of = [&](const int row) {
     return std::max(min_size, random_in_range(p.width, ctx.rand(uint32_t(row), 0x51u, 1)) * scale);
   };
   walk_sizes(
-      ctx.lo.y, ctx.hi.y, 0.0f, width_of, [&](const int row, const float y0, const float y1) {
-        const float length_max = std::max(min_size, p.length.max * scale);
-        const float start = stacked ?
-                                0.0f :
+      ctx.lo.y, ctx.hi.y, 0.0, width_of, [&](const int row, const double y0, const double y1) {
+        const double length_max = std::max(min_size, p.length.max * scale);
+        const double start = stacked ?
+                                0.0 :
                                 (p.row_offset * row - std::floor(p.row_offset * row)) * length_max;
         auto length_of = [&](const int col) {
           /* Stacked: the same length in a column of every row, so the joints line up. */
@@ -276,7 +292,7 @@ static void pattern_rows(PatternContext &ctx, const bool stacked)
                    ctx.hi.x,
                    start,
                    length_of,
-                   [&](const int col, const float x0, const float x1) {
+                   [&](const int col, const double x0, const double x1) {
                      ctx.add(rect_poly(x0, y0, x1, y1),
                              float2(1.0f, 0.0f),
                              key2(row, col, 0x1000),
@@ -290,26 +306,26 @@ static void pattern_herringbone(PatternContext &ctx)
 {
   const FloorGeneratorParams &p = ctx.params;
   const int n = std::max(1, p.parallel_boards);
-  const float W = std::max(1e-4f, p.width.max * p.scale);
-  const float G = n * W;
-  const float L = std::max(G, p.length.max * p.scale);
+  const double W = std::max(1e-4, double(p.width.max * p.scale));
+  const double G = n * W;
+  const double L = std::max<double>(G, p.length.max * p.scale);
   /* Lattice: a = (G, G) and c = (L, -L); a tile is n boards along X and n along Y. */
-  float amin = FLT_MAX, amax = -FLT_MAX, cmin = FLT_MAX, cmax = -FLT_MAX;
-  for (const float2 corner :
-       {ctx.lo, ctx.hi, float2(ctx.lo.x, ctx.hi.y), float2(ctx.hi.x, ctx.lo.y)})
+  double amin = DBL_MAX, amax = -DBL_MAX, cmin = DBL_MAX, cmax = -DBL_MAX;
+  for (const double2 corner :
+       {ctx.lo, ctx.hi, double2(ctx.lo.x, ctx.hi.y), double2(ctx.hi.x, ctx.lo.y)})
   {
-    const float a = (corner.x + corner.y) / (2.0f * G);
-    const float c = (corner.x - corner.y) / (2.0f * L);
+    const double a = (corner.x + corner.y) / (2.0 * G);
+    const double c = (corner.x - corner.y) / (2.0 * L);
     amin = std::min(amin, a);
     amax = std::max(amax, a);
     cmin = std::min(cmin, c);
     cmax = std::max(cmax, c);
   }
-  const float margin_a = (L + G) / G, margin_c = (L + G) / L;
+  const double margin_a = (L + G) / G, margin_c = (L + G) / L;
   for (int a = int(std::floor(amin - margin_a)); a <= int(std::ceil(amax + margin_a)); a++) {
     for (int c = int(std::floor(cmin - margin_c)); c <= int(std::ceil(cmax + margin_c)); c++) {
-      const float ox = a * G + c * L;
-      const float oy = a * G - c * L;
+      const double ox = a * G + c * L;
+      const double oy = a * G - c * L;
       if (ox > ctx.hi.x || oy > ctx.hi.y || ox + L + G < ctx.lo.x || oy + L + G < ctx.lo.y) {
         continue;
       }
@@ -335,36 +351,36 @@ static void pattern_herringbone(PatternContext &ctx)
 static void pattern_chevron(PatternContext &ctx)
 {
   const FloorGeneratorParams &p = ctx.params;
-  const float angle = std::clamp(p.chevron_angle, 0.0873f, 1.4835f); /* 5..85 degrees. */
-  const float W = std::max(1e-4f, p.width.max * p.scale);
-  const float L = std::max(1e-4f, p.length.max * p.scale);
-  const float t = std::tan(angle);
-  const float c = L * std::cos(angle);
-  const float h = W / std::cos(angle);
+  const double angle = std::clamp(double(p.chevron_angle), 0.0873, 1.4835); /* 5..85 degrees. */
+  const double W = std::max(1e-4, double(p.width.max * p.scale));
+  const double L = std::max(1e-4, double(p.length.max * p.scale));
+  const double t = std::tan(angle);
+  const double c = L * std::cos(angle);
+  const double h = W / std::cos(angle);
   const float2 dir_right(std::cos(angle), std::sin(angle));
   const float2 dir_left(std::cos(angle), -std::sin(angle));
-  for (int m = int(std::floor(ctx.lo.x / (2.0f * c))) - 1;
-       m <= int(std::ceil(ctx.hi.x / (2.0f * c)));
+  for (int m = int(std::floor(ctx.lo.x / (2.0 * c))) - 1;
+       m <= int(std::ceil(ctx.hi.x / (2.0 * c)));
        m++)
   {
-    const float x0 = m * 2.0f * c + c;
+    const double x0 = m * 2.0 * c + c;
     for (int k = int(std::floor((ctx.lo.y - c * t) / h)) - 2;
          k <= int(std::ceil((ctx.hi.y + c * t) / h)) + 1;
          k++)
     {
-      const float y = k * h;
-      ctx.add(Poly({float2(x0, y),
-                    float2(x0 + c, y + c * t),
-                    float2(x0 + c, y + c * t + h),
-                    float2(x0, y + h)}),
+      const double y = k * h;
+      ctx.add(PatternPoly({double2(x0, y),
+                    double2(x0 + c, y + c * t),
+                    double2(x0 + c, y + c * t + h),
+                    double2(x0, y + h)}),
               dir_right,
               key2(m, k, 0x2000),
               L,
               W);
-      ctx.add(Poly({float2(x0 - c, y + c * t),
-                    float2(x0, y),
-                    float2(x0, y + h),
-                    float2(x0 - c, y + c * t + h)}),
+      ctx.add(PatternPoly({double2(x0 - c, y + c * t),
+                    double2(x0, y),
+                    double2(x0, y + h),
+                    double2(x0 - c, y + c * t + h)}),
               dir_left,
               key2(m, k, 0x2001),
               L,
@@ -377,14 +393,14 @@ static void pattern_chevron(PatternContext &ctx)
 }
 
 static void basket_square(PatternContext &ctx,
-                          const float x,
-                          const float y,
-                          const float size,
+                          const double x,
+                          const double y,
+                          const double size,
                           const int n,
                           const bool along_x,
                           const uint32_t key)
 {
-  const float w = size / n;
+  const double w = size / n;
   for (int k = 0; k < n; k++) {
     if (along_x) {
       ctx.add(rect_poly(x, y + k * w, x + size, y + (k + 1) * w),
@@ -406,7 +422,7 @@ static void basket_square(PatternContext &ctx,
 static void pattern_basket(PatternContext &ctx)
 {
   const FloorGeneratorParams &p = ctx.params;
-  const float S = std::max(1e-4f, p.length.max * p.scale);
+  const double S = std::max(1e-4, double(p.length.max * p.scale));
   const int n = std::max(1, p.sub_boards);
   for (int i = int(std::floor(ctx.lo.x / S)); i <= int(std::floor(ctx.hi.x / S)); i++) {
     for (int j = int(std::floor(ctx.lo.y / S)); j <= int(std::floor(ctx.hi.y / S)); j++) {
@@ -421,19 +437,19 @@ static void pattern_basket(PatternContext &ctx)
 static void pattern_hexagon(PatternContext &ctx)
 {
   const FloorGeneratorParams &p = ctx.params;
-  const float R = std::max(1e-4f, p.hex_radius * p.scale);
-  const float dx = std::sqrt(3.0f) * R;
-  const float dy = 1.5f * R;
+  const double R = std::max(1e-4, double(p.hex_radius * p.scale));
+  const double dx = std::sqrt(3.0) * R;
+  const double dy = 1.5 * R;
   for (int j = int(std::floor(ctx.lo.y / dy)) - 1; j <= int(std::ceil(ctx.hi.y / dy)) + 1; j++) {
     for (int i = int(std::floor(ctx.lo.x / dx)) - 1; i <= int(std::ceil(ctx.hi.x / dx)) + 1; i++) {
-      const float cx = i * dx + ((j & 1) ? dx * 0.5f : 0.0f);
-      const float cy = j * dy;
-      Poly poly;
+      const double cx = i * dx + ((j & 1) ? dx * 0.5 : 0.0);
+      const double cy = j * dy;
+      PatternPoly poly;
       for (int q = 0; q < 6; q++) {
-        const float a = float(M_PI) / 6.0f + q * float(M_PI) / 3.0f;
-        poly.append(float2(cx + R * std::cos(a), cy + R * std::sin(a)));
+        const double a = double(M_PI) / 6.0 + q * double(M_PI) / 3.0;
+        poly.append(double2(cx + R * std::cos(a), cy + R * std::sin(a)));
       }
-      ctx.add(std::move(poly), float2(1.0f, 0.0f), key2(i, j, 0x4000), 2.0f * R, 2.0f * R);
+      ctx.add(std::move(poly), float2(1.0f, 0.0f), key2(i, j, 0x4000), 2.0 * R, 2.0 * R);
       if (ctx.overflow) {
         return;
       }
@@ -444,57 +460,57 @@ static void pattern_hexagon(PatternContext &ctx)
 static void pattern_versailles(PatternContext &ctx)
 {
   const FloorGeneratorParams &p = ctx.params;
-  const float P = std::max(1e-3f, p.panel_size * p.scale);
-  const float W = std::clamp(p.width.max * p.scale, 1e-4f, P * 0.25f);
+  const double P = std::max(1e-3, double(p.panel_size * p.scale));
+  const double W = std::clamp(double(p.width.max * p.scale), 1e-4, P * 0.25);
   const int n = std::max(1, p.sub_boards);
   /* The diagonal basket weave inside the frame: squares of half the inner size. */
-  const float inner = P - 2.0f * W;
-  const float S = inner * 0.5f;
-  const float r = float(M_SQRT1_2);
+  const double inner = P - 2.0 * W;
+  const double S = inner * 0.5;
+  const double r = double(M_SQRT1_2);
   for (int i = int(std::floor(ctx.lo.x / P)); i <= int(std::floor(ctx.hi.x / P)); i++) {
     for (int j = int(std::floor(ctx.lo.y / P)); j <= int(std::floor(ctx.hi.y / P)); j++) {
-      const float x = i * P, y = j * P;
+      const double x = i * P, y = j * P;
       const uint32_t panel = key2(i, j, 0x5000);
       /* Mitred frame. */
       ctx.add(
-          Poly({float2(x, y), float2(x + P, y), float2(x + P - W, y + W), float2(x + W, y + W)}),
+          PatternPoly({double2(x, y), double2(x + P, y), double2(x + P - W, y + W), double2(x + W, y + W)}),
           float2(1.0f, 0.0f),
           noise::hash(panel, 1u),
           P,
           W);
-      ctx.add(Poly({float2(x + P, y),
-                    float2(x + P, y + P),
-                    float2(x + P - W, y + P - W),
-                    float2(x + P - W, y + W)}),
+      ctx.add(PatternPoly({double2(x + P, y),
+                    double2(x + P, y + P),
+                    double2(x + P - W, y + P - W),
+                    double2(x + P - W, y + W)}),
               float2(0.0f, 1.0f),
               noise::hash(panel, 2u),
               P,
               W);
-      ctx.add(Poly({float2(x + P, y + P),
-                    float2(x, y + P),
-                    float2(x + W, y + P - W),
-                    float2(x + P - W, y + P - W)}),
+      ctx.add(PatternPoly({double2(x + P, y + P),
+                    double2(x, y + P),
+                    double2(x + W, y + P - W),
+                    double2(x + P - W, y + P - W)}),
               float2(1.0f, 0.0f),
               noise::hash(panel, 3u),
               P,
               W);
       ctx.add(
-          Poly({float2(x, y + P), float2(x, y), float2(x + W, y + W), float2(x + W, y + P - W)}),
+          PatternPoly({double2(x, y + P), double2(x, y), double2(x + W, y + W), double2(x + W, y + P - W)}),
           float2(0.0f, 1.0f),
           noise::hash(panel, 4u),
           P,
           W);
-      const Poly inner_square = rect_poly(x + W, y + W, x + P - W, y + P - W);
-      const float2 center(x + P * 0.5f, y + P * 0.5f);
-      auto to_panel = [&](const float u, const float v) {
-        return center + float2((u - v) * r, (u + v) * r);
+      const PatternPoly inner_square = rect_poly(x + W, y + W, x + P - W, y + P - W);
+      const double2 center(x + P * 0.5, y + P * 0.5);
+      auto to_panel = [&](const double u, const double v) {
+        return center + double2((u - v) * r, (u + v) * r);
       };
-      const float w = S / n;
+      const double w = S / n;
       for (int a = -2; a < 2; a++) {
         for (int c = -2; c < 2; c++) {
           const bool along_u = ((a + c) & 1) == 0;
           for (int k = 0; k < n; k++) {
-            Poly strip;
+            PatternPoly strip;
             if (along_u) {
               strip = {to_panel(a * S, c * S + k * w),
                        to_panel((a + 1) * S, c * S + k * w),
@@ -507,9 +523,9 @@ static void pattern_versailles(PatternContext &ctx)
                        to_panel(a * S + (k + 1) * w, (c + 1) * S),
                        to_panel(a * S + k * w, (c + 1) * S)};
             }
-            Poly piece = clip_convex(strip, inner_square);
-            if (piece.size() >= 3 && poly_area(piece) > 1e-10f) {
-              const float2 axis = along_u ? float2(r, r) : float2(-r, r);
+            PatternPoly piece = clip_convex<double>(strip, inner_square);
+            if (piece.size() >= 3 && poly_area(piece) > 1e-10) {
+              const float2 axis = along_u ? float2(double2(r, r)) : float2(double2(-r, r));
               ctx.add(std::move(piece),
                       axis,
                       noise::hash(panel, uint32_t(((a + 2) * 4 + (c + 2)) * 16 + k + 8)),
@@ -529,6 +545,10 @@ static void pattern_versailles(PatternContext &ctx)
 /** The faces of one plane, as triangles in its frame. */
 struct PlaneGroup {
   float3 origin, axis_x, axis_y, normal;
+  /** A point of the floor in the plane's frame: the triangles and the boards are around it. */
+  double2 base;
+  /** The face the plane was made from. */
+  float3 point;
   Vector<std::array<float2, 3>> tris;
   Vector<int> tri_faces;
   float2 lo = float2(FLT_MAX), hi = float2(-FLT_MAX);
@@ -616,7 +636,10 @@ static void clean_poly(Poly &poly, const float weld)
  * Join the pieces of one board (cut by neighboring triangles) into its outlines. Returns false
  * when they don't give simple outlines (a hole): then the pieces are used as they are.
  */
-static bool merge_pieces(const Span<Poly> pieces, const float eps, Vector<Poly> &r_polys)
+static bool merge_pieces(const Span<Poly> pieces,
+                         const float eps,
+                         const bool split_edges,
+                         Vector<Poly> &r_polys)
 {
   Vector<float2> verts;
   const float eps_sq = eps * eps;
@@ -629,10 +652,7 @@ static bool merge_pieces(const Span<Poly> pieces, const float eps, Vector<Poly> 
     verts.append(p);
     return int(verts.size() - 1);
   };
-  Map<int64_t, int> edges;
-  auto edge_key = [](const int a, const int b) {
-    return (int64_t(a) << 32) | int64_t(uint32_t(b));
-  };
+  Vector<Vector<int, 8>> outlines;
   for (const Poly &piece : pieces) {
     Vector<int, 8> ids;
     for (const float2 &p : piece) {
@@ -644,57 +664,104 @@ static bool merge_pieces(const Span<Poly> pieces, const float eps, Vector<Poly> 
     while (ids.size() > 1 && ids.first() == ids.last()) {
       ids.remove_last();
     }
+    /* A sliver along the edge of a triangle has no area left. */
+    if (ids.size() >= 3) {
+      outlines.append(std::move(ids));
+    }
+  }
+  /* How often every edge is used, one way less the other way: 0 between two pieces. */
+  Map<OrderedEdge, int> edges;
+  auto add_edge = [&](const int a, const int b) {
+    if (a != b) {
+      edges.lookup_or_add(OrderedEdge(a, b), 0) += a < b ? 1 : -1;
+    }
+  };
+  for (const Span<int> ids : outlines) {
     for (const int i : ids.index_range()) {
       const int a = ids[i], b = ids[(i + 1) % ids.size()];
-      if (a == b) {
+      if (!split_edges) {
+        add_edge(a, b);
         continue;
       }
-      if (edges.remove(edge_key(b, a))) {
-        continue;
+      /* A corner of one piece can be on the edge of another one. */
+      const float2 dir = verts[b] - verts[a];
+      const float len_sq = math::length_squared(dir);
+      Vector<std::pair<float, int>, 8> on_edge;
+      for (const int v : verts.index_range()) {
+        if (v == a || v == b) {
+          continue;
+        }
+        const float t = math::dot(verts[v] - verts[a], dir) / len_sq;
+        if (t > 0.0f && t < 1.0f &&
+            math::distance_squared(verts[a] + dir * t, verts[v]) <= eps_sq)
+        {
+          on_edge.append({t, v});
+        }
       }
-      edges.add(edge_key(a, b), 1);
+      std::sort(on_edge.begin(), on_edge.end());
+      int from = a;
+      for (const std::pair<float, int> &item : on_edge) {
+        add_edge(from, item.second);
+        from = item.second;
+      }
+      add_edge(from, b);
     }
   }
-  Map<int, int> next;
-  for (const int64_t key : edges.keys()) {
-    const int a = int(key >> 32), b = int(uint32_t(key));
-    if (!next.add(a, b)) {
-      return false; /* Two outlines touching at a corner. */
-    }
-  }
-  Set<int> used;
-  for (const auto item : next.items()) {
-    if (used.contains(item.key)) {
+  Map<int, Vector<int, 2>> next;
+  int edges_left = 0;
+  for (const auto item : edges.items()) {
+    if (item.value == 0) {
       continue;
     }
-    Poly poly;
-    int v = item.key;
-    for (int guard = 0; guard <= next.size(); guard++) {
-      if (!used.add(v)) {
-        break;
-      }
-      poly.append(verts[v]);
-      const int *n = next.lookup_ptr(v);
-      if (n == nullptr) {
-        return false;
-      }
-      v = *n;
+    if (std::abs(item.value) > 1) {
+      return false; /* Overlapping pieces. */
     }
-    if (v != item.key || poly_area(poly) <= 0.0f) {
-      return false; /* Open, or a hole. */
+    const int a = item.value > 0 ? item.key.v_low : item.key.v_high;
+    const int b = item.value > 0 ? item.key.v_high : item.key.v_low;
+    next.lookup_or_add_default(a).append(b);
+    edges_left++;
+  }
+  Vector<int> starts;
+  for (const int v : next.keys()) {
+    starts.append(v);
+  }
+  for (const int start : starts) {
+    while (!next.lookup(start).is_empty()) {
+      Poly poly;
+      int prev = -1, v = start;
+      do {
+        Vector<int, 2> *options = next.lookup_ptr(v);
+        if (options == nullptr || options->is_empty()) {
+          return false; /* Open. */
+        }
+        int pick = 0;
+        if (options->size() > 1 && prev != -1) {
+          /* Outlines touching at a corner: the sharpest left turn stays on this one. */
+          const float2 in = verts[v] - verts[prev];
+          float best = -FLT_MAX;
+          for (const int k : options->index_range()) {
+            const float2 out = verts[(*options)[k]] - verts[v];
+            const float turn = std::atan2(cross2(in, out), math::dot(in, out));
+            if (turn > best) {
+              best = turn;
+              pick = k;
+            }
+          }
+        }
+        const int to = (*options)[pick];
+        options->remove_and_reorder(pick);
+        poly.append(verts[v]);
+        prev = v;
+        v = to;
+        edges_left--;
+      } while (v != start && edges_left >= 0);
+      if (poly.size() < 3 || poly_area(poly) <= 0.0f) {
+        return false; /* A hole. */
+      }
+      r_polys.append(std::move(poly));
     }
-    r_polys.append(std::move(poly));
   }
   return true;
-}
-
-static int64_t plane_key(const float3 &n, const float d)
-{
-  const int64_t qn[3] = {int64_t(std::round(n.x * 2000.0f)),
-                         int64_t(std::round(n.y * 2000.0f)),
-                         int64_t(std::round(n.z * 2000.0f))};
-  const int64_t qd = int64_t(std::round(d * 10000.0f));
-  return (((qn[0] * 4001 + qn[1]) * 4001 + qn[2]) * 1000003) ^ qd;
 }
 
 /** The closed loops of edges of a mesh without faces (vertices with two edges each). */
@@ -753,9 +820,65 @@ static PlaneGroup make_group_frame(const float3 &normal, const float3 &point_on_
   group.axis_x = math::normalize(x);
   group.axis_y = math::cross(normal, group.axis_x);
   /* Under the object's origin. */
-  group.origin = normal * math::dot(point_on_plane, normal);
+  const double3 normal_d(normal);
+  group.origin = float3(normal_d * math::dot(double3(point_on_plane), normal_d));
+  group.point = point_on_plane;
+  const double3 rel = double3(point_on_plane) - double3(group.origin);
+  group.base = double2(math::dot(rel, double3(group.axis_x)),
+                       math::dot(rel, double3(group.axis_y)));
   return group;
 }
+
+/** A point in the plane's frame, around #PlaneGroup::base. */
+static float2 to_plane(const PlaneGroup &group, const float3 &p)
+{
+  const double3 rel = double3(p) - double3(group.origin);
+  return float2(double2(math::dot(rel, double3(group.axis_x)),
+                        math::dot(rel, double3(group.axis_y))) -
+                group.base);
+}
+
+/**
+ * The groups of faces in one plane. Faces are compared with the plane of a group rather than by
+ * rounded values, which would split a flat floor when its plane is close to a rounding limit.
+ */
+struct PlaneGroups {
+  Vector<PlaneGroup> groups;
+  Map<int3, Vector<int>> by_normal;
+
+  static int3 cell_of(const float3 &normal)
+  {
+    return int3(math::floor(normal * 100.0f));
+  }
+
+  int find_or_add(const float3 &normal, const float3 &point)
+  {
+    const int3 low = cell_of(normal - float3(5e-4f)), high = cell_of(normal + float3(5e-4f));
+    const double tolerance = 1e-4 + 2e-7 * double(math::length(point));
+    for (int x = low.x; x <= high.x; x++) {
+      for (int y = low.y; y <= high.y; y++) {
+        for (int z = low.z; z <= high.z; z++) {
+          const Vector<int> *list = by_normal.lookup_ptr(int3(x, y, z));
+          if (list == nullptr) {
+            continue;
+          }
+          for (const int g : *list) {
+            const PlaneGroup &group = groups[g];
+            if (math::distance_squared(group.normal, normal) <= 5e-4f * 5e-4f &&
+                std::abs(math::dot(double3(point) - double3(group.point),
+                                   double3(group.normal))) <= tolerance)
+            {
+              return g;
+            }
+          }
+        }
+      }
+    }
+    groups.append(make_group_frame(normal, point));
+    by_normal.lookup_or_add_default(cell_of(normal)).append(int(groups.size() - 1));
+    return int(groups.size() - 1);
+  }
+};
 
 }  // namespace floor_gen
 
@@ -769,8 +892,8 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
   const Span<float3> face_normals = src.face_normals_true();
 
   /* Group the faces by plane. */
-  Vector<PlaneGroup> groups;
-  Map<int64_t, int> group_of_plane;
+  PlaneGroups planes;
+  Vector<PlaneGroup> &groups = planes.groups;
   Array<int> face_group(src.faces_num, -1);
   const OffsetIndices<int> faces = src.faces();
   for (const int face : faces.index_range()) {
@@ -778,11 +901,7 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
     if (math::length_squared(n) < 0.5f) {
       continue;
     }
-    const float d = math::dot(n, positions[corner_verts[faces[face].first()]]);
-    face_group[face] = group_of_plane.lookup_or_add_cb(plane_key(n, d), [&]() {
-      groups.append(make_group_frame(n, n * d));
-      return int(groups.size() - 1);
-    });
+    face_group[face] = planes.find_or_add(n, positions[corner_verts[faces[face].first()]]);
   }
   for (const int t : corner_tris.index_range()) {
     const int face = tri_faces[t];
@@ -793,8 +912,7 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
     PlaneGroup &group = groups[g];
     std::array<float2, 3> tri;
     for (const int k : IndexRange(3)) {
-      const float3 rel = positions[corner_verts[corner_tris[t][k]]] - group.origin;
-      tri[k] = float2(math::dot(rel, group.axis_x), math::dot(rel, group.axis_y));
+      tri[k] = to_plane(group, positions[corner_verts[corner_tris[t][k]]]);
       group.lo = math::min(group.lo, tri[k]);
       group.hi = math::max(group.hi, tri[k]);
     }
@@ -814,8 +932,8 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
     for (const Vector<int> &loop : closed_edge_loops(src)) {
       float3 n(0.0f);
       for (const int i : loop.index_range()) {
-        const float3 &a = positions[loop[i]];
-        const float3 &b = positions[loop[(i + 1) % loop.size()]];
+        const float3 a = positions[loop[i]] - positions[loop[0]];
+        const float3 b = positions[loop[(i + 1) % loop.size()]] - positions[loop[0]];
         n += float3(
             (a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y));
       }
@@ -827,16 +945,11 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
       if (n.z < -0.5f) {
         n = -n;
       }
-      const float d = math::dot(n, positions[loop[0]]);
-      const int g = group_of_plane.lookup_or_add_cb(plane_key(n, d), [&]() {
-        groups.append(make_group_frame(n, n * d));
-        return int(groups.size() - 1);
-      });
+      const int g = planes.find_or_add(n, positions[loop[0]]);
       PlaneGroup &group = groups[g];
       Array<float2> coords(loop.size());
       for (const int i : loop.index_range()) {
-        const float3 rel = positions[loop[i]] - group.origin;
-        coords[i] = float2(math::dot(rel, group.axis_x), math::dot(rel, group.axis_y));
+        coords[i] = to_plane(group, positions[loop[i]]);
         group.lo = math::min(group.lo, coords[i]);
         group.hi = math::max(group.hi, coords[i]);
       }
@@ -893,11 +1006,12 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
     const float eps = std::max(1e-7f, 1e-6f * math::reduce_max(group.hi - group.lo));
 
     /* The plane's area in pattern space. */
-    float2 plo(FLT_MAX), phi(-FLT_MAX);
+    const double2 pattern_offset = group.base - double2(params.offset);
+    double2 plo(DBL_MAX), phi(-DBL_MAX);
     for (const float2 corner :
          {group.lo, group.hi, float2(group.lo.x, group.hi.y), float2(group.hi.x, group.lo.y)})
     {
-      const float2 pp = rotate2(corner - params.offset, -angle);
+      const double2 pp = rotate2(double2(corner) + pattern_offset, -double(angle));
       plo = math::min(plo, pp);
       phi = math::max(phi, pp);
     }
@@ -909,15 +1023,22 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
       if (params.missing > 0.0f && rnd(11) < params.missing) {
         return;
       }
+      /* To the plane's frame. */
+      Poly poly;
+      for (const double2 &pt : board.poly) {
+        poly.append(float2(rotate2(pt, double(angle)) - pattern_offset));
+      }
+      float2 center = float2(rotate2(board.center, double(angle)) - pattern_offset);
+      float2 axis = rotate2(board.axis, angle);
       /* Grout. */
-      Poly poly = inset_poly(board.poly, board.axis, grout_w * 0.5f, grout_l * 0.5f);
+      poly = inset_poly(poly, axis, grout_w * 0.5f, grout_l * 0.5f);
       if (poly.size() < 3) {
         return;
       }
       /* Random rotation and offset, kept within the grout (and the overlap). */
       float extent = 0.0f;
       for (const float2 &pt : poly) {
-        extent = std::max(extent, std::abs(math::dot(pt - board.center, board.axis)));
+        extent = std::max(extent, std::abs(math::dot(pt - center, axis)));
       }
       float rot = random_in_range(params.rotation, rnd(1)) * (rnd(2) < 0.5f ? -1.0f : 1.0f);
       if (extent > 1e-9f) {
@@ -928,19 +1049,12 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
       float oy = random_in_range(params.offset_y, rnd(5)) * (rnd(6) < 0.5f ? -1.0f : 1.0f);
       ox = std::clamp(ox, -margin_l, margin_l);
       oy = std::clamp(oy, -margin_w, margin_w);
-      const float2 shift = board.axis * ox + perp(board.axis) * oy;
+      const float2 shift = axis * ox + perp(axis) * oy;
       for (float2 &pt : poly) {
-        pt = board.center + rotate2(pt - board.center, rot) + shift;
+        pt = center + rotate2(pt - center, rot) + shift;
       }
-      float2 axis = rotate2(board.axis, rot);
-      float2 center = board.center + shift;
-
-      /* To the plane's frame. */
-      for (float2 &pt : poly) {
-        pt = rotate2(pt, angle) + params.offset;
-      }
-      axis = rotate2(axis, angle);
-      center = rotate2(center, angle) + params.offset;
+      axis = rotate2(axis, rot);
+      center += shift;
 
       float2 blo(FLT_MAX), bhi(-FLT_MAX);
       for (const float2 &pt : poly) {
@@ -985,7 +1099,7 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
               whole = true;
               break;
             }
-            Poly piece = clip_convex(poly, Span<float2>(tri.data(), 3));
+            Poly piece = clip_convex<float>(poly, Span<float2>(tri.data(), 3));
             if (piece.size() >= 3 && poly_area(piece) > eps * eps) {
               pieces.append(std::move(piece));
               piece_faces.append(group.tri_faces[t]);
@@ -997,8 +1111,14 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
         return;
       }
       Vector<Poly> polys;
-      if (pieces.size() == 1 || !merge_pieces(pieces, eps * 4.0f, polys)) {
+      if (pieces.size() == 1) {
         polys = std::move(pieces);
+      }
+      else if (!merge_pieces(pieces, eps * 4.0f, false, polys)) {
+        polys.clear();
+        if (!merge_pieces(pieces, eps * 4.0f, true, polys)) {
+          polys = std::move(pieces);
+        }
       }
       for (Poly &piece : polys) {
         clean_poly(piece, weld);
@@ -1105,7 +1225,9 @@ Mesh *floor_generate(const Mesh &src, const FloorGeneratorParams &params, std::s
       if (z > 0.0f && tilt > 0.0f) {
         z += math::dot(p - board.center, tilt_dir) * tilt_slope;
       }
-      return group.origin + group.axis_x * p.x + group.axis_y * p.y + group.normal * z;
+      const double2 q = group.base + double2(p);
+      return float3(double3(group.origin) + double3(group.axis_x) * q.x +
+                    double3(group.axis_y) * q.y + double3(group.normal) * double(z));
     };
     auto top_uv = [&](const float2 &p) {
       float u = 0.5f + math::dot(p - board.center, board.axis) / board.uv_length;

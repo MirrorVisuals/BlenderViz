@@ -338,6 +338,11 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
     return OPERATOR_CANCELLED;
   }
 
+  /* The objects to hide or delete afterwards: a group goes with its members. */
+  Vector<Object *> destinations_all = destinations;
+  group_box_members_add(bmain, destinations_all);
+  destinations_all.remove_if([&](Object *ob) { return clone_set.contains(ob); });
+
   /* The source frame: its center, rotated like the active source (or the first root). */
   Object *ref_ob = roots.first();
   if (Object *active = CTX_data_active_object(C)) {
@@ -480,7 +485,7 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
 
   /* Destinations. */
   if (s.destination_action == CLONE_ALIGN_DEST_DELETE) {
-    for (Object *dest : destinations) {
+    for (Object *dest : destinations_all) {
       base_free_and_unlink(bmain, scene, dest);
     }
   }
@@ -489,7 +494,7 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
     base_select(&base, BA_DESELECT);
-    if (s.destination_action == CLONE_ALIGN_DEST_HIDE && destinations.contains(base.object)) {
+    if (s.destination_action == CLONE_ALIGN_DEST_HIDE && destinations_all.contains(base.object)) {
       base.flag |= BASE_HIDDEN;
     }
   }
@@ -727,7 +732,13 @@ static Base *clone_align_pick_base(bContext *C, const ARegion *region, const int
     return best;
   }
   const int mval_i[2] = {mval.x, mval.y};
-  return ED_view3d_give_base_under_cursor(C, mval_i);
+  Base *base = ED_view3d_give_base_under_cursor(C, mval_i);
+  if (base == nullptr) {
+    return nullptr;
+  }
+  /* A closed group is picked as one object. */
+  Base *group_base = BKE_view_layer_base_find(view_layer, group_box_pick_redirect(base->object));
+  return group_base ? group_base : base;
 }
 
 /** Objects whose origin or bounding box center falls inside the box. */
@@ -761,7 +772,13 @@ static void clone_align_pick_box(bContext *C, const CloneAlignPick &pick, const 
               V3D_PROJ_RET_OK &&
           BLI_rctf_isect_pt_v(&rect, co))
       {
-        base_select(&base, deselect ? BA_DESELECT : BA_SELECT);
+        /* A closed group is picked as one object. */
+        Object *target = group_box_pick_redirect(base.object);
+        Base *target_base = target == base.object ? &base :
+                                                    BKE_view_layer_base_find(view_layer, target);
+        if (target_base && !pick.sources.contains(target)) {
+          base_select(target_base, deselect ? BA_DESELECT : BA_SELECT);
+        }
         break;
       }
     }

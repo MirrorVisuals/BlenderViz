@@ -51,10 +51,15 @@ struct Patch {
   /** Vertex IDs of the corners of all new faces, face after face. */
   Vector<StableID> new_face_corner_verts;
 
+  /** Edges without a face, as pairs of vertex IDs: the ones added (or left by deleting only their
+   * faces), and the ones of the input that were deleted while their vertices stay. */
+  Vector<StableID> new_edges;
+  Vector<StableID> removed_edges;
+
   bool is_empty() const
   {
     return removed_verts.is_empty() && removed_faces.is_empty() && new_vert_ids.is_empty() &&
-           new_face_sizes.is_empty();
+           new_face_sizes.is_empty() && new_edges.is_empty() && removed_edges.is_empty();
   }
 };
 

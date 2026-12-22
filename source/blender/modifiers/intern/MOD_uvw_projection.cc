@@ -191,6 +191,35 @@ static void fix_seam(MutableSpan<float2> uvs)
   }
 }
 
+/** A corner on the axis (a pole of a sphere, the tip of a cone) has no direction: it gets the
+ * average U of the other corners of its face. After #fix_seam. */
+static void fix_axis_corners(const Span<float3> q, const Span<int> verts, MutableSpan<float2> uvs)
+{
+  const auto on_axis = [&](const int i) {
+    const float3 &p = q[verts[i]];
+    return p.x * p.x + p.y * p.y < 1e-12f;
+  };
+  int on_axis_num = 0;
+  float sum = 0.0f;
+  for (const int i : verts.index_range()) {
+    if (on_axis(i)) {
+      on_axis_num++;
+    }
+    else {
+      sum += uvs[i].x;
+    }
+  }
+  if (on_axis_num == 0 || on_axis_num == int(verts.size())) {
+    return;
+  }
+  const float u = sum / float(int(verts.size()) - on_axis_num);
+  for (const int i : verts.index_range()) {
+    if (on_axis(i)) {
+      uvs[i].x = u;
+    }
+  }
+}
+
 /** Box: each face is projected from the side of the gizmo its normal points at most. */
 static float2 box(const float3 &q, const float3 &n)
 {
@@ -288,38 +317,19 @@ static void compute(const UVWProjectionModifierData &umd,
           uvs[i] = float2(wrap_u(p), (p.z + 1.0f) * 0.5f);
         }
         fix_seam(uvs);
+        fix_axis_corners(q, verts, uvs);
         face_scale = tiles(around, L.z);
         break;
       }
       case MOD_UVWPROJECTION_SPHERICAL: {
-        int on_pole = 0;
         for (const int i : verts.index_range()) {
           const float3 &p = q[verts[i]];
           const float len = math::length(p);
           const float z = len > 1e-12f ? std::clamp(p.z / len, -1.0f, 1.0f) : 0.0f;
           uvs[i] = float2(wrap_u(p), std::asin(z) / PI_F + 0.5f);
-          if (p.x * p.x + p.y * p.y < 1e-12f) {
-            on_pole++;
-          }
         }
         fix_seam(uvs);
-        if (on_pole > 0 && on_pole < int(verts.size())) {
-          /* A corner on a pole has no direction: use the face's other corners. */
-          float sum = 0.0f;
-          for (const int i : verts.index_range()) {
-            const float3 &p = q[verts[i]];
-            if (p.x * p.x + p.y * p.y >= 1e-12f) {
-              sum += uvs[i].x;
-            }
-          }
-          const float u = sum / float(int(verts.size()) - on_pole);
-          for (const int i : verts.index_range()) {
-            const float3 &p = q[verts[i]];
-            if (p.x * p.x + p.y * p.y < 1e-12f) {
-              uvs[i].x = u;
-            }
-          }
-        }
+        fix_axis_corners(q, verts, uvs);
         face_scale = tiles(around, PI_F * L.z * 0.5f);
         break;
       }

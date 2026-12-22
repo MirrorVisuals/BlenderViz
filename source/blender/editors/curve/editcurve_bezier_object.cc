@@ -341,6 +341,16 @@ Object *bezier_line_make_object(bContext *C, const BezierLineSpline &spline, Rep
     if (cfg.align_mode == "OBJECT" && spline.anchor) {
       /* The anchor's axes and scale: its local coordinates come out identical. */
       basis = float3x3(spline.anchor->object_to_world());
+      const float3 lengths(math::length(basis.x_axis()),
+                           math::length(basis.y_axis()),
+                           math::length(basis.z_axis()));
+      if (std::abs(math::determinant(basis)) <=
+          1e-6f * math::reduce_max(lengths) * math::reduce_max(lengths) *
+              math::reduce_max(lengths))
+      {
+        /* Flattened (a scale of zero): nothing can be placed in its space. */
+        basis = spline.normal ? basis_from_normal(*spline.normal) : float3x3::identity();
+      }
     }
     else if (cfg.align_mode == "NORMAL" && spline.normal) {
       basis = basis_from_normal(*spline.normal);
@@ -365,8 +375,12 @@ Object *bezier_line_make_object(bContext *C, const BezierLineSpline &spline, Rep
     }
     /* As setting `matrix_world` from Python: the world matrix is right at once, before the
      * depsgraph evaluates. */
-    target->runtime->object_to_world = matrix_world;
     BKE_object_apply_mat4(target, matrix_world.ptr(), false, true);
+    /* An anchor with a sheared matrix (rotated in a stretched parent) has axes that no location,
+     * rotation and scale can give: use the matrix the object really gets. (The parent inverse
+     * cancels the parent's matrix.) */
+    BKE_object_to_mat4(target, matrix_world.ptr());
+    target->runtime->object_to_world = matrix_world;
     matrix_inv = math::invert(matrix_world);
   }
 

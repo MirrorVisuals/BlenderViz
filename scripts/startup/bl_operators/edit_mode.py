@@ -50,6 +50,8 @@ KEY_MODIFIER = "_edit_mode_modifier"
 KEY_HIDDEN = "_edit_mode_hidden"
 # Nested node ID of the Edit Mode node being edited (sessions on a node, see below).
 KEY_NODE = "_edit_mode_node"
+# Number of material slots of the session mesh when the session started.
+KEY_SLOTS = "_edit_mode_slots"
 
 SELECTION_GROUP = "Edit Mode Selection"
 
@@ -352,6 +354,7 @@ def start_session(context, ob, level):
     ob[KEY_INPUT] = input_mesh
     ob[KEY_MODIFIER] = level.name
     ob[KEY_HIDDEN] = [mod.name for mod in mods[:k + 1] if visible[mod.name]]
+    ob[KEY_SLOTS] = len(session_mesh.materials)
     ob.data = session_mesh
     ob.modifiers.active = level
 
@@ -420,6 +423,7 @@ def start_node_session(context, ob, mod, node_id):
     ob[KEY_INPUT] = input_mesh
     ob[KEY_MODIFIER] = mod.name
     ob[KEY_HIDDEN] = hidden
+    ob[KEY_SLOTS] = len(session_mesh.materials)
     ob[KEY_NODE] = node_id
     ob.data = session_mesh
     mod.edit_mode_session_set(id=node_id)
@@ -444,7 +448,7 @@ def end_session(ob):
         if mod is not None:
             mod.show_viewport = True
     _capture.pop(ob.name, None)
-    for key in (KEY_MESH, KEY_INPUT, KEY_MODIFIER, KEY_HIDDEN, KEY_NODE):
+    for key in (KEY_MESH, KEY_INPUT, KEY_MODIFIER, KEY_HIDDEN, KEY_NODE, KEY_SLOTS):
         if key in ob:
             del ob[key]
     for mesh in (session_mesh, input_mesh):
@@ -452,10 +456,70 @@ def end_session(ob):
             bpy.data.meshes.remove(mesh)
 
 
-def commit_session(context, ob):
+def _keep_material_slots(ob):
+    """Material slots changed in the session belong to the original mesh too: the level only stores
+    the slot of each face."""
+    session, original = ob.data, ob[KEY_MESH]
+    count = ob.get(KEY_SLOTS)
+    materials = list(session.materials)
+    if count is None or original is None or original.library:
+        return
+    if count == len(original.materials):
+        if materials == list(original.materials):
+            return
+        while len(original.materials) > len(materials):
+            original.materials.pop()
+        for i, material in enumerate(materials):
+            if i < len(original.materials):
+                original.materials[i] = material
+            else:
+                original.materials.append(material)
+        return
+    # Modifiers below add materials of their own, after the ones of the mesh: the new slots go
+    # between them.
+    added = materials[count:]
+    if not added:
+        return
+    base = len(original.materials)
+    for material in added:
+        original.materials.append(material)
+    for polygon in session.polygons:
+        index = polygon.material_index
+        if index >= count:
+            polygon.material_index = base + index - count
+        elif index >= base:
+            polygon.material_index = index + len(added)
+
+
+def _uvs_changed(ob):
+    """UVs edited in the session, when that can be told: with the topology of the input."""
+    session, before = ob.data, ob[KEY_INPUT]
+    if before is None or len(session.loops) != len(before.loops) or not session.loops:
+        return False
+    import numpy as np
+
+    def read(items, attribute, size, dtype):
+        values = np.empty(len(items) * size, dtype=dtype)
+        items.foreach_get(attribute, values)
+        return values
+
+    if not np.array_equal(read(session.loops, "vertex_index", 1, np.int32),
+                          read(before.loops, "vertex_index", 1, np.int32)):
+        return False
+    if [uv.name for uv in session.uv_layers] != [uv.name for uv in before.uv_layers]:
+        return True
+    return any(
+        not np.allclose(read(a.uv, "vector", 2, np.float32), read(b.uv, "vector", 2, np.float32), atol=1e-5)
+        for a, b in zip(session.uv_layers, before.uv_layers))
+
+
+def commit_session(context, ob, report=None):
     """Record the session as moves. Returns an error message, or None."""
     if ob.mode == 'EDIT':
         bpy.ops.object.mode_set(mode='OBJECT')
+    if report is not None and _uvs_changed(ob):
+        report({'WARNING'}, rpt_("UV changes in an Edit Mode level are not kept: use an Unwrap modifier above it"))
+    _keep_material_slots(ob)
     level = ob.modifiers.get(ob[KEY_MODIFIER])
     if KEY_NODE in ob:
         if level is None or level.type != 'NODES':
@@ -562,7 +626,7 @@ class OBJECT_OT_edit_mode_tab(Operator):
             switch_to = None
             if active is not None and active.type == 'EDIT_MODE' and active.name != ob[KEY_MODIFIER]:
                 switch_to = active.name
-            error = commit_session(context, ob)
+            error = commit_session(context, ob, self.report)
             if error:
                 self.report({'ERROR'}, error)
                 if ob.mode != 'EDIT':
@@ -643,7 +707,7 @@ class OBJECT_OT_edit_mode_level_edit(Operator):
         if in_session(ob):
             if ob[KEY_MODIFIER] == mod.name:
                 return {'CANCELLED'}  # Already editing this level.
-            error = commit_session(context, ob)
+            error = commit_session(context, ob, self.report)
             if error:
                 self.report({'ERROR'}, error)
                 if ob.mode != 'EDIT':
@@ -678,7 +742,7 @@ class OBJECT_OT_edit_mode_node_edit(Operator):
         if in_session(ob):
             if ob.get(KEY_NODE) == self.node_id and ob[KEY_MODIFIER] == mod.name:
                 return {'CANCELLED'}  # Already editing this node.
-            error = commit_session(context, ob)
+            error = commit_session(context, ob, self.report)
             if error:
                 self.report({'ERROR'}, error)
                 if ob.mode != 'EDIT':

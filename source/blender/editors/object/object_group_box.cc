@@ -200,10 +200,9 @@ static void world_matrix_set(Object *ob, const float4x4 &world)
   DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
 }
 
-/** Parent `ob` to `parent` (or none) keeping its world transform. */
-static void parent_keep_world(Object *ob, Object *parent)
+/** Parent `ob` to `parent` (or none), at the world transform `world`. */
+static void parent_keep_world(Object *ob, Object *parent, const float4x4 &world)
 {
-  const float4x4 world = ob->object_to_world();
   ob->parent = parent;
   ob->partype = PAROBJECT;
   ob->parsubstr[0] = '\0';
@@ -215,6 +214,18 @@ static void parent_keep_world(Object *ob, Object *parent)
   }
   BKE_object_apply_mat4(ob, world.ptr(), false, false);
   DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+}
+
+/** World matrix of a child of `parent`. Children in excluded collections are not evaluated: theirs is
+ * made from their transform channels. */
+static float4x4 child_world_matrix(ViewLayer *view_layer, Object *child, const Object *parent)
+{
+  if (BKE_view_layer_base_find(view_layer, child)) {
+    return child->object_to_world();
+  }
+  float4x4 local;
+  BKE_object_to_mat4(child, local.ptr());
+  return parent->object_to_world() * float4x4(child->parentinv) * local;
 }
 
 /** Fit the box to its members again. The origin and the members stay where they are. */
@@ -236,24 +247,19 @@ static void group_box_refit(const Main &bmain,
 }
 
 /** Move the group's origin to `origin` (world space), keeping the box and the members. */
-static void group_box_origin_move(const Main &bmain,
-                                  const Scene *scene,
-                                  ViewLayer *view_layer,
-                                  Object *group,
-                                  const float3 &origin)
+static void group_box_origin_move(Main &bmain, Object *group, const float3 &origin)
 {
   const float4x4 old_world = group->object_to_world();
   float4x4 new_world = old_world;
   new_world.location() = origin;
   const float4x4 delta = math::invert(new_world) * old_world;
 
-  BKE_view_layer_synced_ensure(bmain, scene, view_layer);
-  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-    Object *child = base.object;
-    if (child->parent == group) {
-      const float4x4 parentinv(child->parentinv);
-      copy_m4_m4(child->parentinv, (delta * parentinv).ptr());
-      DEG_id_tag_update(&child->id, ID_RECALC_TRANSFORM);
+  /* All children, also the ones in collections that are excluded from the view layer. */
+  for (Object &child : bmain.objects) {
+    if (child.parent == group) {
+      const float4x4 parentinv(child.parentinv);
+      copy_m4_m4(child.parentinv, (delta * parentinv).ptr());
+      DEG_id_tag_update(&child.id, ID_RECALC_TRANSFORM);
     }
   }
   float3 min, max;
@@ -350,7 +356,7 @@ static wmOperatorStatus group_box_make_exec(bContext *C, wmOperator *op)
   group->runtime->object_to_world = world;
 
   for (Object *ob : roots) {
-    parent_keep_world(ob, group);
+    parent_keep_world(ob, group, ob->object_to_world());
   }
 
   DEG_id_tag_update(&group->id, ID_RECALC_TRANSFORM);
@@ -494,8 +500,15 @@ static wmOperatorStatus group_box_close_exec(bContext *C, wmOperator * /*op*/)
   }
 
   /* Innermost first, so outer boxes fit the refitted inner ones. */
-  std::sort(to_close.begin(), to_close.end(), [](const Object *a, const Object *b) {
-    return BKE_object_is_child_recursive(b, a);
+  const auto depth = [](const Object *ob) {
+    int count = 0;
+    for (const Object *p = ob->parent; p; p = p->parent) {
+      count++;
+    }
+    return count;
+  };
+  std::stable_sort(to_close.begin(), to_close.end(), [&](const Object *a, const Object *b) {
+    return depth(a) > depth(b);
   });
   for (Object *group : to_close) {
     group_box_refit(*bmain, depsgraph, scene, view_layer, group);
@@ -570,15 +583,15 @@ static wmOperatorStatus group_box_explode_exec(bContext *C, wmOperator * /*op*/)
   Vector<Object *> freed_children;
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
   for (Object *group : groups) {
-    for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-      Object *child = base.object;
-      if (child->parent == group) {
+    /* All children, also the ones in collections that are excluded from the view layer. */
+    for (Object &child : bmain->objects) {
+      if (child.parent == group) {
         Object *new_parent = group->parent;
         while (new_parent && groups.contains(new_parent)) {
           new_parent = new_parent->parent;
         }
-        parent_keep_world(child, new_parent);
-        freed_children.append(child);
+        parent_keep_world(&child, new_parent, child_world_matrix(view_layer, &child, group));
+        freed_children.append(&child);
       }
     }
   }
@@ -660,7 +673,7 @@ static wmOperatorStatus group_box_origin_set_exec(bContext *C, wmOperator *op)
     if (type == GROUP_ORIGIN_CURSOR) {
       origin = float3(scene->cursor.location);
     }
-    group_box_origin_move(*bmain, scene, view_layer, group, origin);
+    group_box_origin_move(*bmain, group, origin);
   }
 
   WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);

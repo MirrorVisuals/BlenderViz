@@ -33,6 +33,8 @@ struct Knot {
   float3 co, hl, hr;
   char hlt = HD_FREE, hrt = HD_FREE;
   bool sel = false;
+  /** Hidden in Edit Mode. */
+  bool hide = false;
   float radius = 1.0f, tilt = 0.0f, weight = 1.0f;
 };
 

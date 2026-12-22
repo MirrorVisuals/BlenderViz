@@ -166,13 +166,15 @@ static bool arc_span_knots(const float3 &centre,
                            const float3 &ay,
                            const float radius,
                            const float start,
-                           const float sweep,
+                           float sweep,
                            const bool pie,
                            SplineKnots &r_out)
 {
   if (radius <= 1e-9f || std::abs(sweep) < 1e-6f) {
     return false;
   }
+  /* Not more than once around. */
+  sweep = std::clamp(sweep, -2.0f * float(M_PI), 2.0f * float(M_PI));
   const int count = std::max(1, int(std::ceil(std::abs(sweep) / (float(M_PI) * 0.5f) - 1e-6f)));
   const float step = sweep / count;
   const float handle = (4.0f / 3.0f) * std::tan(step / 4.0f) * radius;
@@ -512,6 +514,7 @@ static void shape_exit(bContext *C, wmOperator *op)
   ED_region_tag_redraw(sd->region);
   ED_area_status_text(CTX_wm_area(C), nullptr);
   ED_workspace_status_text(C, nullptr);
+  WM_cursor_modal_restore(CTX_wm_window(C));
   MEM_delete(sd);
   op->customdata = nullptr;
 }
@@ -573,6 +576,9 @@ static void shape_begin(bContext *C, wmOperator *op, ShapeData *sd, const int2 &
                                             float3(0, 0, 1);
   }
   plane_basis(normal, sd->ax, sd->ay, sd->normal);
+  if (has_normal) {
+    sd->origin_point += sd->normal * bezier_line_settings_get(C).surface_offset;
+  }
   RNA_float_set_array(op->ptr, "axis_x", sd->ax);
   RNA_float_set_array(op->ptr, "axis_y", sd->ay);
   RNA_float_set_array(op->ptr, "center", sd->origin_point);
@@ -878,7 +884,6 @@ static wmOperatorStatus shape_invoke(bContext *C, wmOperator *op, const wmEvent 
 static void shape_cancel(bContext *C, wmOperator *op)
 {
   shape_exit(C, op);
-  WM_cursor_modal_restore(CTX_wm_window(C));
 }
 
 static bool shape_poll(bContext *C)

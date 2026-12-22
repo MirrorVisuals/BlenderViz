@@ -163,6 +163,7 @@ static wmOperatorStatus units_setup_exec(bContext *C, wmOperator *op)
   UnitSettings &unit = scene->unit;
   const UnitSettings dialog = units_setup_settings_from_props(op->ptr);
 
+  const bool system_changed = unit.system != dialog.system;
   unit.system = dialog.system;
   unit.system_unit = dialog.system_unit;
   unit.scale_length = dialog.scale_length;
@@ -181,7 +182,8 @@ static wmOperatorStatus units_setup_exec(bContext *C, wmOperator *op)
     unit.length_unit = char((length_unit == USER_UNIT_ADAPTIVE || length_unit < len) ?
                                 length_unit :
                                 BKE_unit_base_get(usys));
-    if (!BKE_unit_is_valid(unit.system, B_UNIT_MASS) || uchar(unit.mass_unit) == 0xFF) {
+    /* Units are stored by index, which means another unit in another system. */
+    if (system_changed || !BKE_unit_is_valid(unit.system, B_UNIT_MASS)) {
       unit.mass_unit = char(BKE_unit_base_of_type_get(unit.system, B_UNIT_MASS));
     }
   }

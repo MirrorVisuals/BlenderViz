@@ -58,6 +58,36 @@ def _remove_region_layers(bm):
             seq.layers.int.remove(layer)
 
 
+def _fill_cut(bm, edges, plane_co, plane_no, vert_layer, face_layer, *, split):
+    """Close the cut. After a split each side is a loop of its own, and gets its own cap."""
+    sides = [(edges, plane_no)]
+    if split:
+        above, below = [], []
+        for edge in edges:
+            face = next(iter(edge.link_faces), None)
+            if face is not None:
+                height = (face.calc_center_median() - plane_co).dot(plane_no)
+                (above if height > 0.0 else below).append(edge)
+        # The caps face away from their side.
+        sides = [(above, -plane_no), (below, plane_no)]
+    before = set(bm.faces)
+    for side_edges, normal in sides:
+        if not side_edges:
+            continue
+        filled = bmesh.ops.triangle_fill(
+            bm, use_beauty=True, use_dissolve=True, edges=side_edges, normal=normal,
+        )["geom"]
+        # With "use_dissolve" some of the returned faces have been dissolved already.
+        faces = [ele for ele in filled if isinstance(ele, bmesh.types.BMFace) and ele.is_valid]
+        if faces:
+            # This invalidates the Python references to the faces (they can be flipped).
+            bmesh.ops.face_attribute_fill(bm, faces=faces, use_normals=True, use_data=True)
+    for face in bm.faces:
+        if face not in before and all(v[vert_layer] == 2 for v in face.verts):
+            # 2 marks the fill faces, to select them at the end.
+            face[face_layer] = 2
+
+
 def slice_bmesh(bm, matrix_world, planes, *, mode='SLICE', use_fill=False, threshold=0.0001):
     """
     Cut the selected geometry of ``bm`` with world space ``planes`` (point, normal).
@@ -106,31 +136,26 @@ def slice_bmesh(bm, matrix_world, planes, *, mode='SLICE', use_fill=False, thres
                 ele[vert_layer] = 2
             else:
                 ele[edge_layer] = 1
+
+        if mode == 'SPLIT' and new_cut_edges:
+            # Before filling, so that each side gets its own cap. The new vertices and edges copy
+            # the marks of the ones they are split from.
+            split = bmesh.ops.split_edges(bm, edges=new_cut_edges)
+            new_cut_edges = [e for e in dict.fromkeys(new_cut_edges + split["edges"]) if e.is_valid]
         cut_edges += new_cut_edges
 
         if use_fill and new_cut_edges:
-            filled = bmesh.ops.triangle_fill(
-                bm, use_beauty=True, use_dissolve=True, edges=new_cut_edges, normal=no_local,
-            )["geom"]
-            # With "use_dissolve" some of the returned faces have been dissolved already.
-            faces = [ele for ele in filled if isinstance(ele, bmesh.types.BMFace) and ele.is_valid]
-            if faces:
-                # This invalidates the Python references to the faces (they can be flipped).
-                bmesh.ops.face_attribute_fill(bm, faces=faces, use_normals=True, use_data=True)
-                for face in bm.faces:
-                    if all(v[vert_layer] == 2 for v in face.verts):
-                        # 2 marks the fill faces, to select them at the end.
-                        face[face_layer] = 2
+            _fill_cut(bm, new_cut_edges, co_local, no_local, vert_layer, face_layer, split=mode == 'SPLIT')
+        if mode == 'SPLIT':
+            for vert in bm.verts:
+                if vert[vert_layer] == 2:
+                    vert[vert_layer] = 1
         for ele in result["geom_cut"]:
             if isinstance(ele, bmesh.types.BMVert) and ele.is_valid:
                 ele[vert_layer] = 1
 
     # Planes in the same place cut the same edges: each one once.
     cut_edges = [e for e in dict.fromkeys(cut_edges) if e.is_valid]
-
-    if mode == 'SPLIT' and cut_edges:
-        result = bmesh.ops.split_edges(bm, edges=cut_edges)
-        cut_edges = [e for e in result["edges"] if e.is_valid]
 
     # The selection history must only hold selected elements (Edit Mode asserts on this), and the
     # elements clicked before the cut are no longer selected.

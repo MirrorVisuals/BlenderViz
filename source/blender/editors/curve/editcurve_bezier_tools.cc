@@ -103,6 +103,42 @@ static float3 cubic_tangent(const Cubic &p, const float t)
          (p[3] - p[2]) * (3.0f * t * t);
 }
 
+/** Direction at the start of a segment, also when the handle there has no length. Not normalized. */
+static float3 cubic_start_direction(const Cubic &p)
+{
+  for (const int i : IndexRange(1, 3)) {
+    const float3 d = p[i] - p[0];
+    if (math::length_squared(d) >= 1e-16f) {
+      return d;
+    }
+  }
+  return float3(0.0f);
+}
+
+/** Direction at the end of a segment, also when the handle there has no length. Not normalized. */
+static float3 cubic_end_direction(const Cubic &p)
+{
+  for (const int i : {2, 1, 0}) {
+    const float3 d = p[3] - p[i];
+    if (math::length_squared(d) >= 1e-16f) {
+      return d;
+    }
+  }
+  return float3(0.0f);
+}
+
+/** Direction at parameter `t`, with the ends as above. Not normalized. */
+static float3 cubic_direction(const Cubic &p, const float t)
+{
+  if (t <= 0.0f) {
+    return cubic_start_direction(p);
+  }
+  if (t >= 1.0f) {
+    return cubic_end_direction(p);
+  }
+  return cubic_tangent(p, t);
+}
+
 /** De Casteljau split, exactly preserving the shape. */
 static void cubic_split(const Cubic &p, const float t, Cubic &r_left, Cubic &r_right)
 {
@@ -171,14 +207,28 @@ static float cubic_param_at_length(const Cubic &p,
   return 1.0f;
 }
 
+/** True when both handles lie on the line between the two points. (Parallel handles are not enough:
+ * those of an S shaped segment are parallel too.) */
 static bool cubic_is_linear(const Cubic &p)
 {
-  const float3 a = p[1] - p[0];
-  const float3 b = p[3] - p[2];
-  if (math::length_squared(a) < 1e-16f || math::length_squared(b) < 1e-16f) {
-    return true;
+  const float3 chord = p[3] - p[0];
+  const float len = math::length(chord);
+  if (len < 1e-8f) {
+    return math::distance_squared(p[1], p[0]) < 1e-16f &&
+           math::distance_squared(p[2], p[3]) < 1e-16f;
   }
-  return 1.0f - math::dot(math::normalize(a), math::normalize(b)) < BEZIER_TOOLS_LINEAR_TOL;
+  const float3 dir = chord / len;
+  for (const float3 &handle : {p[1], p[2]}) {
+    const float3 d = handle - p[0];
+    const float along = math::dot(d, dir);
+    if (math::length(d - dir * along) > BEZIER_TOOLS_LINEAR_TOL * len ||
+        along < -BEZIER_TOOLS_LINEAR_TOL * len ||
+        along > (1.0f + BEZIER_TOOLS_LINEAR_TOL) * len)
+    {
+      return false;
+    }
+  }
+  return true;
 }
 
 static SplineKnots read_nurb(const Nurb &nu)
@@ -194,6 +244,7 @@ static SplineKnots read_nurb(const Nurb &nu)
     k.hlt = bezt.h1;
     k.hrt = bezt.h2;
     k.sel = (bezt.f2 & SELECT) != 0;
+    k.hide = bezt.hide != 0;
     k.radius = bezt.radius;
     k.tilt = bezt.tilt;
     k.weight = bezt.weight;
@@ -264,6 +315,7 @@ static void write_nurb(Curve *cu, Nurb *nu, const SplineKnots &spline)
     b.weight = k.weight;
     const eBezTriple_Flag flag = k.sel ? eBezTriple_Flag(SELECT) : eBezTriple_Flag(0);
     b.f1 = b.f2 = b.f3 = flag;
+    b.hide = k.hide;
   }
   if (cu->editnurb && cu->editnurb->keyindex) {
     /* The points are new: their shape key mapping no longer holds. */
@@ -387,8 +439,8 @@ bool fillet_knots(const SplineKnots &in,
       r_info.endpoints++;
       continue;
     }
-    float3 t_in = cubic_tangent(seg_p[prev_i], 1.0f);
-    float3 t_out = cubic_tangent(seg_p[i], 0.0f);
+    const float3 t_in = cubic_end_direction(seg_p[prev_i]);
+    const float3 t_out = cubic_start_direction(seg_p[i]);
     if (math::length_squared(t_in) < 1e-16f || math::length_squared(t_out) < 1e-16f) {
       r_info.straight++;
       continue;
@@ -485,8 +537,8 @@ bool fillet_knots(const SplineKnots &in,
     const Cubic &outgoing = sub[i];
     const float3 p_a = incoming[3];
     const float3 p_b = outgoing[0];
-    const float3 t_a = math::normalize(cubic_tangent(seg_p[prev_i], trim_end[prev_i]));
-    const float3 t_b = math::normalize(cubic_tangent(seg_p[i], trim_start[i]));
+    const float3 t_a = math::normalize(cubic_direction(seg_p[prev_i], trim_end[prev_i]));
+    const float3 t_b = math::normalize(cubic_direction(seg_p[i], trim_start[i]));
     const bool linear_in = cubic_is_linear(seg_p[prev_i]);
     const bool linear_out = cubic_is_linear(seg_p[i]);
 
@@ -625,8 +677,8 @@ static wmOperatorStatus fillet_exec(bContext *C, wmOperator *op)
       }
       totals.add(info);
     }
-    forget_corner_records(cu);
     if (changed) {
+      forget_corner_records(cu);
       BKE_curve_nurb_vert_active_validate(cu);
       DEG_id_tag_update(&cu->id, 0);
       WM_event_add_notifier(C, NC_GEOM | ND_DATA, cu);
@@ -1071,6 +1123,19 @@ static bool refine_knots(const SplineKnots &in, const int seg_index, float t, Sp
   Knot &b = r_out.knots[seg->j];
   a.hr = left[1];
   b.hl = right[2];
+  /* Automatic handles would be recalculated for the new neighbour, and change the segments before
+   * and after this one: keep them as they are. */
+  for (Knot *k : {&a, &b}) {
+    const bool auto_left = ELEM(k->hlt, HD_AUTO, HD_AUTO_ANIM);
+    const bool auto_right = ELEM(k->hrt, HD_AUTO, HD_AUTO_ANIM);
+    const char kept = (auto_left && auto_right) ? HD_ALIGN : HD_FREE;
+    if (auto_left) {
+      k->hlt = kept;
+    }
+    if (auto_right) {
+      k->hrt = kept;
+    }
+  }
   if (!straight) {
     a.hrt = HD_FREE;
     b.hlt = HD_FREE;
@@ -1457,29 +1522,47 @@ static bool offset_knots(const SplineKnots &in,
 /** Rotation that turns the plane the knots lie in into the XY plane; false when already flat.
  * A spline drawn on a wall lies in a vertical plane even when its object is not rotated, so the
  * offset is made in the spline's own plane. */
-static bool spline_plane_rotation(const Span<Knot> knots, float3x3 &r_rot)
+static bool spline_plane_rotation(const Span<Knot> knots, const bool cyclic, float3x3 &r_rot)
 {
-  const int n = knots.size();
+  /* The points with their handles (an arc can have only two points), relative to the first one so
+   * that it does not matter how far they are from the origin. */
+  Vector<float3> points;
+  for (const Segment &seg : knot_segments(knots, cyclic)) {
+    points.append(seg.p[0] - knots[0].co);
+    points.append(seg.p[1] - knots[0].co);
+    points.append(seg.p[2] - knots[0].co);
+  }
+  if (!cyclic && !knots.is_empty()) {
+    points.append(knots.last().co - knots[0].co);
+  }
+  const int n = points.size();
   if (n < 3) {
     return false;
   }
   float3 normal(0.0f);
+  float size_sq = 0.0f;
   for (const int i : IndexRange(n)) {
-    const float3 &a = knots[i].co, &b = knots[(i + 1) % n].co;
-    normal.x += (a.y - b.y) * (a.z + b.z);
-    normal.y += (a.z - b.z) * (a.x + b.x);
-    normal.z += (a.x - b.x) * (a.y + b.y);
+    normal += math::cross(points[i], points[(i + 1) % n]);
+    size_sq = std::max(size_sq, math::length_squared(points[i]));
   }
-  if (math::length(normal) < 1e-12f) {
-    /* Open, nearly straight runs: the plane through three spread points. */
-    for (const int i : IndexRange(1, n - 2)) {
-      normal = math::cross(knots[i].co - knots[0].co, knots[n - 1].co - knots[0].co);
-      if (math::length(normal) > 1e-12f) {
-        break;
+  if (math::length(normal) < 1e-5f * size_sq) {
+    /* Nearly straight, or both sides cancel out (a Z shape): the plane through the first point and
+     * the two others that spread the most. */
+    int far = 0;
+    for (const int i : IndexRange(n)) {
+      if (math::length_squared(points[i]) > math::length_squared(points[far])) {
+        far = i;
+      }
+    }
+    normal = float3(0.0f);
+    for (const int i : IndexRange(n)) {
+      const float3 cross = math::cross(points[i], points[far]);
+      if (math::length_squared(cross) > math::length_squared(normal) * 1.0001f) {
+        normal = cross;
       }
     }
   }
-  if (math::length(normal) < 1e-12f) {
+  if (math::length(normal) <= 1e-5f * size_sq) {
     return false;
   }
   normal = math::normalize(normal);
@@ -1569,7 +1652,7 @@ static OutlineResult outline_result(const SplineKnots &in,
 {
   OutlineResult r;
   float3x3 rot;
-  if (!spline_plane_rotation(in.knots, rot)) {
+  if (!spline_plane_rotation(in.knots, in.cyclic, rot)) {
     outline_flat(in, distance, center, close_ends, r);
     return r;
   }
@@ -1622,8 +1705,12 @@ static wmOperatorStatus outline_exec(bContext *C, wmOperator *op)
       }
       else if (!spline.cyclic && close_ends && !center) {
         /* The ring includes the original: it replaces it. */
-        if (cu->actnu == BLI_findindex(nurbs, nu)) {
+        const int index = BLI_findindex(nurbs, nu);
+        if (cu->actnu == index) {
           cu->actnu = CU_ACT_NONE;
+        }
+        else if (cu->actnu > index) {
+          cu->actnu--;
         }
         BLI_remlink(nurbs, nu);
         BKE_nurb_free(nu);

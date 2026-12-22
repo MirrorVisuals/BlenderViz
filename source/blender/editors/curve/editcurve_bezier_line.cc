@@ -74,6 +74,8 @@ struct BezierLinePoint {
   std::string object;
   float3 normal;
   bool has_normal;
+  /** The way Surface Offset lifts the point, zero in empty space. */
+  float3 lift;
 };
 
 struct BezierLineData {
@@ -317,9 +319,10 @@ static bool bezier_line_commit(bContext *C, wmOperator *op, BezierLineData *mld,
   }
   BezierLineSpline spline;
   spline.knots.cyclic = cyclic;
+  const float offset = bezier_line_settings_get(C).surface_offset;
   for (const BezierLinePoint &point : mld->points) {
     Knot k;
-    k.co = k.hl = k.hr = point.co;
+    k.co = k.hl = k.hr = point.co + point.lift * offset;
     k.hlt = k.hrt = HD_VECT;
     k.sel = true;
     spline.knots.knots.append(k);
@@ -411,6 +414,10 @@ static void bezier_line_add_point(bContext *C, BezierLineData *mld, const int2 &
   BezierLinePoint point;
   point.co = mld->cursor;
   bezier_line_point_surface(C, mld, mval, point);
+  /* A straight segment stays level with the point it starts from, whatever is under the mouse. */
+  point.lift = mld->straight     ? mld->points.last().lift :
+               point.has_normal ? point.normal :
+                                  float3(0.0f);
   mld->points.append(std::move(point));
   /* Snapping relative to the last point (Perpendicular) and its line to the cursor. */
   ED_view3d_cursor_snap_state_prevpoint_set(mld->snap_state, mld->points.last().co);

@@ -14,6 +14,7 @@
 #include "BLI_kdtree.hh"
 #include "BLI_map.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_ordered_edge.hh"
 #include "BLI_set.hh"
 #include "BLI_task.hh"
 
@@ -33,6 +34,9 @@ namespace blender::edit_mode {
 using namespace bke::stable_id;
 
 static constexpr int PATCH_VERSION = 1;
+/** As version 1, followed by the edges without a face: two counts and the vertex ID pairs. Only
+ * written when there are any, so other patches can still be read by earlier versions. */
+static constexpr int PATCH_VERSION_EDGES = 2;
 static constexpr int HEADER_SIZE = 6;
 
 static uint64_t key_of(const StableID id)
@@ -59,7 +63,8 @@ void patch_encode(const Patch &patch, Vector<int> &r_ints, Vector<float> &r_floa
   if (patch.is_empty()) {
     return;
   }
-  r_ints.append(PATCH_VERSION);
+  const bool has_edges = !patch.new_edges.is_empty() || !patch.removed_edges.is_empty();
+  r_ints.append(has_edges ? PATCH_VERSION_EDGES : PATCH_VERSION);
   r_ints.append(int(patch.removed_verts.size()));
   r_ints.append(int(patch.removed_faces.size()));
   r_ints.append(int(patch.new_vert_ids.size()));
@@ -73,6 +78,12 @@ void patch_encode(const Patch &patch, Vector<int> &r_ints, Vector<float> &r_floa
   append_ids(r_ints, patch.new_face_ids);
   append_ids(r_ints, patch.new_face_sources);
   append_ids(r_ints, patch.new_face_corner_verts);
+  if (has_edges) {
+    r_ints.append(int(patch.new_edges.size() / 2));
+    r_ints.append(int(patch.removed_edges.size() / 2));
+    append_ids(r_ints, patch.new_edges);
+    append_ids(r_ints, patch.removed_edges);
+  }
   for (const float3 &offset : patch.new_vert_offsets) {
     r_floats.append(offset.x);
     r_floats.append(offset.y);
@@ -86,15 +97,26 @@ bool patch_decode(const Span<int> ints, const Span<float> floats, Patch &r_patch
   if (ints.is_empty()) {
     return true;
   }
-  if (ints.size() < HEADER_SIZE || ints[0] != PATCH_VERSION) {
+  if (ints.size() < HEADER_SIZE || !ELEM(ints[0], PATCH_VERSION, PATCH_VERSION_EDGES)) {
     return false;
   }
   const int64_t n_rv = ints[1], n_rf = ints[2], n_nv = ints[3], n_nf = ints[4], n_c = ints[5];
   if (n_rv < 0 || n_rf < 0 || n_nv < 0 || n_nf < 0 || n_c < 0) {
     return false;
   }
-  const int64_t expected = HEADER_SIZE + 2 * n_rv + 2 * n_rf + 4 * n_nv + n_nf + 4 * n_nf +
-                           2 * n_c;
+  int64_t expected = HEADER_SIZE + 2 * n_rv + 2 * n_rf + 4 * n_nv + n_nf + 4 * n_nf + 2 * n_c;
+  int64_t n_ne = 0, n_re = 0;
+  if (ints[0] == PATCH_VERSION_EDGES) {
+    if (ints.size() < expected + 2) {
+      return false;
+    }
+    n_ne = ints[expected];
+    n_re = ints[expected + 1];
+    if (n_ne < 0 || n_re < 0) {
+      return false;
+    }
+    expected += 2 + 4 * n_ne + 4 * n_re;
+  }
   if (ints.size() != expected || floats.size() != 3 * n_nv) {
     return false;
   }
@@ -127,6 +149,11 @@ bool patch_decode(const Span<int> ints, const Span<float> floats, Patch &r_patch
   read_ids(n_nf, r_patch.new_face_ids);
   read_ids(n_nf, r_patch.new_face_sources);
   read_ids(n_c, r_patch.new_face_corner_verts);
+  if (ints[0] == PATCH_VERSION_EDGES) {
+    pos += 2;
+    read_ids(2 * n_ne, r_patch.new_edges);
+    read_ids(2 * n_re, r_patch.removed_edges);
+  }
   for (int64_t i = 0; i < n_nv; i++) {
     r_patch.new_vert_offsets.append(float3(floats[3 * i], floats[3 * i + 1], floats[3 * i + 2]));
   }
@@ -279,10 +306,15 @@ Mesh *patch_apply(const Mesh &input, const Patch &patch, std::string &r_reason)
   Vector<StableID> vert_parents; /* Anchor for new vertices. */
   Vector<float3> positions;
   Array<int> result_of_input_vert(input.verts_num, -1);
-  /* Result index of the vertices that new faces use (only those are looked up). */
+  /* Result index of the vertices that new faces and edges use (only those are looked up). */
   Map<uint64_t, int> result_vert_of;
-  for (const StableID id : patch.new_face_corner_verts) {
-    result_vert_of.add(key_of(id), -1);
+  for (const Span<StableID> list : {patch.new_face_corner_verts.as_span(),
+                                    patch.new_edges.as_span(),
+                                    patch.removed_edges.as_span()})
+  {
+    for (const StableID id : list) {
+      result_vert_of.add(key_of(id), -1);
+    }
   }
   Set<uint64_t> new_vert_keys;
   for (const StableID id : patch.new_vert_ids) {
@@ -414,15 +446,31 @@ Mesh *patch_apply(const Mesh &input, const Patch &patch, std::string &r_reason)
 
   /* Loose input edges whose vertices are kept (face edges are rebuilt from the faces). */
   Vector<int2> loose_edges;
-  Vector<int> loose_edge_src;
+  Set<OrderedEdge> removed_edges;
+  for (int64_t i = 0; i < patch.removed_edges.size(); i += 2) {
+    const int v0 = result_vert_of.lookup_default(key_of(patch.removed_edges[i]), -1);
+    const int v1 = result_vert_of.lookup_default(key_of(patch.removed_edges[i + 1]), -1);
+    if (v0 != -1 && v1 != -1) {
+      removed_edges.add(OrderedEdge(v0, v1));
+    }
+  }
   input.loose_edges().foreach_index([&](const int e) {
     const int v0 = result_of_input_vert[in_edges[e][0]];
     const int v1 = result_of_input_vert[in_edges[e][1]];
-    if (v0 != -1 && v1 != -1) {
+    if (v0 != -1 && v1 != -1 && !removed_edges.contains(OrderedEdge(v0, v1))) {
       loose_edges.append(int2(v0, v1));
-      loose_edge_src.append(e);
     }
   });
+  for (int64_t i = 0; i < patch.new_edges.size(); i += 2) {
+    const int v0 = result_vert_of.lookup_default(key_of(patch.new_edges[i]), -1);
+    const int v1 = result_vert_of.lookup_default(key_of(patch.new_edges[i + 1]), -1);
+    if (v0 == -1 || v1 == -1) {
+      return missing("vertices");
+    }
+    if (v0 != v1) {
+      loose_edges.append(int2(v0, v1));
+    }
+  }
 
   Mesh *result = BKE_mesh_new_nomain(int(positions.size()),
                                      int(loose_edges.size()),
@@ -766,6 +814,38 @@ std::string patch_compute(const Mesh &input,
       r_patch.new_face_corner_verts.append(result_ids[corner_verts[corner]]);
     }
   }
+
+  /* Edges without a face: the new ones (also when their faces were deleted and they stay), and the
+   * ones of the input that are gone while both of their vertices stay. */
+  const Span<int2> in_edges = input.edges();
+  const Span<int2> edges = edited.edges();
+  Set<OrderedEdge> in_loose; /* By input vertex indices. */
+  input.loose_edges().foreach_index(
+      [&](const int e) { in_loose.add(OrderedEdge(in_edges[e][0], in_edges[e][1])); });
+  Set<OrderedEdge> edges_here;
+  if (!in_loose.is_empty()) {
+    for (const int2 &edge : edges) {
+      const int a = input_of[edge[0]], b = input_of[edge[1]];
+      if (a != -1 && b != -1) {
+        edges_here.add(OrderedEdge(a, b));
+      }
+    }
+  }
+  edited.loose_edges().foreach_index([&](const int e) {
+    const int a = input_of[edges[e][0]], b = input_of[edges[e][1]];
+    if (a != -1 && b != -1 && in_loose.contains(OrderedEdge(a, b))) {
+      return;
+    }
+    r_patch.new_edges.append(result_ids[edges[e][0]]);
+    r_patch.new_edges.append(result_ids[edges[e][1]]);
+  });
+  for (const OrderedEdge &edge : in_loose) {
+    if (input_taken[edge.v_low] && input_taken[edge.v_high] && !edges_here.contains(edge)) {
+      r_patch.removed_edges.append(in_vert_ids[edge.v_low]);
+      r_patch.removed_edges.append(in_vert_ids[edge.v_high]);
+    }
+  }
+
   r_edited_vert_ids = result_ids;
   return "";
 }
