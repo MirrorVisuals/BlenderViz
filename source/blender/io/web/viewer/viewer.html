@@ -554,8 +554,16 @@ if (lightmap) {
   /* Two pictures, so one can be taken while the surfaces in it still read the other. */
   room.maker = new THREE.PMREMGenerator(renderer);
   const size = handheld ? 256 : 512;
-  room.take = (from, options) => room.maker.fromScene(from, 0, 0.05, sceneSize * 2, { size, ...options });
-  room.pictures = [room.take(new THREE.Scene()), room.take(new THREE.Scene())];
+  /* Each side is drawn into a picture of its own: some phones lose what is behind when all six share
+   * one, and then the ceiling reflects as sky. */
+  const sides = new THREE.WebGLCubeRenderTarget(size, { type: THREE.HalfFloatType, generateMipmaps: false });
+  const eye = new THREE.CubeCamera(0.05, sceneSize * 2, sides);
+  room.take = (from, position, target = null) => {
+    eye.position.copy(position);
+    eye.update(renderer, from);
+    return room.maker.fromCubemap(sides.texture, target);
+  };
+  room.pictures = [0, 1].map(() => room.take(new THREE.Scene(), eye.position));
 }
 /** The room as seen from this pixel along its reflection: the picture was taken from one spot, so
  * look up where the reflected ray meets the walls. */
@@ -905,11 +913,17 @@ function refreshShadows() {
   if (moved) shadowLights.forEach((light) => (light.shadow.needsUpdate = true));
 }
 
-/* Area lights are not part of glTF; they come through as node extras. */
+/* Area lights are not part of glTF; they come through as node extras. Working out their reflections
+ * takes a phone more than half of every frame. Where all their light is baked, a phone gets them as
+ * bright shapes in the picture of the room (see Room reflections) instead. */
+const lamps = [];
+let lampsInPicture = handheld && !!lightmap;
+if (lampsInPicture) gltf.scene.traverse((o) => { if (o.isMesh && o.userData.probe && !measuredLight(o)) lampsInPicture = false; });
 gltf.scene.traverse((obj) => {
   const area = obj.userData?.areaLight;
   if (!area) return;
   const light = new THREE.RectAreaLight(linearColor(area.color), area.intensity, area.width, area.height);
+  if (lampsInPicture) { lamps.push({ light, node: obj }); return; }
   /* RectAreaLight emits along its local -Z, the same as Blender's area light. */
   obj.add(light);
 });
@@ -918,12 +932,12 @@ gltf.scene.traverse((obj) => {
  * A brightness and a colour per light group, for its lamps, its baked light and, for the group the
  * world is in, the sky. */
 const groupLights = [];
-gltf.scene.traverse((obj) => {
-  if (!obj.isLight) return;
-  let node = obj;
+function addGroupLight(light, node = light) {
   while (node && node.userData?.lightGroup === undefined) node = node.parent;
-  groupLights.push({ light: obj, group: node?.userData.lightGroup ?? -1, color: obj.color.clone() });
-});
+  groupLights.push({ light, group: node?.userData.lightGroup ?? -1, color: light.color.clone() });
+}
+gltf.scene.traverse((obj) => { if (obj.isLight) addGroupLight(obj); });
+lamps.forEach(({ light, node }) => addGroupLight(light, node));
 sunLights.forEach(({ light }) => {
   if (groupLights.some((entry) => entry.light === light)) return;
   const group = light.userData.lightGroup ?? (light.name === 'World Sun' ? lightMix.world : -1);
@@ -1512,6 +1526,36 @@ function plainMaterial(o) {
   return plain;
 }
 if (lightmap) gltf.scene.traverse((o) => { if (o.isMesh) pictured.push({ o, full: o.material, plain: o.material.transmission > 0.5 ? null : plainMaterial(o) }); });
+lamps.forEach((lamp) => {
+  const { light, node } = lamp, material = new THREE.MeshBasicNodeMaterial();
+  lamp.shape = new THREE.Mesh(new THREE.PlaneGeometry(light.width, light.height), material);
+  lamp.shape.rotation.y = Math.PI;
+  lamp.shape.visible = false;
+  node.add(lamp.shape);
+});
+/* Looking through glass takes a copy of everything behind it, in the middle of the frame, which phones
+ * are slow at. There a filter tints what is behind the glass, and its reflections come on top. */
+const filters = [];
+if (handheld && lightmap) {
+  const made = new Map();
+  for (const { o, full: mat } of pictured) {
+    if (!made.has(mat)) {
+      if (!(mat.transmission > 0)) continue;
+      let filter = null;
+      if (mat.vertexColors || mat.map || Math.min(mat.color.r, mat.color.g, mat.color.b) < 0.99) {
+        filter = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, fog: false, blending: THREE.CustomBlending, blendSrc: THREE.ZeroFactor, blendDst: THREE.SrcColorFactor });
+        for (const name of ['map', 'color', 'vertexColors', 'side']) filter[name] = mat[name]?.clone?.() ?? mat[name];
+      }
+      made.set(mat, filter);
+      /* What it scatters, being cloudy or rough, hides what is behind it. */
+      mat.opacity = 1 - mat.transmission * (1 - 0.6 * mat.roughness);
+      mat.color.multiplyScalar(mat.opacity);
+      Object.assign(mat, { transmission: 0, transparent: true, depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor });
+    }
+    if (made.get(mat)) filters.push({ o, shape: new THREE.Mesh(o.geometry, made.get(mat)) });
+  }
+  filters.forEach(({ o, shape }) => { shape.renderOrder = -1; shape.raycast = () => {}; o.add(shape); });
+}
 function takeRoomPicture() {
   room.taken = performance.now();
   /* Glass is left out: the view through it counts. */
@@ -1520,8 +1564,10 @@ function takeRoomPicture() {
     if (entry.plain) entry.o.material = entry.plain;
     else entry.o.visible = false;
   });
-  room.take(scene, { position: room.now.position, renderTarget: room.pictures[1] });
+  lamps.forEach(({ shape, light }) => { shape.visible = true; shape.material.color.copy(light.color).multiplyScalar(light.intensity); });
+  room.take(scene, room.now.position, room.pictures[1]);
   pictured.forEach(({ o, full, shown }) => { o.material = full; o.visible = shown; });
+  lamps.forEach(({ shape }) => (shape.visible = false));
   room.pictures.reverse();
   room.nodes.forEach((node) => (node.value = room.pictures[0].texture));
 }
