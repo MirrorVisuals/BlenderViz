@@ -874,6 +874,13 @@ gltf.scene.traverse((obj) => {
     }
   }
 });
+/* Every shadow is one more texture for every material, and browsers stop at 16: suns and the brightest
+ * lamps get theirs, the rest light without. */
+{
+  const most = 4, rank = (light) => (light.isDirectionalLight ? Infinity : light.intensity * Math.max(light.color.r, light.color.g, light.color.b));
+  shadowLights.sort((a, b) => (rank(b) > rank(a)) - (rank(b) < rank(a)));
+  shadowLights.splice(most).forEach((light) => (light.castShadow = false));
+}
 if (lightmap) {
   const t0 = performance.now();
   placeProbes(gltf.scene);
