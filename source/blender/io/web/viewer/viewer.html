@@ -137,7 +137,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing, pmremTexture, positionWorld, positionViewDirection, transformedNormalView, cameraViewMatrix, smoothstep, materialColor, materialEmissive } from 'three/tsl';
+import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing, pmremTexture, positionWorld, positionViewDirection, transformedNormalView, cameraViewMatrix, smoothstep, materialColor, materialEmissive, uniformArray, renderGroup, Loop, int, vec2, getViewPosition } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -202,17 +202,52 @@ document.body.prepend(renderer.domElement);
 await renderer.init();
 $('backend').textContent = renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGL 2';
 THREE.RectAreaLightNode.setLTC(RectAreaLightTexturesLib.init());
-/* The reflection of an area light is worked out from a fitted table that turns into noise on
- * near-perfect mirrors (glass hobs, oven doors), so there it is as soft as on polished stone. */
-{
-  const reflect = THREE.PhysicalLightingModel.prototype.directRectArea;
-  THREE.PhysicalLightingModel.prototype.directRectArea = function (...args) {
-    const actual = roughness.toVar();
-    roughness.assign(roughness.max(0.2));
-    reflect.apply(this, args);
-    roughness.assign(actual);
-  };
+/* All area lights in one loop: written out one by one, as the library does, they made up most of
+ * every material's shader. The first light's node stands for all of them. */
+class AreaLightsNode extends THREE.RectAreaLightNode {
+  setupDirectRectArea(builder) {
+    const lights = builder.lightsNode.getLights().filter((light) => light.isRectAreaLight);
+    if (lights[0] !== this.light) return;
+    if (this.lights?.length !== lights.length) {
+      const list = (make) => uniformArray(lights.map(make)).setGroup(renderGroup);
+      this.colors = list(() => new THREE.Color());
+      this.places = list(() => new THREE.Vector3());
+      this.widths = list(() => new THREE.Vector3());
+      this.heights = list(() => new THREE.Vector3());
+      this.count = uniform(lights.length, 'int').setGroup(renderGroup);
+    }
+    this.lights = lights;
+    /* The reflection is worked out from a fitted table that turns into noise on near-perfect mirrors
+     * (glass hobs, oven doors), so there it is as soft as on polished stone. */
+    const facing = transformedNormalView.dot(positionViewDirection).saturate();
+    const at = vec2(roughness.max(0.2), facing.oneMinus().sqrt()).mul(63 / 64).add(0.5 / 64).toVar();
+    const { ltc_1, ltc_2 } = super.setupDirectRectArea(builder);
+    const [first, second] = [ltc_1, ltc_2].map((table) => { const found = table.sample(at).toVar(); return { sample: () => found }; });
+    /* Sums used in a loop have to exist before it. */
+    const { reflectedLight } = builder.context;
+    reflectedLight.directSpecular.addAssign(0);
+    reflectedLight.directDiffuse.addAssign(0);
+    Loop({ start: int(0), end: this.count, type: 'int', condition: '<' }, ({ i }) => {
+      builder.lightsNode.setupDirectRectAreaLight(builder, this, {
+        lightColor: this.colors.element(i), lightPosition: this.places.element(i),
+        halfWidth: this.widths.element(i), halfHeight: this.heights.element(i), ltc_1: first, ltc_2: second,
+      });
+    });
+  }
+  update({ camera }) {
+    const place = new THREE.Matrix4(), turn = new THREE.Matrix4();
+    this.lights?.forEach((light, i) => {
+      place.multiplyMatrices(camera.matrixWorldInverse, light.matrixWorld);
+      turn.extractRotation(place);
+      this.colors.array[i].copy(light.color).multiplyScalar(light.intensity);
+      this.places.array[i].setFromMatrixPosition(place);
+      this.widths.array[i].set(light.width / 2, 0, 0).applyMatrix4(turn);
+      this.heights.array[i].set(0, light.height / 2, 0).applyMatrix4(turn);
+    });
+    if (this.lights) [this.colors, this.places, this.widths, this.heights].forEach((list) => list.update());
+  }
 }
+renderer.library.lightNodes.set(THREE.RectAreaLight, AreaLightsNode);
 
 /* Highlights are never sharper than the reflection maps, and softer still on curved surfaces. What
  * is seen through glass has no such limit: only the glass's own roughness blurs it. */
@@ -687,6 +722,8 @@ gltf.scene.traverse((obj) => {
     /* The renderer only keeps refreshing the values of materials it can see nodes on. Others would
      * keep the light and the sky of their first frame when a slider moves. */
     if (obj.material) obj.material.refreshNode = probeLight[0];
+    /* Shaders are shared by which values are zero, though the code is the same for these. */
+    for (const name of ['roughness', 'metalness', 'specularIntensity']) if (obj.material?.[name] === 0) obj.material[name] = 1e-6;
     if (lightmap && obj.geometry.attributes.uv1) obj.material = bakedMaterial(obj.material, !!obj.material.normalMap && !!measuredLight(obj));
     const mat = obj.material;
     if (mat && mat.alphaTest > 0 && mat.map && !mat.castShadowNode) {
@@ -915,13 +952,29 @@ camera.far = sceneSize * 20;
 /* Screen-space AO (GTAO) darkens creases and contact areas, like EEVEE's horizon scan. */
 const postProcessing = new THREE.PostProcessing(renderer);
 const scenePass = pass(scene, camera, { samples: 4 });
-scenePass.setMRT(mrt({ output, normal: normalView }));
+/* The occlusion reads the normals the scene draws along. With baked light it is off unless asked for,
+ * and then works them out from the depth: drawing two pictures at once makes some browsers prepare
+ * every shader twice. */
+if (!lightmap) scenePass.setMRT(mrt({ output, normal: normalView }));
+const scenePassNormal = lightmap ? { sample: normalFromDepth } : scenePass.getTextureNode('normal');
+/** The normal at a spot of the picture, from the depth there and beside it (the nearer neighbours, so
+ * edges stay sharp). */
+function normalFromDepth(at) {
+  const unproject = uniform(camera.projectionMatrixInverse);
+  const texel = uniform(new THREE.Vector2(1, 1)).onRenderUpdate((_, self) => self.value.set(1 / scenePass.renderTarget.width, 1 / scenePass.renderTarget.height));
+  const place = (offset) => { const spot = at.add(offset); return getViewPosition(spot, scenePass.getTextureNode('depth').sample(spot).x, unproject).toVar(); };
+  const here = place(vec2(0)), nearer = (a, b) => a.z.sub(here.z).abs().lessThan(b.z.sub(here.z).abs()).select(a.sub(here), here.sub(b));
+  const across = nearer(place(vec2(texel.x, 0)), place(vec2(texel.x.negate(), 0)));
+  const along = nearer(place(vec2(0, texel.y)), place(vec2(0, texel.y.negate())));
+  const normal = across.cross(along).normalize().toVar();
+  return vec4(normal.mul(normal.dot(here).greaterThan(0).select(-1, 1)), 1);
+}
 const sceneColor = scenePass.getTextureNode('output');
-const aoPass = ao(scenePass.getTextureNode('depth'), scenePass.getTextureNode('normal'), camera);
+const aoPass = ao(scenePass.getTextureNode('depth'), scenePassNormal, camera);
 aoPass.resolutionScale = 0.5;
 aoPass.radius.value = config.ao.distance;
 /* GTAO samples with a noise pattern; the depth-aware denoise smooths it like EEVEE's filtering. */
-const scenePassDepth = scenePass.getTextureNode('depth'), scenePassNormal = scenePass.getTextureNode('normal');
+const scenePassDepth = scenePass.getTextureNode('depth');
 const aoDenoised = denoise(aoPass.getTextureNode(), scenePassDepth, scenePassNormal, camera);
 const sceneWithAO = aoDenoised.r.mul(sceneColor);
 /* Baked light has its occlusion already. */
@@ -1352,6 +1405,13 @@ function findRoom(from) {
 /* In the picture everything shows its colour times the light on it, without reflections: a handful
  * of small shaders, where the full materials would all have to be compiled once more. */
 const plainMaterials = new Map(), pictured = [];
+/* One set of nodes for all of them: materials only share shaders when they share their nodes. */
+const plainColors = {};
+function plainColor(kind) {
+  return plainColors[kind] ??= vec4(materialColor.rgb.mul(
+    kind === 'baked' ? texture(lightmap, uv(1)).rgb : kind === 'surface' ? attribute('roomLight', 'vec3') : vec3(probeLight[0]),
+  ).add(materialEmissive), materialColor.a);
+}
 function plainMaterial(o) {
   const mat = o.material, kind = o.geometry.attributes.uv1 ? 'baked' : o.geometry.attributes.roomLight ? 'surface' : o.userData.probe ? 'probe' : null;
   if (!kind) return null;
@@ -1360,8 +1420,7 @@ function plainMaterial(o) {
   if (!plain) {
     plain = new THREE.NodeMaterial();
     for (const name of ['map', 'color', 'alphaMap', 'alphaTest', 'opacity', 'side', 'emissive', 'emissiveMap', 'emissiveIntensity']) plain[name] = mat[name];
-    const light = kind === 'baked' ? texture(lightmap, uv(1)).rgb : kind === 'surface' ? attribute('roomLight', 'vec3') : vec3(probeLight[0]);
-    plain.colorNode = vec4(materialColor.rgb.mul(light).add(materialEmissive), materialColor.a);
+    plain.colorNode = plainColor(kind);
     plain.lights = plain.fog = false;
     plainMaterials.set(key, plain);
   }
@@ -1412,6 +1471,40 @@ function updateRoom(dt) {
 
 resetView();
 if (config.controls === 'walk' || config.controls === 'fly') setMode(config.controls);
+
+/* Prepare every material's shader before the first frame, side by side: drawing it right away would
+ * make the browser compile them one after the other. */
+async function prepareShaders() {
+  const target = scenePass.renderTarget, { render, copyFramebufferToTexture } = renderer;
+  const culled = [];
+  scene.traverse((o) => { if (o.isMesh && o.frustumCulled) { culled.push(o); o.frustumCulled = false; } });
+  target.samples = renderer.backend.isWebGLBackend ? 0 : 4;
+  target.texture.type = renderer.getColorBufferType();
+  /* Pictures made on the way (the sky for reflections, shadows) have to be drawn for real, and there
+   * is no picture yet that glass could look through. */
+  renderer.render = function (...args) {
+    const { _handleObjectFunction, _compilationPromises } = this;
+    this._handleObjectFunction = this._renderObjectDirect;
+    this._compilationPromises = null;
+    render.apply(this, args);
+    Object.assign(this, { _handleObjectFunction, _compilationPromises });
+  };
+  renderer.copyFramebufferToTexture = (picture) => renderer._textures.updateTexture(picture, { renderTarget: target });
+  renderer.setRenderTarget(target);
+  renderer.setMRT(scenePass.getMRT());
+  const compiled = renderer.compileAsync(scene, camera);
+  renderer.setRenderTarget(null);
+  renderer.setMRT(null);
+  delete renderer.render;
+  delete renderer.copyFramebufferToTexture;
+  culled.forEach((o) => (o.frustumCulled = true));
+  await compiled;
+}
+$('loader-text').textContent = 'Preparing materials…';
+/* Let the text show first. */
+await new Promise((resolve) => setTimeout(resolve, 50));
+fitSunShadows();
+await prepareShaders().catch((error) => console.warn('Shaders are compiled while drawing:', error));
 
 const clock = new THREE.Clock();
 let frames = 0, fpsTime = 0;
