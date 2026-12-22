@@ -1143,7 +1143,8 @@ SVMNodeTexSkyCloudsData SkyTextureNode::clouds_data()
       .layer1 = max(cloud_density, 0.0f),
       .layer2 = max(cloud_density2, 0.0f),
       .cell_size = max(cloud_cell_size, 0.0f) / 1000.0f,
-      .style = cloud_style,
+      /* Only for the procedural cirrus. */
+      .style = cloud_handle.empty() ? cloud_style : 0,
   };
   if (loop_period > 0.0f) {
     /* A map does not repeat: its clouds always cross-fade. */

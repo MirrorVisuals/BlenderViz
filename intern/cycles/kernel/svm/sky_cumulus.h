@@ -384,6 +384,22 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   const float4 lumps = cumulus_noise(
       kg, sd, c.noise_id, make_float3(mx, my, p.z) / (1.7f * kd) + 0.29f);
   above = fmaxf(above + (lumps.z - 0.5f) * 0.16f * kd * saturatef(above / (0.12f * kd)), 1e-4f);
+  /* The undersides are ragged: shallow hollows and hanging shreds, not a flat shelf. */
+  const float low = saturatef(1.0f - above / (0.6f * kd));
+  if (low > 0.0f) {
+    const float4 rag = cumulus_noise(
+        kg, sd, c.noise_id, make_float3(mx, my, p.z * 1.5f) / (0.95f * kd) + 0.61f);
+    float ragged = 0.3f * (1.0f - rag.y) + 0.14f * (1.0f - rag.w);
+    if (detail) {
+      const float4 fine = cumulus_noise(
+          kg, sd, c.noise_id, make_float3(p.y, -p.x, p.z) / (0.31f * kd) + 0.17f);
+      ragged += 0.1f * (1.0f - fine.y) + 0.05f * (1.0f - fine.w) - 0.05f;
+    }
+    above -= low * kd * ragged;
+    if (above <= 0.0f) {
+      return 0.0f;
+    }
+  }
   const float x = (mx + (lumps.y - 0.5f) * 0.55f * kd) / T;
   const float y = (my + (lumps.z - 0.5f) * 0.55f * kd) / T;
   const float fx = x - floorf(x), fy = y - floorf(y);
@@ -469,7 +485,8 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   const float hf_mod = mix(hf, 1.0f - hf, saturatef(h * 8.0f));
   const float er = 0.7f * saturatef(1.0f - 2.5f * blur);
   d = saturatef(cumulus_remap(d, hf_mod * er, 1.0f, 0.0f, 1.0f));
-  return saturatef(d / (0.13f + blur * 1.6f));
+  /* The base is misty: it is where the droplets begin. */
+  return saturatef(d / (0.13f + 0.5f * low * low + blur * 1.6f));
 }
 
 /* Test only: a fixed cluster of uniform spheres (km, from the eye), the same as in

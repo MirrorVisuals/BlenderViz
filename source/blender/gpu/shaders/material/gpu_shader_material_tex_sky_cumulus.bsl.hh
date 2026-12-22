@@ -156,6 +156,20 @@ float sky_cumulus_density(const SkyCumulus &c,
   float4 lumps = textureLod(shapes, float3(moved, p.z) / (1.7f * kd) + 0.29f, 0.0f);
   float2 outline = moved + (lumps.yz - 0.5f) * (0.55f * kd);
   above = max(above + (lumps.z - 0.5f) * 0.16f * kd * saturate(above / (0.12f * kd)), 1e-4f);
+  /* The undersides are ragged: shallow hollows and hanging shreds, not a flat shelf. */
+  float low = saturate(1.0f - above / (0.6f * kd));
+  if (low > 0.0f) {
+    float4 rag = textureLod(shapes, float3(moved, p.z * 1.5f) / (0.95f * kd) + 0.61f, 0.0f);
+    float ragged = 0.3f * (1.0f - rag.y) + 0.14f * (1.0f - rag.w);
+    if (detail) {
+      float4 fine = textureLod(shapes, float3(p.y, -p.x, p.z) / (0.31f * kd) + 0.17f, 0.0f);
+      ragged += 0.1f * (1.0f - fine.y) + 0.05f * (1.0f - fine.w) - 0.05f;
+    }
+    above -= low * kd * ragged;
+    if (above <= 0.0f) {
+      return 0.0f;
+    }
+  }
   /* The footprint and the tops, at two moments of the simulation. */
   float4 f = textureLod(field, outline / tile, 0.0f);
   float cov = place.coverage;
@@ -213,7 +227,8 @@ float sky_cumulus_density(const SkyCumulus &c,
     float hf_mod = mix(hf, 1.0f - hf, saturate(h * 8.0f));
     d = saturate(sky_remap(d, hf_mod * erode, 1.0f));
   }
-  return saturate(d / (0.13f + blur * 1.6f));
+  /* The base is misty: it is where the droplets begin. */
+  return saturate(d / (0.13f + 0.5f * low * low + blur * 1.6f));
 }
 
 /* Distance along a ray (sine of its elevation `dz`) to a height above the curved ground. */
