@@ -73,6 +73,9 @@ void find_light_groups(const Scene &scene,
                        Depsgraph *depsgraph,
                        LightGroups &r_groups);
 
+/** Curtains and lampshades: enough light from behind shines through to change how they look. */
+bool is_lit_through(const Material *ma);
+
 /** Glass, cut-outs and see-through surfaces: light passes them, so they stay real-time. */
 bool is_see_through(const Material *ma);
 
@@ -86,6 +89,9 @@ struct SurfaceLight {
   Vector<float3> normals;
   /** The points' values, one light group after the other. */
   Array<float3> values;
+  /** Where light from behind shines through (curtains), how much of either side's light counts. */
+  Vector<float> front;
+  Vector<float3> back;
   /** The mean distance between points. */
   float spacing = 0.01f;
 

@@ -146,7 +146,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { pass, screenUV, renderOutput, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing, pmremTexture, positionWorld, positionViewDirection, transformedNormalView, cameraViewMatrix, smoothstep, materialColor, materialEmissive, uniformArray, renderGroup, Loop, int, vec2, getViewPosition, positionView, Fn } from 'three/tsl';
+import { pass, screenUV, renderOutput, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing, pmremTexture, positionWorld, positionViewDirection, transformedNormalView, cameraViewMatrix, smoothstep, materialColor, materialEmissive, uniformArray, renderGroup, Loop, int, vec2, getViewPosition, positionView, Fn, lightViewPosition } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -292,6 +292,20 @@ renderer.library.lightNodes.set(THREE.RectAreaLight, AreaLightsNode);
     roughness.assign(materialRoughness);
     start.call(this, builder);
     builder.context.backdrop = builder.context.backdrop.toVar();
+    roughness.assign(actual);
+  };
+}
+
+/* A lamp has a size, so its highlight has one too: the closer the lamp, the wider. */
+{
+  const direct = THREE.PhysicalLightingModel.prototype.direct;
+  THREE.PhysicalLightingModel.prototype.direct = function (input, builder) {
+    const light = input.lightNode?.light, radius = light?.userData.radius;
+    if (!radius || !(light.isPointLight || light.isSpotLight)) return direct.call(this, input, builder);
+    const actual = roughness.toVar();
+    const away = lightViewPosition(light).sub(positionView).length().max(radius);
+    roughness.assign(actual.mul(actual).add(away.reciprocal().mul(radius / 2)).min(1).sqrt());
+    direct.call(this, input, builder);
     roughness.assign(actual);
   };
 }
@@ -610,12 +624,12 @@ function bakedMaterial(mat, relief) {
     const base = Object.getPrototypeOf(model);
     model.direct = function (input, b) { base.direct.call(this, specularOnly(input), b); };
     model.directRectArea = function (input, b) { base.directRectArea.call(this, specularOnly(input), b); };
-    roomLighting(model, base, relief ? baked4.rgb.mul(bumpLight()) : baked4.rgb, baked4.a);
+    roomLighting(model, base, relief ? baked4.rgb.mul(bumpLight()) : baked4.rgb, baked4.a, sheenOf(mat));
     return model;
   };
   /* Shaders are shared by material settings; this one's lighting differs. */
   const cacheKey = baked.customProgramCacheKey.bind(baked);
-  baked.customProgramCacheKey = () => cacheKey() + ':baked-light' + (relief ? ':relief' : '');
+  baked.customProgramCacheKey = () => cacheKey() + ':baked-light' + (relief ? ':relief' : '') + sheenKey(mat);
   bakedMaterials.set(key, baked);
   return baked;
 }
@@ -663,7 +677,24 @@ function roomReflection(light) {
   const local = light.mul(roomAlbedo).div(around).clamp(0, 4);
   return picture(seen, roughness).mul(mix(vec3(reached), local, smoothstep(0.1, 0.5, roughness)));
 }
-function roomLighting(model, base, light, sky) {
+/* The fuzz on cloth and leather, brightest at the edges: how much light it sends back, fitted to what
+ * the renderer uses. The library's own would only see the lamps, not the baked light. */
+function takeSheen(mat) {
+  if (!(mat?.sheen > 0) || mat.userData.sheen) return;
+  const r = Math.max(mat.sheenRoughness, 0.2);
+  const fit = [[-0.354, 0.238, -0.76, 0.61], [-16.405, 54.048, -64.455, 26.022], [-1.541, -7.831, 21.201, -11.863]].map((c) => c[0] + r * (c[1] + r * (c[2] + r * c[3])));
+  mat.userData.sheen = { fit, color: mat.sheenColor.clone().multiplyScalar(mat.sheen).toArray() };
+  mat.sheen = 0;
+}
+const sheenKey = (mat) => (mat.userData.sheen ? `:sheen${JSON.stringify(mat.userData.sheen)}` : '');
+function sheenOf(mat) {
+  const { fit, color } = mat.userData.sheen ?? {};
+  if (!fit) return null;
+  const facing = transformedNormalView.dot(positionViewDirection).saturate();
+  const share = facing.mul(fit[2]).add(fit[1]).mul(facing).add(fit[0]).exp().toVar();
+  return { light: vec3(...color).mul(share), rest: share.mul(Math.max(...color)).oneMinus() };
+}
+function roomLighting(model, base, light, sky, sheen) {
   const share = sky.div(skyRadiance).clamp(0, 1), openness = share.mul(share);
   model.indirectSpecular = function (b) {
     const ctx = b.context, radiance = ctx.radiance, ibl = ctx.iblIrradiance, reflected = ctx.reflectedLight;
@@ -676,7 +707,7 @@ function roomLighting(model, base, light, sky) {
     ctx.iblIrradiance = ibl;
     ctx.reflectedLight = reflected;
   };
-  model.indirectDiffuse = function (b) { b.context.reflectedLight.indirectDiffuse.addAssign(diffuseColor.rgb.mul(light)); };
+  model.indirectDiffuse = function (b) { b.context.reflectedLight.indirectDiffuse.addAssign((sheen ? diffuseColor.rgb.mul(sheen.rest).add(sheen.light) : diffuseColor.rgb).mul(light)); };
 }
 
 /* Things too small or too detailed to bake (furniture, props) take the baked light around them:
@@ -754,18 +785,18 @@ function probeMaterial(mat, measured, surface = false, sunBaked = false) {
     let light = measured ? facingLight(transformedNormalWorld) : vec3(probeLight[0]);
     if (surface) {
       const detailed = attribute('roomLight', 'vec3').mul(bumpLight());
-      light = mat.side === THREE.DoubleSide ? frontFacing.select(detailed, light) : detailed;
+      light = mat.side === THREE.DoubleSide && !mat.userData.litThrough ? frontFacing.select(detailed, light) : detailed;
     }
     if (measured) {
       const sun = (input) => { const l = input.lightNode?.light; return !sunBaked && l?.isDirectionalLight && l.name !== 'World Sun'; };
       model.direct = function (input, b) { base.direct.call(this, sun(input) ? input : specularOnly(input), b); };
       model.directRectArea = function (input, b) { base.directRectArea.call(this, specularOnly(input), b); };
     }
-    roomLighting(model, base, light, probeSky);
+    roomLighting(model, base, light, probeSky, sheenOf(mat));
     return model;
   };
   const cacheKey = probed.customProgramCacheKey.bind(probed);
-  probed.customProgramCacheKey = () => cacheKey() + (measured ? ':measured-light' : ':probe-light') + (surface ? ':surface' : '') + (sunBaked ? ':sun' : '');
+  probed.customProgramCacheKey = () => cacheKey() + (measured ? ':measured-light' : ':probe-light') + (surface ? ':surface' : '') + (sunBaked ? ':sun' : '') + (mat.userData.litThrough ? ':through' : '') + sheenKey(mat);
   probeMaterials.set(key, probed);
   return probed;
 }
@@ -781,6 +812,8 @@ const shineThrough = (() => {
 })();
 const shiningMaterials = new Map();
 function addShine(o) {
+  /* Curtains have it in the light on their vertices already. */
+  if (o.geometry.attributes._light_0 && o.material?.userData.litThrough) return;
   const color = o.material?.userData.translucent, holder = o.userData.backLight ? o : o.parent;
   const values = holder?.userData.backLight;
   if (!Array.isArray(color) || values?.length !== lightMix.groups.length * 12) return;
@@ -906,7 +939,10 @@ gltf.scene.traverse((obj) => {
      * smooths out, rather than noise. */
     /* The renderer only keeps refreshing the values of materials it can see nodes on. Others would
      * keep the light and the sky of their first frame when a slider moves. */
-    if (lightmap) addShine(obj);
+    if (lightmap) {
+      takeSheen(obj.material);
+      addShine(obj);
+    }
     if (obj.material) obj.material.refreshNode = probeLight[0];
     /* Shaders are shared by which values are zero, though the code is the same for these. */
     for (const name of ['roughness', 'metalness', 'specularIntensity']) if (obj.material?.[name] === 0) obj.material[name] = 1e-6;
@@ -920,6 +956,7 @@ gltf.scene.traverse((obj) => {
   if (obj.isLight) {
     /* The loader makes a light-only node the light itself, else the light is its child. */
     const nodeExtras = 'castShadow' in extras ? extras : (obj.parent?.userData ?? {});
+    if (nodeExtras.radius > 0.005) obj.userData.radius = nodeExtras.radius;
     if (nodeExtras.castShadow && (obj.isDirectionalLight || obj.isSpotLight || obj.isPointLight)) {
       obj.castShadow = true;
       /* Filtered edges, a few texels wide, instead of hard stair steps. */

@@ -155,6 +155,10 @@ struct SurfaceMix {
   /** The colour light from behind shines through in, and the part of the surface that does so. */
   float3 translucent = float3(0.0f);
   float translucent_share = 0.0f;
+  /** The colour of the part that reflects light. */
+  float3 base = float3(0.0f);
+  /** How much of it is a hole. */
+  float transparent_share = 0.0f;
 };
 SurfaceMix surface_mix(const Material *ma);
 

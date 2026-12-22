@@ -535,6 +535,8 @@ class Evaluator {
 
   /** The nodes of a surface as the camera sees it, from about 45 degrees. */
   bool seen = false;
+  /** The colour of what #mix found to reflect light, times its share; the share in `w`. */
+  float4 r_base = float4(0.0f);
 
  private:
   Vector<const bNode *> group_stack_;
@@ -897,7 +899,11 @@ class Evaluator {
       case SH_NODE_BSDF_TRANSPARENT:
         r_transparent += weight;
         return;
+      case SH_NODE_BSDF_DIFFUSE:
+        r_base += float4(average(this->input(node, "Color")).xyz(), 1.0f) * weight;
+        return;
       case SH_NODE_BSDF_PRINCIPLED:
+        r_base += float4(average(this->input(node, "Base Color")).xyz(), 1.0f) * weight;
         if (even) {
           r_mix.emission += average(this->input(node, "Emission Color")).xyz() *
                             (average(this->input(node, "Emission Strength")).x * weight);
@@ -1349,6 +1355,43 @@ class Evaluator {
         }
         return constant(float4(v->x, v->y, v->z, 1.0f));
       }
+      case SH_NODE_TEX_GRADIENT: {
+        const NodeTexGradient *data = static_cast<const NodeTexGradient *>(node.storage);
+        const bNodeSocket *vector = socket_by_name(node.inputs, "Vector");
+        if (data == nullptr || positions.is_empty() || feeding_link(vector) == nullptr) {
+          return constant(grey);
+        }
+        const int type = data->gradient_type;
+        const bool color = STREQ(socket.name, "Color");
+        return map(
+            [type, color](const float4 v) {
+              float f = v.x;
+              if (type == SHD_BLEND_QUADRATIC) {
+                f = std::max(v.x, 0.0f);
+                f *= f;
+              }
+              else if (type == SHD_BLEND_EASING) {
+                const float r = std::clamp(v.x, 0.0f, 1.0f);
+                f = r * r * (3.0f - 2.0f * r);
+              }
+              else if (type == SHD_BLEND_DIAGONAL) {
+                f = (v.x + v.y) * 0.5f;
+              }
+              else if (type == SHD_BLEND_RADIAL) {
+                f = std::atan2(v.y, v.x) / float(2.0 * M_PI) + 0.5f;
+              }
+              else if (ELEM(type, SHD_BLEND_SPHERICAL, SHD_BLEND_QUADRATIC_SPHERE)) {
+                const float r = std::max(0.999999f - math::length(v.xyz()), 0.0f);
+                f = type == SHD_BLEND_SPHERICAL ? r : r * r;
+              }
+              f = std::clamp(f, 0.0f, 1.0f);
+              return color ? float4(f, f, f, 1.0f) : float4(f);
+            },
+            this->input(vector));
+      }
+      case SH_NODE_NEW_GEOMETRY:
+        /* The side that faces the viewer. */
+        return constant(STREQ(socket.name, "Backfacing") ? float4(0.0f) : grey);
       case SH_NODE_TEX_COORD: {
         const bool generated = STREQ(socket.name, "Generated");
         if (positions.is_empty() || !(generated || STREQ(socket.name, "Object")) || node.id) {
@@ -1417,6 +1460,10 @@ class Evaluator {
       case SH_NODE_LIGHT_PATH:
         if (seen) {
           return constant(float4(STREQ(socket.name, "Is Camera Ray") ? 1.0f : 0.0f));
+        }
+        if (!positions.is_empty() && STREQ(socket.name, "Ray Length")) {
+          /* Glass that gets darker inside: its colour where the light enters. */
+          return constant(float4(0.0f));
         }
         if (lamp) {
           /* Light that lands on a surface, and is seen from there. */
@@ -1537,6 +1584,8 @@ SurfaceMix surface_mix(const Material *ma)
         result.translucent_share *= rest;
       }
       result.translucent_share = std::min(result.translucent_share, 1.0f);
+      result.transparent_share = transparent;
+      result.base = eval.r_base.xyz() / std::max(eval.r_base.w, 1e-6f);
       result.emission_share = std::min(result.emission_share, 1.0f);
       break;
     }

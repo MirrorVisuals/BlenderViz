@@ -20,6 +20,7 @@
 #include <sstream>
 
 #include "BKE_attribute.hh"
+#include "BKE_bvhutils.hh"
 #include "BLI_color_types.hh"
 #include "BLI_vector_set.hh"
 #include "BKE_collection.hh"
@@ -50,7 +51,9 @@
 #include "BLI_math_quaternion.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_ordered_edge.hh"
+#include "BLI_kdopbvh.hh"
 #include "BLI_path_utils.hh"
+#include "BLI_rand.hh"
 #include "BLI_string.hh"
 #include "BLI_function_ref.hh"
 #include "BLI_task.hh"
@@ -733,12 +736,12 @@ struct MaterialPart {
  * The inputs of a material's surface shader that make its look: base colour, alpha, roughness,
  * metallic and the normal map's colour (null where missing), and the node groups entered.
  */
-static bool shader_inputs(const Material &ma,
-                          Vector<const bNodeSocket *> &r_sockets,
-                          Vector<const bNode *> &r_group_path)
+static const bNode *shader_inputs(const Material &ma,
+                                  Vector<const bNodeSocket *> &r_sockets,
+                                  Vector<const bNode *> &r_group_path)
 {
   if (ma.nodetree == nullptr) {
-    return false;
+    return nullptr;
   }
   const bNodeSocket *surface = nullptr;
   for (const bNode &node : ma.nodetree->nodes) {
@@ -748,7 +751,7 @@ static bool shader_inputs(const Material &ma,
   }
   const bNode *shader = find_surface_bsdf(surface, r_group_path);
   if (shader == nullptr) {
-    return false;
+    return nullptr;
   }
   if (shader->type_legacy == SH_NODE_BSDF_PRINCIPLED) {
     for (const char *name : {"Base Color", "Alpha", "Roughness", "Metallic"}) {
@@ -756,24 +759,29 @@ static bool shader_inputs(const Material &ma,
     }
     const bNode *normal_map = normal_map_node(*shader);
     r_sockets.append(normal_map ? find_input(*normal_map, "Color") : nullptr);
-    return true;
+    return shader;
   }
   if (shader->type_legacy == SH_NODE_BSDF_DIFFUSE) {
     r_sockets.append(find_input(*shader, "Color"));
-    return true;
+    return shader;
   }
   if (is_metal_bsdf(*shader)) {
     r_sockets.append(find_input(
         *shader, shader->type_legacy == SH_NODE_BSDF_METALLIC ? "Base Color" : "Color"));
     r_sockets.append(find_input(*shader, "Roughness"));
-    return true;
+    return shader;
   }
   if (shader->type_legacy == SH_NODE_BSDF_HAIR_PRINCIPLED) {
     r_sockets.append(find_input(*shader, "Color"));
     r_sockets.append(find_input(*shader, "Tint"));
-    return true;
+    return shader;
   }
-  return false;
+  if (shader->type_legacy == SH_NODE_BSDF_GLASS) {
+    r_sockets.append(find_input(*shader, "Color"));
+    r_sockets.append(find_input(*shader, "Roughness"));
+    return shader;
+  }
+  return nullptr;
 }
 
 /**
@@ -1107,6 +1115,11 @@ class SceneExporter {
     std::shared_ptr<DictionaryValue> node = this->add_node(object, true);
     std::shared_ptr<DictionaryValue> extras = add_extras(*node, object);
     extras->append_bool("castShadow", (light.mode & LA_SHADOW) != 0);
+    if (ELEM(light.type, LA_LOCAL, LA_SPOT) && light.radius > 0.0f) {
+      extras->append_double(
+          "radius",
+          light.radius * math::reduce_max(math::to_scale(object.object_to_world())));
+    }
     extras->append_int("lightGroup", light_groups_.of_lamp(*DEG_get_original(&object)));
     if ((object.visibility_flag & OB_HIDE_GLOSSY) || light.spec_fac <= 0.0f) {
       extras->append_bool("reflected", false);
@@ -2117,10 +2130,19 @@ class SceneExporter {
       if (const Material *ma = parts[slot].material) {
         Vector<const bNodeSocket *> sockets;
         Vector<const bNode *> group_path;
-        if (shader_inputs(*ma, sockets, group_path)) {
-          const Array<float3> colors = bake_position_colors(
-              sockets[0], group_path, out_positions);
+        if (const bNode *shader = shader_inputs(*ma, sockets, group_path)) {
+          Array<float3> colors = bake_position_colors(sockets[0], group_path, out_positions);
           if (!colors.is_empty()) {
+            if (shader->type_legacy == SH_NODE_BSDF_GLASS) {
+              /* The page draws glass as one layer, but light takes on its colour in every one. The
+               * Principled BSDF's colour is already meant for the whole glass. */
+              const float layers = glass_layers(mesh, materials, ma);
+              for (float3 &color : colors) {
+                color = float3(std::pow(color.x, layers),
+                               std::pow(color.y, layers),
+                               std::pow(color.z, layers));
+              }
+            }
             attrs->append_int("COLOR_0",
                               glb_.add_accessor(GlbBuilder::bytes(colors.as_span()),
                                                 GltfComponent::Float,
@@ -2629,6 +2651,67 @@ class SceneExporter {
     return index;
   }
 
+  /** How many surfaces of a material light passes on its way through a mesh. */
+  static float glass_layers(const Mesh &mesh,
+                            const Span<const Material *> materials,
+                            const Material *ma)
+  {
+    bke::BVHTreeFromMesh bvh = mesh.bvh_corner_tris();
+    const std::optional<Bounds<float3>> bounds = mesh.bounds_min_max();
+    if (bvh.tree == nullptr || !bounds) {
+      return 1.0f;
+    }
+    const Span<int> tri_faces = mesh.corner_tri_faces();
+    const VArraySpan<int> face_material = *mesh.attributes().lookup_or_default<int>(
+        "material_index", bke::AttrDomain::Face, 0);
+    const Span<int3> tris = mesh.corner_tris();
+    const Span<int> corner_verts = mesh.corner_verts();
+    const Span<float3> positions = mesh.vert_positions();
+    const auto is_own = [&](const int tri) {
+      const int slot = face_material[tri_faces[tri]];
+      return !materials.is_empty() &&
+             materials[std::clamp(slot, 0, int(materials.size()) - 1)] == ma;
+    };
+    Vector<int> own;
+    for (const int tri : tris.index_range()) {
+      if (is_own(tri)) {
+        own.append(tri);
+      }
+    }
+    if (own.is_empty()) {
+      return 1.0f;
+    }
+    const float size = math::distance(bounds->min, bounds->max);
+    RandomNumberGenerator rng(7);
+    Vector<int> counts;
+    for (int i = 0; i < 128; i++) {
+      /* Through a point on it, as seen from any side. */
+      const int3 &tri = tris[own[rng.get_int32(int(own.size()))]];
+      const float3 w = rng.get_barycentric_coordinates();
+      const float3 at = positions[corner_verts[tri[0]]] * w.x +
+                        positions[corner_verts[tri[1]]] * w.y +
+                        positions[corner_verts[tri[2]]] * w.z;
+      const float3 direction = rng.get_unit_float3();
+      float3 from = at - direction * size * 1.01f;
+      int count = 0;
+      for (int step = 0; step < 64; step++) {
+        BVHTreeRayHit hit;
+        hit.index = -1;
+        hit.dist = FLT_MAX;
+        BLI_bvhtree_ray_cast(
+            bvh.tree, from, direction, 0.0f, &hit, bvh.raycast_callback, &bvh);
+        if (hit.index == -1) {
+          break;
+        }
+        count += is_own(hit.index) ? 1 : 0;
+        from += direction * (hit.dist + size * 1e-5f);
+      }
+      counts.append(std::max(count, 1));
+    }
+    std::nth_element(counts.begin(), counts.begin() + counts.size() / 2, counts.end());
+    return float(std::min(counts[counts.size() / 2], 6));
+  }
+
   int add_material(const Material &ma,
                    const AttributeValues *values = nullptr,
                    const int part_number = 0)
@@ -2646,6 +2729,8 @@ class SceneExporter {
     const bNodeSocket *rough_socket = nullptr, *metal_socket = nullptr;
     const bNodeSocket *normal_color = nullptr;
     float normal_strength = 1.0f;
+    float3 sheen(0.0f);
+    float sheen_roughness = 0.5f;
     Vector<const bNode *> group_path;
     std::optional<HairColor> hair;
     SurfaceMix mix;
@@ -2672,6 +2757,9 @@ class SceneExporter {
         rough_socket = find_input(*shader, "Roughness");
         metal_socket = find_input(*shader, "Metallic");
         specular = input_float(*shader, "Specular IOR Level", specular);
+        sheen = input_color(*shader, "Sheen Tint", float4(1.0f)).xyz() *
+                std::clamp(input_float(*shader, "Sheen Weight", 0.0f), 0.0f, 1.0f);
+        sheen_roughness = input_float(*shader, "Sheen Roughness", sheen_roughness);
         if (const bNode *normal_map = normal_map_node(*shader)) {
           /* Image and strength may come from outside the node group the shader is in. */
           normal_color = resolve_group_input(find_input(*normal_map, "Color"), group_path);
@@ -2761,6 +2849,9 @@ class SceneExporter {
       std::shared_ptr<DictionaryValue> extras = mat->append_dict("extras");
       append_floats(*extras, "translucent", Span<float>(&mix.translucent.x, 3));
       extras->append_double("translucentShare", mix.translucent_share);
+      if (is_lit_through(&ma)) {
+        extras->append_bool("litThrough", true);
+      }
     }
     const bool alpha_from_image = color.alpha_texture;
     append_floats(*pbr, "baseColorFactor", Span<float>(&base.x, 4));
@@ -2834,6 +2925,12 @@ class SceneExporter {
     if (transmission <= 0.0f && std::abs(specular - 0.5f) > 0.02f) {
       extension("KHR_materials_specular")
           ->append_double("specularFactor", std::clamp(specular * 2.0f, 0.0f, 1.0f));
+    }
+    if (transmission <= 0.0f && math::reduce_max(sheen) > 0.01f) {
+      sheen = math::clamp(sheen, 0.0f, 1.0f);
+      std::shared_ptr<DictionaryValue> cloth = extension("KHR_materials_sheen");
+      append_floats(*cloth, "sheenColorFactor", Span<float>(&sheen.x, 3));
+      cloth->append_double("sheenRoughnessFactor", std::clamp(sheen_roughness, 0.0f, 1.0f));
     }
     if (transmission > 0.0f) {
       extension("KHR_materials_transmission")->append_double("transmissionFactor", transmission);
@@ -2979,6 +3076,10 @@ static bool render_world_hdr(Main *bmain,
   cam_ob->rot[0] = float(M_PI_2);
   cam_ob->rot[1] = 0.0f;
   cam_ob->rot[2] = float(M_PI_2);
+  /* From where the scene is seen: worlds can depend on it (a picture projected on the ground). */
+  if (scene.camera) {
+    copy_v3_v3(cam_ob->loc, scene.camera->object_to_world().location());
+  }
   BKE_collection_object_add(bmain, tmp->master_collection, cam_ob);
   tmp->camera = cam_ob;
 

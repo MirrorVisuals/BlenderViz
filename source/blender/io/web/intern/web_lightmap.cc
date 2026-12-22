@@ -404,6 +404,13 @@ bool is_see_through(const Material *ma)
   return false;
 }
 
+bool is_lit_through(const Material *ma)
+{
+  const SurfaceMix mix = surface_mix(ma);
+  /* Not leaves on cards, which are mostly holes. */
+  return mix.translucent_share > 0.25f && mix.transparent_share < 0.35f && !is_see_through(ma);
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -1193,6 +1200,11 @@ struct DenseObject {
   float4x4 matrix;
   Array<float3> positions;
   double area;
+  /** Per material slot, see #SurfaceLight::front. */
+  Array<float> front;
+  Array<float3> back;
+  /** Its faces point away from the camera. */
+  bool turned = false;
 };
 
 /** Points spread evenly over the triangles of a mesh. */
@@ -1204,7 +1216,11 @@ static void find_surface_points(const DenseObject &dense, const float spacing, S
   RandomNumberGenerator rng(11);
   const float share = 1.0f / (spacing * spacing);
   float due = rng.get_float();
-  for (const int3 &tri : dense.mesh->corner_tris()) {
+  const Span<int> tri_faces = dense.mesh->corner_tri_faces();
+  const VArraySpan<int> face_material = *dense.mesh->attributes().lookup_or_default<int>(
+      "material_index", bke::AttrDomain::Face, 0);
+  for (const int t : dense.mesh->corner_tris().index_range()) {
+    const int3 &tri = dense.mesh->corner_tris()[t];
     const float3 &p0 = dense.positions[corner_verts[tri[0]]];
     const float3 &p1 = dense.positions[corner_verts[tri[1]]];
     const float3 &p2 = dense.positions[corner_verts[tri[2]]];
@@ -1220,6 +1236,11 @@ static void find_surface_points(const DenseObject &dense, const float spacing, S
       }
       r_light.positions.append(p0 * w.x + p1 * w.y + p2 * w.z);
       r_light.normals.append(normal);
+      if (!dense.back.is_empty()) {
+        const int slot = std::clamp(face_material[tri_faces[t]], 0, int(dense.back.size()) - 1);
+        r_light.front.append(dense.front[slot]);
+        r_light.back.append(dense.back[slot]);
+      }
     }
   }
 }
@@ -1556,13 +1577,16 @@ static Array<float3> fit_relief(const Span<ProbePoint> points, const Span<float3
 /**
  * One mesh holding every baked surface in world space, with the atlas as its "LightUV". A tiny
  * triangle per probe point comes last, outside the atlas.
+ * \param first_shining: The probes from here on measure the light behind them.
  */
 static Mesh *join_sources(const Span<Source> sources,
                           const Span<Array<float2>> atlas_uvs,
                           const Span<Material *> materials,
                           const Map<const Material *, int> &material_slot,
                           const Span<ProbePoint> probes,
-                          const int probe_material)
+                          const int probe_material,
+                          const int64_t first_shining,
+                          const int shining_material)
 {
   int verts = 0, faces_num = 0, corners = 0;
   for (const Source &src : sources) {
@@ -1626,12 +1650,13 @@ static Mesh *join_sources(const Span<Source> sources,
     f0 += mesh.faces_num;
     c0 += mesh.corners_num;
   }
-  for (const ProbePoint &probe : probes) {
+  for (const int64_t p : probes.index_range()) {
+    const ProbePoint &probe = probes[p];
     const float3 side = math::normalize(math::orthogonal(probe.normal));
     const float3 up = math::cross(probe.normal, side);
     const float3 center = probe.position + probe.normal * 0.002f;
     face_offsets[f0] = c0;
-    material_index.span[f0] = probe_material;
+    material_index.span[f0] = p < first_shining ? probe_material : shining_material;
     for (const int i : IndexRange(3)) {
       const float angle = float(2.0 * M_PI / 3.0) * float(i);
       positions[v0] = center + 0.0005f * (std::cos(angle) * side + std::sin(angle) * up);
@@ -2277,9 +2302,10 @@ bool bake_lightmap(Main *bmain,
     const VArraySpan<int> face_material = *mesh->attributes().lookup_or_default<int>(
         "material_index", bke::AttrDomain::Face, 0);
     double area = 0.0, tris = 0.0, cut_out_area = 0.0, coarse_area = 0.0;
-    Array<bool> cut_outs(mat_count);
+    Array<bool> cut_outs(mat_count), lit_through(mat_count);
     for (const int i : cut_outs.index_range()) {
-      cut_outs[i] = has_cut_outs(src.materials[i]);
+      lit_through[i] = i < shines.size() && shines[i] && is_lit_through(src.materials[i]);
+      cut_outs[i] = has_cut_outs(src.materials[i]) && !lit_through[i];
     }
     const OffsetIndices faces = mesh->faces();
     const Span<int> corner_verts = mesh->corner_verts();
@@ -2320,6 +2346,37 @@ bool bake_lightmap(Main *bmain,
           !fur.contains(ob))
       {
         dense_objects.append({ob, mesh, src.matrix, src.positions, area});
+        if (lit_through.as_span().contains(true)) {
+          DenseObject &dense = dense_objects.last();
+          dense.front.reinitialize(mat_count);
+          dense.back.reinitialize(mat_count);
+          for (const int i : lit_through.index_range()) {
+            dense.front[i] = 1.0f;
+            dense.back[i] = float3(0.0f);
+            if (lit_through[i]) {
+              /* The page multiplies all of it with the colour of the side that reflects. */
+              const SurfaceMix mix = surface_mix(src.materials[i]);
+              dense.front[i] = 1.0f - mix.translucent_share;
+              dense.back[i] = math::min(mix.translucent / math::max(mix.base, float3(0.02f)),
+                                        float3(2.0f));
+            }
+          }
+          if (scene->camera) {
+            const float3 eye =
+                DEG_get_evaluated(depsgraph, scene->camera)->object_to_world().location();
+            const float3x3 normal_matrix = math::transpose(math::invert(float3x3(src.matrix)));
+            const Span<float3> face_normals = mesh->face_normals();
+            double towards = 0.0;
+            for (const int f : faces.index_range()) {
+              const float3 &at = src.positions[corner_verts[faces[f].first()]];
+              towards += bke::mesh::face_area_calc(src.positions, corner_verts.slice(faces[f])) *
+                         math::dot(math::normalize(eye - at),
+                                   math::normalize(normal_matrix * face_normals[f]));
+            }
+            /* A closed shape comes out even. */
+            dense.turned = towards < -0.05 * area;
+          }
+        }
       }
       if (any_see_through) {
         panes.append(std::move(src));
@@ -2394,8 +2451,20 @@ bool bake_lightmap(Main *bmain,
   }
   CLOG_DEBUG(&LOG, "Lightmap: bumps on %d surfaces", int(reliefs.size()));
   const int64_t first_shining_point = probe_points_all.size();
+  /* Just behind the surface, facing out. They are translucent themselves: lamps can have shaders
+   * that tell light which came through something from light that bounced off it. */
+  const auto add_behind = [&](const float3 &position, const float3 &normal) {
+    probe_points_all.append({position - normal * 0.0042f, normal});
+  };
   for (const ProbePoint &point : shining_points) {
-    probe_points_all.append({point.position - point.normal * 2e-4f, -point.normal});
+    add_behind(point.position, point.normal);
+  }
+  const int64_t first_surface_behind = probe_points_all.size();
+  for (const DenseObject &dense : dense_objects) {
+    const SurfaceLight &light = r_lightmap.surface_light.lookup(dense.object);
+    for (const int64_t i : light.back.index_range()) {
+      add_behind(light.positions[i], light.normals[i]);
+    }
   }
   CLOG_DEBUG(&LOG, "Lightmap: visible faces found in %.1fs", BLI_time_now_seconds() - t_start);
   Vector<Chart> charts;
@@ -2456,12 +2525,41 @@ bool bake_lightmap(Main *bmain,
     materials.append(nullptr);
     return int(materials.size()) - 1;
   });
+  Material *shining_ma = nullptr;
+  int shining_material = probe_material;
+  if (first_shining_point < probe_points_all.size()) {
+    shining_ma = BKE_material_add(bmain, "Web Export Lightmap");
+    bNodeTree *tree = shining_ma->nodetree;
+    if (tree == nullptr) {
+      tree = bke::node_tree_add_tree_embedded(
+          bmain, &shining_ma->id, "Shader Nodetree", "ShaderNodeTree");
+    }
+    while (bNode *node = static_cast<bNode *>(tree->nodes.first())) {
+      bke::node_free_node(tree, *node);
+    }
+    bNode *bsdf = bke::node_add_static_node(nullptr, *tree, SH_NODE_BSDF_TRANSLUCENT);
+    bNode *out = bke::node_add_static_node(nullptr, *tree, SH_NODE_OUTPUT_MATERIAL);
+    copy_v4_fl(const_cast<bNodeSocket *>(input_socket(*bsdf, "Color"))
+                   ->default_value_typed<bNodeSocketValueRGBA>()
+                   ->value,
+               1.0f);
+    bke::node_add_link(*tree,
+                       *bsdf,
+                       *static_cast<bNodeSocket *>(bsdf->outputs.first()),
+                       *out,
+                       *const_cast<bNodeSocket *>(input_socket(*out, "Surface")));
+    bke::node_set_active(*tree, *out);
+    BKE_ntree_update_after_single_tree_change(*bmain, *tree);
+    materials.append(shining_ma);
+    shining_material = int(materials.size()) - 1;
+  }
   MetalFreeMaterials metal_free(bmain);
   for (Material *&ma : materials) {
     ma = metal_free.get(ma);
   }
   Mesh *joined = join_sources(
-      sources, atlas_uvs, materials, material_slot, probe_points_all, probe_material);
+      sources, atlas_uvs, materials, material_slot, probe_points_all, probe_material,
+      first_shining_point, shining_material);
   Mesh *mesh = BKE_mesh_add(bmain, "Web Export Lightmap");
   BKE_mesh_nomain_to_mesh(joined, mesh, nullptr);
   Object *bake_ob = BKE_object_add_only_object(bmain, OB_MESH, "Web Export Lightmap");
@@ -2796,10 +2894,30 @@ bool bake_lightmap(Main *bmain,
           from += num;
         }
       };
+      /* What shines through from behind, direct sunlight always included. */
+      const auto store_behind = [&]() {
+        int64_t from = first_surface_behind;
+        for (const DenseObject &dense : dense_objects) {
+          SurfaceLight &surface = r_lightmap.surface_light.lookup(dense.object);
+          const int64_t num = surface.positions.size();
+          if (surface.back.is_empty()) {
+            continue;
+          }
+          MutableSpan<float3> values = surface.values.as_mutable_span().slice(g * num, num);
+          for (const int64_t i : values.index_range()) {
+            const float3 ahead = dense.turned ? light[from + i] : values[i];
+            const float3 behind = dense.turned ? values[i] : light[from + i];
+            values[i] = ahead * surface.front[i] + behind * surface.back[i];
+          }
+          from += num;
+        }
+      };
       if (!r_lightmap.surface_has_suns) {
         store_surfaces();
       }
-      if (suns && (r_lightmap.surface_has_suns || !reliefs.is_empty() || !shining.is_empty())) {
+      if (suns && (r_lightmap.surface_has_suns || !reliefs.is_empty() || !shining.is_empty() ||
+                   first_surface_behind < probe_points_all.size()))
+      {
         add(bake_probes(g, Lit::Suns, R_BAKE_PASS_FILTER_DIRECT), 1.0f);
         add(glow_all, -1.0f);
         add(glow_indirect, 1.0f);
@@ -2810,6 +2928,7 @@ bool bake_lightmap(Main *bmain,
       if (r_lightmap.surface_has_suns) {
         store_surfaces();
       }
+      store_behind();
       for (const int s : shining.index_range()) {
         const IndexRange range(s * probe_points, probe_points);
         r_lightmap.back_light.lookup(shining[s])
@@ -2839,6 +2958,9 @@ bool bake_lightmap(Main *bmain,
   BKE_id_delete(bmain, bake_ob);
   BKE_id_delete(bmain, mesh);
   metal_free.free();
+  if (shining_ma) {
+    BKE_id_delete(bmain, shining_ma);
+  }
   DEG_relations_tag_update(bmain);
   if (has_samples) {
     rna_int(scene_ptr, "cycles.samples", nullptr, &samples);
