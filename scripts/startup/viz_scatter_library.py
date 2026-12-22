@@ -350,7 +350,8 @@ def layer_of(ob, mod):
     for it in mod.scatter_items:
         spec = {"probability": it.probability, "scale": it.scale, "z_offset": it.z_offset,
                 "collision_radius": it.collision_radius, "cast_shadows": it.cast_shadows,
-                "disabled": it.use_disabled}
+                "disabled": it.use_disabled, "use_direction": it.use_direction,
+                "direction": it.direction}
         if it.object is not None and it.object.get("scatter_model"):
             spec["model"] = it.object["scatter_model"]
             spec["variants"] = [it.object.get("scatter_variant", "")]
@@ -446,6 +447,8 @@ def apply_setup(context, setup, surfaces=(), curves=()):
                 it.collision_radius = spec.get("collision_radius", 0.0)
                 it.cast_shadows = spec.get("cast_shadows", True)
                 it.use_disabled = spec.get("disabled", False)
+                it.direction = spec.get("direction", it.direction)
+                it.use_direction = spec.get("use_direction", False)
                 if lod is not None:
                     it.lod_object = lod
         for rule in layer.get("rules", []):

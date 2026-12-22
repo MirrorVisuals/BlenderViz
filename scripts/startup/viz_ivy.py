@@ -138,6 +138,15 @@ def _matrix_key(m):
     return tuple(round(v, 6) for row in m for v in row)
 
 
+def _shape_key(me):
+    """Changes when the mesh does: its address and size stay the same when its vertices move."""
+    co = array.array('f', bytes(12 * len(me.vertices)))
+    me.vertices.foreach_get("co", co)
+    corners = array.array('i', bytes(4 * len(me.loops)))
+    me.loops.foreach_get("vertex_index", corners)
+    return len(me.vertices), len(me.polygons), hash(co.tobytes()), hash(corners.tobytes())
+
+
 class Surfaces:
     """The meshes the ivy grows on, near its strokes, in one BVH (world space)."""
 
@@ -154,7 +163,7 @@ class Surfaces:
             nearest = Vector([min(max(center[i], lo[i]), hi[i]) for i in range(3)])
             if (nearest - center).length > radius:
                 continue
-            key = (ob.name, ev.data.as_pointer(), len(ev.data.vertices), _matrix_key(ev.matrix_world))
+            key = (ob.name, _shape_key(ev.data), _matrix_key(ev.matrix_world))
             found.append((key, ev))
         tree_key = tuple(k for k, _ev in found)
         if cache is not None and cache in _TREES and _TREES[cache][0] == tree_key:
@@ -435,9 +444,11 @@ def _object_geometry(ob, depsgraph):
     if not faces:
         # Not evaluated yet (just added, or hidden): its mesh without modifiers.
         verts, faces, mats = read(ob.data)
-    materials = [m for m in ob.data.materials]
+    materials = [slot.material for slot in ob.material_slots]
     if not verts or not faces:
         return None
+    # An index without a slot of its own would land on the next materials of the ivy.
+    mats = [min(m, max(len(materials) - 1, 0)) for m in mats]
     size = max(max(v[i] for v in verts) - min(v[i] for v in verts) for i in range(3)) or 1.0
     verts = [v / size for v in verts]
     return verts, faces, mats, materials

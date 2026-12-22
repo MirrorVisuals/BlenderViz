@@ -1303,7 +1303,16 @@ static std::optional<CameraView> camera_view(const ScatterModifierData &smd,
     return std::nullopt;
   }
   CameraView view;
-  view.camera_from_scatter = math::invert(camera->object_to_world()) * world_from_scatter;
+  /* The scale of a camera object does not change what it sees. */
+  float4x4 world_from_camera = camera->object_to_world();
+  for (const int axis : IndexRange(3)) {
+    const float3 dir = world_from_camera[axis].xyz();
+    const float len = math::length(dir);
+    if (len > 1e-12f) {
+      world_from_camera[axis] = float4(dir / len, 0.0f);
+    }
+  }
+  view.camera_from_scatter = math::invert(world_from_camera) * world_from_scatter;
   view.position = math::transform_point(math::invert(world_from_scatter),
                                         camera->object_to_world().location());
   if (camera->type == OB_CAMERA) {
@@ -1600,16 +1609,34 @@ static void path_from_curves(Vector<Candidate> &out,
       length[i] = length[i - 1] + math::distance(line[i - 1], line[i]);
     }
     const float total = length.last();
+    const bool closed = cyclic[curve] && total > 1e-6f;
     int seg = 1;
-    for (int k = 0;; k++) {
+    /* Positions before the start of an open path are skipped at once. */
+    const int first = closed ? 0 : int(std::clamp(-smd.path_offset / spacing - 1.0f, 0.0f, 1e9f));
+    for (int k = first;; k++) {
       const CellRandom rnd{area_index * 7919u + uint32_t(curve), uint32_t(k), seed ^ 0x2545F491u};
       float s = smd.path_offset + float(k) * spacing +
                 (rnd.get(0) - 0.5f) * spacing * std::clamp(smd.path_spacing_random, 0.0f, 1.0f);
-      if (s > total + 1e-5f || out.size() >= std::max(smd.max_items, 1)) {
+      if (out.size() >= std::max(smd.max_items, 1)) {
         break;
       }
-      if (s < 0.0f) {
-        continue;
+      if (closed) {
+        /* Once around: the last item keeps at least half the spacing from the first one. */
+        if (k > 0 && float(k) * spacing > total - 0.5f * spacing) {
+          break;
+        }
+        s -= std::floor(s / total) * total;
+        if (length[seg - 1] > s) {
+          seg = 1;
+        }
+      }
+      else {
+        if (s > total + 1e-5f) {
+          break;
+        }
+        if (s < 0.0f) {
+          continue;
+        }
       }
       s = std::min(s, total);
       while (seg < line.size() - 1 && length[seg] < s) {
@@ -1756,6 +1783,9 @@ static Vector<Candidate> uv_candidates(const ScatterModifierData &smd,
     if (wanted > limit) {
       BKE_modifier_set_warning(self, md, "Density limited by Max Items");
     }
+    /* A position on the edge between two triangles is found in both: it counts once. */
+    Map<std::pair<int, int>, Vector<float3>> edge_points;
+    const float same_point_sq = float(area3 / std::max(std::min(wanted, limit), 1.0)) * 1e-6f;
     for (const int ti : tris.index_range()) {
       const int3 &tri = tris[ti];
       const float2 ua = uvs[tri[0]], ub = uvs[tri[1]], uc = uvs[tri[2]];
@@ -1778,13 +1808,25 @@ static Vector<Candidate> uv_candidates(const ScatterModifierData &smd,
           const float w1 = ((q.x - ua.x) * (uc.y - ua.y) - (uc.x - ua.x) * (q.y - ua.y)) / det;
           const float w2 = ((ub.x - ua.x) * (q.y - ua.y) - (q.x - ua.x) * (ub.y - ua.y)) / det;
           const float w0 = 1.0f - w1 - w2;
-          if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) {
+          const float w_min = std::min({w0, w1, w2});
+          if (w_min < -1e-5f) {
             continue;
+          }
+          const float3 point = pa * w0 + pb * w1 + pc * w2;
+          if (w_min < 1e-5f) {
+            Vector<float3> &found = edge_points.lookup_or_add_default({ix, iy});
+            if (std::any_of(found.begin(), found.end(), [&](const float3 &other) {
+                  return math::distance_squared(other, point) <= same_point_sq;
+                }))
+            {
+              continue;
+            }
+            found.append(point);
           }
           Candidate c;
           c.rnd = rnd;
           c.has_point = true;
-          c.point = pa * w0 + pb * w1 + pc * w2;
+          c.point = point;
           c.normal = face_normal;
           c.p = c.point.xy();
           c.z = c.point.z;

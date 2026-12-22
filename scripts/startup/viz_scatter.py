@@ -152,10 +152,12 @@ class SCATTER_OT_item_remove(_ScatterOperator, Operator):
     bl_label = "Remove Item"
 
     def execute(self, context):
-        _ob, mod = current_scatter(context)
-        if not len(mod.scatter_items):
+        ob, mod = current_scatter(context)
+        index = mod.active_item_index
+        if not 0 <= index < len(mod.scatter_items):
             return {'CANCELLED'}
-        mod.item_remove(index=mod.active_item_index)
+        mod.item_remove(index=index)
+        _reindex_stand_ins(ob, mod, lambda i: None if i == index else (i - 1 if i > index else i))
         return {'FINISHED'}
 
 
@@ -166,8 +168,13 @@ class SCATTER_OT_item_move(_ScatterOperator, Operator):
     direction: EnumProperty(items=[('UP', "Up", ""), ('DOWN', "Down", "")])
 
     def execute(self, context):
-        _ob, mod = current_scatter(context)
-        mod.item_move(index=mod.active_item_index, direction=-1 if self.direction == 'UP' else 1)
+        ob, mod = current_scatter(context)
+        index = mod.active_item_index
+        to = index + (-1 if self.direction == 'UP' else 1)
+        if not (0 <= index < len(mod.scatter_items) and 0 <= to < len(mod.scatter_items)):
+            return {'CANCELLED'}
+        mod.item_move(index=index, direction=to - index)
+        _reindex_stand_ins(ob, mod, {index: to, to: index}.get, keep_others=True)
         return {'FINISHED'}
 
 
@@ -737,7 +744,14 @@ class SCATTER_OT_make_real(_ScatterOperator, Operator):
         ob.select_set(True)
         context.view_layer.objects.active = ob
         before = set(context.scene.objects)
-        result = bpy.ops.object.duplicates_make_real(use_base_parent=False, use_hierarchy=False)
+        # All the items, in full, whatever the viewport shows of them.
+        saved = (mod.display_percent, mod.display_max, mod.display_mode)
+        mod.display_percent, mod.display_max, mod.display_mode = 100.0, 2147483647, 'FULL'
+        context.view_layer.update()
+        try:
+            result = bpy.ops.object.duplicates_make_real(use_base_parent=False, use_hierarchy=False)
+        finally:
+            mod.display_percent, mod.display_max, mod.display_mode = saved
         made = [o for o in context.scene.objects if o not in before]
         if result != {'FINISHED'} or not made:
             self.report({'WARNING'}, "Nothing to make real")
@@ -761,8 +775,35 @@ class SCATTER_OT_make_real(_ScatterOperator, Operator):
 EDIT_PROP = "scatter_edit_item"
 
 
+EDIT_OWNER = "scatter_edit_owner"
+
+
 def edit_collection_name(scatter_ob):
     return scatter_ob.name + " Items (editing)"
+
+
+def edit_collection(scatter_ob):
+    """The collection with the items being edited of a scatter (also after either was renamed)."""
+    for coll in bpy.data.collections:
+        if coll.get(EDIT_OWNER) == scatter_ob:
+            return coll
+    coll = bpy.data.collections.get(edit_collection_name(scatter_ob))
+    return coll if coll is not None and coll.get(EDIT_OWNER) is None else None
+
+
+def _reindex_stand_ins(scatter_ob, mod, new_index, keep_others=False):
+    """The objects being edited know their item by its index: keep it right when the list changes.
+    The ones of a removed item go with it."""
+    coll = edit_collection(scatter_ob) if mod.is_editing else None
+    for o in list(coll.all_objects) if coll is not None else ():
+        old = o.get(EDIT_PROP)
+        if old is None:
+            continue
+        new = new_index(int(old))
+        if new is not None:
+            o[EDIT_PROP] = new
+        elif not keep_others:
+            bpy.data.objects.remove(o)
 
 
 def freeze_items(context, scatter_ob, mod):
@@ -818,6 +859,7 @@ class SCATTER_OT_edit_items(_ScatterOperator, Operator):
         if not mod.use_custom:
             freeze_items(context, ob, mod)
         collection = bpy.data.collections.new(edit_collection_name(ob))
+        collection[EDIT_OWNER] = ob
         context.scene.collection.children.link(collection)
         mw = ob.matrix_world
         for o in context.selected_objects:
@@ -849,11 +891,15 @@ class SCATTER_OT_finish_items(Operator):
 
     def execute(self, context):
         ob, mod = current_scatter(context)
-        collection = bpy.data.collections.get(edit_collection_name(ob))
+        collection = edit_collection(ob)
         inv = ob.matrix_world.inverted_safe()
-        mod.custom_clear()
-        n = 0
-        if collection is not None:
+        n = len(mod.custom_items)
+        if collection is None:
+            # A copy of a scatter that is being edited, or the collection was deleted.
+            self.report({'WARNING'}, "The objects being edited are gone: the items stay as they were")
+        else:
+            mod.custom_clear()
+            n = 0
             for o in list(collection.all_objects):
                 item = o.get(EDIT_PROP)
                 if item is not None and 0 <= int(item) < len(mod.scatter_items):
@@ -868,7 +914,8 @@ class SCATTER_OT_finish_items(Operator):
         if ob.name in context.view_layer.objects:
             ob.select_set(True)
             context.view_layer.objects.active = ob
-        self.report({'INFO'}, "%d items stored" % n)
+        if collection is not None:
+            self.report({'INFO'}, "%d items stored" % n)
         return {'FINISHED'}
 
 
@@ -916,7 +963,7 @@ class SCATTER_OT_place_items(Operator):
             _redraw_sidebars(context)
             return {'CANCELLED'}
         self.scatter, self.mod = current_scatter(context)
-        self.collection = bpy.data.collections.get(edit_collection_name(self.scatter))
+        self.collection = edit_collection(self.scatter)
         if self.collection is None:
             return {'CANCELLED'}
         self.scatter_name, self.mod_name = self.scatter.name, self.mod.name
@@ -1835,31 +1882,42 @@ def _offset_animation(idblock, offset, loop):
     if ad is None or ad.action is None:
         return False
     action = ad.action
+    slot = ad.action_slot
     start, end = action.frame_range
     length = max(end - start, 1.0)
     ad.action = None
     track = ad.nla_tracks.new()
     track.name = "Scatter offset"
     if loop:
-        # Starts one loop early and repeats, so it is already playing at any frame.
-        strip = track.strips.new(action.name, int(start + offset - length * 2), action)
+        # Starts whole loops early and repeats, so it is already playing at any frame.
+        early = length * (math.ceil(offset / length) + 1)
+        strip = track.strips.new(action.name, int(start + offset - early), action)
         strip.repeat = 200.0
     else:
         strip = track.strips.new(action.name, int(start + offset), action)
         strip.extrapolation = 'HOLD'
-    if action.slots:
+    if slot is not None or action.slots:
         try:
-            strip.action_slot = action.slots[0]
+            # An action can hold the animation of several data-blocks: keep this one's.
+            strip.action_slot = slot if slot is not None else action.slots[0]
         except Exception:
             pass
     return True
+
+
+def _anim_source(ob):
+    """The object an animation variant was made from, or None."""
+    source = ob.get("scatter_anim_source") if ob is not None else None
+    if isinstance(source, str):  # Files from before the source was stored as an object.
+        source = bpy.data.objects.get(source)
+    return source
 
 
 def _make_variant(src, offset, loop, coll):
     """A copy of an animated object playing `offset` frames later. (object, found animation)."""
     var = src.copy()
     var.name = "%s +%df" % (src.name, offset)
-    var["scatter_anim_source"] = src.name
+    var["scatter_anim_source"] = src
     coll.objects.link(var)
     found = _offset_animation(var, offset, loop) if var.animation_data else False
     if var.data is not None and getattr(var.data, "shape_keys", None) is not None and \
@@ -1870,7 +1928,7 @@ def _make_variant(src, offset, loop, coll):
         if md.type == 'ARMATURE' and md.object is not None and md.object.animation_data:
             arm = md.object.copy()
             arm.name = "%s +%df" % (md.object.name, offset)
-            arm["scatter_anim_source"] = src.name
+            arm["scatter_anim_source"] = src
             coll.objects.link(arm)
             found |= _offset_animation(arm, offset, loop)
             md.object = arm
@@ -1949,17 +2007,22 @@ class SCATTER_OT_anim_variants(_ScatterOperator, Operator):
 def _remove_variants(mod, src):
     """Take out the variant items of `src`, give their share back and delete their objects."""
     total = 0.0
+    gone = []
     for i in reversed(range(len(mod.scatter_items))):
         o = mod.scatter_items[i].object
-        if o is not None and o.get("scatter_anim_source") == src.name:
+        if o is not None and _anim_source(o) == src:
             total += mod.scatter_items[i].probability
             mod.item_remove(index=i)
+            gone.append(o)
     for i, it in enumerate(mod.scatter_items):
         if it.object == src:
             it.probability += total
             mod.active_item_index = i
             break
-    for o in [o for o in bpy.data.objects if o.get("scatter_anim_source") == src.name]:
+    # Only the objects of this scatter: another one can have variants of the same item.
+    gone += [md.object for o in gone for md in o.modifiers
+             if md.type == 'ARMATURE' and _anim_source(md.object) == src]
+    for o in set(gone):
         bpy.data.objects.remove(o)
     return total > 0.0
 
@@ -1974,7 +2037,7 @@ class SCATTER_OT_anim_variants_remove(_ScatterOperator, Operator):
         item = mod.scatter_items[mod.active_item_index]
         src = item.object
         if src is not None and "scatter_anim_source" in src:
-            src = bpy.data.objects.get(src["scatter_anim_source"])
+            src = _anim_source(src)
         if src is None or not _remove_variants(mod, src):
             return {'CANCELLED'}
         return {'FINISHED'}
@@ -2034,9 +2097,8 @@ class VIEW3D_PT_scatter_animation(_ScatterPanel, Panel):
         item = items[mod.active_item_index]
         src = item.object
         if src is not None and "scatter_anim_source" in src:
-            src = bpy.data.objects.get(src["scatter_anim_source"])
-        n = sum(1 for i in items if i.object is not None and src is not None and
-                i.object.get("scatter_anim_source") == src.name)
+            src = _anim_source(src)
+        n = sum(1 for i in items if src is not None and _anim_source(i.object) == src)
         layout.label(text="Item: %s" % (src.name if src else item.name), icon='OBJECT_DATA')
         if n:
             layout.label(text="%d variants with shifted timing" % (n + 1), icon='TIME')

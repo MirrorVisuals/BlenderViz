@@ -3315,6 +3315,45 @@ static int rna_ScatterModifier_item_add(
   return smd->items_num - 1;
 }
 
+/**
+ * The hand placed items and the item masks of the areas refer to items by their index: keep them
+ * on the same items when the list changes. #new_index gives an item's new index, -1 when it is
+ * gone.
+ */
+static void rna_scatter_items_reindex(ScatterModifierData *smd,
+                                      const int old_num,
+                                      FunctionRef<int(int)> new_index)
+{
+  int kept = 0;
+  for (int i = 0; i < smd->custom_items_num; i++) {
+    ScatterCustomItem custom = smd->custom_items[i];
+    if (custom.item >= 0 && custom.item < old_num) {
+      custom.item = new_index(custom.item);
+      if (custom.item < 0) {
+        continue;
+      }
+    }
+    smd->custom_items[kept++] = custom;
+  }
+  smd->custom_items_num = kept;
+  if (kept == 0) {
+    MEM_SAFE_DELETE(smd->custom_items);
+  }
+  for (int i = 0; i < smd->areas_num; i++) {
+    const uint32_t old_mask = uint32_t(smd->areas[i].items_mask);
+    uint32_t mask = 0;
+    for (int item = 0; item < std::min(old_num, 31); item++) {
+      if ((old_mask >> item) & 1u) {
+        const int to = new_index(item);
+        if (to >= 0 && to < 31) {
+          mask |= 1u << to;
+        }
+      }
+    }
+    smd->areas[i].items_mask = int(mask);
+  }
+}
+
 static void rna_ScatterModifier_item_remove(ID *id,
                                             ScatterModifierData *smd,
                                             Main *bmain,
@@ -3326,6 +3365,9 @@ static void rna_ScatterModifier_item_remove(ID *id,
     return;
   }
   id_us_min(reinterpret_cast<ID *>(smd->items[index].collection));
+  rna_scatter_items_reindex(smd, smd->items_num, [&](const int item) {
+    return item == index ? -1 : (item > index ? item - 1 : item);
+  });
   rna_scatter_array_remove(smd->items, smd->items_num, smd->active_item, index);
   rna_Scatter_changed(bmain, id);
 }
@@ -3334,6 +3376,10 @@ static void rna_ScatterModifier_item_move(
     ID *id, ScatterModifierData *smd, Main *bmain, int index, int direction)
 {
   if (rna_scatter_array_move(smd->items, smd->items_num, smd->active_item, index, direction)) {
+    const int to = index + direction;
+    rna_scatter_items_reindex(smd, smd->items_num, [&](const int item) {
+      return item == index ? to : (item == to ? index : item);
+    });
     rna_Scatter_changed(bmain, id);
   }
 }

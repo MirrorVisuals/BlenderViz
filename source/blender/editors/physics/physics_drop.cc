@@ -28,6 +28,7 @@
 #include "DNA_view3d_types.h"
 
 #include "BLI_kdopbvh.hh"
+#include "BLI_map.hh"
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_matrix.hh"
@@ -276,13 +277,24 @@ static void drop_world_create(PhysicsDrop &pd, const Scene *scene)
   RB_dworld_set_split_impulse(pd.world, true);
 }
 
+/** The object of \a map that \a ob is, or that it is parented to (at any level). */
+template<typename T> static const T *drop_find_root(const Map<const Object *, T> &map, const Object *ob)
+{
+  for (; ob; ob = ob->parent) {
+    if (const T *found = map.lookup_ptr(ob)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
 /**
  * Merge every visible mesh (instances included) that is not dropped into one static triangle
  * mesh in world space. One shape keeps the broad-phase small, also for large scatters.
  */
 static void drop_ground_create(PhysicsDrop &pd,
                                Depsgraph *depsgraph,
-                               const Set<const Object *> &skip)
+                               const Map<const Object *, int> &dropped)
 {
   Vector<float3> positions;
   Vector<int3> tris;
@@ -296,7 +308,8 @@ static void drop_ground_create(PhysicsDrop &pd,
     const bool is_dupli = data_.dupli_object_current != nullptr;
     const Object *owner = is_dupli ? DEG_get_original(data_.dupli_parent) :
                                      DEG_get_original(ob_eval);
-    if (skip.contains(owner)) {
+    /* Children fall with their parent. */
+    if (drop_find_root(dropped, owner)) {
       continue;
     }
     const Mesh *mesh = BKE_object_get_evaluated_mesh(ob_eval);
@@ -343,29 +356,81 @@ static void drop_ground_create(PhysicsDrop &pd,
   RB_dworld_add_body(pd.world, pd.ground_body, 1);
 }
 
-/** Object space points that describe the shape of an object (for the hull and the bounds). */
-static Vector<float3> drop_object_points(const Depsgraph *depsgraph, Object *ob)
+/**
+ * Points that describe the shape of each object (for the hull and the bounds), in its own space:
+ * its geometry, what it instances, and with \a children all that is parented to it.
+ */
+static Array<Vector<float3>> drop_objects_points(Depsgraph *depsgraph,
+                                                 const Map<const Object *, int> &index_by_object,
+                                                 const bool children)
 {
-  Vector<float3> points;
-  const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
-  if (ob_eval == nullptr) {
-    return points;
+  Array<Vector<float3>> points(index_by_object.size());
+  Array<float4x4> local_from_world(index_by_object.size());
+  for (const auto item : index_by_object.items()) {
+    local_from_world[item.value] = math::invert(item.key->object_to_world());
   }
-  if (const Mesh *mesh = BKE_object_get_evaluated_mesh(ob_eval)) {
-    const Span<float3> positions = mesh->vert_positions();
-    const int step = std::max(1, int(positions.size()) / DROP_HULL_POINTS_MAX);
-    for (int i = 0; i < positions.size(); i += step) {
-      points.append(positions[i]);
+
+  DEGObjectIterSettings deg_iter_settings = {nullptr};
+  deg_iter_settings.depsgraph = depsgraph;
+  deg_iter_settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY |
+                            DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET | DEG_ITER_OBJECT_FLAG_VISIBLE |
+                            DEG_ITER_OBJECT_FLAG_DUPLI;
+  DEG_OBJECT_ITER_BEGIN (&deg_iter_settings, ob_eval) {
+    const bool is_dupli = data_.dupli_object_current != nullptr;
+    const Object *owner = is_dupli ? DEG_get_original(data_.dupli_parent) :
+                                     DEG_get_original(ob_eval);
+    const int *index = children ? drop_find_root(index_by_object, owner) :
+                                  index_by_object.lookup_ptr(owner);
+    if (index == nullptr) {
+      continue;
     }
-  }
-  if (points.is_empty()) {
-    if (const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_get(ob_eval)) {
-      for (int i = 0; i < 8; i++) {
-        points.append(float3((i & 1) ? bounds->max.x : bounds->min.x,
-                             (i & 2) ? bounds->max.y : bounds->min.y,
-                             (i & 4) ? bounds->max.z : bounds->min.z));
+    Vector<float3> &result = points[*index];
+    const float4x4 to_local = local_from_world[*index] * ob_eval->object_to_world();
+    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob_eval);
+    /* Bounds are enough for the parts of something with very many of them. */
+    if (mesh && mesh->verts_num > 0 && result.size() < DROP_HULL_POINTS_MAX * 16) {
+      const Span<float3> positions = mesh->vert_positions();
+      const int step = std::max(1, int(positions.size()) / DROP_HULL_POINTS_MAX);
+      for (int i = 0; i < positions.size(); i += step) {
+        result.append(math::transform_point(to_local, positions[i]));
       }
     }
+    else if (const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_get(ob_eval)) {
+      for (int i = 0; i < 8; i++) {
+        result.append(math::transform_point(to_local,
+                                            float3((i & 1) ? bounds->max.x : bounds->min.x,
+                                                   (i & 2) ? bounds->max.y : bounds->min.y,
+                                                   (i & 4) ? bounds->max.z : bounds->min.z)));
+      }
+    }
+  }
+  DEG_OBJECT_ITER_END;
+
+  for (Vector<float3> &all : points) {
+    if (all.size() <= DROP_HULL_POINTS_MAX) {
+      continue;
+    }
+    /* Always keep the outermost points. */
+    int outermost[6] = {0, 0, 0, 0, 0, 0};
+    for (const int i : all.index_range()) {
+      for (int axis = 0; axis < 3; axis++) {
+        if (all[i][axis] < all[outermost[axis]][axis]) {
+          outermost[axis] = i;
+        }
+        if (all[i][axis] > all[outermost[axis + 3]][axis]) {
+          outermost[axis + 3] = i;
+        }
+      }
+    }
+    Vector<float3> kept;
+    for (const int i : outermost) {
+      kept.append(all[i]);
+    }
+    const int step = int(all.size()) / DROP_HULL_POINTS_MAX + 1;
+    for (int i = 0; i < all.size(); i += step) {
+      kept.append(all[i]);
+    }
+    all = std::move(kept);
   }
   return points;
 }
@@ -667,18 +732,19 @@ static PhysicsDrop *drop_selected_init(bContext *C, wmOperator *op)
   const Scene *scene = CTX_data_scene(C);
 
   const Vector<Object *> objects = drop_selected_objects(C);
-  Set<const Object *> skip;
-  for (const Object *ob : objects) {
-    skip.add(ob);
+  Map<const Object *, int> dropped;
+  for (const int i : objects.index_range()) {
+    dropped.add(objects[i], i);
   }
+  const Array<Vector<float3>> points = drop_objects_points(depsgraph, dropped, true);
 
   PhysicsDrop *pd = MEM_new<PhysicsDrop>(__func__);
   drop_settings_from_op(*pd, op);
   drop_world_create(*pd, scene);
-  drop_ground_create(*pd, depsgraph, skip);
+  drop_ground_create(*pd, depsgraph, dropped);
 
-  for (Object *ob : objects) {
-    drop_body_add(*pd, ob, drop_object_points(depsgraph, ob), ob->object_to_world(), false);
+  for (const int i : objects.index_range()) {
+    drop_body_add(*pd, objects[i], points[i], objects[i]->object_to_world(), false);
   }
 
   if (pd->bodies.is_empty()) {
@@ -1047,15 +1113,21 @@ static wmOperatorStatus physics_drop_spray_invoke(bContext *C,
   pd->random_scale = RNA_float_get(op->ptr, "random_scale");
   pd->rng.seed(uint32_t(BLI_time_now_seconds() * 1000.0));
 
+  Vector<Object *> sources;
+  Map<const Object *, int> source_index;
   CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
-    DropTemplate tmpl;
-    tmpl.ob = ob;
-    tmpl.points = drop_object_points(depsgraph, ob);
-    if (!tmpl.points.is_empty()) {
-      pd->templates.append(std::move(tmpl));
+    if (source_index.add(ob, int(sources.size()))) {
+      sources.append(ob);
     }
   }
   CTX_DATA_END;
+  /* The copies are made without the children. */
+  Array<Vector<float3>> source_points = drop_objects_points(depsgraph, source_index, false);
+  for (const int i : sources.index_range()) {
+    if (!source_points[i].is_empty()) {
+      pd->templates.append({sources[i], std::move(source_points[i])});
+    }
+  }
   if (pd->templates.is_empty()) {
     BKE_report(op->reports, RPT_WARNING, "Select the objects to spray (with geometry)");
     MEM_delete(pd);

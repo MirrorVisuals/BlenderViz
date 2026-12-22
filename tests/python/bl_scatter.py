@@ -1053,7 +1053,7 @@ try:
     with bpy.context.temp_override(object=fx, active_object=fx):
         r = bpy.ops.scatter.anim_variants(count=4, spread=30, loop=False)
     names = [i.object.name for i in fmod.scatter_items if i.object]
-    variants = [o for o in bpy.data.objects if o.get("scatter_anim_source") == "FX Bob"]
+    variants = [o for o in bpy.data.objects if o.get("scatter_anim_source") == bob]
     probs = [i.probability for i in fmod.scatter_items[1:]]
     check(r == {'FINISHED'} and len(variants) == 3 and len(fmod.scatter_items) == 5 and
           abs(sum(probs) - 60.0) < 1e-3 and max(probs) - min(probs) < 1e-3,
