@@ -146,7 +146,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { pass, screenUV, renderOutput, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing, pmremTexture, positionWorld, positionViewDirection, transformedNormalView, cameraViewMatrix, smoothstep, materialColor, materialEmissive, uniformArray, renderGroup, Loop, int, vec2, getViewPosition } from 'three/tsl';
+import { pass, screenUV, renderOutput, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing, pmremTexture, positionWorld, positionViewDirection, transformedNormalView, cameraViewMatrix, smoothstep, materialColor, materialEmissive, uniformArray, renderGroup, Loop, int, vec2, getViewPosition, positionView, Fn } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -213,6 +213,24 @@ document.body.prepend(renderer.domElement);
 await renderer.init();
 $('backend').textContent = renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGL 2';
 THREE.RectAreaLightNode.setLTC(RectAreaLightTexturesLib.init());
+/* What stands in the way of the area lights: how far each one sees in every direction, blurred, side by
+ * side in one picture (see Shadows of area lights). */
+const lampShadows = { picture: null, tiles: 1, on: uniform(1) };
+const lampView = 160, lampReach = Math.tan(THREE.MathUtils.degToRad(lampView / 2));
+/** How much of the light number `i` reaches this pixel. */
+function lampReaches(i, views, ranges) {
+  const { picture, tiles, on } = lampShadows;
+  const at = views.element(i).mul(vec4(positionWorld, 1)).xyz.toVar();
+  const spot = at.xy.div(at.z.negate().max(1e-4)).div(lampReach * 2).mul(vec2(1, -1)).add(0.5).toVar();
+  const inside = at.z.lessThan(-1e-4).and(spot.x.sub(0.5).abs().max(spot.y.sub(0.5).abs()).lessThan(0.497));
+  const tile = vec2(i.mod(int(tiles)).toFloat(), i.div(int(tiles)).toFloat());
+  const seen = texture(picture.texture, tile.add(spot.clamp(0.003, 0.997)).div(tiles)).level(0).toVar();
+  const range = ranges.element(i), beyond = at.length().sub(0.03).div(range).sub(seen.x).max(0).toVar();
+  const spread = seen.y.sub(seen.x.mul(seen.x)).max(range.mul(100).reciprocal().pow(2));
+  /* The share of what was seen around there that is further away than this pixel. */
+  const share = smoothstep(0.15, 1, spread.div(spread.add(beyond.mul(beyond))));
+  return mix(1, share, inside.select(on, 0));
+}
 /* All area lights in one loop: written out one by one, as the library does, they made up most of
  * every material's shader. The first light's node stands for all of them. */
 class AreaLightsNode extends THREE.RectAreaLightNode {
@@ -225,6 +243,8 @@ class AreaLightsNode extends THREE.RectAreaLightNode {
       this.places = list(() => new THREE.Vector3());
       this.widths = list(() => new THREE.Vector3());
       this.heights = list(() => new THREE.Vector3());
+      this.views = list(() => new THREE.Matrix4());
+      this.ranges = list(() => 1);
       this.count = uniform(lights.length, 'int').setGroup(renderGroup);
     }
     this.lights = lights;
@@ -240,7 +260,7 @@ class AreaLightsNode extends THREE.RectAreaLightNode {
     reflectedLight.directDiffuse.addAssign(0);
     Loop({ start: int(0), end: this.count, type: 'int', condition: '<' }, ({ i }) => {
       builder.lightsNode.setupDirectRectAreaLight(builder, this, {
-        lightColor: this.colors.element(i), lightPosition: this.places.element(i),
+        lightColor: lampShadows.picture ? this.colors.element(i).mul(lampReaches(i, this.views, this.ranges)) : this.colors.element(i), lightPosition: this.places.element(i),
         halfWidth: this.widths.element(i), halfHeight: this.heights.element(i), ltc_1: first, ltc_2: second,
       });
     });
@@ -254,8 +274,10 @@ class AreaLightsNode extends THREE.RectAreaLightNode {
       this.places.array[i].setFromMatrixPosition(place);
       this.widths.array[i].set(light.width / 2, 0, 0).applyMatrix4(turn);
       this.heights.array[i].set(0, light.height / 2, 0).applyMatrix4(turn);
+      if (light.userData.view) this.views.array[i].copy(light.userData.view);
+      this.ranges.array[i] = light.userData.range ?? 1;
     });
-    if (this.lights) [this.colors, this.places, this.widths, this.heights].forEach((list) => list.update());
+    if (this.lights) [this.colors, this.places, this.widths, this.heights, this.views, this.ranges].forEach((list) => list.update());
   }
 }
 renderer.library.lightNodes.set(THREE.RectAreaLight, AreaLightsNode);
@@ -865,6 +887,10 @@ function placeProbes(root) {
   }
 }
 
+/* Floors are mostly seen at a low angle, where plain filtering blurs them. */
+gltf.scene.traverse((o) => {
+  if (o.isMesh) for (const name of ['map', 'normalMap', 'roughnessMap', 'metalnessMap']) if (o.material?.[name]) o.material[name].anisotropy = handheld ? 4 : 8;
+});
 const shadowLights = [];
 const sunLights = [];
 const sunShadowSize = handheld ? 2048 : 4096;
@@ -992,7 +1018,7 @@ function fitSunShadows() {
 /* Shadows are most of the drawing, so they are only drawn again when something moved: the view, for a
  * sun, or an animated object. */
 shadowLights.forEach((light) => (light.shadow.autoUpdate = false));
-let moving = null, shadowsDrawn = 0;
+let moving = null, shadowsDrawn = 0, drawLampShadows = () => {};
 function refreshShadows() {
   moving ??= [...new Set(gltf.animations.flatMap((clip) => clip.tracks.map((track) => THREE.PropertyBinding.findNode(gltf.scene, THREE.PropertyBinding.parseTrackName(track.name).nodeName))))]
     .filter((node) => { let casts = !!node?.isBone; node?.traverse((o) => { casts ||= o.castShadow; }); return casts; })
@@ -1006,6 +1032,7 @@ function refreshShadows() {
     entry.was = now;
   }
   if (moved) shadowLights.forEach((light) => (light.shadow.needsUpdate = true));
+  drawLampShadows(moved);
 }
 
 /* Area lights are not part of glTF; they come through as node extras. Working out their reflections
@@ -1025,6 +1052,93 @@ gltf.scene.traverse((obj) => {
   /* RectAreaLight emits along its local -Z, the same as Blender's area light. */
   obj.add(light);
 });
+
+/* Shadows of area lights. They matter most where all light is baked and the lamps only add their
+ * reflections: without them the floor shines from lamps in the next room. */
+const areaLights = [];
+if (lightmap && !handheld) gltf.scene.traverse((o) => { if (o.isRectAreaLight) areaLights.push(o); });
+if (areaLights.length) {
+  const size = areaLights.length > 16 ? 256 : 512, tiles = Math.ceil(Math.sqrt(areaLights.length));
+  const smooth = renderer.backend.isWebGPUBackend ? renderer.hasFeature('float32-filterable') : renderer.backend.extensions.has('OES_texture_float_linear');
+  const options = { type: smooth ? THREE.FloatType : THREE.HalfFloatType, format: THREE.RGFormat, generateMipmaps: false, colorSpace: THREE.NoColorSpace };
+  const seen = new THREE.RenderTarget(size, size, options);
+  lampShadows.picture = new THREE.RenderTarget(size * tiles, size * tiles, { ...options, depthBuffer: false });
+  lampShadows.tiles = tiles;
+  const eye = new THREE.PerspectiveCamera(lampView, 1, 0.02, sceneSize * 2);
+  const range = uniform(1), number = uniform(0), blur = uniform(0.01);
+  const far = positionView.length().div(range), depth = vec4(far, far.mul(far), 0, 1);
+  const materials = new Map();
+  const depthMaterial = (mat) => {
+    const cut = mat.alphaTest > 0 && mat.map ? mat : null;
+    if (!materials.has(cut)) {
+      const made = new THREE.NodeMaterial();
+      made.lights = made.fog = false;
+      made.side = THREE.DoubleSide;
+      if (cut) for (const name of ['map', 'color', 'alphaMap', 'alphaTest', 'opacity']) made[name] = mat[name];
+      made.colorNode = cut ? vec4(depth.rgb, materialColor.a) : depth;
+      materials.set(cut, made);
+    }
+    return materials.get(cut);
+  };
+  /* Each lamp's picture goes, blurred, to its own tile. */
+  const copy = new THREE.NodeMaterial();
+  copy.lights = copy.fog = false;
+  copy.depthTest = copy.depthWrite = false;
+  copy.fragmentNode = Fn(() => {
+    const place = uv().mul(tiles).toVar(), tile = place.floor();
+    tile.y.mul(tiles).add(tile.x).sub(number).abs().greaterThan(0.5).discard();
+    const at = place.fract(), sum = vec2(0).toVar();
+    let weights = 0;
+    for (let x = -4; x <= 4; x++) for (let y = -4; y <= 4; y++) {
+      const weight = Math.exp(-(x * x + y * y) / 8);
+      weights += weight;
+      sum.addAssign(texture(seen.texture, at.add(vec2(x / 4, y / 4).mul(blur)).clamp(0.002, 0.998)).level(0).xy.mul(weight));
+    }
+    return vec4(sum.div(weights), 0, 1);
+  })();
+  const quad = new THREE.QuadMesh(copy), white = new THREE.Color(1, 1, 1), was = new THREE.Color();
+  const meshes = [];
+  gltf.scene.traverse((o) => { if (o.isMesh) meshes.push(o); });
+  /* All at first; after that one lamp a frame, as long as something moved since its turn. */
+  let turn = 0, due = 0, drawn = 0;
+  drawLampShadows = (moved) => {
+    if (moved) due = areaLights.length;
+    if (!due) return;
+    const all = drawn++ < 3, now = all ? areaLights : [areaLights[turn++ % areaLights.length]];
+    due = all ? 0 : due - 1;
+    const { background, environment } = scene, alpha = renderer.getClearAlpha(), { autoClear } = renderer;
+    renderer.getClearColor(was);
+    scene.background = scene.environment = null;
+    renderer.setClearColor(white, 1);
+    const shown = meshes.map((o) => [o, o.material, o.visible]);
+    for (const [o, mat] of shown) {
+      if (o.castShadow && !mat.transparent) o.material = depthMaterial(mat);
+      else o.visible = false;
+    }
+    for (const light of now) {
+      const i = areaLights.indexOf(light);
+      light.updateWorldMatrix(true, false);
+      light.matrixWorld.decompose(eye.position, eye.quaternion, new THREE.Vector3());
+      eye.updateMatrixWorld();
+      light.userData.view = eye.matrixWorldInverse.clone();
+      range.value = light.userData.range = sceneSize;
+      renderer.setRenderTarget(seen);
+      renderer.autoClear = true;
+      renderer.render(scene, eye);
+      number.value = i;
+      /* Large lamps throw soft shadows. */
+      blur.value = THREE.MathUtils.clamp(Math.max(light.width, light.height) * 0.01, 0.004, 0.02);
+      renderer.setRenderTarget(lampShadows.picture);
+      renderer.autoClear = false;
+      quad.render(renderer);
+    }
+    shown.forEach(([o, mat, visible]) => { o.material = mat; o.visible = visible; });
+    renderer.setRenderTarget(null);
+    renderer.autoClear = autoClear;
+    renderer.setClearColor(was, alpha);
+    Object.assign(scene, { background, environment });
+  };
+}
 
 /* So do bulbs. */
 gltf.scene.traverse((obj) => {
@@ -1567,13 +1681,14 @@ function screenshot() {
 /* Shadow intensity is a uniform, so this switches at once (castShadow would need a recompile). */
 let shadowsOn = true;
 function toggleShadows() {
-  if (!shadowLights.length) { toast('No lights cast shadows in this scene'); return; }
+  if (!shadowLights.length && !lampShadows.picture) { toast('No lights cast shadows in this scene'); return; }
   shadowsOn = !shadowsOn;
   shadowLights.forEach((l) => (l.shadow.intensity = shadowsOn ? 1 : 0));
+  lampShadows.on.value = shadowsOn ? 1 : 0;
   $('btn-shadows').classList.toggle('active', shadowsOn);
   toast(shadowsOn ? 'Shadows on' : 'Shadows off');
 }
-$('btn-shadows').classList.toggle('active', shadowLights.length > 0);
+$('btn-shadows').classList.toggle('active', shadowLights.length > 0 || !!lampShadows.picture);
 
 function toggleFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen();

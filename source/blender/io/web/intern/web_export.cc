@@ -324,10 +324,68 @@ static ImageKind original_bytes(Main *bmain, Image *image, Vector<uint8_t> &r_da
 }
 
 /**
+ * Shallow bumps (wood grain) use a few of the 256 steps of a normal map, which compression takes for
+ * noise and wipes out. Stretch them over the whole range.
+ * \return how much steeper they are now.
+ */
+static float steepen_normals(ImBuf &ibuf, const bool is_data)
+{
+  const int64_t size = int64_t(ibuf.x) * ibuf.y;
+  Array<float2> slopes(size);
+  if (ibuf.float_data() && is_data && ibuf.channels >= 3) {
+    const float *in = ibuf.float_data();
+    for (const int64_t i : slopes.index_range()) {
+      slopes[i] = float2(in[i * ibuf.channels], in[i * ibuf.channels + 1]) * 2.0f - 1.0f;
+    }
+  }
+  if (ibuf.byte_data() == nullptr) {
+    IMB_byte_from_float(&ibuf);
+  }
+  if (ibuf.byte_data() == nullptr) {
+    return 1.0f;
+  }
+  if (!(ibuf.float_data() && is_data && ibuf.channels >= 3)) {
+    const uint8_t *in = ibuf.byte_data();
+    for (const int64_t i : slopes.index_range()) {
+      slopes[i] = float2(in[i * 4], in[i * 4 + 1]) / 127.5f - 1.0f;
+    }
+  }
+  Array<int64_t> counts(1024, 0);
+  for (const float2 &slope : slopes) {
+    counts[std::min(int(math::reduce_max(math::abs(slope)) * 1023.0f), 1023)]++;
+  }
+  /* The steepest bumps, without a few stray pixels. */
+  int steepest = 1023;
+  for (int64_t above = counts[1023]; steepest > 0 && above <= size / 10000; above += counts[steepest])
+  {
+    steepest--;
+  }
+  const float steeper = std::min(0.8f / (float(steepest + 1) / 1023.0f), 8.0f);
+  if (steeper < 1.3f || steepest < 8) {
+    return 1.0f;
+  }
+  uint8_t *out = ibuf.byte_data_for_write();
+  for (const int64_t i : slopes.index_range()) {
+    float2 slope = slopes[i] * steeper;
+    const float length = math::length(slope);
+    if (length > 0.99f) {
+      slope *= 0.99f / length;
+    }
+    /* What is kept is x and y over z as it was; z was as good as 1. */
+    const float z = std::sqrt(std::max(1.0f - math::length_squared(slope), 0.0f));
+    out[i * 4] = uint8_t(std::clamp((slope.x * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
+    out[i * 4 + 1] = uint8_t(std::clamp((slope.y * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
+    out[i * 4 + 2] = uint8_t(std::clamp((z * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f));
+  }
+  IMB_free_float_pixels(&ibuf);
+  return steeper;
+}
+
+/**
  * Bytes of an image made for the web: at most `max_size` pixels on its long side (0: no limit),
  * JPEG, or PNG when `keep_alpha`. A file already in that shape is used as it is; anything else is
  * scaled down and saved again. `hdr` keeps high dynamic range (Radiance HDR, or the original HDR
- * or EXR file) for world images.
+ * or EXR file) for world images. With `r_steeper` it is a normal map, see `steepen_normals`.
  */
 static ImageKind web_image_bytes(Main *bmain,
                                  Image *image,
@@ -335,7 +393,8 @@ static ImageKind web_image_bytes(Main *bmain,
                                  const bool keep_alpha,
                                  const bool hdr,
                                  const bool compress,
-                                 Vector<uint8_t> &r_data)
+                                 Vector<uint8_t> &r_data,
+                                 float *r_steeper = nullptr)
 {
   void *lock;
   ImBuf *ibuf = BKE_image_acquire_ibuf(image, nullptr, &lock);
@@ -377,6 +436,10 @@ static ImageKind web_image_bytes(Main *bmain,
               int2(std::max(1, int(copy->x * scale + 0.5f)), std::max(1, int(copy->y * scale + 0.5f))),
               IMBScaleFilter::Box,
               true);
+  }
+  if (r_steeper && compress) {
+    *r_steeper = steepen_normals(
+        *copy, IMB_colormanagement_space_name_is_data(image->colorspace_settings.name));
   }
   ImageKind kind = ImageKind::Unknown;
   if (compress) {
@@ -793,6 +856,8 @@ class SceneExporter {
   Map<const Object *, float4x4> written_;
   /** Keyed by image pointer, with the lowest bit set when the alpha is kept. */
   Map<std::pair<uintptr_t, int>, int> texture_cache_;
+  /** How much steeper than the original the bumps of a normal map were saved. */
+  Map<int, float> texture_steeper_;
   /** How many metres one unit of a material's texture coordinates covers, where it covers most. */
   Map<const Material *, float> material_metres_;
   /** The same for the material being written, 0 when not known. */
@@ -1312,10 +1377,78 @@ class SceneExporter {
   }
 
   /**
+   * How far the surface of each separate closed piece may move without ruining it, relative to
+   * `extent`: a good third of its thickness. Wires, wicker and small screws are thinner than what
+   * the mesh they are part of allows. Per vertex, steps of two; 0 for everything thick or open.
+   */
+  static Array<float> thin_piece_limits(const Span<Vector<uint32_t>> indices,
+                                        const Span<float3> positions,
+                                        const float extent,
+                                        const float thick)
+  {
+    Array<int> parent(positions.size());
+    Map<float3, int> first;
+    for (const int i : positions.index_range()) {
+      parent[i] = first.lookup_or_add(positions[i], i);
+    }
+    const auto root = [&](int i) {
+      while (parent[i] != i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    };
+    for (const Vector<uint32_t> &list : indices) {
+      for (int64_t i = 0; i + 2 < list.size(); i += 3) {
+        const int a = root(list[i]);
+        parent[root(list[i + 1])] = a;
+        parent[root(list[i + 2])] = a;
+      }
+    }
+    struct Piece {
+      double area = 0.0, volume = 0.0;
+      /* All faces added up, which is nothing for a closed surface. */
+      double3 facing = double3(0.0);
+    };
+    Map<int, Piece> pieces;
+    for (const Vector<uint32_t> &list : indices) {
+      for (int64_t i = 0; i + 2 < list.size(); i += 3) {
+        const int piece = root(list[i]);
+        const double3 from = double3(positions[piece]);
+        const double3 a = double3(positions[list[i]]) - from;
+        const double3 b = double3(positions[list[i + 1]]) - from;
+        const double3 c = double3(positions[list[i + 2]]) - from;
+        const double3 cross = math::cross(b - a, c - a);
+        Piece &sum = pieces.lookup_or_add_default(piece);
+        sum.area += math::length(cross) * 0.5;
+        sum.facing += cross * 0.5;
+        sum.volume += math::dot(a, cross) / 6.0;
+      }
+    }
+    Array<float> limits(positions.size(), 0.0f);
+    for (const int i : positions.index_range()) {
+      const Piece *piece = pieces.lookup_ptr(root(i));
+      if (piece == nullptr || piece->area <= 0.0 ||
+          math::length(piece->facing) > piece->area * 0.01)
+      {
+        continue;
+      }
+      /* The radius of a wire, the thickness of a sheet. */
+      const float radius = float(2.0 * std::abs(piece->volume) / piece->area) / extent;
+      const float limit = std::max(radius * 0.6f, 1e-5f);
+      if (limit < thick) {
+        limits[i] = thick * std::exp2(std::floor(std::log2(limit / thick)));
+      }
+    }
+    return limits;
+  }
+
+  /**
    * Simplify as far as nobody can tell: surfaces move by at most `deviation`, textures shift by a
    * pixel or two and normals turn by about `turns` (per list of indices, in radians) at most.
    * Above `max_triangles` in all it goes on, by up to 0.5% of the size of the mesh, so fine shapes
-   * (grilles, lettering) stay. Where hard edges keep it far above that, they may go as well.
+   * (grilles, lettering) stay. Where hard edges keep it far above that, they may go as well. Thin
+   * pieces never move by more than they can take, even if that leaves more triangles.
    * \return whether it had to go on.
    */
   static bool simplify_unseen(MutableSpan<Vector<uint32_t>> indices,
@@ -1364,38 +1497,73 @@ class SceneExporter {
       }
     }
     Array<uint8_t> flags = protected_vertices(positions, normals, uvs, light_uvs);
+    const float most = std::max(limit, 0.005f);
+    const Array<float> thin = thin_piece_limits(indices, positions, extent, most);
     const auto simplify = [&](const double ratio, const float error) {
-      threading::parallel_for(indices.index_range(), 1, [&](const IndexRange range) {
-        for (const int slot : range) {
-          Vector<uint32_t> &list = indices[slot];
-          if (list.size() < 300) {
-            continue;
+      /* Pieces that can take the same go together. */
+      struct Part {
+        int slot;
+        float error;
+        Vector<uint32_t> list;
+      };
+      Vector<Part> parts;
+      for (const int slot : indices.index_range()) {
+        if (indices[slot].size() < 300) {
+          continue;
+        }
+        Map<float, int> known;
+        for (int64_t i = 0; i + 2 < indices[slot].size(); i += 3) {
+          const float own = thin[indices[slot][i]];
+          const int part = known.lookup_or_add_cb(own > 0.0f ? std::min(own, error) : error, [&]() {
+            parts.append({slot, own > 0.0f ? std::min(own, error) : error, {}});
+            return int(parts.size()) - 1;
+          });
+          parts[part].list.extend(indices[slot].as_span().slice(i, 3));
+        }
+      }
+      threading::parallel_for(parts.index_range(), 1, [&](const IndexRange range) {
+        for (const int i : range) {
+          Part &part = parts[i];
+          Vector<float> part_weights = weights;
+          /* Nobody sees the shading of a wire: with its shape, it may lose its roundness. */
+          part_weights[0] = part_weights[1] = part_weights[2] = limit / turns[part.slot];
+          for (float &weight : part_weights) {
+            weight *= part.error / error;
           }
-          Vector<float> slot_weights = weights;
-          slot_weights[0] = slot_weights[1] = slot_weights[2] = limit / turns[slot];
-          Vector<uint32_t> out(list.size());
+          if (error > limit && part.error < error) {
+            part_weights[0] = part_weights[1] = part_weights[2] = part.error / 0.8f;
+          }
+          Vector<uint32_t> out(part.list.size());
           const size_t n = meshopt_simplifyWithAttributes(
               out.data(),
-              list.data(),
-              list.size(),
+              part.list.data(),
+              part.list.size(),
               &positions[0].x,
               positions.size(),
               sizeof(float3),
               attributes.data(),
               sizeof(float) * width,
-              slot_weights.data(),
+              part_weights.data(),
               width,
               flags.data(),
-              std::max<size_t>(size_t(list.size() * ratio) / 3 * 3, 3),
-              error,
+              std::max<size_t>(size_t(part.list.size() * ratio) / 3 * 3, 3),
+              part.error,
               meshopt_SimplifyPermissive | meshopt_SimplifyPrune,
               nullptr);
           if (n > 0) {
             out.resize(int64_t(n));
-            list = std::move(out);
+            part.list = std::move(out);
           }
         }
       });
+      for (const int slot : indices.index_range()) {
+        if (indices[slot].size() >= 300) {
+          indices[slot].clear();
+        }
+      }
+      for (const Part &part : parts) {
+        indices[part.slot].extend(part.list);
+      }
     };
     simplify(0.0, limit);
 
@@ -1406,14 +1574,14 @@ class SceneExporter {
     if (max_triangles <= 0 || total <= max_triangles) {
       return false;
     }
-    simplify(double(max_triangles) / double(total), std::max(limit, 0.005f));
+    simplify(double(max_triangles) / double(total), most);
     total = 0;
     for (const Vector<uint32_t> &list : indices) {
       total += list.size() / 3;
     }
     if (total > int64_t(max_triangles) * 2) {
       flags.fill(0);
-      simplify(double(max_triangles) / double(total), std::max(limit, 0.005f));
+      simplify(double(max_triangles) / double(total), most);
     }
     return true;
   }
@@ -2095,7 +2263,10 @@ class SceneExporter {
     return halvings;
   }
 
-  int texture_index(Image *image, const UvTransform &uv, const bool keep_alpha = false)
+  int texture_index(Image *image,
+                    const UvTransform &uv,
+                    const bool keep_alpha = false,
+                    float *r_steeper = nullptr)
   {
     int2 size(0);
     BKE_image_get_size(image, nullptr, &size.x, &size.y);
@@ -2107,14 +2278,17 @@ class SceneExporter {
     const int max_size = halvings > 0 ? std::max(math::reduce_max(size) >> halvings, 1) :
                                         params_.max_texture_size;
     const std::pair<uintptr_t, int> key{
-        reinterpret_cast<uintptr_t>(image) | (keep_alpha ? 1 : 0), halvings};
+        reinterpret_cast<uintptr_t>(image) | (keep_alpha ? 1 : 0) | (r_steeper ? 2 : 0), halvings};
     if (const int *index = texture_cache_.lookup_ptr(key)) {
+      if (r_steeper) {
+        *r_steeper = texture_steeper_.lookup_default(*index, 1.0f);
+      }
       return *index;
     }
     Vector<uint8_t> data;
     int index = -1;
     const ImageKind kind = web_image_bytes(
-        bmain_, image, max_size, keep_alpha, false, params_.compress, data);
+        bmain_, image, max_size, keep_alpha, false, params_.compress, data, r_steeper);
     shrunk_textures += halvings > 0 ? 1 : 0;
     if (ELEM(kind, ImageKind::Png, ImageKind::Jpeg, ImageKind::Webp)) {
       index = glb_.add_texture(data, image_kind_mime(kind), image->id.name + 2);
@@ -2126,6 +2300,9 @@ class SceneExporter {
                   image->id.name + 2);
     }
     texture_cache_.add(key, index);
+    if (r_steeper) {
+      texture_steeper_.add_overwrite(index, *r_steeper);
+    }
     return index;
   }
 
@@ -2624,11 +2801,14 @@ class SceneExporter {
         image_node = find_upstream_image_node(normal_color);
       }
       if (image_node && image_node->id) {
+        float steeper = 1.0f;
         const int tex = this->texture_index(reinterpret_cast<Image *>(image_node->id),
-                                            image_node_uv_transform(*image_node));
+                                            image_node_uv_transform(*image_node),
+                                            false,
+                                            &steeper);
         if (tex != -1) {
           this->add_texture_ref(*mat, "normalTexture", tex, image_node_uv_transform(*image_node))
-              ->append_double("scale", normal_strength);
+              ->append_double("scale", normal_strength / steeper);
         }
       }
     }
