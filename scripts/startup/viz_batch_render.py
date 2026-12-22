@@ -179,6 +179,24 @@ def _ensure_compositor(scene):
     return tree
 
 
+_BCR_TREE_NAME = "BCR Passes"
+
+
+def _new_pass_tree(scene, view_layer):
+    """A compositor for the pass nodes, in a scene without one: the render goes through unchanged."""
+    tree = bpy.data.node_groups.new(_BCR_TREE_NAME, 'CompositorNodeTree')
+    tree.interface.new_socket(name="Image", in_out='OUTPUT', socket_type='NodeSocketColor')
+    layers = tree.nodes.new('CompositorNodeRLayers')
+    layers.scene = scene
+    layers.layer = view_layer.name
+    output = tree.nodes.new('NodeGroupOutput')
+    output.location = (400, 0)
+    tree.links.new(layers.outputs[0], output.inputs[0])
+    tree[_BCR_TREE_NAME] = True
+    scene.compositing_node_group = tree
+    return tree
+
+
 def _create_pass_file_output(scene, base_path, auto_name_prefix):
     """Create pass nodes for batch render."""
     try:
@@ -195,10 +213,9 @@ def _create_pass_file_output(scene, base_path, auto_name_prefix):
         scene.render.use_compositing = True
         scene.use_nodes = True
 
-        if _IS_BLENDER_5:
-            tree = getattr(scene, 'compositing_node_group', None)
-        else:
-            tree = getattr(scene, 'node_tree', None)
+        tree = _get_compositor_tree(scene)
+        if tree is None and _IS_BLENDER_5:
+            tree = _new_pass_tree(scene, vl)
         if not tree:
             return False
 
@@ -211,6 +228,7 @@ def _create_pass_file_output(scene, base_path, auto_name_prefix):
         rl_node = tree.nodes.new('CompositorNodeRLayers')
         rl_node.name = _BCR_RENDER_LAYERS_NODE_NAME
         rl_node.label = "BCR Render Layers"
+        rl_node.scene = scene
         rl_node.layer = vl.name
         rl_node.location = (0, -400)
 
@@ -223,9 +241,11 @@ def _create_pass_file_output(scene, base_path, auto_name_prefix):
 
         if not base_path.endswith(('/', '\\')):
             base_path += os.sep
+        multilayer = props.pass_format == 'OPEN_EXR_MULTILAYER'
         if _IS_BLENDER_5:
             fo_node.directory = base_path
-            fo_node.file_name = ""
+            # One file with every pass has the setup's name, or all setups would write the same one.
+            fo_node.file_name = auto_name_prefix + "Passes_" if multilayer else ""
         else:
             fo_node.base_path = base_path
 
@@ -247,7 +267,7 @@ def _create_pass_file_output(scene, base_path, auto_name_prefix):
                 continue
 
             pass_name = out.name.replace(' ', '')
-            slot_name = f"{auto_name_prefix}{pass_name}_"
+            slot_name = pass_name if multilayer and _IS_BLENDER_5 else f"{auto_name_prefix}{pass_name}_"
 
             slot = 0
             found = False
@@ -281,7 +301,6 @@ def _create_pass_file_output(scene, base_path, auto_name_prefix):
         import traceback
         traceback.print_exc()
         return False
-        return False
 
 
 def _remove_pass_file_output(scene):
@@ -293,6 +312,8 @@ def _remove_pass_file_output(scene):
         for node in list(tree.nodes):
             if node.name in (_BCR_FILE_OUTPUT_NODE_NAME, _BCR_RENDER_LAYERS_NODE_NAME):
                 tree.nodes.remove(node)
+        if tree.get(_BCR_TREE_NAME) and len(tree.nodes) == 2:
+            bpy.data.node_groups.remove(tree)      # made for the passes only
     except Exception:
         pass
 
@@ -363,7 +384,7 @@ class BCR_OT_RefreshPassNodes(Operator):
 
             # Build slot name: prefix + pass name (spaces removed)
             pass_name = out.name.replace(' ', '')
-            slot_name = f"{name_prefix}{pass_name}_" if name_prefix else f"{out.identifier}"
+            slot_name = f"{name_prefix}{pass_name}_" if name_prefix else pass_name
 
             slot = 0
             found = False
@@ -401,12 +422,6 @@ class BCR_OT_RefreshPassNodes(Operator):
         if not props.save_passes:
             self.report({'INFO'}, "Save Passes is off — nodes removed")
             return {'FINISHED'}
-
-        # Check compositor tree exists
-        nodeTree = self.GetNodeTree()
-        if nodeTree is None:
-            self.report({'ERROR'}, "Compositor not initialized. Open the Compositor tab first.")
-            return {'CANCELLED'}
 
         # Find the active/enabled view layer
         vl = None
@@ -449,6 +464,9 @@ class BCR_OT_RefreshPassNodes(Operator):
         # Enable compositing
         scene.render.use_compositing = True
         scene.use_nodes = True
+        nodeTree = self.GetNodeTree()
+        if nodeTree is None:
+            nodeTree = _new_pass_tree(scene, vl)
 
         # Find position below existing nodes
         min_y = 0
@@ -461,6 +479,10 @@ class BCR_OT_RefreshPassNodes(Operator):
         layersNode.layer = vl.name
 
         outputNode = self.CreateFileOutput((400, min_y - 350), base_path)
+        multilayer = props.pass_format == 'OPEN_EXR_MULTILAYER' and _IS_BLENDER_5
+        if multilayer:
+            outputNode.file_name = name_prefix + "Passes_"
+            name_prefix = None      # the passes are layers of one file
 
         # Set format on the File Output node
         chosen_format = props.pass_format
@@ -624,6 +646,8 @@ def _apply_setup_to_viewport(setup):
                         space.region_3d.view_perspective = 'CAMERA'
                 break
 
+    for other in scene.bcr.setups:
+        _keep_view_layer(other)
     vl_name = setup.view_layer_name
     if vl_name and vl_name in scene.view_layers:
         ctx.window.view_layer = scene.view_layers[vl_name]
@@ -652,12 +676,47 @@ def _apply_setup_to_viewport(setup):
             area.tag_redraw()
 
 
+_view_layer_items = []      # kept: Blender doesn't hold on to the texts of a menu made on the fly
+
+
 def _get_view_layer_items(self, context):
-    items = []
-    if context and context.scene:
-        for vl in context.scene.view_layers:
-            items.append((vl.name, vl.name, f"View Layer: {vl.name}", 'RENDERLAYERS', len(items)))
-    return items if items else [('NONE', "No View Layers", "", 'ERROR', 0)]
+    global _view_layer_items
+    scene = self.id_data
+    items = [(vl.name, vl.name, f"View Layer: {vl.name}", 'RENDERLAYERS', i)
+             for i, vl in enumerate(scene.view_layers)]
+    _view_layer_items = items if items else [('NONE', "No View Layers", "", 'ERROR', 0)]
+    return _view_layer_items
+
+
+def _get_view_layer(self):
+    """The place of the setup's view layer in the list. It is kept by name: by place alone, a setup would
+    move on to another layer when one before it is removed."""
+    layers = self.id_data.view_layers
+    if self.layer_ref:
+        index = layers.find(self.layer_ref)
+        if index >= 0:
+            return index
+        # Renamed since: still at the same place (new layers go to the end). With fewer layers it is
+        # the one that was removed.
+        return self.layer_index if self.layer_count <= len(layers) else -1
+    # A setup of an older file: only the place was kept.
+    stored = self.bl_system_properties_get()
+    return int(stored.get("view_layer_name", 0)) if stored else 0
+
+
+def _keep_view_layer(setup):
+    """Remember the view layer under the name and at the place it has now."""
+    index = _get_view_layer(setup)
+    if index >= 0:
+        _set_view_layer(setup, index)
+
+
+def _set_view_layer(self, value):
+    layers = self.id_data.view_layers
+    if 0 <= value < len(layers):
+        self.layer_ref = layers[value].name
+        self.layer_index = value
+        self.layer_count = len(layers)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -788,8 +847,12 @@ class BCR_RenderSetup(PropertyGroup):
 
     view_layer_name: EnumProperty(
         name="View Layer", items=_get_view_layer_items,
+        get=_get_view_layer, set=_set_view_layer,
         update=_on_view_layer_update,
     )
+    layer_ref: StringProperty(options={'HIDDEN'})
+    layer_index: IntProperty(options={'HIDDEN'})
+    layer_count: IntProperty(options={'HIDDEN'})
 
     world: PointerProperty(
         name="World",
@@ -889,6 +952,7 @@ def _on_pass_format_update(self, context):
     try:
         fmt = self.pass_format
         img = context.scene.render.image_settings
+        img.media_type = 'MULTI_LAYER_IMAGE' if fmt == 'OPEN_EXR_MULTILAYER' else 'IMAGE'
         if fmt == 'OPEN_EXR_MULTILAYER':
             img.file_format = 'OPEN_EXR_MULTILAYER'
         else:
@@ -1019,8 +1083,14 @@ class BCR_OT_AddSetup(Operator):
             setup.camera = context.scene.camera
         if context.scene.world:
             setup.world = context.scene.world
-        setup.res_x = context.scene.render.resolution_x
-        setup.res_y = context.scene.render.resolution_y
+        # Setting one pushes both to the scene: read them first.
+        res_x, res_y = context.scene.render.resolution_x, context.scene.render.resolution_y
+        setup.res_x = res_x
+        setup.res_y = res_y
+        setup.view_layer_name = context.view_layer.name
+        setup.frame_single = max(0, context.scene.frame_current)
+        setup.frame_start = max(0, context.scene.frame_start)
+        setup.frame_end = max(0, context.scene.frame_end)
         props.active_index = len(props.setups) - 1
         return {'FINISHED'}
 
@@ -1051,9 +1121,13 @@ class BCR_OT_DuplicateSetup(Operator):
         src = props.setups[index]
         for attr in ('name', 'camera', 'view_layer_name', 'world', 'render_mode',
                      'frame_single', 'frame_start', 'frame_end',
-                     'is_hidden', 'aspect_ratio', 'res_x', 'res_y',
-                     'resolution_preset', 'light_mix_source', 'light_mix_setup', 'light_mix_file'):
-            setattr(dup, attr, getattr(src, attr))
+                     # The presets set the resolution: it comes after them.
+                     'is_hidden', 'aspect_ratio', 'resolution_preset', 'res_x', 'res_y',
+                     'light_mix_source', 'light_mix_setup', 'light_mix_file'):
+            value = getattr(src, attr)
+            if attr == 'view_layer_name' and not value:
+                continue      # its view layer is gone
+            setattr(dup, attr, value)
         dup.name = src.name + " (copy)"
         dup.status = ""
         # Copy exclude list
@@ -1473,8 +1547,8 @@ class BCR_OT_BatchRender(Operator):
 
         # ── Create File Output node for passes if enabled ──
         _remove_pass_file_output(scene)  # Clean any leftover
-        if props.save_passes:
-            _create_pass_file_output(scene, base_path, auto_name)
+        if props.save_passes and not _create_pass_file_output(scene, base_path, auto_name):
+            raise RuntimeError("the passes can't be saved")
 
         if setup.render_mode == 'FRAME':
             scene.frame_set(setup.frame_single)

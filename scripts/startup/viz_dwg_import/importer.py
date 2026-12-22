@@ -562,6 +562,11 @@ class DXFImporter:
             except Exception:
                 continue
             try:
+                if entity.dxf.get("invisible", 0):
+                    continue  # e.g. the other states of a dynamic block
+                if not scope.world and self.settings.hide_frozen_layers and \
+                        not self.layer_info(entity.dxf.get("layer", "0") or "0")[1]:
+                    continue  # a block has no collection for each layer that could be hidden
                 if dxftype in PATH_TYPES:
                     self.add_path_entity(entity, scope)
                 elif dxftype == "POLYLINE":
@@ -767,7 +772,8 @@ class DXFImporter:
             body = entity.plain_text(split=False)
             height = float(entity.dxf.get("char_height", 1.0) or 1.0)
             insert = Vec3(entity.dxf.get("insert", (0, 0, 0)))
-            rotation = float(entity.dxf.get("rotation", 0.0) or 0.0)
+            # The angle, or else a direction vector.
+            rotation = float(entity.get_rotation())
             attachment = int(entity.dxf.get("attachment_point", 1) or 1)
             align_x = ("LEFT", "CENTER", "RIGHT")[(attachment - 1) % 3]
             align_y = ("TOP", "CENTER", "BOTTOM")[(attachment - 1) // 3]
@@ -795,6 +801,15 @@ class DXFImporter:
                 curve.shear = max(-1.0, min(1.0, math.tan(math.radians(oblique))))
             width_factor = float(entity.dxf.get("width", 1.0) or 1.0)
         except Exception:
+            width_factor = 1.0
+
+        if dxftype == "MTEXT":
+            # The lines break at the text's own width.
+            box_width = float(entity.dxf.get("width", 0.0) or 0.0)
+            if box_width > height:
+                box = curve.text_boxes[0]
+                box.width = box_width
+                box.x = {"LEFT": 0.0, "CENTER": -0.5, "RIGHT": -1.0}[align_x] * box_width
             width_factor = 1.0
 
         obj = bpy.data.objects.new(body[:48] or "Text", curve)
@@ -871,6 +886,11 @@ class DXFImporter:
 
     def add_insert(self, entity, scope: Scope, depth: int) -> None:
         name = entity.dxf.get("name", "")
+        if entity.mcount > 1:
+            # Rows and columns of the block: one insert for each.
+            for index, single in enumerate(entity.multi_insert()):
+                self.add_insert(single, scope, depth)
+            return
         if self.settings.block_mode == "EXPLODE" or depth >= MAX_XREF_DEPTH:
             try:
                 self.process_entities(entity.virtual_entities(), scope, depth + 1)
@@ -920,6 +940,8 @@ class DXFImporter:
             return
         for attrib in attribs:
             try:
+                if attrib.is_invisible or attrib.dxf.get("invisible", 0):
+                    continue
                 self.add_text(attrib, scope)
             except Exception:
                 self.stats.skip("ATTRIB")

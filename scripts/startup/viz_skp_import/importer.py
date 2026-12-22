@@ -407,7 +407,8 @@ class SkpImporter:
 
     # -- entities ----------------------------------------------------------------------------
 
-    def place(self, inst, parent, col, inherit, depth=0):
+    def place(self, inst, parent, col, inherit, depth=0, hidden=False):
+        """``hidden``: inside something that is hidden, and with it so is this."""
         d = self.model.definitions.get(inst.ref_idx)
         if d is None or depth > 64:
             return None
@@ -428,13 +429,16 @@ class SkpImporter:
         ob.matrix_basis = mtx
         if skewed:
             self.n_skewed += 1
-        if inst.hidden:
+        hidden = hidden or inst.hidden
+        if hidden:
             ob.hide_viewport = True
             ob.hide_render = True
         if not d.is_group and d.name:
             ob["skp_definition"] = d.name
         for kid in d.instances:
-            self.place(kid, ob, col, mid, depth + 1)
+            # What is inside a component on a hidden tag is hidden with it, whatever its own tag.
+            tag_hidden = inst.layer in self.hidden_tags and kid.layer not in UNTAGGED and kid.layer != inst.layer
+            self.place(kid, ob, col, mid, depth + 1, hidden or tag_hidden)
         return ob
 
     def cameras(self, parent):
@@ -494,6 +498,7 @@ class SkpImporter:
             ob.parent = top
         for l in model.layers:
             self.tag(l.name)
+        self.hidden_tags = {l.name for l in model.layers if l.hidden}
         wm = self.context.window_manager
         wm.progress_begin(0, max(len(root.instances), 1))
         for i, inst in enumerate(root.instances):
@@ -519,8 +524,9 @@ class SkpImporter:
                 bpy.data.collections.remove(col)
                 del self.tags[l.name]
                 continue
-            if l.hidden and root_lc is not None:
-                lc = root_lc.children.get(col.name)
+            if l.hidden:
+                col.hide_render = True      # the eye below only counts in the viewport
+                lc = root_lc.children.get(col.name) if root_lc is not None else None
                 if lc is not None:
                     lc.hide_viewport = True
         if self.n_skewed:

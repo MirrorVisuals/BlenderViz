@@ -305,6 +305,7 @@ class VizTourTree(NodeTree):
     publish_clash: BoolProperty()
     publish_status: StringProperty()
     tour_uid: StringProperty()
+    tour_uid_name: StringProperty()  # the tree's name when it got the uid: a duplicate has another one
     publish_url: StringProperty()
 
     def update(self):
@@ -870,12 +871,17 @@ def connect(tree, a, b):
     sync_hotspots(tree)
 
 
+_targets = []      # kept: Blender doesn't hold on to the texts of a menu made on the fly
+
+
 def _target_items(self, context):
+    global _targets
     tree, node = active_pano(context)
     if not node:
         return []
     have = {h.target for h in node.hotspots}
-    return [(n.uid, n.name_shown(), "") for n in tour_nodes(tree) if n != node and n.uid not in have]
+    _targets = [(n.uid, n.name_shown(), "") for n in tour_nodes(tree) if n != node and n.uid not in have]
+    return _targets
 
 
 class VIZ_OT_tour_hotspot_add(Operator):
@@ -994,6 +1000,30 @@ def color_hex(c):
     return "#%02x%02x%02x" % tuple(max(0, min(255, round(v * 255))) for v in c)
 
 
+def save_view_jpeg(img, dst, quality):
+    """Save an EXR or HDR image as the JPEG it looks like in the scene's view (its view transform, look
+    and exposure)."""
+    scene = bpy.context.scene
+    settings = scene.render.image_settings
+    keep = [(name, getattr(settings, name)) for name in
+            ("media_type", "file_format", "color_mode", "color_depth", "quality", "color_management")]
+    try:
+        settings.media_type = 'IMAGE'
+        settings.file_format = 'JPEG'
+        settings.color_mode = 'RGB'
+        settings.quality = quality
+        settings.color_management = 'FOLLOW_SCENE'
+        img.save_render(dst, scene=scene, quality=quality)
+    finally:
+        for name, value in keep:
+            try:
+                setattr(settings, name, value)
+            except TypeError:
+                pass
+    if not os.path.isfile(dst):
+        raise RuntimeError("could not write %s" % dst)
+
+
 def write_jpeg(img_src, dst, max_w, quality, size=None):
     """Save an image file as JPEG, scaled down to max_w (or to `size`). Copies plain JPEGs untouched."""
     src = bpy.path.abspath(img_src.filepath) if img_src.filepath else ""
@@ -1009,7 +1039,11 @@ def write_jpeg(img_src, dst, max_w, quality, size=None):
         tw, th = size or ((max_w, max_w * h // max(w, 1)) if max_w and w > max_w else (w, h))
         if (tw, th) != tuple(img.size):
             img.scale(tw, th)
-        img.save(filepath=dst, quality=quality)
+        if img.is_float:
+            save_view_jpeg(img, dst, quality)
+        else:
+            img.file_format = 'JPEG'      # or it stays what the file was, whatever the name says
+            img.save(filepath=dst, quality=quality)
         return tw, th
     finally:
         bpy.data.images.remove(img)
@@ -1477,11 +1511,21 @@ def show_error(title, text, replace_tree=""):
         print(title + ": " + text)
 
 
-def run_publish(tree, remove, replace=False):
-    """Upload (or remove) this tour in a background thread; the sidebar shows progress."""
-    new_uid = not tree.tour_uid
+def ensure_tour_uid(tree):
+    """Give the tour the id its online copy is known by. True when it got a new one: a duplicated tour
+    keeps the id of the original, and must not overwrite that one online."""
+    shared = tree.tour_uid and any(t != tree and t.bl_idname == TREE and t.tour_uid == tree.tour_uid
+                                   for t in bpy.data.node_groups)
+    new_uid = not tree.tour_uid or (shared and tree.tour_uid_name != tree.name)
     if new_uid:
         tree.tour_uid = uuid.uuid4().hex
+    tree.tour_uid_name = tree.name
+    return new_uid
+
+
+def run_publish(tree, remove, replace=False):
+    """Upload (or remove) this tour in a background thread; the sidebar shows progress."""
+    new_uid = ensure_tour_uid(tree)
     name = online_name(tree)
     base = bpy.utils.user_resource('DATAFILES', path="tours", create=True)
     staging = os.path.join(base, "staging", name)
