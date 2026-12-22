@@ -480,6 +480,22 @@ static float luminance(const float4 &c)
   return IMB_colormanagement_get_luminance(&c.x);
 }
 
+/** Surfaces are seen from all sides; this angle stands for the average. */
+constexpr float seen_cosine = 0.7f;
+
+static float seen_fresnel(const float ior)
+{
+  const float eta = std::max(ior, 1e-5f);
+  const float c = seen_cosine;
+  const float square = eta * eta - 1.0f + c * c;
+  if (square <= 0.0f) {
+    return 1.0f;
+  }
+  const float g = std::sqrt(square);
+  const float a = (g - c) / (g + c), b = (c * (g + c) - 1.0f) / (c * (g - c) + 1.0f);
+  return 0.5f * a * a * (1.0f + b * b);
+}
+
 class Evaluator {
  public:
   /** Collecting: only find the images, everything evaluates to constants. */
@@ -516,6 +532,9 @@ class Evaluator {
   /** The nodes of a lamp, as the room it lights sees it. */
   bool lamp = false;
   LampShader profile_shape;
+
+  /** The nodes of a surface as the camera sees it, from about 45 degrees. */
+  bool seen = false;
 
  private:
   Vector<const bNode *> group_stack_;
@@ -664,7 +683,7 @@ class Evaluator {
     if (!sampler.valid()) {
       return constant(float4(1.0f, 0.0f, 1.0f, 1.0f));
     }
-    if (lamp || (average_elsewhere && this->is_elsewhere(node))) {
+    if (lamp || seen || (average_elsewhere && this->is_elsewhere(node))) {
       const float4 c = sampler.average();
       return constant(alpha ? float4(c.w, c.w, c.w, 1.0f) : float4(c.x, c.y, c.z, 1.0f));
     }
@@ -828,6 +847,106 @@ class Evaluator {
       }
       default:
         return float3(0.0f);
+    }
+  }
+
+  /** Add up the shaders behind `surface`. `even`: no image decides where on the surface it is. */
+  void mix(const bNodeSocket *surface,
+           const float weight,
+           const bool even,
+           SurfaceMix &r_mix,
+           float &r_transparent,
+           const int depth = 0)
+  {
+    const bNodeLink *link = feeding_link(surface);
+    if (link == nullptr || depth > 32 || weight <= 0.0f) {
+      return;
+    }
+    const bNode &node = *link->fromnode;
+    if (node.flag & NODE_MUTED) {
+      for (const bNodeSocket &in : node.inputs) {
+        if (in.type == SOCK_SHADER) {
+          this->mix(&in, weight, even, r_mix, r_transparent, depth + 1);
+          return;
+        }
+      }
+      return;
+    }
+    const auto average = [](const Field &f) {
+      if (f.is_constant()) {
+        return f.constant;
+      }
+      float4 sum(0.0f);
+      for (const float4 &v : f.pixels) {
+        sum += v;
+      }
+      return sum / float(f.pixels.size());
+    };
+    switch (node.type_legacy) {
+      case SH_NODE_EMISSION:
+        r_mix.emission_share += weight;
+        if (even) {
+          r_mix.emission += average(this->input(node, "Color")).xyz() *
+                            (average(this->input(node, "Strength")).x * weight);
+        }
+        return;
+      case SH_NODE_BSDF_TRANSLUCENT:
+        r_mix.translucent_share += weight;
+        r_mix.translucent += average(this->input(node, "Color")).xyz() * weight;
+        return;
+      case SH_NODE_BSDF_TRANSPARENT:
+        r_transparent += weight;
+        return;
+      case SH_NODE_BSDF_PRINCIPLED:
+        if (even) {
+          r_mix.emission += average(this->input(node, "Emission Color")).xyz() *
+                            (average(this->input(node, "Emission Strength")).x * weight);
+        }
+        return;
+      case SH_NODE_ADD_SHADER:
+        r_mix.is_mix = true;
+        this->mix(input_at(node, 0), weight, even, r_mix, r_transparent, depth + 1);
+        this->mix(input_at(node, 1), weight, even, r_mix, r_transparent, depth + 1);
+        return;
+      case SH_NODE_MIX_SHADER: {
+        r_mix.is_mix = true;
+        const bNodeSocket *factor = input_at(node, 0);
+        const bool masked = feeding_link(factor) && find_upstream_image_node(factor);
+        const float t = std::clamp(average(this->input(factor)).x, 0.0f, 1.0f);
+        this->mix(input_at(node, 1), weight * (1.0f - t), even && !masked, r_mix, r_transparent, depth + 1);
+        this->mix(input_at(node, 2), weight * t, even && !masked, r_mix, r_transparent, depth + 1);
+        return;
+      }
+      case NODE_GROUP:
+      case NODE_CUSTOM_GROUP: {
+        const bNodeTree *tree = reinterpret_cast<const bNodeTree *>(node.id);
+        const bNode *out = tree ? group_output_node(*tree) : nullptr;
+        const bNodeSocket *in =
+            out ? socket_by_identifier(out->inputs, link->fromsock->identifier) : nullptr;
+        if (in == nullptr || group_stack_.size() > 16) {
+          return;
+        }
+        group_stack_.append(&node);
+        this->mix(in, weight, even, r_mix, r_transparent, depth + 1);
+        group_stack_.pop_last();
+        return;
+      }
+      case NODE_GROUP_INPUT: {
+        if (group_stack_.is_empty()) {
+          return;
+        }
+        const bNode *group = group_stack_.pop_last();
+        this->mix(socket_by_identifier(group->inputs, link->fromsock->identifier),
+                  weight,
+                  even,
+                  r_mix,
+                  r_transparent,
+                  depth + 1);
+        group_stack_.append(group);
+        return;
+      }
+      default:
+        return;
     }
   }
 
@@ -1280,7 +1399,25 @@ class Evaluator {
               return float4(math::max(c.xyz(), float3(0.0f)), 1.0f);
             },
             this->input(node, "Temperature"));
+      case SH_NODE_FRESNEL:
+        if (seen) {
+          return constant(float4(seen_fresnel(this->input(node, "IOR").constant.x)));
+        }
+        return constant(grey);
+      case SH_NODE_LAYER_WEIGHT:
+        if (seen) {
+          const float blend = std::clamp(this->input(node, "Blend").constant.x, 0.0f, 0.99999f);
+          if (STREQ(socket.name, "Fresnel")) {
+            return constant(float4(seen_fresnel(1.0f / std::max(1.0f - blend, 1e-5f))));
+          }
+          const float power = blend < 0.5f ? 2.0f * blend : 0.5f / (1.0f - blend);
+          return constant(float4(1.0f - std::pow(seen_cosine, power)));
+        }
+        return constant(grey);
       case SH_NODE_LIGHT_PATH:
+        if (seen) {
+          return constant(float4(STREQ(socket.name, "Is Camera Ray") ? 1.0f : 0.0f));
+        }
         if (lamp) {
           /* Light that lands on a surface, and is seen from there. */
           const StringRef name = socket.name;
@@ -1377,6 +1514,33 @@ LampShader lamp_shader(const Light &light)
   const float3 factor = eval.emission(socket_by_name(output->inputs, "Surface"));
   result = eval.profile_shape;
   result.factor = factor;
+  return result;
+}
+
+SurfaceMix surface_mix(const Material *ma)
+{
+  SurfaceMix result;
+  if (ma == nullptr || ma->nodetree == nullptr) {
+    return result;
+  }
+  for (const bNode &node : ma->nodetree->nodes) {
+    if (node.type_legacy == SH_NODE_OUTPUT_MATERIAL && (node.flag & NODE_DO_OUTPUT)) {
+      Evaluator eval;
+      eval.collect = false;
+      eval.seen = true;
+      float transparent = 0.0f;
+      eval.mix(socket_by_name(node.inputs, "Surface"), 1.0f, true, result, transparent);
+      /* See-through parts are drawn by other means: what is left counts as the whole surface. */
+      if (transparent > 0.0f && transparent < 0.99f) {
+        const float rest = 1.0f / (1.0f - transparent);
+        result.translucent *= rest;
+        result.translucent_share *= rest;
+      }
+      result.translucent_share = std::min(result.translucent_share, 1.0f);
+      result.emission_share = std::min(result.emission_share, 1.0f);
+      break;
+    }
+  }
   return result;
 }
 
@@ -1763,6 +1927,18 @@ static const bNode *find_bsdf(const bNodeSocket *socket,
       else if (!factor && image_average(input_at(*node, 0), path).value_or(1.0f) < 0.5f) {
         /* An image that mostly shows the first: glass with a printed pattern. */
         std::reverse(shaders.begin(), shaders.end());
+      }
+      else if (const bNodeLink *view = feeding_link(input_at(*node, 0));
+               !factor && view && view->fromnode->type_legacy == SH_NODE_FRESNEL &&
+               !feeding_link(input_at(*view->fromnode, 0)))
+      {
+        /* A coat that only shows at the rim: the surface is what is under it. */
+        const float ior = input_at(*view->fromnode, 0)
+                              ->default_value_typed<bNodeSocketValueFloat>()
+                              ->value;
+        if (seen_fresnel(ior) < 0.5f) {
+          std::reverse(shaders.begin(), shaders.end());
+        }
       }
     }
     for (const bNodeSocket *in : shaders) {

@@ -25,6 +25,7 @@
 
 struct Image;
 struct Light;
+struct Material;
 struct bNode;
 struct bNodeSocket;
 
@@ -142,6 +143,20 @@ struct LampShader {
   float inner_angle = 0.0f, outer_angle = 0.0f;
 };
 LampShader lamp_shader(const Light &light);
+
+/** What the shaders mixed into one surface add up to, seen from about 45 degrees. */
+struct SurfaceMix {
+  /** More than one shader; nothing else is filled in otherwise. */
+  bool is_mix = false;
+  /** The light it gives off. Parts masked by an image are left out. */
+  float3 emission = float3(0.0f);
+  /** The part that glows instead of reflecting. */
+  float emission_share = 0.0f;
+  /** The colour light from behind shines through in, and the part of the surface that does so. */
+  float3 translucent = float3(0.0f);
+  float translucent_share = 0.0f;
+};
+SurfaceMix surface_mix(const Material *ma);
 
 /** Glossy and Metallic: shaders that only mirror. */
 bool is_metal_bsdf(const bNode &node);

@@ -1090,18 +1090,44 @@ static Map<const Object *, float> find_fur(DEGObjectIterSettings &settings)
  * Spread points over the outside of a mesh: what rays from all around hit first, so nothing from
  * the inside of cabinets, bottles and cushions. Always gives `probe_points` points, or none.
  * \param lift: How far above the surface to measure: over the tips of its fur.
+ * \param only_slots: Skip faces of other material slots than these.
  */
 static void find_probe_points(const Mesh &mesh,
                               const float4x4 &matrix,
                               const float lift,
-                              Vector<ProbePoint> &r_points)
+                              Vector<ProbePoint> &r_points,
+                              const Span<bool> only_slots = {})
 {
   if (std::abs(math::determinant(float3x3(matrix))) < 1e-18f) {
     return;
   }
+  const Span<int> tri_faces = mesh.corner_tri_faces();
+  const VArraySpan<int> face_material = *mesh.attributes().lookup_or_default<int>(
+      "material_index", bke::AttrDomain::Face, 0);
+  const auto is_wanted = [&](const int face) {
+    return only_slots.is_empty() ||
+           only_slots[std::clamp(face_material[face], 0, int(only_slots.size()) - 1)];
+  };
+  /* Aim at the part that counts: a bulb can be tiny in its lamp. */
   float3 min(FLT_MAX), max(-FLT_MAX);
-  for (const float3 &co : mesh.vert_positions()) {
-    math::min_max(math::transform_point(matrix, co), min, max);
+  const Span<float3> positions = mesh.vert_positions();
+  if (only_slots.is_empty()) {
+    for (const float3 &co : positions) {
+      math::min_max(math::transform_point(matrix, co), min, max);
+    }
+  }
+  else {
+    const OffsetIndices faces = mesh.faces();
+    for (const int face : faces.index_range()) {
+      if (is_wanted(face)) {
+        for (const int vert : mesh.corner_verts().slice(faces[face])) {
+          math::min_max(math::transform_point(matrix, positions[vert]), min, max);
+        }
+      }
+    }
+    if (min.x > max.x) {
+      return;
+    }
   }
   const float3 center = math::midpoint(min, max), half = (max - min) * 0.5f;
   const float radius = math::length(half) * 1.01f + 1e-4f;
@@ -1120,7 +1146,8 @@ static void find_probe_points(const Mesh &mesh,
     return r;
   };
   Vector<ProbePoint> points;
-  for (int i = 1; i <= probe_points * 16 && points.size() < probe_points; i++) {
+  const int tries = probe_points * (only_slots.is_empty() ? 16 : 64);
+  for (int i = 1; i <= tries && points.size() < probe_points; i++) {
     const float z = 1.0f - 2.0f * halton(i, 2), turn = float(2.0 * M_PI) * halton(i, 3);
     const float ring = std::sqrt(std::max(1.0f - z * z, 0.0f));
     const float3 origin = center +
@@ -1137,6 +1164,9 @@ static void find_probe_points(const Mesh &mesh,
     BLI_bvhtree_ray_cast(
         bvh.tree, local_origin, local_direction, 0.0f, &hit, bvh.raycast_callback, &bvh);
     if (hit.index == -1) {
+      continue;
+    }
+    if (!is_wanted(tri_faces[hit.index])) {
       continue;
     }
     float3 normal = math::normalize(normal_matrix * float3(hit.no));
@@ -2174,6 +2204,9 @@ bool bake_lightmap(Main *bmain,
   Vector<Source> sources, panes;
   Vector<const Object *> props;
   Vector<ProbePoint> probe_points_all;
+  Vector<const Object *> shining;
+  Vector<ProbePoint> shining_points;
+  Map<const Material *, bool> translucent;
   Vector<DenseObject> dense_objects;
   Map<const Mesh *, int> mesh_users;
   DEGObjectIterSettings settings{};
@@ -2194,6 +2227,19 @@ bool bake_lightmap(Main *bmain,
       continue;
     }
     mesh_users.lookup_or_add(mesh, 0)++;
+    Array<bool> shines(std::max(BKE_object_material_count_eval(ob_eval), 1), false);
+    for (const int i : shines.index_range()) {
+      const Material *ma = BKE_object_material_get_eval(ob_eval, short(i + 1));
+      shines[i] = ma && translucent.lookup_or_add_cb(
+                            ma, [&]() { return surface_mix(ma).translucent_share > 0.02f; });
+    }
+    if (shines.as_span().contains(true)) {
+      const int64_t before = shining_points.size();
+      find_probe_points(*mesh, ob_eval->object_to_world(), 0.0f, shining_points, shines);
+      if (shining_points.size() > before) {
+        shining.append(ob);
+      }
+    }
     /* The rest gets the light around it measured instead. */
     const auto add_prop = [&]() {
       const int64_t before = probe_points_all.size();
@@ -2347,6 +2393,10 @@ bool bake_lightmap(Main *bmain,
     }
   }
   CLOG_DEBUG(&LOG, "Lightmap: bumps on %d surfaces", int(reliefs.size()));
+  const int64_t first_shining_point = probe_points_all.size();
+  for (const ProbePoint &point : shining_points) {
+    probe_points_all.append({point.position - point.normal * 2e-4f, -point.normal});
+  }
   CLOG_DEBUG(&LOG, "Lightmap: visible faces found in %.1fs", BLI_time_now_seconds() - t_start);
   Vector<Chart> charts;
   for (const int s : sources.index_range()) {
@@ -2672,6 +2722,10 @@ bool bake_lightmap(Main *bmain,
             ob, Array<float3>(light_groups.groups.size() * 4, float3(0.0f)));
       }
     }
+    for (const Object *ob : shining) {
+      r_lightmap.back_light.add(ob,
+                                Array<float3>(light_groups.groups.size() * 4, float3(0.0f)));
+    }
     const auto add_glow = [&](ImBuf &ibuf, const float factor) {
       float *px = ibuf.float_data_for_write();
       const float *add = glow->float_data();
@@ -2745,7 +2799,7 @@ bool bake_lightmap(Main *bmain,
       if (!r_lightmap.surface_has_suns) {
         store_surfaces();
       }
-      if (suns && (r_lightmap.surface_has_suns || !reliefs.is_empty())) {
+      if (suns && (r_lightmap.surface_has_suns || !reliefs.is_empty() || !shining.is_empty())) {
         add(bake_probes(g, Lit::Suns, R_BAKE_PASS_FILTER_DIRECT), 1.0f);
         add(glow_all, -1.0f);
         add(glow_indirect, 1.0f);
@@ -2755,6 +2809,14 @@ bool bake_lightmap(Main *bmain,
       }
       if (r_lightmap.surface_has_suns) {
         store_surfaces();
+      }
+      for (const int s : shining.index_range()) {
+        const IndexRange range(s * probe_points, probe_points);
+        r_lightmap.back_light.lookup(shining[s])
+            .as_mutable_span()
+            .slice(g * 4, 4)
+            .copy_from(fit_probe(shining_points.as_span().slice(range),
+                                 light.as_span().slice(range.shift(first_shining_point))));
       }
       constexpr int relief_points = relief_places * relief_turns;
       for (const int r : reliefs.index_range()) {
@@ -2789,6 +2851,7 @@ bool bake_lightmap(Main *bmain,
   if (!ok || !probes_ok) {
     /* The page estimates it from the baked surfaces then. */
     r_lightmap.prop_light.clear();
+    r_lightmap.back_light.clear();
     r_lightmap.surface_light.clear();
   }
   for (SurfaceLight &surface : r_lightmap.surface_light.values()) {

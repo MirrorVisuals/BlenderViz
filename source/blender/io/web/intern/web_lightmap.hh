@@ -109,6 +109,11 @@ struct Lightmap {
    * with the normal is all that counts there.
    */
   Map<const Object *, Array<float3>> prop_light;
+  /**
+   * For objects with a translucent material (lampshades, frosted globes, curtains): the light on
+   * the other side of that surface, sunlight included, by the normal of the side it is seen from.
+   */
+  Map<const Object *, Array<float3>> back_light;
   /** For the large ones among those, their light in detail. */
   Map<const Object *, SurfaceLight> surface_light;
   bool surface_has_suns = false;

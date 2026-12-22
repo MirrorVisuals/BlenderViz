@@ -1233,15 +1233,20 @@ class SceneExporter {
         extras->append_bool("sunBaked", true);
       }
       /* The measured light around it, with the normal in glTF's axes. */
-      if (const Array<float3> *light = lightmap_->prop_light.lookup_ptr(DEG_get_original(&object)))
-      {
+      const auto append_light = [&](const char *name, const Array<float3> *light) {
+        if (light == nullptr) {
+          return;
+        }
         Array<float3> turned = *light;
         for (int64_t i = 0; i + 3 < turned.size(); i += 4) {
           turned[i + 2] = (*light)[i + 3];
           turned[i + 3] = -(*light)[i + 2];
         }
-        append_floats(*extras, "propLight", Span<float>(&turned[0].x, turned.size() * 3));
-      }
+        append_floats(*extras, name, Span<float>(&turned[0].x, turned.size() * 3));
+      };
+      const Object *original = DEG_get_original(&object);
+      append_light("propLight", lightmap_->prop_light.lookup_ptr(original));
+      append_light("backLight", lightmap_->back_light.lookup_ptr(original));
     }
     mesh_count++;
   }
@@ -2466,6 +2471,7 @@ class SceneExporter {
     float normal_strength = 1.0f;
     Vector<const bNode *> group_path;
     std::optional<HairColor> hair;
+    SurfaceMix mix;
 
     if (ma.nodetree) {
       const bNodeSocket *surface = nullptr;
@@ -2533,6 +2539,17 @@ class SceneExporter {
                    input_float(*shader, "Strength", 1.0f);
         base = float4(0.0f, 0.0f, 0.0f, 1.0f);
       }
+      if (shader && shader->type_legacy != SH_NODE_EMISSION) {
+        mix = surface_mix(&ma);
+        if (mix.is_mix) {
+          emission = mix.emission;
+          if (mix.translucent_share > 0.02f) {
+            /* Milky bulbs: the glass is only the part that isn't translucent. */
+            transmission *= 1.0f - mix.translucent_share;
+            transmission = transmission < 0.1f ? 0.0f : transmission;
+          }
+        }
+      }
     }
 
     std::shared_ptr<DictionaryValue> mat = glb_.materials->append_dict();
@@ -2558,6 +2575,16 @@ class SceneExporter {
                                                        values,
                                                        hair);
     base = color.factor;
+    if (transmission <= 0.0f && !math::is_zero(emission) && mix.emission_share > 0.0f) {
+      /* The part that glows doesn't reflect. */
+      base *= float4(float3(std::max(1.0f - mix.emission_share, 0.0f)), 1.0f);
+    }
+    if (transmission <= 0.0f && mix.translucent_share > 0.02f) {
+      /* The page lights this part from behind, where that light was measured. */
+      std::shared_ptr<DictionaryValue> extras = mat->append_dict("extras");
+      append_floats(*extras, "translucent", Span<float>(&mix.translucent.x, 3));
+      extras->append_double("translucentShare", mix.translucent_share);
+    }
     const bool alpha_from_image = color.alpha_texture;
     append_floats(*pbr, "baseColorFactor", Span<float>(&base.x, 4));
     if (color.texture != -1) {

@@ -51,18 +51,19 @@
   #info h2 { margin: 0 0 6px; font-size: 14px; }
   #info p { margin: 0; font-size: 13px; color: var(--fg-dim); white-space: pre-wrap; }
   #info .close { position: absolute; top: 8px; right: 10px; cursor: pointer; color: var(--fg-dim); }
-  #mix { position: fixed; top: 70px; left: 16px; width: 330px; max-width: calc(100vw - 32px); max-height: calc(100vh - 170px); overflow-y: auto; padding: 14px 16px; display: none; }
-  #mix .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
-  #mix h2 { margin: 0; font-size: 14px; }
-  #mix .reset { all: unset; cursor: pointer; font-size: 12px; color: var(--fg-dim); padding: 4px 8px; border-radius: 6px; }
-  #mix .reset:hover { background: var(--bg-hover); color: var(--fg); }
-  #mix .row { display: grid; grid-template-columns: 18px 1fr 26px 110px 42px; gap: 8px; align-items: center; min-height: 34px; font-size: 13px; }
-  #mix .row.off .name, #mix .row.off .value { color: var(--fg-dim); }
-  #mix .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #mix .value { text-align: right; font-size: 12px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
-  #mix input { accent-color: var(--accent); margin: 0; min-width: 0; }
-  #mix input[type=range] { width: 100%; }
-  #mix input[type=color] { width: 26px; height: 20px; padding: 0; border: 1px solid rgba(255,255,255,0.25); border-radius: 5px; background: none; cursor: pointer; }
+  .panel { position: fixed; top: 70px; left: 16px; width: 330px; max-width: calc(100vw - 32px); max-height: calc(100vh - 170px); overflow-y: auto; padding: 14px 16px; display: none; }
+  .panel .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .panel h2 { margin: 0; font-size: 14px; }
+  .panel .reset { all: unset; cursor: pointer; font-size: 12px; color: var(--fg-dim); padding: 4px 8px; border-radius: 6px; }
+  .panel .reset:hover { background: var(--bg-hover); color: var(--fg); }
+  .panel .row { display: grid; grid-template-columns: 18px 1fr 26px 110px 42px; gap: 8px; align-items: center; min-height: 34px; font-size: 13px; }
+  .panel .row.off .name, .panel .row.off .value { color: var(--fg-dim); }
+  .panel .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .panel .value { text-align: right; font-size: 12px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+  .panel input { accent-color: var(--accent); margin: 0; min-width: 0; }
+  .panel input[type=range] { width: 100%; }
+  .panel input[type=color] { width: 26px; height: 20px; padding: 0; border: 1px solid rgba(255,255,255,0.25); border-radius: 5px; background: none; cursor: pointer; }
+  #picture .row { grid-template-columns: 84px 1fr 86px; }
   #help { position: fixed; inset: 0; display: none; place-items: center; background: rgba(0,0,0,0.4); }
   #help .glass { padding: 20px 24px; min-width: 300px; }
   #help h2 { margin: 0 0 12px; font-size: 16px; }
@@ -94,6 +95,7 @@
   <button id="btn-play" data-tip="Play / pause animation (K)" style="display:none"><svg viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></svg></button>
   <button id="btn-reset" data-tip="Reset view (R)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4"/></svg></button>
   <button id="btn-mix" data-tip="Light mix (L)" style="display:none"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.1 1 1.8h5c0-.7.4-1.3 1-1.8A6 6 0 0 0 12 3z"/></svg></button>
+  <button id="btn-picture" data-tip="Picture: lens, contrast, sharpness (C)"><svg viewBox="0 0 24 24"><path d="M5 4v7M5 15v5M12 4v3M12 11v9M19 4v9M19 17v3"/><circle cx="5" cy="13" r="2"/><circle cx="12" cy="9" r="2"/><circle cx="19" cy="15" r="2"/></svg></button>
   <button id="btn-shadows" class="active" data-tip="Shadows"><svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="4"/><path d="M13 20h8M15 16h6"/></svg></button>
   <button id="btn-ao" class="active" data-tip="Ambient occlusion (O)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor"/></svg></button>
   <button id="btn-shot" data-tip="Screenshot (P)"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><circle cx="12" cy="13.5" r="3.5"/><path d="M8 7l2-3h4l2 3"/></svg></button>
@@ -101,19 +103,22 @@
   <button id="btn-help" data-tip="Controls (H)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.6M12 17h.01"/></svg></button>
 </div>
 
-<div id="mix" class="glass"><div class="head"><h2>Light mix</h2><button class="reset">Reset</button></div><div class="rows"></div></div>
+<div id="mix" class="glass panel"><div class="head"><h2>Light mix</h2><button class="reset">Reset</button></div><div class="rows"></div></div>
+
+<div id="picture" class="glass panel"><div class="head"><h2>Picture</h2><button class="reset">Reset</button></div><div class="rows"></div></div>
 
 <div id="info" class="glass"><span class="close">✕</span><h2></h2><p></p></div>
 
 <div id="help"><div class="glass">
   <h2>Controls</h2>
   <table>
-    <tr><td>Orbit</td><td>Left drag · Right drag to pan · Wheel to zoom</td></tr>
+    <tr><td>Orbit</td><td>Left drag · Right drag to pan · Wheel to move closer</td></tr>
     <tr><td>Walk</td><td>Drag to look · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or arrows move · <kbd>Shift</kbd> run · <kbd>Space</kbd> jump</td></tr>
     <tr><td>Fly</td><td>Like walking, without walls or gravity · <kbd>E</kbd> or <kbd>Space</kbd> up · <kbd>Q</kbd> down</td></tr>
+    <tr><td>Lens</td><td>Wheel while walking or flying · or the focal length under <kbd>C</kbd> picture</td></tr>
     <tr><td>Touch</td><td>One finger looks (walk) or orbits · stick at bottom left moves</td></tr>
     <tr><td>Select</td><td>Click an object to see its info</td></tr>
-    <tr><td>Keys</td><td><kbd>1</kbd> orbit · <kbd>2</kbd> walk · <kbd>3</kbd> fly · <kbd>R</kbd> reset · <kbd>F</kbd> fullscreen · <kbd>P</kbd> screenshot · <kbd>O</kbd> ambient occlusion · <kbd>L</kbd> light mix</td></tr>
+    <tr><td>Keys</td><td><kbd>1</kbd> orbit · <kbd>2</kbd> walk · <kbd>3</kbd> fly · <kbd>R</kbd> reset · <kbd>F</kbd> fullscreen · <kbd>P</kbd> screenshot · <kbd>O</kbd> ambient occlusion · <kbd>L</kbd> light mix · <kbd>C</kbd> picture</td></tr>
   </table>
 </div></div>
 
@@ -141,7 +146,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing, pmremTexture, positionWorld, positionViewDirection, transformedNormalView, cameraViewMatrix, smoothstep, materialColor, materialEmissive, uniformArray, renderGroup, Loop, int, vec2, getViewPosition } from 'three/tsl';
+import { pass, screenUV, renderOutput, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing, pmremTexture, positionWorld, positionViewDirection, transformedNormalView, cameraViewMatrix, smoothstep, materialColor, materialEmissive, uniformArray, renderGroup, Loop, int, vec2, getViewPosition } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -742,6 +747,38 @@ function probeMaterial(mat, measured, surface = false, sunBaked = false) {
   probeMaterials.set(key, probed);
   return probed;
 }
+/* Lampshades, frosted globes, curtains: the light Cycles measured behind them shines through. Like the
+ * light around a prop, it changes with the normal and follows the light mix. */
+const shineLight = [0, 1, 2, 3].map((k) => {
+  const node = uniform(new THREE.Color(0, 0, 0));
+  return node.onObjectUpdate(({ object }) => object.userData.shine?.[k] ?? node.value);
+});
+const shineThrough = (() => {
+  const [mean, x, y, z] = shineLight.map((node) => vec3(node));
+  return mean.add(x.mul(normalWorld.x), y.mul(normalWorld.y), z.mul(normalWorld.z)).max(mean.mul(0.1));
+})();
+const shiningMaterials = new Map();
+function addShine(o) {
+  const color = o.material?.userData.translucent, holder = o.userData.backLight ? o : o.parent;
+  const values = holder?.userData.backLight;
+  if (!Array.isArray(color) || values?.length !== lightMix.groups.length * 12) return;
+  let mat = shiningMaterials.get(o.material);
+  if (!mat) {
+    mat = o.material.clone();
+    mat.color.multiplyScalar(Math.max(1 - (mat.userData.translucentShare ?? 0), 0));
+    mat.emissiveNode = materialEmissive.add(shineThrough);
+    shiningMaterials.set(o.material, mat);
+  }
+  o.material = mat;
+  const black = () => [0, 1, 2, 3].map(() => new THREE.Color(0, 0, 0));
+  const shine = { layers: layers.map((group) => black().map((c, i) => {
+    c.fromArray(values, lightMix.groups.indexOf(group) * 12 + i * 3);
+    c.r *= color[0]; c.g *= color[1]; c.b *= color[2];
+    return c;
+  })), light: black(), sky: 0 };
+  o.userData.shine = shine.light;
+  probes.push(shine);
+}
 function placeProbes(root) {
   const baked = [], probed = [];
   root.updateMatrixWorld(true);
@@ -843,6 +880,7 @@ gltf.scene.traverse((obj) => {
      * smooths out, rather than noise. */
     /* The renderer only keeps refreshing the values of materials it can see nodes on. Others would
      * keep the light and the sky of their first frame when a slider moves. */
+    if (lightmap) addShine(obj);
     if (obj.material) obj.material.refreshNode = probeLight[0];
     /* Shaders are shared by which values are zero, though the code is the same for these. */
     for (const name of ['roughness', 'metalness', 'specularIntensity']) if (obj.material?.[name] === 0) obj.material[name] = 1e-6;
@@ -1079,11 +1117,16 @@ function buildMixPanel() {
     return row;
   }));
 }
-function toggleMix() {
-  const open = $('mix').style.display !== 'block';
-  $('mix').style.display = open ? 'block' : 'none';
-  $('btn-mix').classList.toggle('active', open);
+/* The panels sit in the same place: opening one closes the other. */
+function openPanel(name, button) {
+  const open = $(name).style.display !== 'block';
+  for (const [panel, its] of [['mix', 'btn-mix'], ['picture', 'btn-picture']]) {
+    const shown = open && panel === name;
+    $(panel).style.display = shown ? 'block' : 'none';
+    $(its).classList.toggle('active', shown);
+  }
 }
+function toggleMix() { openPanel('mix', 'btn-mix'); }
 if (lightMix.groups.length) {
   buildMixPanel();
   $('btn-mix').style.display = 'grid';
@@ -1146,9 +1189,43 @@ const aoDenoised = denoise(aoPass.getTextureNode(), scenePassDepth, scenePassNor
 const sceneWithAO = aoDenoised.r.mul(sceneColor);
 /* Baked light has its occlusion already. */
 let aoOn = config.ao.enabled && !lightmap;
+/* Corrections on top of the finished picture, as in a photo editor. While they are all at zero, the
+ * picture is drawn without this step: exactly the renderer's view transform. */
+const grade = { exposure: 0, contrast: 0, saturation: 0, warmth: 0, sharpen: 0 };
+const gradeGain = uniform(new THREE.Vector3(1, 1, 1)), gradeContrast = uniform(1), gradeSaturation = uniform(1), gradeSharpen = uniform(0);
+const pictureTexel = uniform(new THREE.Vector2(1, 1)).onRenderUpdate((_, self) => self.value.set(1 / scenePass.renderTarget.width, 1 / scenePass.renderTarget.height));
+let graded = '';
+function gradeKind() { return grade.sharpen ? 'sharp' : Object.values(grade).some(Boolean) ? 'plain' : ''; }
+function gradedPicture(color) {
+  const display = (c) => { const lit = vec4(c.rgb.mul(gradeGain), 1); return (viewLut ? viewTransform(lit) : renderOutput(lit)).rgb; };
+  let c = display(color).toVar();
+  if (gradeKind() === 'sharp') {
+    const near = (x, y) => display(sceneColor.sample(screenUV.add(pictureTexel.mul(vec2(x, y)))));
+    const around = near(1, 0).add(near(-1, 0), near(0, 1), near(0, -1)).mul(0.25);
+    /* Limited, so hard edges get no bright rims. */
+    c = c.add(luminance(display(sceneColor).sub(around)).mul(gradeSharpen).clamp(-0.12, 0.12)).clamp(0, 1).toVar();
+  }
+  /* An S curve that keeps black and white where they are. */
+  const middle = 0.45;
+  const low = c.div(middle).max(1e-5).pow(gradeContrast).mul(middle);
+  const high = c.oneMinus().div(1 - middle).max(1e-5).pow(gradeContrast).mul(1 - middle).oneMinus();
+  c = c.lessThan(middle).select(low, high).toVar();
+  return vec4(mix(vec3(luminance(c)), c, gradeSaturation).clamp(0, 1), 1);
+}
+function applyGrade() {
+  const warm = [2 ** (grade.warmth * 0.35), 1, 2 ** (-grade.warmth * 0.5)];
+  const level = 2 ** grade.exposure / (0.2126 * warm[0] + 0.7152 + 0.0722 * warm[2]);
+  gradeGain.value.fromArray(warm).multiplyScalar(level);
+  gradeContrast.value = 2 ** (grade.contrast * 0.8);
+  gradeSaturation.value = 1 + grade.saturation;
+  gradeSharpen.value = grade.sharpen * 2;
+  if (graded !== gradeKind()) applyAO();
+}
 function applyAO() {
-  postProcessing.outputNode = viewTransform(aoOn ? sceneWithAO : sceneColor);
-  postProcessing.outputColorTransform = !viewLut;
+  graded = gradeKind();
+  const color = aoOn ? sceneWithAO : sceneColor;
+  postProcessing.outputNode = graded ? gradedPicture(color) : viewTransform(color);
+  postProcessing.outputColorTransform = !viewLut && !graded;
   postProcessing.needsUpdate = true;
   $('btn-ao').classList.toggle('active', aoOn);
 }
@@ -1348,12 +1425,23 @@ function standOnGround(preferBelow) {
   applyLook();
 }
 
+/* The lens, in millimetres on a 36 mm sensor across the longer side of the camera's frame. */
+const lens = { min: 12, max: 135, home: 0, focal: 0 };
+lens.home = lens.focal = 18 / (Math.tan(THREE.MathUtils.degToRad(home.fov) / 2) * Math.max(home.aspect, 1));
+lens.min = Math.min(lens.min, lens.home);
+lens.max = Math.max(lens.max, lens.home);
+function setLens(focal) {
+  lens.focal = THREE.MathUtils.clamp(focal, lens.min, lens.max);
+  fitFov();
+  showPicture();
+}
+
 /* Keep the camera's horizontal framing when the window is narrower than its frame. */
 function fitFov() {
   const aspect = innerWidth / innerHeight;
+  const half = 18 / (lens.focal * Math.max(home.aspect, 1));
   camera.aspect = aspect;
-  camera.fov = aspect >= home.aspect ? home.fov
-    : THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(home.fov) / 2) * home.aspect / aspect));
+  camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(aspect >= home.aspect ? half : half * home.aspect / aspect));
   /* The camera's lens shift, in orbit only: walking and flying look straight through the middle.
    * A view offset, so it survives the renderer rebuilding the projection. */
   if (mode === 'orbit' && (home.shift[0] || home.shift[1])) {
@@ -1368,9 +1456,39 @@ function fitFov() {
   camera.updateProjectionMatrix();
 }
 
+/* Picture panel: the lens and the corrections. Sliders start in the middle, which changes nothing. */
+const pictureRows = [];
+function pictureRow(label, range, get, set, text) {
+  const row = Object.assign(document.createElement('div'), { className: 'row' });
+  const slider = Object.assign(document.createElement('input'), { type: 'range', ...range, ariaLabel: label });
+  const value = Object.assign(document.createElement('span'), { className: 'value' });
+  slider.oninput = () => { set(+slider.value); show(); };
+  const show = () => { slider.value = get(); value.textContent = text(); };
+  row.append(Object.assign(document.createElement('span'), { className: 'name', textContent: label }), slider, value);
+  pictureRows.push({ row, show });
+}
+function showPicture() { pictureRows.forEach(({ show }) => show()); }
+/* Even steps on the slider are even steps in zoom. */
+pictureRow('Focal length', { min: Math.log(lens.min), max: Math.log(lens.max), step: 0.001 }, () => Math.log(lens.focal), (v) => setLens(Math.exp(v)),
+  () => `${Math.round(lens.focal)} mm · ${Math.round(THREE.MathUtils.radToDeg(2 * Math.atan(18 / lens.focal)))}°`);
+for (const [label, key, least, most] of [['Exposure', 'exposure', -2, 2], ['Contrast', 'contrast', -1, 1], ['Saturation', 'saturation', -1, 1], ['Warmth', 'warmth', -1, 1], ['Sharpen', 'sharpen', 0, 1]]) {
+  pictureRow(label, { min: least, max: most, step: 0.01 }, () => grade[key], (v) => { grade[key] = v; applyGrade(); },
+    () => `${grade[key] > 0 ? '+' : ''}${key === 'exposure' ? grade[key].toFixed(2) : Math.round(grade[key] * 100)}`);
+}
+$('picture').querySelector('.rows').append(...pictureRows.map(({ row }) => row));
+$('picture').querySelector('.reset').onclick = () => { for (const key in grade) grade[key] = 0; applyGrade(); setLens(lens.home); };
+function togglePicture() { openPanel('picture', 'btn-picture'); }
+$('btn-picture').onclick = togglePicture;
+showPicture();
+renderer.domElement.addEventListener('wheel', (e) => {
+  if (mode === 'orbit') return;
+  e.preventDefault();
+  setLens(lens.focal * 2 ** (-Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 100) / 600));
+}, { passive: false });
+
 function resetView() {
   camera.position.copy(home.position);
-  fitFov();
+  setLens(lens.home);
   camera.lookAt(home.target);
   orbit.target.copy(home.target);
   orbit.update();
@@ -1488,6 +1606,7 @@ addEventListener('keydown', (e) => {
     case 'KeyP': screenshot(); break;
     case 'KeyO': toggleAO(); break;
     case 'KeyL': if (lightMix.groups.length) toggleMix(); break;
+    case 'KeyC': togglePicture(); break;
     case 'KeyK': togglePlay(); break;
     case 'KeyH': toggleHelp(); break;
     case 'Digit3': setMode('fly'); break;
@@ -1574,10 +1693,10 @@ function findRoom(from) {
 const plainMaterials = new Map(), pictured = [];
 /* One set of nodes for all of them: materials only share shaders when they share their nodes. */
 const plainColors = {};
-function plainColor(kind) {
-  return plainColors[kind] ??= vec4(materialColor.rgb.mul(
+function plainColor(kind, shines) {
+  return plainColors[kind + shines] ??= vec4(materialColor.rgb.mul(
     kind === 'baked' ? texture(lightmap, uv(1)).rgb : kind === 'surface' ? attribute('roomLight', 'vec3') : vec3(probeLight[0]),
-  ).add(materialEmissive), materialColor.a);
+  ).add(shines ? materialEmissive.add(vec3(shineLight[0])) : materialEmissive), materialColor.a);
 }
 function plainMaterial(o) {
   const mat = o.material, kind = o.geometry.attributes.uv1 ? 'baked' : o.geometry.attributes.roomLight ? 'surface' : o.userData.probe ? 'probe' : null;
@@ -1587,7 +1706,7 @@ function plainMaterial(o) {
   if (!plain) {
     plain = new THREE.NodeMaterial();
     for (const name of ['map', 'color', 'alphaMap', 'alphaTest', 'opacity', 'side', 'emissive', 'emissiveMap', 'emissiveIntensity']) plain[name] = mat[name];
-    plain.colorNode = plainColor(kind);
+    plain.colorNode = plainColor(kind, !!o.userData.shine);
     plain.lights = plain.fog = false;
     plainMaterials.set(key, plain);
   }
