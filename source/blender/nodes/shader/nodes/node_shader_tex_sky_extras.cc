@@ -656,6 +656,8 @@ static bool link_cirrus(GPUMaterial *mat,
                     GPU_kernel_globals(),
                     color);
   }
+  float4 loop = sky_loop(sky, true);
+  loop.z = float(sky.cloud_style);
   return GPU_link(mat,
                   "node_tex_sky_cirrus",
                   co,
@@ -663,8 +665,6 @@ static bool link_cirrus(GPUMaterial *mat,
                   GPU_uniform(light_dir),
                   GPU_uniform(sun),
                   GPU_uniform(shape1),
-  float4 loop = sky_loop(sky, true);
-  loop.z = float(sky.cloud_style);
                   GPU_uniform(shape2),
                   GPU_uniform(offset),
                   GPU_uniform(air),
