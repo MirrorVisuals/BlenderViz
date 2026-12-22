@@ -316,7 +316,7 @@ static ImageKind web_image_bytes(Main *bmain,
 static const bNodeSocket *find_input(const bNode &node, const StringRef name)
 {
   for (const bNodeSocket &socket : node.inputs) {
-    if (name == socket.name) {
+    if (is_socket_named(socket, name)) {
       return &socket;
     }
   }
@@ -359,6 +359,24 @@ static float4 input_color(const bNode &node, const StringRef name, const float4 
     return fallback;
   }
   return float4(socket->default_value_typed<bNodeSocketValueRGBA>()->value);
+}
+
+/** The Normal Map node of a shader; where normal maps are mixed, the one that counts most. */
+static const bNode *normal_map_node(const bNode &shader)
+{
+  const bNode *node = linked_node(find_input(shader, "Normal"));
+  if (node && node->type_legacy == SH_NODE_MIX) {
+    const bNode *maps[2] = {nullptr, nullptr};
+    for (const bNodeSocket &socket : node->inputs) {
+      const bNode *from = linked_node(&socket);
+      if (from && from->type_legacy == SH_NODE_NORMAL_MAP && !(socket.flag & SOCK_UNAVAIL)) {
+        maps[STREQ(socket.name, "B") ? 1 : 0] = from;
+      }
+    }
+    const bool second = maps[1] && (!maps[0] || input_float(*node, "Factor", 0.5f) > 0.5f);
+    node = maps[second ? 1 : 0];
+  }
+  return node && node->type_legacy == SH_NODE_NORMAL_MAP ? node : nullptr;
 }
 
 /** The image of an Image Texture node feeding `name`, if any. */
@@ -546,10 +564,8 @@ static bool shader_inputs(const Material &ma,
     for (const char *name : {"Base Color", "Alpha", "Roughness", "Metallic"}) {
       r_sockets.append(find_input(*shader, name));
     }
-    const bNode *normal_map = linked_node(find_input(*shader, "Normal"));
-    r_sockets.append(normal_map && normal_map->type_legacy == SH_NODE_NORMAL_MAP ?
-                         find_input(*normal_map, "Color") :
-                         nullptr);
+    const bNode *normal_map = normal_map_node(*shader);
+    r_sockets.append(normal_map ? find_input(*normal_map, "Color") : nullptr);
     return true;
   }
   if (shader->type_legacy == SH_NODE_BSDF_DIFFUSE) {
@@ -631,6 +647,7 @@ class SceneExporter {
   Depsgraph *depsgraph_;
   const WebExportParams &params_;
   const Lightmap *lightmap_;
+  const LightGroups &light_groups_;
   GlbBuilder glb_;
   const float4x4 to_gltf_ = axis_conversion();
 
@@ -639,6 +656,8 @@ class SceneExporter {
   Map<std::pair<const Material *, uint64_t>, int> material_part_cache_;
   /** Surfaces with fur on them (hair curves deformed onto them): the fur's material. */
   Map<const Object *, const Material *> fur_;
+  /** Where each object that isn't a copy was written. */
+  Map<const Object *, float4x4> written_;
   /** Keyed by image pointer, with the lowest bit set when the alpha is kept. */
   Map<uintptr_t, int> texture_cache_;
   /** Scattered copies of one mesh, drawn with GPU instancing: mesh index and shadow flag. */
@@ -659,8 +678,9 @@ class SceneExporter {
                 Scene *scene,
                 Depsgraph *depsgraph,
                 const WebExportParams &params,
-                const Lightmap *lightmap)
-      : bmain_(bmain), scene_(scene), depsgraph_(depsgraph), params_(params), lightmap_(lightmap)
+                const Lightmap *lightmap,
+                const LightGroups &light_groups)
+      : bmain_(bmain), scene_(scene), depsgraph_(depsgraph), params_(params), lightmap_(lightmap), light_groups_(light_groups)
   {
   }
 
@@ -862,6 +882,7 @@ class SceneExporter {
     std::shared_ptr<DictionaryValue> node = this->add_node(object, true);
     std::shared_ptr<DictionaryValue> extras = add_extras(*node, object);
     extras->append_bool("castShadow", (light.mode & LA_SHADOW) != 0);
+    extras->append_int("lightGroup", light_groups_.of_lamp(*DEG_get_original(&object)));
 
     if (light.type == LA_AREA) {
       /* Not in glTF: the viewer makes a rectangular area light from these. Luminance is the
@@ -964,6 +985,16 @@ class SceneExporter {
     if (mesh == nullptr || mesh->corner_tris().is_empty()) {
       return;
     }
+    /* Curves and text come twice: as themselves, and once more as the mesh made from them. */
+    if (object.base_flag & BASE_FROM_DUPLI) {
+      const float4x4 *written = written_.lookup_ptr(DEG_get_original(&object));
+      if (written && math::is_equal(*written, object.object_to_world(), 1e-5f)) {
+        return;
+      }
+    }
+    else {
+      written_.add_overwrite(DEG_get_original(&object), object.object_to_world());
+    }
 
     const int mat_count = std::max(BKE_object_material_count_eval(ob_eval), 1);
     Vector<const Material *> materials;
@@ -1016,6 +1047,18 @@ class SceneExporter {
     extras->append_bool("castShadow", cast_shadow);
     if (!light_uvs.is_empty()) {
       extras->append_bool("lightmap", true);
+    }
+    else if (lightmap_) {
+      /* The measured light around it, with the normal in glTF's axes. */
+      if (const Array<float3> *light = lightmap_->prop_light.lookup_ptr(DEG_get_original(&object)))
+      {
+        Array<float3> turned = *light;
+        for (int64_t i = 0; i + 3 < turned.size(); i += 4) {
+          turned[i + 2] = (*light)[i + 3];
+          turned[i + 3] = -(*light)[i + 2];
+        }
+        append_floats(*extras, "propLight", Span<float>(&turned[0].x, turned.size() * 3));
+      }
     }
     mesh_count++;
   }
@@ -1239,6 +1282,22 @@ class SceneExporter {
       std::shared_ptr<DictionaryValue> prim = primitives->append_dict();
       std::shared_ptr<DictionaryValue> attrs = prim->append_dict("attributes");
       attrs->append_int("POSITION", pos_acc);
+      if (const Material *ma = parts[slot].material) {
+        Vector<const bNodeSocket *> sockets;
+        Vector<const bNode *> group_path;
+        if (shader_inputs(*ma, sockets, group_path)) {
+          const Array<float3> colors = bake_position_colors(
+              sockets[0], group_path, out_positions);
+          if (!colors.is_empty()) {
+            attrs->append_int("COLOR_0",
+                              glb_.add_accessor(GlbBuilder::bytes(colors.as_span()),
+                                                GltfComponent::Float,
+                                                count,
+                                                "VEC3",
+                                                GltfTarget::ArrayBuffer));
+          }
+        }
+      }
       attrs->append_int("NORMAL", nor_acc);
       if (uv_acc != -1) {
         attrs->append_int("TEXCOORD_0", uv_acc);
@@ -1369,6 +1428,7 @@ class SceneExporter {
                              const float4 fallback,
                              const char *name,
                              const Span<const bNode *> group_path,
+                             const StringRef uv_source,
                              const AttributeValues *values = nullptr,
                              const std::optional<HairColor> &remap = std::nullopt)
   {
@@ -1397,8 +1457,11 @@ class SceneExporter {
       return r;
     }
     const bNodeSocket *sockets[2] = {color, alpha};
-    const BakedInputs baked = bake_inputs(
-        Span<const bNodeSocket *>(sockets, 2), params_.max_texture_size, group_path, values);
+    const BakedInputs baked = bake_inputs(Span<const bNodeSocket *>(sockets, 2),
+                                          params_.max_texture_size,
+                                          group_path,
+                                          values,
+                                          uv_source);
     BakedField col = std::move(const_cast<BakedField &>(baked.values[0]));
     const BakedField &alp = baked.values[1];
     if (remap) {
@@ -1449,6 +1512,7 @@ class SceneExporter {
                                const float metal_value,
                                const char *name,
                                const Span<const bNode *> group_path,
+                               const StringRef uv_source,
                                const AttributeValues *values = nullptr)
   {
     MetalRoughResult r{rough_value, metal_value};
@@ -1456,8 +1520,11 @@ class SceneExporter {
       return r;
     }
     const bNodeSocket *sockets[2] = {rough, metal};
-    const BakedInputs baked = bake_inputs(
-        Span<const bNodeSocket *>(sockets, 2), params_.max_texture_size, group_path, values);
+    const BakedInputs baked = bake_inputs(Span<const bNodeSocket *>(sockets, 2),
+                                          params_.max_texture_size,
+                                          group_path,
+                                          values,
+                                          uv_source);
     const BakedField &rf = baked.values[0];
     const BakedField &mf = baked.values[1];
     if (baked.size.x == 0) {
@@ -1611,6 +1678,8 @@ class SceneExporter {
     float3 emission(0.0f);
     float transmission = 0.0f;
     float ior = 1.5f;
+    /* How strongly it mirrors: 0.5 is a normal surface, cloth is often far lower. */
+    float specular = 0.5f;
     const bNodeSocket *base_socket = nullptr, *alpha_socket = nullptr;
     const bNodeSocket *rough_socket = nullptr, *metal_socket = nullptr;
     const bNodeSocket *normal_color = nullptr;
@@ -1639,10 +1708,15 @@ class SceneExporter {
         alpha_socket = find_input(*shader, "Alpha");
         rough_socket = find_input(*shader, "Roughness");
         metal_socket = find_input(*shader, "Metallic");
-        const bNode *normal_map = linked_node(find_input(*shader, "Normal"));
-        if (normal_map && normal_map->type_legacy == SH_NODE_NORMAL_MAP) {
-          normal_color = find_input(*normal_map, "Color");
-          normal_strength = input_float(*normal_map, "Strength", 1.0f);
+        specular = input_float(*shader, "Specular IOR Level", specular);
+        if (const bNode *normal_map = normal_map_node(*shader)) {
+          /* Image and strength may come from outside the node group the shader is in. */
+          normal_color = resolve_group_input(find_input(*normal_map, "Color"), group_path);
+          const bNodeSocket *strength = resolve_group_input(find_input(*normal_map, "Strength"),
+                                                            group_path);
+          if (strength && strength->type == SOCK_FLOAT) {
+            normal_strength = strength->default_value_typed<bNodeSocketValueFloat>()->value;
+          }
         }
       }
       else if (shader && shader->type_legacy == SH_NODE_BSDF_DIFFUSE) {
@@ -1679,8 +1753,22 @@ class SceneExporter {
                                       std::string(ma.id.name + 2));
     std::shared_ptr<DictionaryValue> pbr = mat->append_dict("pbrMetallicRoughness");
 
-    const BaseColorResult color = this->base_color(
-        base_socket, alpha_socket, base, ma.id.name + 2, group_path, values, hair);
+    /* A colour that depends on the place on the object sits in the vertices. */
+    const std::string uv_source = ma.nodetree ? material_uv_source(*ma.nodetree) : "";
+    const float3 anywhere(0.0f);
+    const bool in_vertices =
+        !hair &&
+        !bake_position_colors(base_socket, group_path, Span<float3>(&anywhere, 1)).is_empty();
+    const BaseColorResult color = in_vertices ?
+                                      BaseColorResult{float4(1.0f, 1.0f, 1.0f, base.w)} :
+                                      this->base_color(base_socket,
+                                                       alpha_socket,
+                                                       base,
+                                                       ma.id.name + 2,
+                                                       group_path,
+                                                       uv_source,
+                                                       values,
+                                                       hair);
     base = color.factor;
     const bool alpha_from_image = color.alpha_texture;
     append_floats(*pbr, "baseColorFactor", Span<float>(&base.x, 4));
@@ -1694,6 +1782,7 @@ class SceneExporter {
                                                   std::clamp(metallic, 0.0f, 1.0f),
                                                   ma.id.name + 2,
                                                   group_path,
+                                                  uv_source,
                                                   values);
     if (mr.texture != -1) {
       /* The texture holds the values, the factors only scale them. */
@@ -1706,7 +1795,7 @@ class SceneExporter {
       pbr->append_double("roughnessFactor", std::clamp(mr.roughness, 0.0f, 1.0f));
     }
 
-    if (normal_color) {
+    if (normal_color && normal_strength > 0.0f) {
       const bNodeLink *link = resolve_link(normal_color);
       const bNode *image_node = (link && link->fromnode->type_legacy == SH_NODE_TEX_IMAGE) ?
                                     link->fromnode :
@@ -1745,6 +1834,10 @@ class SceneExporter {
       if (peak > 1.0f) {
         extension("KHR_materials_emissive_strength")->append_double("emissiveStrength", peak);
       }
+    }
+    if (transmission <= 0.0f && std::abs(specular - 0.5f) > 0.02f) {
+      extension("KHR_materials_specular")
+          ->append_double("specularFactor", std::clamp(specular * 2.0f, 0.0f, 1.0f));
     }
     if (transmission > 0.0f) {
       extension("KHR_materials_transmission")->append_double("transmissionFactor", transmission);
@@ -2043,16 +2136,19 @@ bool export_web(bContext *C, const WebExportParams &params)
   BKE_scene_graph_update_tagged(depsgraph, bmain);
 
   /* Baked lighting first: it needs the evaluated meshes the export will write. */
+  LightGroups light_groups;
+  find_light_groups(*scene, *view_layer, depsgraph, light_groups);
   Lightmap lightmap;
-  const bool baked = params.bake_lighting &&
-                     bake_lightmap(bmain, scene, view_layer, depsgraph, params, lightmap);
+  const bool baked =
+      params.bake_lighting &&
+      bake_lightmap(bmain, scene, view_layer, depsgraph, params, light_groups, lightmap);
   if (params.bake_lighting) {
     /* The bake added and removed a temporary object. */
     DEG_graph_relations_update(depsgraph);
     BKE_scene_graph_update_tagged(depsgraph, bmain);
   }
 
-  SceneExporter exporter(bmain, scene, depsgraph, params, baked ? &lightmap : nullptr);
+  SceneExporter exporter(bmain, scene, depsgraph, params, baked ? &lightmap : nullptr, light_groups);
   const Vector<uint8_t> glb = exporter.export_scene();
 
   /* File names next to the page. */
@@ -2161,16 +2257,29 @@ bool export_web(bContext *C, const WebExportParams &params)
     }
   }
 
-  if (baked) {
-    Vector<uint8_t> lightmap_data;
-    if (save_ibuf(lightmap.ibuf, ImageKind::Hdr, lightmap_data) == ImageKind::Hdr) {
-      std::shared_ptr<DictionaryValue> lightmap_cfg = config->append_dict("lightmap");
-      lightmap_cfg->append_str("format", "hdr");
-      lightmap_cfg->append_str("image",
-                               params.single_file ?
-                                   "data:image/vnd.radiance;base64," + base64_encode(lightmap_data) :
-                                   write_side_file("_lightmap.hdr", lightmap_data));
+  {
+    /* The page's light mixer: a slider per group, for its lamps and its baked light. */
+    std::shared_ptr<DictionaryValue> mix = config->append_dict("lightMix");
+    mix->append_bool("baked", baked);
+    mix->append_int("world", light_groups.world);
+    mix->append_int("glow", light_groups.glow);
+    std::shared_ptr<ArrayValue> groups = mix->append_array("groups");
+    for (const int i : light_groups.groups.index_range()) {
+      const LightGroups::Group &group = light_groups.groups[i];
+      std::shared_ptr<DictionaryValue> group_cfg = groups->append_dict();
+      group_cfg->append_str("name", group.name);
+      append_floats(*group_cfg, "gain", Span<float>(&group.gain.x, 3));
+      Vector<uint8_t> data;
+      if (baked && group.ibuf && save_ibuf(group.ibuf, ImageKind::Hdr, data) == ImageKind::Hdr) {
+        const std::string suffix = "_light_" + std::to_string(i + 1) + ".hdr";
+        group_cfg->append_str("image",
+                              params.single_file ?
+                                  "data:image/vnd.radiance;base64," + base64_encode(data) :
+                                  write_side_file(suffix.c_str(), data));
+      }
     }
+  }
+  if (baked) {
     BKE_reportf(params.reports,
                 RPT_INFO,
                 "Web Export: baked the light on %d surfaces in %.0f s",

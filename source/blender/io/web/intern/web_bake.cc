@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 
 #include "BKE_colorband.hh"
@@ -21,6 +22,7 @@
 #include "BLI_listbase.hh"
 #include "BLI_listbase_iterator.hh"
 #include "BLI_math_color_c.hh"
+#include "BLI_math_euler.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_string.hh"
@@ -58,15 +60,22 @@ UvTransform UvTransform::inverted() const
 /** \name Graph helpers
  * \{ */
 
+bool is_socket_named(const bNodeSocket &socket, const StringRef name)
+{
+  const StringRef own = socket.name;
+  return own == name || (name == "Fac" && own == "Factor") ||
+         (name == "Bright" && own == "Brightness");
+}
+
 static const bNodeSocket *socket_by_name(const ListBaseT<bNodeSocket> &sockets, const StringRef name)
 {
   for (const bNodeSocket &socket : sockets) {
-    if (name == socket.name && !(socket.flag & SOCK_UNAVAIL)) {
+    if (is_socket_named(socket, name) && !(socket.flag & SOCK_UNAVAIL)) {
       return &socket;
     }
   }
   for (const bNodeSocket &socket : sockets) {
-    if (name == socket.name) {
+    if (is_socket_named(socket, name)) {
       return &socket;
     }
   }
@@ -195,6 +204,44 @@ UvTransform image_node_uv_transform(const bNode &image_node)
   return total;
 }
 
+/** Which coordinates an Image Texture node uses, looking through Mapping nodes. */
+struct ImageCoordinates {
+  /** Attribute or UV map; empty for the active UV map. */
+  std::string name;
+  /** Not a UV map at all: Generated, Object, Window... */
+  bool projected = false;
+};
+
+static ImageCoordinates image_node_coordinates(const bNode &image_node)
+{
+  ImageCoordinates r;
+  const bNodeLink *link = feeding_link(socket_by_name(image_node.inputs, "Vector"));
+  for (int hops = 0; link && hops < 16; hops++) {
+    const bNode &from = *link->fromnode;
+    if (from.type_legacy == SH_NODE_MAPPING) {
+      link = feeding_link(socket_by_name(from.inputs, "Vector"));
+      continue;
+    }
+    if (from.type_legacy == SH_NODE_ATTRIBUTE && from.storage) {
+      const NodeShaderAttribute &data = *static_cast<const NodeShaderAttribute *>(from.storage);
+      if (data.type == SHD_ATTRIBUTE_GEOMETRY) {
+        r.name = data.name;
+      }
+    }
+    else if (from.type_legacy == SH_NODE_UVMAP && from.storage) {
+      r.name = static_cast<const NodeShaderUVMap *>(from.storage)->uv_map;
+    }
+    else if (from.type_legacy == SH_NODE_TEX_COORD) {
+      r.projected = !STREQ(link->fromsock->name, "UV");
+    }
+    else if (from.type_legacy == SH_NODE_NEW_GEOMETRY) {
+      r.projected = true;
+    }
+    break;
+  }
+  return r;
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -273,6 +320,37 @@ class ImageSampler {
     const float4 b = math::interpolate(texel(ix, iy + 1), texel(ix + 1, iy + 1), tx);
     return math::interpolate(a, b, ty);
   }
+
+  /** The average over a parallelogram around `uv`, for texels wider than the image's own. */
+  float4 sample_area(const float2 uv, const float2x2 &extent, const int steps) const
+  {
+    if (steps <= 1) {
+      return this->sample(uv);
+    }
+    float4 sum(0.0f);
+    for (int y = 0; y < steps; y++) {
+      for (int x = 0; x < steps; x++) {
+        const float2 at((x + 0.5f) / steps - 0.5f, (y + 0.5f) / steps - 0.5f);
+        sum += this->sample(uv + extent * at);
+      }
+    }
+    return sum / float(steps * steps);
+  }
+
+  /** The whole image's average colour. */
+  float4 average() const
+  {
+    const int step_x = std::max(ibuf_->x / 256, 1), step_y = std::max(ibuf_->y / 256, 1);
+    float4 sum(0.0f);
+    int64_t num = 0;
+    for (int y = step_y / 2; y < ibuf_->y; y += step_y) {
+      for (int x = step_x / 2; x < ibuf_->x; x += step_x) {
+        sum += this->texel(x, y);
+        num++;
+      }
+    }
+    return num ? sum / float(num) : float4(0.5f, 0.5f, 0.5f, 1.0f);
+  }
 };
 
 /** \} */
@@ -296,12 +374,25 @@ class Evaluator {
     Image *image;
     UvTransform transform;
     int64_t pixels;
+    int2 size;
+    /** On other coordinates than the texture being baked. */
+    bool elsewhere;
   };
   Vector<FoundImage> images;
+  /** The coordinates the mesh is exported with (an attribute or UV map); empty: the active map. */
+  std::string uv_source;
+  /** Images on other coordinates can't line up with the texture: they give their average. */
+  bool average_elsewhere = false;
 
   /* Grid, once collected. */
   int64_t count = 0;
   Array<float2> mesh_uv;
+  /** What one texel of the grid covers in mesh UVs. */
+  float2x2 mesh_uv_texel = float2x2::zero();
+
+  /** The points in the object's own space, when evaluating on a mesh instead of a grid. */
+  Span<float3> positions;
+  bool used_positions = false;
 
   const AttributeValues *attributes = nullptr;
   /** Values carry which images (bits, by index into `traced`) feed them. */
@@ -414,6 +505,14 @@ class Evaluator {
   }
 
  private:
+  /** Only when certain: a UV map named one way here and another there may be the same one. */
+  bool is_elsewhere(const bNode &image_node) const
+  {
+    const ImageCoordinates coordinates = image_node_coordinates(image_node);
+    return coordinates.projected || (!uv_source.empty() && !coordinates.name.empty() &&
+                                     coordinates.name != uv_source);
+  }
+
   Field image_output(const bNode &node, const bNodeSocket &socket)
   {
     Image *image = reinterpret_cast<Image *>(node.id);
@@ -435,7 +534,11 @@ class Evaluator {
       ImageSampler sampler(image);
       if (sampler.valid()) {
         const int2 size = sampler.size();
-        images.append({image, transform, int64_t(size.x) * size.y});
+        images.append({image,
+                       transform,
+                       int64_t(size.x) * size.y,
+                       size,
+                       this->is_elsewhere(node)});
       }
       return constant(float4(0.5f, 0.5f, 0.5f, 1.0f));
     }
@@ -443,11 +546,20 @@ class Evaluator {
     if (!sampler.valid()) {
       return constant(float4(1.0f, 0.0f, 1.0f, 1.0f));
     }
+    if (average_elsewhere && this->is_elsewhere(node)) {
+      const float4 c = sampler.average();
+      return constant(alpha ? float4(c.w, c.w, c.w, 1.0f) : float4(c.x, c.y, c.z, 1.0f));
+    }
+    const float2x2 extent = transform.matrix * mesh_uv_texel;
+    const float2 image_size(sampler.size());
+    const float covered = std::max(math::length(extent[0] * image_size),
+                                   math::length(extent[1] * image_size));
+    const int steps = covered > 1.5f ? std::min(int(std::ceil(covered)), 8) : 1;
     Field r;
     r.pixels.reinitialize(count);
     threading::parallel_for(IndexRange(count), 4096, [&](const IndexRange range) {
       for (const int64_t i : range) {
-        const float4 c = sampler.sample(transform.apply(mesh_uv[i]));
+        const float4 c = sampler.sample_area(transform.apply(mesh_uv[i]), extent, steps);
         r.pixels[i] = alpha ? float4(c.w, c.w, c.w, 1.0f) : float4(c.x, c.y, c.z, 1.0f);
       }
     });
@@ -870,13 +982,55 @@ class Evaluator {
         if (v == nullptr) {
           return constant(grey);
         }
-        if (STREQ(socket.name, "Fac")) {
+        if (is_socket_named(socket, "Fac")) {
           return constant(float4((v->x + v->y + v->z) / 3.0f));
         }
         if (STREQ(socket.name, "Alpha")) {
           return constant(float4(v->w));
         }
         return constant(float4(v->x, v->y, v->z, 1.0f));
+      }
+      case SH_NODE_TEX_COORD: {
+        const bool generated = STREQ(socket.name, "Generated");
+        if (positions.is_empty() || !(generated || STREQ(socket.name, "Object")) || node.id) {
+          return constant(grey);
+        }
+        used_positions = true;
+        float3 min(FLT_MAX), max(-FLT_MAX);
+        for (const float3 &p : positions) {
+          math::min_max(p, min, max);
+        }
+        const float3 size = math::max(max - min, float3(1e-8f));
+        Field r;
+        r.pixels.reinitialize(count);
+        for (const int64_t i : positions.index_range()) {
+          r.pixels[i] = float4(generated ? (positions[i] - min) / size : positions[i], 1.0f);
+        }
+        return r;
+      }
+      case SH_NODE_MAPPING: {
+        if (positions.is_empty() || node.custom1 != NODE_MAPPING_TYPE_POINT) {
+          return constant(grey);
+        }
+        const Field vector = this->input(node, "Vector");
+        const Field loc = this->input(node, "Location");
+        const Field rot = this->input(node, "Rotation");
+        const Field scale = this->input(node, "Scale");
+        return map(
+            [](const float4 v, const float4 l, const float4 r, const float4 s) {
+              const float3x3 turn = math::from_rotation<float3x3>(
+                  math::EulerXYZ(r.x, r.y, r.z));
+              return float4(turn * (v.xyz() * s.xyz()) + l.xyz(), 1.0f);
+            },
+            vector,
+            loc,
+            rot,
+            scale);
+      }
+      case SH_NODE_SEPXYZ: {
+        const int axis = std::min(output_index(node, socket), 2);
+        return map([axis](const float4 v) { return float4(v[axis]); },
+                   this->input(node, "Vector"));
       }
       default:
         /* Depends on more than the UV (noise, geometry, light paths, randomness): neutral. */
@@ -886,6 +1040,45 @@ class Evaluator {
 };
 
 /** \} */
+
+Array<float3> bake_position_colors(const bNodeSocket *socket,
+                                   const Span<const bNode *> group_path,
+                                   const Span<float3> positions)
+{
+  if (socket == nullptr || positions.is_empty() || feeding_link(socket) == nullptr) {
+    return {};
+  }
+  Evaluator eval;
+  eval.set_group_path(group_path);
+  eval.positions = positions;
+  eval.count = positions.size();
+  const BakedField f = eval.input(socket);
+  if (!eval.used_positions || !eval.images.is_empty() || f.is_constant()) {
+    return {};
+  }
+  Array<float3> colors(positions.size());
+  for (const int64_t i : colors.index_range()) {
+    colors[i] = math::clamp(f.pixels[i].xyz(), 0.0f, 1.0f);
+  }
+  return colors;
+}
+
+const bNodeSocket *resolve_group_input(const bNodeSocket *socket,
+                                       Span<const bNode *> group_path)
+{
+  while (const bNodeLink *link = feeding_link(socket)) {
+    if (link->fromnode->type_legacy == NODE_REROUTE) {
+      socket = input_at(*link->fromnode, 0);
+      continue;
+    }
+    if (link->fromnode->type_legacy != NODE_GROUP_INPUT || group_path.is_empty()) {
+      break;
+    }
+    socket = socket_by_identifier(group_path.last()->inputs, link->fromsock->identifier);
+    group_path = group_path.drop_back(1);
+  }
+  return socket;
+}
 
 TracedInputs trace_inputs(const Span<const bNodeSocket *> sockets,
                           const Span<const bNode *> group_path,
@@ -960,26 +1153,7 @@ std::string material_uv_source(const bNodeTree &tree)
     if (node.type_legacy != SH_NODE_TEX_IMAGE || node.id == nullptr) {
       return;
     }
-    std::string name;
-    const bNodeLink *link = feeding_link(socket_by_name(node.inputs, "Vector"));
-    for (int hops = 0; link && hops < 16; hops++) {
-      const bNode &from = *link->fromnode;
-      if (from.type_legacy == SH_NODE_MAPPING) {
-        link = feeding_link(socket_by_name(from.inputs, "Vector"));
-        continue;
-      }
-      if (from.type_legacy == SH_NODE_ATTRIBUTE && from.storage) {
-        const NodeShaderAttribute &data = *static_cast<const NodeShaderAttribute *>(from.storage);
-        if (data.type == SHD_ATTRIBUTE_GEOMETRY) {
-          name = data.name;
-        }
-      }
-      else if (from.type_legacy == SH_NODE_UVMAP && from.storage) {
-        name = static_cast<const NodeShaderUVMap *>(from.storage)->uv_map;
-      }
-      break;
-    }
-    votes.lookup_or_add(name, 0)++;
+    votes.lookup_or_add(image_node_coordinates(node).name, 0)++;
     total++;
   });
   for (const auto item : votes.items()) {
@@ -990,13 +1164,38 @@ std::string material_uv_source(const bNodeTree &tree)
   return {};
 }
 
+/**
+ * The scale at which images repeating at these scales all repeat as well: 1 for 2 and 3. The
+ * smallest one when they don't share any.
+ */
+static float common_scale(const Span<float> scales)
+{
+  float smallest = FLT_MAX;
+  for (const float scale : scales) {
+    smallest = std::min(smallest, std::abs(scale));
+  }
+  for (int part = 1; part <= 5; part++) {
+    const float common = smallest / float(part);
+    if (std::all_of(scales.begin(), scales.end(), [&](const float scale) {
+          const float times = std::abs(scale) / common;
+          return std::abs(times - std::round(times)) < 1e-3f * times;
+        }))
+    {
+      return common;
+    }
+  }
+  return smallest;
+}
+
 BakedInputs bake_inputs(const Span<const bNodeSocket *> sockets,
                         const int max_size,
                         const Span<const bNode *> group_path,
-                        const AttributeValues *attributes)
+                        const AttributeValues *attributes,
+                        const StringRef uv_source)
 {
   BakedInputs result;
   Evaluator eval;
+  eval.uv_source = uv_source;
   eval.attributes = attributes;
   eval.set_group_path(group_path);
   eval.collect = true;
@@ -1019,26 +1218,69 @@ BakedInputs bake_inputs(const Span<const bNodeSocket *> sockets,
     return result;
   }
 
-  /* The grid follows the largest image. */
-  const Evaluator::FoundImage *main = &eval.images[0];
-  for (const Evaluator::FoundImage &found : eval.images) {
-    if (found.pixels > main->pixels) {
-      main = &found;
+  /* Images on the mesh's own coordinates decide, when there are any. */
+  Vector<const Evaluator::FoundImage *> found;
+  for (const Evaluator::FoundImage &image : eval.images) {
+    if (!image.elsewhere) {
+      found.append(&image);
     }
   }
-  int2 size;
-  {
-    ImageSampler sampler(main->image);
-    size = sampler.size();
+  eval.average_elsewhere = !found.is_empty();
+  if (found.is_empty()) {
+    for (const Evaluator::FoundImage &image : eval.images) {
+      found.append(&image);
+    }
+  }
+
+  /* The grid follows the largest image. */
+  const Evaluator::FoundImage *main = found[0];
+  bool same_transform = true, only_scaled = true;
+  for (const Evaluator::FoundImage *image : found) {
+    if (image->pixels > main->pixels) {
+      main = image;
+    }
+  }
+  for (const Evaluator::FoundImage *image : found) {
+    const float2x2 &m = image->transform.matrix;
+    same_transform &= math::is_equal(m, main->transform.matrix, 1e-5f);
+    only_scaled &= std::abs(m[0][1]) < 1e-5f && std::abs(m[1][0]) < 1e-5f &&
+                   std::abs(m[0][0]) > 1e-5f && std::abs(m[1][1]) > 1e-5f;
+  }
+  int2 size = main->size;
+  UvTransform grid = main->transform;
+  int longest = std::max(size.x, size.y);
+  if (!same_transform && only_scaled) {
+    /* Images at different scales: the texture has to hold a stretch after which all of them
+     * repeat, or the coarser ones are cut off and shown too large. */
+    Vector<float> scales_x, scales_y;
+    for (const Evaluator::FoundImage *image : found) {
+      scales_x.append(image->transform.matrix[0][0]);
+      scales_y.append(image->transform.matrix[1][1]);
+    }
+    const float2 scale(common_scale(scales_x), common_scale(scales_y));
+    grid = {};
+    grid.matrix[0][0] = scale.x;
+    grid.matrix[1][1] = scale.y;
+    float2 wanted(1.0f);
+    for (const int64_t i : found.index_range()) {
+      const float2 times(std::abs(scales_x[i]) / scale.x, std::abs(scales_y[i]) / scale.y);
+      wanted = math::max(wanted, float2(found[i]->size) * times);
+      longest = std::max({longest, found[i]->size.x, found[i]->size.y});
+    }
+    const float fit = std::min(1.0f, float(longest) / std::max(wanted.x, wanted.y));
+    size = math::max(int2(wanted * fit + 0.5f), int2(1));
   }
   if (max_size > 0 && std::max(size.x, size.y) > max_size) {
     const float scale = float(max_size) / float(std::max(size.x, size.y));
     size = math::max(int2(float2(size) * scale + 0.5f), int2(1));
   }
   result.size = size;
-  result.uv_transform = main->transform;
+  result.uv_transform = grid;
 
-  const UvTransform to_mesh = main->transform.inverted();
+  const UvTransform to_mesh = grid.inverted();
+  eval.mesh_uv_texel = to_mesh.matrix;
+  eval.mesh_uv_texel[0] /= float(size.x);
+  eval.mesh_uv_texel[1] /= float(size.y);
   eval.collect = false;
   eval.count = int64_t(size.x) * size.y;
   eval.mesh_uv.reinitialize(eval.count);

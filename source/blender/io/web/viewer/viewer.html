@@ -47,6 +47,18 @@
   #info h2 { margin: 0 0 6px; font-size: 14px; }
   #info p { margin: 0; font-size: 13px; color: var(--fg-dim); white-space: pre-wrap; }
   #info .close { position: absolute; top: 8px; right: 10px; cursor: pointer; color: var(--fg-dim); }
+  #mix { position: fixed; top: 70px; left: 16px; width: 330px; max-width: calc(100vw - 32px); max-height: calc(100vh - 170px); overflow-y: auto; padding: 14px 16px; display: none; }
+  #mix .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  #mix h2 { margin: 0; font-size: 14px; }
+  #mix .reset { all: unset; cursor: pointer; font-size: 12px; color: var(--fg-dim); padding: 4px 8px; border-radius: 6px; }
+  #mix .reset:hover { background: var(--bg-hover); color: var(--fg); }
+  #mix .row { display: grid; grid-template-columns: 18px 1fr 26px 110px 42px; gap: 8px; align-items: center; min-height: 34px; font-size: 13px; }
+  #mix .row.off .name, #mix .row.off .value { color: var(--fg-dim); }
+  #mix .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #mix .value { text-align: right; font-size: 12px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+  #mix input { accent-color: var(--accent); margin: 0; min-width: 0; }
+  #mix input[type=range] { width: 100%; }
+  #mix input[type=color] { width: 26px; height: 20px; padding: 0; border: 1px solid rgba(255,255,255,0.25); border-radius: 5px; background: none; cursor: pointer; }
   #help { position: fixed; inset: 0; display: none; place-items: center; background: rgba(0,0,0,0.4); }
   #help .glass { padding: 20px 24px; min-width: 300px; }
   #help h2 { margin: 0 0 12px; font-size: 16px; }
@@ -77,12 +89,15 @@
   <div class="sep"></div>
   <button id="btn-play" data-tip="Play / pause animation (K)" style="display:none"><svg viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></svg></button>
   <button id="btn-reset" data-tip="Reset view (R)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4"/></svg></button>
+  <button id="btn-mix" data-tip="Light mix (L)" style="display:none"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.1 1 1.8h5c0-.7.4-1.3 1-1.8A6 6 0 0 0 12 3z"/></svg></button>
   <button id="btn-shadows" class="active" data-tip="Shadows"><svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="4"/><path d="M13 20h8M15 16h6"/></svg></button>
   <button id="btn-ao" class="active" data-tip="Ambient occlusion (O)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor"/></svg></button>
   <button id="btn-shot" data-tip="Screenshot (P)"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><circle cx="12" cy="13.5" r="3.5"/><path d="M8 7l2-3h4l2 3"/></svg></button>
   <button id="btn-full" data-tip="Fullscreen (F)"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
   <button id="btn-help" data-tip="Controls (H)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.6M12 17h.01"/></svg></button>
 </div>
+
+<div id="mix" class="glass"><div class="head"><h2>Light mix</h2><button class="reset">Reset</button></div><div class="rows"></div></div>
 
 <div id="info" class="glass"><span class="close">✕</span><h2></h2><p></p></div>
 
@@ -94,7 +109,7 @@
     <tr><td>Fly</td><td>Like walking, without walls or gravity · <kbd>E</kbd> or <kbd>Space</kbd> up · <kbd>Q</kbd> down</td></tr>
     <tr><td>Touch</td><td>One finger looks (walk) or orbits · stick at bottom left moves</td></tr>
     <tr><td>Select</td><td>Click an object to see its info</td></tr>
-    <tr><td>Keys</td><td><kbd>1</kbd> orbit · <kbd>2</kbd> walk · <kbd>3</kbd> fly · <kbd>R</kbd> reset · <kbd>F</kbd> fullscreen · <kbd>P</kbd> screenshot · <kbd>O</kbd> ambient occlusion</td></tr>
+    <tr><td>Keys</td><td><kbd>1</kbd> orbit · <kbd>2</kbd> walk · <kbd>3</kbd> fly · <kbd>R</kbd> reset · <kbd>F</kbd> fullscreen · <kbd>P</kbd> screenshot · <kbd>O</kbd> ambient occlusion · <kbd>L</kbd> light mix</td></tr>
   </table>
 </div></div>
 
@@ -121,7 +136,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, luminance, uniform, texture3D, mix } from 'three/tsl';
+import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, luminance, uniform, texture3D, mix, transformedNormalWorld } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -251,14 +266,38 @@ if (config.world.sun) {
  * Large still surfaces come with a second UV set into one lightmap that Cycles baked: the light a
  * white surface there sends back (sun, lamps, sky, every bounce). They show their colour times that
  * light; lamps, the sun and the sky only add their reflections on them. */
-const lightmap = config.lightmap ? await new RGBELoader().loadAsync(config.lightmap.image) : null;
-if (lightmap) {
-  lightmap.flipY = false;
-  lightmap.colorSpace = THREE.LinearSRGBColorSpace;
-  lightmap.minFilter = lightmap.magFilter = THREE.LinearFilter;
-  lightmap.generateMipmaps = false;
-  lightmap.needsUpdate = true;
+/* Light adds up, so every light group is baked on its own and the page can mix them: each layer
+ * times its slider, summed into the one texture the surfaces read. Its alpha keeps how much sky a
+ * spot sees, which the sliders don't change. */
+const lightMix = config.lightMix ?? { baked: false, world: -1, glow: -1, groups: [] };
+if (config.lightmap?.image) {
+  lightMix.groups = [{ name: 'Light', gain: [1, 1, 1], image: config.lightmap.image }];
+  lightMix.world = lightMix.glow = 0;
 }
+for (const group of lightMix.groups) {
+  group.color = uniform(new THREE.Color(1, 1, 1));
+  group.layer = group.image ? await new RGBELoader().loadAsync(group.image) : null;
+  if (!group.layer) continue;
+  group.layer.flipY = false;
+  group.layer.colorSpace = THREE.LinearSRGBColorSpace;
+  group.layer.minFilter = group.layer.magFilter = THREE.LinearFilter;
+  group.layer.generateMipmaps = false;
+  group.layer.needsUpdate = true;
+}
+const layers = lightMix.groups.filter((group) => group.layer);
+let mixTarget = null, mixQuad = null;
+if (layers.length) {
+  const { width, height } = layers[0].layer.image;
+  mixTarget = new THREE.RenderTarget(width, height, { type: THREE.HalfFloatType, depthBuffer: false, generateMipmaps: false });
+  mixTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
+  const material = new THREE.NodeMaterial();
+  const sky = lightMix.groups[lightMix.world]?.layer;
+  material.fragmentNode = vec4(
+    layers.map((group) => texture(group.layer, uv()).rgb.mul(group.color)).reduce((a, b) => a.add(b)),
+    sky ? luminance(texture(sky, uv()).rgb) : 0);
+  mixQuad = new THREE.QuadMesh(material);
+}
+const lightmap = mixTarget?.texture ?? null;
 /* The world's mean radiance: what the baked light of a spot open to the whole sky would be. Baked
  * light below it means the spot sees less sky, so it reflects less of it too. */
 const skyRadiance = uniform(1);
@@ -285,15 +324,14 @@ function bakedMaterial(mat) {
   if (baked) return baked;
   baked = new (mat.isMeshPhysicalMaterial ? THREE.MeshPhysicalNodeMaterial : THREE.MeshStandardNodeMaterial)();
   for (const key in mat) baked[key] = mat[key];
-  const light = texture(lightmap, uv(1)).rgb;
+  const baked4 = texture(lightmap, uv(1));
   const setupModel = baked.setupLightingModel.bind(baked);
   baked.setupLightingModel = (builder) => {
     const model = setupModel(builder);
     const base = Object.getPrototypeOf(model);
-    const specularOnly = (input) => ({ ...input, reflectedLight: { ...input.reflectedLight, directDiffuse: vec3(0).toVar() } });
     model.direct = function (input, b) { base.direct.call(this, specularOnly(input), b); };
     model.directRectArea = function (input, b) { base.directRectArea.call(this, specularOnly(input), b); };
-    roomLighting(model, base, light);
+    roomLighting(model, base, baked4.rgb, baked4.a);
     return model;
   };
   /* Shaders are shared by material settings; this one's lighting differs. */
@@ -306,15 +344,19 @@ function bakedMaterial(mat) {
 /* Indoors, what a surface reflects is mostly the room around it, lit as brightly as the baked light
  * says, not the sky: the sky only shows in reflections where the spot is as bright as open air. */
 const roomAlbedo = 0.5;
-function roomLighting(model, base, light) {
-  const share = luminance(light).div(skyRadiance).clamp(0, 1), openness = share.mul(share);
+const specularOnly = (input) => ({ ...input, reflectedLight: { ...input.reflectedLight, directDiffuse: vec3(0).toVar() } });
+function roomLighting(model, base, light, sky) {
+  const share = sky.div(skyRadiance).clamp(0, 1), openness = share.mul(share);
   model.indirectSpecular = function (b) {
-    const ctx = b.context, radiance = ctx.radiance, ibl = ctx.iblIrradiance;
+    const ctx = b.context, radiance = ctx.radiance, ibl = ctx.iblIrradiance, reflected = ctx.reflectedLight;
+    /* The base adds a diffuse share of its own here, which the baked light already holds. */
+    ctx.reflectedLight = { ...reflected, indirectDiffuse: vec3(0).toVar() };
     ctx.radiance = mix(light.mul(roomAlbedo), radiance, openness);
     ctx.iblIrradiance = mix(light.mul(Math.PI * roomAlbedo), ibl, openness);
     base.indirectSpecular.call(this, b);
     ctx.radiance = radiance;
     ctx.iblIrradiance = ibl;
+    ctx.reflectedLight = reflected;
   };
   model.indirectDiffuse = function (b) { b.context.reflectedLight.indirectDiffuse.addAssign(diffuseColor.rgb.mul(light)); };
 }
@@ -323,21 +365,41 @@ function roomLighting(model, base, light) {
  * a probe at their centre looks out in 14 directions and averages what the baked surfaces it
  * meets send back (open directions, through windows, see the sky). */
 const probeMaterials = new Map();
-const probeLight = uniform(new THREE.Color(1, 1, 1)).onObjectUpdate(({ object }) => object.userData.probe ?? probeLight.value);
-function probeMaterial(mat) {
-  let probed = probeMaterials.get(mat);
+const probes = [];
+const probeSky = uniform(0).onObjectUpdate(({ object }) => object.userData.probeSky ?? 0);
+/* The mean light, then its change with the X, Y and Z of the normal. */
+const probeLight = [0, 1, 2, 3].map((k) => {
+  const node = uniform(new THREE.Color(k ? 0 : 1, k ? 0 : 1, k ? 0 : 1));
+  return node.onObjectUpdate(({ object }) => object.userData.probe?.[k] ?? node.value);
+});
+/* `measured`: Cycles measured the light around the prop, all of it except direct sunlight. */
+function probeMaterial(mat, measured) {
+  const key = `${mat.uuid}:${measured}`;
+  let probed = probeMaterials.get(key);
   if (probed) return probed;
   probed = new (mat.isMeshPhysicalMaterial ? THREE.MeshPhysicalNodeMaterial : THREE.MeshStandardNodeMaterial)();
   for (const key in mat) probed[key] = mat[key];
   const setupModel = probed.setupLightingModel.bind(probed);
   probed.setupLightingModel = (builder) => {
     const model = setupModel(builder);
-    roomLighting(model, Object.getPrototypeOf(model), vec3(probeLight));
+    const base = Object.getPrototypeOf(model);
+    const [mean, x, y, z] = probeLight.map((node) => vec3(node));
+    const n = transformedNormalWorld;
+    const light = measured ? mean.add(x.mul(n.x), y.mul(n.y), z.mul(n.z)).max(mean.mul(0.1)) : mean;
+    if (measured) {
+      const sun = (input) => { const l = input.lightNode?.light; return l?.isDirectionalLight && l.name !== 'World Sun'; };
+      model.direct = function (input, b) { base.direct.call(this, sun(input) ? input : specularOnly(input), b); };
+      model.directRectArea = function (input, b) { base.directRectArea.call(this, specularOnly(input), b); };
+    }
+    roomLighting(model, base, light, probeSky);
     return model;
   };
   const cacheKey = probed.customProgramCacheKey.bind(probed);
-  probed.customProgramCacheKey = () => cacheKey() + ':probe-light';
-  probeMaterials.set(mat, probed);
+  probed.customProgramCacheKey = () => cacheKey() + (measured ? ':measured-light' : ':probe-light');
+  /* Shown as a property too: the renderer only refreshes per-object values of materials it can see
+   * nodes on, and every prop would keep the light of its first frame. */
+  probed.probeLightNode = probeLight[0];
+  probeMaterials.set(key, probed);
   return probed;
 }
 function placeProbes(root) {
@@ -348,9 +410,11 @@ function placeProbes(root) {
     (o.geometry.attributes.uv1 ? baked : probed).push(o);
   });
   if (!baked.length) return;
-  const { data, width, height } = lightmap.image;
-  const half = data instanceof Uint16Array;
-  const value = (i) => half ? THREE.DataUtils.fromHalfFloat(data[i]) : data[i];
+  const { width, height } = layers[0].layer.image;
+  const value = (layer, i) => {
+    const { data } = layer.image;
+    return data instanceof Uint16Array ? THREE.DataUtils.fromHalfFloat(data[i]) : data[i];
+  };
   const dirs = [];
   for (const x of [-1, 0, 1]) for (const y of [-1, 0, 1]) for (const z of [-1, 0, 1]) {
     const n = Math.abs(x) + Math.abs(y) + Math.abs(z);
@@ -360,30 +424,61 @@ function placeProbes(root) {
   const ray = new THREE.Raycaster();
   const box = new THREE.Box3(), center = new THREE.Vector3(), size = new THREE.Vector3();
   const cache = new Map();
+  const skyLayer = layers.indexOf(lightMix.groups[lightMix.world]);
+  const luma = (c) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+  const newProbe = () => ({ layers: layers.map(() => [0, 1, 2, 3].map(() => new THREE.Color(0, 0, 0))), light: [0, 1, 2, 3].map(() => new THREE.Color(0, 0, 0)), sky: 0 });
+  const measured = new Map();
   for (const o of probed) {
+    /* The parts of an object share its light. */
+    const holder = o.userData.propLight ? o : o.parent;
+    const values = holder?.userData.propLight;
+    if (values?.length === lightMix.groups.length * 12) {
+      let probe = measured.get(holder);
+      if (!probe) {
+        probe = newProbe();
+        layers.forEach((group, k) => probe.layers[k].forEach((c, i) => c.fromArray(values, lightMix.groups.indexOf(group) * 12 + i * 3)));
+        probe.sky = skyLayer >= 0 ? luma(probe.layers[skyLayer][0]) : 0;
+        measured.set(holder, probe);
+        probes.push(probe);
+      }
+      o.userData.probe = probe.light;
+      o.userData.probeSky = probe.sky;
+      o.material = probeMaterial(o.material, true);
+      continue;
+    }
     box.setFromObject(o).getCenter(center);
     box.getSize(size);
     const key = center.toArray().map((v) => Math.round(v * 4)).join(',');
     let probe = cache.get(key);
     if (!probe) {
-      probe = new THREE.Color(0, 0, 0);
+      /* One light per layer, so the sliders reach the probes too. */
+      probe = newProbe();
       for (const d of dirs) {
         /* Start outside the object itself, so it doesn't shade its own probe. */
         ray.set(center, d);
         ray.near = Math.min(size.length() * 0.5, 0.5);
         ray.far = 50;
         const hit = ray.intersectObjects(baked, false)[0];
-        if (!hit || !hit.uv1) { probe.r += sky; probe.g += sky; probe.b += sky; continue; }
+        if (!hit || !hit.uv1) {
+          if (skyLayer >= 0) { const c = probe.layers[skyLayer][0]; c.r += sky; c.g += sky; c.b += sky; }
+          continue;
+        }
         const x = Math.min(width - 1, Math.floor(hit.uv1.x * width));
         const y = Math.min(height - 1, Math.floor(hit.uv1.y * height));
         const i = (y * width + x) * 4;
-        probe.r += value(i) * roomAlbedo; probe.g += value(i + 1) * roomAlbedo; probe.b += value(i + 2) * roomAlbedo;
+        layers.forEach(({ layer }, k) => {
+          const c = probe.layers[k][0];
+          c.r += value(layer, i) * roomAlbedo; c.g += value(layer, i + 1) * roomAlbedo; c.b += value(layer, i + 2) * roomAlbedo;
+        });
       }
-      probe.multiplyScalar(1 / dirs.length);
+      probe.layers.forEach(([c]) => c.multiplyScalar(1 / dirs.length));
+      probe.sky = skyLayer >= 0 ? luma(probe.layers[skyLayer][0]) : 0;
       cache.set(key, probe);
+      probes.push(probe);
     }
-    o.userData.probe = probe;
-    o.material = probeMaterial(o.material);
+    o.userData.probe = probe.light;
+    o.userData.probeSky = probe.sky;
+    o.material = probeMaterial(o.material, false);
   }
 }
 
@@ -393,7 +488,8 @@ const sunShadowSize = matchMedia('(pointer: coarse)').matches ? 2048 : 4096;
 gltf.scene.traverse((obj) => {
   const extras = obj.userData ?? {};
   if (obj.isMesh) {
-    obj.castShadow = extras.castShadow !== false;
+    /* Light goes through glass. */
+    obj.castShadow = extras.castShadow !== false && !(obj.material?.transmission > 0.5);
     obj.receiveShadow = true;
     /* Cut-outs (leaves, light gobos): the shadow pass only knows alphaTest, so hand it the
      * colour texture's alpha too, dithered so half-transparent parts let half the light through
@@ -504,6 +600,99 @@ gltf.scene.traverse((obj) => {
   obj.add(light);
 });
 
+/* ---------------------------------------------------------------- Light mix
+ * A brightness and a colour per light group, for its lamps, its baked light and, for the group the
+ * world is in, the sky. */
+const groupLights = [];
+gltf.scene.traverse((obj) => {
+  if (!obj.isLight) return;
+  let node = obj;
+  while (node && node.userData?.lightGroup === undefined) node = node.parent;
+  groupLights.push({ light: obj, group: node?.userData.lightGroup ?? -1, color: obj.color.clone() });
+});
+sunLights.forEach(({ light }) => {
+  if (groupLights.some((entry) => entry.light === light)) return;
+  const group = light.userData.lightGroup ?? (light.name === 'World Sun' ? lightMix.world : -1);
+  groupLights.push({ light, group, color: light.color.clone() });
+});
+const glowing = new Map();
+gltf.scene.traverse((obj) => {
+  const mat = obj.isMesh ? obj.material : null;
+  if (mat?.emissive && Math.max(mat.emissive.r, mat.emissive.g, mat.emissive.b) > 0) glowing.set(mat, mat.emissive.clone());
+});
+const worldIntensity = [scene.backgroundIntensity, scene.environmentIntensity];
+const plainBackground = scene.background?.isColor ? scene.background.clone() : null;
+const _gain = new THREE.Color();
+function mixLights() {
+  lightMix.groups.forEach((group) => group.color.value.copy(group.tint).multiplyScalar(group.on ? group.level : 0));
+  const gain = (i) => lightMix.groups[i]?.color.value ?? _gain.setRGB(1, 1, 1);
+  const brightness = (c) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+  groupLights.forEach(({ light, group, color }) => light.color.copy(color).multiply(gain(group)));
+  const sky = brightness(gain(lightMix.world));
+  scene.backgroundIntensity = worldIntensity[0] * sky;
+  scene.environmentIntensity = worldIntensity[1] * sky;
+  if (plainBackground) scene.background.copy(plainBackground).multiplyScalar(sky);
+  glowing.forEach((color, mat) => mat.emissive.copy(color).multiply(gain(lightMix.glow)));
+  probes.forEach((probe) => {
+    probe.light.forEach((light, i) => {
+      light.setRGB(0, 0, 0);
+      layers.forEach((group, k) => light.add(_gain.copy(probe.layers[k][i]).multiply(group.color.value)));
+    });
+  });
+  if (mixQuad) {
+    renderer.setRenderTarget(mixTarget);
+    mixQuad.render(renderer);
+    renderer.setRenderTarget(null);
+  }
+}
+/* The scene's own mix is where the page starts and what Reset goes back to. */
+function resetMix() {
+  for (const group of lightMix.groups) {
+    const [r, g, b] = group.gain, peak = Math.max(r, g, b);
+    group.on = peak > 0;
+    group.level = peak > 0 ? peak : 1;
+    group.tint = peak > 0 ? linearColor([r / peak, g / peak, b / peak]) : new THREE.Color(1, 1, 1);
+  }
+  mixLights();
+}
+resetMix();
+
+/* Sliders: the middle is the light as rendered, the right end four times as bright. */
+const levelToSlider = (level) => Math.min(Math.sqrt(level) / 2, 1), sliderToLevel = (v) => (v * 2) ** 2;
+function buildMixPanel() {
+  const rows = $('mix').querySelector('.rows');
+  rows.replaceChildren(...lightMix.groups.map((group) => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const on = Object.assign(document.createElement('input'), { type: 'checkbox', checked: group.on });
+    const name = Object.assign(document.createElement('span'), { className: 'name', textContent: group.name });
+    const tint = Object.assign(document.createElement('input'), { type: 'color', value: `#${group.tint.getHexString()}` });
+    const level = Object.assign(document.createElement('input'), { type: 'range', min: 0, max: 1, step: 0.005, value: levelToSlider(group.level) });
+    const value = Object.assign(document.createElement('span'), { className: 'value' });
+    on.ariaLabel = `${group.name} on or off`;
+    tint.ariaLabel = `${group.name} colour`;
+    level.ariaLabel = `${group.name} brightness`;
+    const show = () => { value.textContent = `${Math.round(group.level * 100)}%`; row.classList.toggle('off', !group.on); };
+    on.oninput = () => { group.on = on.checked; show(); mixLights(); };
+    tint.oninput = () => { group.tint.set(tint.value); mixLights(); };
+    level.oninput = () => { group.level = sliderToLevel(+level.value); group.on = on.checked = true; show(); mixLights(); };
+    show();
+    row.append(on, name, tint, level, value);
+    return row;
+  }));
+}
+function toggleMix() {
+  const open = $('mix').style.display !== 'block';
+  $('mix').style.display = open ? 'block' : 'none';
+  $('btn-mix').classList.toggle('active', open);
+}
+if (lightMix.groups.length) {
+  buildMixPanel();
+  $('btn-mix').style.display = 'grid';
+  $('btn-mix').onclick = toggleMix;
+  $('mix').querySelector('.reset').onclick = () => { resetMix(); buildMixPanel(); };
+}
+
 /* ---------------------------------------------------------------- Camera */
 
 const home = { position: new THREE.Vector3(), target: new THREE.Vector3(), fov: 50, aspect: 16 / 9, shift: [0, 0] };
@@ -542,7 +731,7 @@ const scenePassDepth = scenePass.getTextureNode('depth'), scenePassNormal = scen
 const aoDenoised = denoise(aoPass.getTextureNode(), scenePassDepth, scenePassNormal, camera);
 const sceneWithAO = aoDenoised.r.mul(sceneColor);
 /* Baked light has its occlusion already. */
-let aoOn = config.ao.enabled && !config.lightmap;
+let aoOn = config.ao.enabled && !lightmap;
 function applyAO() {
   postProcessing.outputNode = viewTransform(aoOn ? sceneWithAO : sceneColor);
   postProcessing.outputColorTransform = !viewLut;
@@ -884,6 +1073,7 @@ addEventListener('keydown', (e) => {
     case 'KeyF': if (mode === 'orbit') toggleFullscreen(); break;
     case 'KeyP': screenshot(); break;
     case 'KeyO': toggleAO(); break;
+    case 'KeyL': if (lightMix.groups.length) toggleMix(); break;
     case 'KeyK': togglePlay(); break;
     case 'KeyH': toggleHelp(); break;
     case 'Digit3': setMode('fly'); break;

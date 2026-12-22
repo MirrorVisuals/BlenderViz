@@ -242,8 +242,9 @@ void WM_OT_web_export(wmOperatorType *ot)
                   false,
                   "Bake Lighting",
                   "Bake the light on large still surfaces (walls, floors, ceilings) with Cycles into "
-                  "one lightmap, so the page shows the render's lighting there: sun, lamps, sky "
-                  "and bounced light. Reflections and smaller objects stay real-time");
+                  "one lightmap per light group, so the page shows the render's lighting there "
+                  "(sun, lamps, sky and bounced light) and can mix the groups. Reflections and "
+                  "smaller objects stay real-time");
   static const EnumPropertyItem lightmap_size_items[] = {
       {1024, "1024", 0, "1024", ""},
       {2048, "2048", 0, "2048", ""},

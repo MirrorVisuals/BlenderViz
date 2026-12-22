@@ -73,11 +73,29 @@ using AttributeValues = Map<std::string, float4>;
 /**
  * Evaluate the values feeding `sockets` (inputs of one node of a material tree) on one shared
  * texel grid, at most `max_size` texels on the long side (0: the largest image's own size).
+ * \param uv_source: the coordinates the mesh is exported with, see #material_uv_source. Images on
+ * others (dirt laid over a whole floor of planks) only give their average colour.
  */
 BakedInputs bake_inputs(Span<const bNodeSocket *> sockets,
                         int max_size,
                         Span<const bNode *> group_path = {},
-                        const AttributeValues *attributes = nullptr);
+                        const AttributeValues *attributes = nullptr,
+                        StringRef uv_source = {});
+
+/**
+ * The colour feeding `socket` at points of an object, when it depends on where on the object it is
+ * (a colour ramp up the height of a glass, say) and on no image. Empty otherwise.
+ * \param positions: in the object's own space.
+ */
+Array<float3> bake_position_colors(const bNodeSocket *socket,
+                                   Span<const bNode *> group_path,
+                                   Span<float3> positions);
+
+/** The node output a socket gets its value from, followed out of node groups. Null: unlinked. */
+const bNodeSocket *resolve_group_input(const bNodeSocket *socket, Span<const bNode *> group_path);
+
+/** Whether a socket has this name, under the one it had before 5.3 (Fac, Bright) as well. */
+bool is_socket_named(const bNodeSocket &socket, StringRef name);
 
 struct TracedInputs {
   /** Equal for attribute values that give the same result (the same image picked, say). */

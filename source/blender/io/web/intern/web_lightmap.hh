@@ -14,9 +14,12 @@
 
 #pragma once
 
+#include <string>
+
 #include "BLI_array.hh"
 #include "BLI_map.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_vector.hh"
 
 namespace blender {
 
@@ -30,6 +33,45 @@ struct WebExportParams;
 
 namespace io::web {
 
+/**
+ * The light groups the page can mix. A scene with light groups on its lamps or world uses those;
+ * otherwise the light is split into sky, sun and lamps.
+ */
+struct LightGroups {
+  struct Group {
+    std::string name;
+    /** The scene's own Light Mix setting for it, where the page starts. */
+    float3 gain = float3(1.0f);
+    /**
+     * The baked light of this group alone: the radiance a white diffuse surface would send back,
+     * scene linear, float RGBA. Null when not baked.
+     */
+    ImBuf *ibuf = nullptr;
+  };
+  Vector<Group> groups;
+  /** The group the world belongs to, -1 without a world. */
+  int world = -1;
+  /** The group glowing materials belong to, -1 when no group has them. */
+  int glow = -1;
+
+  LightGroups() = default;
+  LightGroups(const LightGroups &) = delete;
+  LightGroups &operator=(const LightGroups &) = delete;
+  ~LightGroups();
+
+  /** Index of the group of a lamp. */
+  int of_lamp(const Object &lamp) const;
+
+ private:
+  bool automatic_ = true;
+  friend void find_light_groups(const Scene &, const ViewLayer &, Depsgraph *, LightGroups &);
+};
+
+void find_light_groups(const Scene &scene,
+                       const ViewLayer &view_layer,
+                       Depsgraph *depsgraph,
+                       LightGroups &r_groups);
+
 struct Lightmap {
   /**
    * The atlas UV of every corner of each baked object's evaluated mesh (as the export depsgraph
@@ -37,22 +79,19 @@ struct Lightmap {
    */
   Map<const Object *, Array<float2>> corner_uvs;
   /**
-   * The baked light: the radiance a white diffuse surface would send back, scene linear, float
-   * RGBA. Null when nothing was baked.
+   * The light around each object that is not in the atlas, measured by Cycles on its outside. Four
+   * colours per light group: the mean, and how it changes with the X, Y and Z of the normal
+   * (Blender's world axes). Same unit as the layers. Direct sunlight is left out: the page adds
+   * that live, with its shadows. Keyed by the original object.
    */
-  ImBuf *ibuf = nullptr;
+  Map<const Object *, Array<float3>> prop_light;
   int surfaces = 0;
   double seconds = 0.0;
-
-  Lightmap() = default;
-  Lightmap(const Lightmap &) = delete;
-  Lightmap &operator=(const Lightmap &) = delete;
-  ~Lightmap();
 };
 
 /**
  * Pick the surfaces worth baking from `depsgraph` (the export's own), lay out their atlas, bake
- * it with Cycles and denoise it. Leaves the file as it was.
+ * it with Cycles, one layer per light group, and denoise it. Leaves the file as it was.
  * \return False when nothing could be baked (reported).
  */
 bool bake_lightmap(Main *bmain,
@@ -60,6 +99,7 @@ bool bake_lightmap(Main *bmain,
                    ViewLayer *view_layer,
                    Depsgraph *depsgraph,
                    const WebExportParams &params,
+                   LightGroups &light_groups,
                    Lightmap &r_lightmap);
 
 }  // namespace io::web
