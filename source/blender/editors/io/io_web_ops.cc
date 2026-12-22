@@ -81,9 +81,12 @@ static wmOperatorStatus wm_web_export_exec(bContext *C, wmOperator *op)
   params.use_ambient_occlusion = RNA_boolean_get(op->ptr, "use_ambient_occlusion");
   params.export_animation = RNA_boolean_get(op->ptr, "export_animation");
   params.max_texture_size = RNA_enum_get(op->ptr, "max_texture_size");
+  params.texture_density = RNA_float_get(op->ptr, "texture_density");
   params.use_instancing = RNA_boolean_get(op->ptr, "use_instancing");
   params.render_world = RNA_boolean_get(op->ptr, "render_world");
   params.max_triangles = RNA_int_get(op->ptr, "max_triangles");
+  params.simplify_deviation = RNA_float_get(op->ptr, "simplify_deviation");
+  params.compress = RNA_boolean_get(op->ptr, "compress");
   params.bake_lighting = RNA_boolean_get(op->ptr, "bake_lighting");
   params.lightmap_size = RNA_enum_get(op->ptr, "lightmap_size");
   params.lightmap_samples = RNA_int_get(op->ptr, "lightmap_samples");
@@ -122,9 +125,12 @@ static void wm_web_export_draw(bContext *C, wmOperator *op)
     col.prop(ptr, "export_selected_objects", UI_ITEM_NONE, IFACE_("Selection Only"), ICON_NONE);
     col.prop(ptr, "export_animation", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "max_texture_size", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "texture_density", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "use_instancing", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "render_world", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "max_triangles", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "simplify_deviation", UI_ITEM_NONE, std::nullopt, ICON_NONE);
+    col.prop(ptr, "compress", UI_ITEM_NONE, std::nullopt, ICON_NONE);
     col.prop(ptr, "open_in_browser", UI_ITEM_NONE, std::nullopt, ICON_NONE);
   }
   if (ui::Layout *panel = layout.panel(C, "WEB_export_lighting", false, IFACE_("Baked Lighting"))) {
@@ -211,6 +217,16 @@ void WM_OT_web_export(wmOperatorType *ot)
                "Max Texture Size",
                "Textures larger than this are scaled down; colour and other opaque textures are "
                "saved as JPEG");
+  RNA_def_float(ot->srna,
+                "texture_density",
+                1500.0f,
+                0.0f,
+                100000.0f,
+                "Pixels per Metre",
+                "Scale textures down on objects too small to show all of it, to at least this many "
+                "pixels per metre in the scene; 0 keeps their size",
+                0.0f,
+                8000.0f);
   RNA_def_boolean(ot->srna,
                   "use_instancing",
                   true,
@@ -236,6 +252,22 @@ void WM_OT_web_export(wmOperatorType *ot)
               "the page stays light; 0 keeps every mesh as it is",
               0,
               2000000);
+  RNA_def_float_distance(ot->srna,
+                         "simplify_deviation",
+                         0.0005f,
+                         0.0f,
+                         1.0f,
+                         "Simplify Within",
+                         "Leave out triangles where surfaces stay within this distance of the "
+                         "original, too little to see; 0 keeps them all",
+                         0.0f,
+                         0.01f);
+  RNA_def_boolean(ot->srna,
+                  "compress",
+                  true,
+                  "Compress",
+                  "Pack meshes for a much smaller download. Off: files other programs can read "
+                  "without unpacking support");
 
   RNA_def_boolean(ot->srna,
                   "bake_lighting",

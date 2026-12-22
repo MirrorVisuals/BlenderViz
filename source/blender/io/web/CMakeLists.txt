@@ -43,6 +43,7 @@ set(LIB
   PRIVATE bf::windowmanager
   PRIVATE bf::render
   PRIVATE bf::dependencies::optional::openimagedenoise
+  PRIVATE bf::dependencies::zlib
 )
 
 if(WITH_MESHOPTIMIZER)

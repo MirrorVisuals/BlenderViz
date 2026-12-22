@@ -39,12 +39,18 @@ struct WebExportParams {
   bool export_animation = true;
   /** Longest side of exported textures in pixels, 0 for no limit. */
   int max_texture_size = 2048;
+  /** Pixels per metre in the scene textures may be scaled down to, 0 to keep their size. */
+  float texture_density = 1500.0f;
   /** Draw scattered copies with GPU instancing. */
   bool use_instancing = true;
   /** Render the world with Cycles into the page's environment image. */
   bool render_world = true;
   /** Meshes with more triangles than this are simplified; 0 keeps every mesh as it is. */
   int max_triangles = 100000;
+  /** Leave out triangles that change surfaces by less than this (metres), 0 to keep them all. */
+  float simplify_deviation = 0.0005f;
+  /** Pack meshes for a smaller download. */
+  bool compress = true;
   /**
    * Bake the light on large still surfaces (walls, floors, ceilings) with Cycles into one atlas,
    * so the page shows the render's lighting there. Off: everything is lit in real time.

@@ -6,10 +6,15 @@
  * \ingroup web
  */
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <sstream>
 #include <string_view>
+
+#include "meshoptimizer.h"
+
+#include "BLI_array.hh"
 
 #include "web_glb.hh"
 
@@ -43,6 +48,106 @@ int GlbBuilder::add_buffer_view(const Span<uint8_t> data,
   return int(buffer_views->elements().size()) - 1;
 }
 
+int GlbBuilder::add_packed_view(const Span<uint8_t> data,
+                                const int count,
+                                const GltfTarget target,
+                                const GltfPacking packing,
+                                const float step)
+{
+  const int stride = count > 0 ? int(data.size() / count) : 0;
+  Vector<uint8_t> packed;
+  size_t size = 0;
+  int final_stride = stride;
+  const char *mode = "ATTRIBUTES";
+  const char *filter = nullptr;
+
+  if (packing == GltfPacking::Triangles) {
+    if (count == 0 || count % 3 != 0 || !ELEM(stride, 2, 4)) {
+      return -1;
+    }
+    mode = "TRIANGLES";
+    Array<uint> indices(count);
+    uint max = 0;
+    for (const int i : IndexRange(count)) {
+      indices[i] = stride == 2 ? reinterpret_cast<const uint16_t *>(data.data())[i] :
+                                 reinterpret_cast<const uint32_t *>(data.data())[i];
+      max = std::max(max, indices[i]);
+    }
+    packed.resize(int64_t(meshopt_encodeIndexBufferBound(count, size_t(max) + 1)));
+    size = meshopt_encodeIndexBuffer(packed.data(), packed.size(), indices.data(), count);
+  }
+  else if (packing == GltfPacking::Normals) {
+    if (count == 0 || stride != 16) {
+      return -1;
+    }
+    filter = "OCTAHEDRAL";
+    final_stride = 4;
+    Array<uint8_t> filtered(int64_t(count) * 4);
+    meshopt_encodeFilterOct(
+        filtered.data(), count, 4, 8, reinterpret_cast<const float *>(data.data()));
+    packed.resize(int64_t(meshopt_encodeVertexBufferBound(count, 4)));
+    size = meshopt_encodeVertexBufferLevel(
+        packed.data(), packed.size(), filtered.data(), count, 4, 2, 0);
+  }
+  else {
+    const Span<float> values(reinterpret_cast<const float *>(data.data()), data.size() / 4);
+    float max = 0.0f;
+    for (const float v : values) {
+      if (!std::isfinite(v)) {
+        return -1;
+      }
+      max = std::max(max, std::abs(v));
+    }
+    if (count == 0 || stride % 4 != 0 || step <= 0.0f) {
+      return -1;
+    }
+    /* Whole numbers of a shared exponent. */
+    int exponent;
+    std::frexp(max, &exponent);
+    const int bits = std::clamp(exponent + 1 - int(std::floor(std::log2(step))), 2, 24);
+    filter = "EXPONENTIAL";
+    Array<uint8_t> filtered(data.size());
+    meshopt_encodeFilterExp(
+        filtered.data(), count, stride, bits, values.data(), meshopt_EncodeExpSharedComponent);
+    packed.resize(int64_t(meshopt_encodeVertexBufferBound(count, stride)));
+    size = meshopt_encodeVertexBufferLevel(
+        packed.data(), packed.size(), filtered.data(), count, stride, 2, 0);
+  }
+  if (size == 0) {
+    return -1;
+  }
+
+  pad_to_4(bin_, 0);
+  const int64_t offset = bin_.size();
+  bin_.extend(packed.as_span().take_front(int64_t(size)));
+
+  unpacked_size_ = (unpacked_size_ + 3) & ~int64_t(3);
+  const int64_t unpacked = int64_t(count) * final_stride;
+  std::shared_ptr<DictionaryValue> view = buffer_views->append_dict();
+  view->append_int("buffer", 1);
+  view->append_int("byteOffset", unpacked_size_);
+  view->append_int("byteLength", unpacked);
+  if (packing != GltfPacking::Triangles) {
+    view->append_int("byteStride", final_stride);
+  }
+  if (target != GltfTarget::None) {
+    view->append_int("target", int(target));
+  }
+  std::shared_ptr<DictionaryValue> extension =
+      view->append_dict("extensions")->append_dict("EXT_meshopt_compression");
+  extension->append_int("buffer", 0);
+  extension->append_int("byteOffset", offset);
+  extension->append_int("byteLength", int64_t(size));
+  extension->append_int("byteStride", final_stride);
+  extension->append_int("count", count);
+  extension->append_str("mode", mode);
+  if (filter) {
+    extension->append_str("filter", filter);
+  }
+  unpacked_size_ += unpacked;
+  return int(buffer_views->elements().size()) - 1;
+}
+
 int GlbBuilder::add_accessor(const Span<uint8_t> data,
                              const GltfComponent component,
                              const int count,
@@ -51,9 +156,29 @@ int GlbBuilder::add_accessor(const Span<uint8_t> data,
                              const Span<float> min,
                              const Span<float> max,
                              const bool normalized,
-                             const int byte_stride)
+                             const int byte_stride,
+                             const GltfPacking packing,
+                             const float step)
 {
-  const int view = this->add_buffer_view(data, target, byte_stride);
+  int view = -1;
+  if (compress && packing != GltfPacking::None) {
+    view = this->add_packed_view(data, count, target, packing, step);
+  }
+  if (view == -1) {
+    if (packing == GltfPacking::Normals) {
+      /* Four normalized bytes, here without the packing. */
+      const Span<float> values(reinterpret_cast<const float *>(data.data()), data.size() / 4);
+      Array<int8_t> bytes(values.size());
+      for (const int64_t i : values.index_range()) {
+        bytes[i] = int8_t(std::lround(std::clamp(values[i], -1.0f, 1.0f) * 127.0f));
+      }
+      view = this->add_buffer_view(
+          Span<uint8_t>(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()), target, 4);
+    }
+    else {
+      view = this->add_buffer_view(data, target, byte_stride);
+    }
+  }
   std::shared_ptr<DictionaryValue> accessor = accessors->append_dict();
   accessor->append_int("bufferView", view);
   accessor->append_int("componentType", int(component));
@@ -95,7 +220,14 @@ int GlbBuilder::add_texture(const Span<uint8_t> data,
 
   std::shared_ptr<DictionaryValue> texture = textures->append_dict();
   texture->append_int("sampler", 0);
-  texture->append_int("source", int(images->elements().size()) - 1);
+  const int source = int(images->elements().size()) - 1;
+  if (StringRef(mime_type) == "image/webp") {
+    texture->append_dict("extensions")->append_dict("EXT_texture_webp")->append_int("source", source);
+    extensions_used_.add("EXT_texture_webp");
+  }
+  else {
+    texture->append_int("source", source);
+  }
   const int index = int(textures->elements().size()) - 1;
   texture_by_content_.add(key, index);
   return index;
@@ -139,21 +271,40 @@ Vector<uint8_t> GlbBuilder::finish()
     root->append_dict("extensions")->append_dict("KHR_lights_punctual")->append("lights", lights);
     extensions_used_.add("KHR_lights_punctual");
   }
+  if (unpacked_size_ > 0) {
+    extensions_used_.add("EXT_meshopt_compression");
+  }
   if (!extensions_used_.is_empty()) {
     std::shared_ptr<ArrayValue> used = root->append_array("extensionsUsed");
     for (const std::string &name : extensions_used_) {
       used->append_str(name);
     }
   }
-  if (extensions_used_.contains("KHR_mesh_quantization")) {
-    /* Byte normals can't be read without it. */
-    root->append_array("extensionsRequired")->append_str("KHR_mesh_quantization");
+  {
+    /* Byte normals and packed meshes can't be read without these. */
+    std::shared_ptr<ArrayValue> required;
+    for (const char *name : {"KHR_mesh_quantization", "EXT_meshopt_compression", "EXT_texture_webp"}) {
+      if (extensions_used_.contains(name)) {
+        if (!required) {
+          required = root->append_array("extensionsRequired");
+        }
+        required->append_str(name);
+      }
+    }
   }
 
   pad_to_4(bin_, 0);
   if (!bin_.is_empty()) {
-    std::shared_ptr<DictionaryValue> buffer = root->append_array("buffers")->append_dict();
-    buffer->append_int("byteLength", bin_.size());
+    std::shared_ptr<ArrayValue> buffers = root->append_array("buffers");
+    buffers->append_dict()->append_int("byteLength", bin_.size());
+    if (unpacked_size_ > 0) {
+      /* Never loaded, only there for the packed views to refer to. */
+      std::shared_ptr<DictionaryValue> unpacked = buffers->append_dict();
+      unpacked->append_int("byteLength", unpacked_size_);
+      unpacked->append_dict("extensions")
+          ->append_dict("EXT_meshopt_compression")
+          ->append_bool("fallback", true);
+    }
   }
 
   std::stringstream json_stream;

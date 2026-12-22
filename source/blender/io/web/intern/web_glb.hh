@@ -40,8 +40,22 @@ enum class GltfTarget : int {
   ElementArrayBuffer = 34963,
 };
 
+/** How the data of an accessor is packed when compressing. */
+enum class GltfPacking : int8_t {
+  /** As it is. */
+  None,
+  /** Triangle indices. */
+  Triangles,
+  /** Floats, rounded to a step (#GlbBuilder::add_accessor). */
+  Floats,
+  /** Unit vectors in four normalized bytes, given as four floats each. */
+  Normals,
+};
+
 class GlbBuilder {
   Vector<uint8_t> bin_;
+  /** Where packed buffer views would be if they weren't packed. */
+  int64_t unpacked_size_ = 0;
   Set<std::string> extensions_used_;
   /** Identical image bytes share one texture (the same file loaded under several names). */
   Map<std::string, int> texture_by_content_;
@@ -60,6 +74,9 @@ class GlbBuilder {
   std::shared_ptr<ArrayValue> accessors = std::make_shared<ArrayValue>();
   std::shared_ptr<ArrayValue> buffer_views = std::make_shared<ArrayValue>();
 
+  /** Pack meshes (EXT_meshopt_compression). */
+  bool compress = false;
+
   /** Add raw bytes to the binary chunk. \return The buffer view index. */
   int add_buffer_view(Span<uint8_t> data, GltfTarget target, int byte_stride = 0);
 
@@ -67,6 +84,7 @@ class GlbBuilder {
    * Add an accessor over a new buffer view.
    * \param type: "SCALAR", "VEC2", "VEC3" ...
    * \param min_max: optional bounds, written for positions as the specification requires.
+   * \param packing: how to pack the data when compressing, `step` is what floats may be rounded to.
    */
   int add_accessor(Span<uint8_t> data,
                    GltfComponent component,
@@ -76,12 +94,24 @@ class GlbBuilder {
                    Span<float> min = {},
                    Span<float> max = {},
                    bool normalized = false,
-                   int byte_stride = 0);
+                   int byte_stride = 0,
+                   GltfPacking packing = GltfPacking::None,
+                   float step = 0.0f);
 
   /** Add an image (PNG or JPEG bytes) and a texture using it. \return The texture index. */
   int add_texture(Span<uint8_t> data, const char *mime_type, const std::string &name);
 
   void use_extension(const std::string &name);
+
+ private:
+  /** \return The buffer view index, or -1 when the data can't be packed. */
+  int add_packed_view(Span<uint8_t> data,
+                      int count,
+                      GltfTarget target,
+                      GltfPacking packing,
+                      float step);
+
+ public:
 
   /** Encode the finished file. */
   Vector<uint8_t> finish();

@@ -130,6 +130,7 @@
 <script type="module">
 import * as THREE from 'three/webgpu';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -209,13 +210,70 @@ function uniformEnvironment(color) {
   return tex;
 }
 
+/** Light as the exporter packs it (pack_light in web_export.cc), unpacked beside the page's work. */
+function decodeLight() {
+  onmessage = async ({ data: file }) => {
+    const [width, height] = new Uint32Array(file, 8, 2);
+    const stream = new Blob([new Uint8Array(file, 16)]).stream().pipeThrough(new DecompressionStream('deflate'));
+    const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+    let at = 0;
+    const plane = (w, h) => {
+      const n = w * h, out = new Int32Array(n), low = raw.subarray(at, at + n), high = raw.subarray(at + n, at + 2 * n);
+      at += 2 * n;
+      for (let y = 0, i = 0; y < h; y++) {
+        let left = 0, corner = 0;
+        for (let x = 0; x < w; x++, i++) {
+          const up = y ? out[i - w] : 0, z = low[i] | (high[i] << 8);
+          const lo = left < up ? left : up, hi = left < up ? up : left, sum = left + up - corner;
+          left = out[i] = (sum < lo ? lo : sum > hi ? hi : sum) + ((z >>> 1) ^ -(z & 1));
+          corner = up;
+        }
+      }
+      return out;
+    };
+    const cw = (width + 1) >> 1, ch = (height + 1) >> 1;
+    const light = plane(width, height), red = plane(cw, ch), blue = plane(cw, ch);
+    const values = new Float32Array(3200), share = new Float32Array(256);
+    for (let i = 1; i < values.length; i++) values[i] = 2 ** (i / 100 - 14);
+    for (let i = 0; i < 256; i++) share[i] = 16 * (i / 255) ** 2;
+    const f = new Float32Array(1), bits = new Uint32Array(f.buffer);
+    const half = (v) => { if (!(v > 6.2e-5)) return 0; f[0] = v < 65000 ? v : 65000; return (bits[0] - 0x38000000 + 0x1000) >>> 13; };
+    const out = new Uint16Array(width * height * 4);
+    for (let y = 0, i = 0; y < height; y++) {
+      const row = (y >> 1) * cw;
+      for (let x = 0; x < width; x++, i++) {
+        const v = values[light[i]], c = row + (x >> 1), r = v * share[red[c]], b = v * share[blue[c]], o = i * 4;
+        out[o] = half(r); out[o + 1] = half((v - 0.2126 * r - 0.0722 * b) / 0.7152); out[o + 2] = half(b); out[o + 3] = 0x3c00;
+      }
+    }
+    postMessage({ width, height, out }, [out.buffer]);
+  };
+}
+async function loadLight(url, format) {
+  if (format !== 'light') return new RGBELoader().loadAsync(url);
+  const file = await (await fetch(url)).arrayBuffer();
+  const script = URL.createObjectURL(new Blob([`(${decodeLight})()`], { type: 'text/javascript' }));
+  const worker = new Worker(script);
+  const { width, height, out } = await new Promise((resolve, reject) => {
+    worker.onmessage = ({ data }) => resolve(data);
+    worker.onerror = reject;
+    worker.postMessage(file, [file]);
+  });
+  worker.terminate();
+  URL.revokeObjectURL(script);
+  const tex = new THREE.DataTexture(out, width, height, THREE.RGBAFormat, THREE.HalfFloatType);
+  tex.colorSpace = THREE.LinearSRGBColorSpace;
+  tex.minFilter = tex.magFilter = THREE.LinearFilter;
+  tex.flipY = true;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 async function loadWorld() {
   const world = config.world;
   if (world.image) {
-    const loader = world.format === 'hdr' ? new RGBELoader()
-                 : world.format === 'exr' ? new EXRLoader()
-                 : new THREE.TextureLoader();
-    const tex = await loader.loadAsync(world.image);
+    const tex = await (['hdr', 'light'].includes(world.format) ? loadLight(world.image, world.format)
+                       : (world.format === 'exr' ? new EXRLoader() : new THREE.TextureLoader()).loadAsync(world.image));
     tex.mapping = THREE.EquirectangularReflectionMapping;
     if (world.format === 'png' || world.format === 'jpg') tex.colorSpace = THREE.SRGBColorSpace;
     scene.background = tex;
@@ -232,7 +290,7 @@ async function loadWorld() {
 /* ---------------------------------------------------------------- Scene */
 
 const progressBar = $('loader').querySelector('.bar div');
-const gltf = await new GLTFLoader().loadAsync(config.scene, (e) => {
+const gltf = await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).loadAsync(config.scene, (e) => {
   if (e.total) progressBar.style.width = `${(e.loaded / e.total) * 100}%`;
 });
 await loadWorld();
@@ -274,9 +332,10 @@ if (config.lightmap?.image) {
   lightMix.groups = [{ name: 'Light', gain: [1, 1, 1], image: config.lightmap.image }];
   lightMix.world = lightMix.glow = 0;
 }
+for (const group of lightMix.groups) group.loading = group.image ? loadLight(group.image, group.format) : null;
 for (const group of lightMix.groups) {
   group.color = uniform(new THREE.Color(1, 1, 1));
-  group.layer = group.image ? await new RGBELoader().loadAsync(group.image) : null;
+  group.layer = await group.loading;
   if (!group.layer) continue;
   group.layer.flipY = false;
   group.layer.colorSpace = THREE.LinearSRGBColorSpace;

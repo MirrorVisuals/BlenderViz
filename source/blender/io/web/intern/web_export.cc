@@ -84,6 +84,8 @@
 #include "IO_web.hh"
 #include "meshoptimizer.h"
 
+#include <zlib.h>
+
 #include "web_bake.hh"
 #include "web_export.hh"
 #include "web_glb.hh"
@@ -136,7 +138,7 @@ static bool write_file(const char *filepath, const Span<char> data)
   return bool(stream);
 }
 
-enum class ImageKind { Unknown, Png, Jpeg, Hdr, Exr };
+enum class ImageKind { Unknown, Png, Jpeg, Webp, Hdr, Exr, Light };
 
 static ImageKind sniff_image(const Span<uint8_t> data)
 {
@@ -155,26 +157,136 @@ static ImageKind sniff_image(const Span<uint8_t> data)
   if (starts_with("\x76\x2F\x31\x01", 4)) {
     return ImageKind::Exr;
   }
+  if (starts_with("RIFF", 4) && data.size() > 12 && memcmp(data.data() + 8, "WEBP", 4) == 0) {
+    return ImageKind::Webp;
+  }
+  if (starts_with("WLIT", 4)) {
+    return ImageKind::Light;
+  }
   return ImageKind::Unknown;
 }
 
-/** Encode an image buffer as PNG, JPEG or Radiance HDR bytes, through a temporary file. */
+/** What each value in one plane adds to a guess from its neighbours, small numbers near zero. */
+static void append_residuals(const Span<int> values, const int width, const bool two_bytes, Vector<uint8_t> &r_data)
+{
+  const int height = int(values.size() / width);
+  const int64_t start = r_data.size();
+  r_data.resize(start + values.size() * (two_bytes ? 2 : 1));
+  uint8_t *low = r_data.data() + start;
+  uint8_t *high = low + values.size();
+  threading::parallel_for(IndexRange(height), 64, [&](const IndexRange rows) {
+    for (const int64_t y : rows) {
+      const int *row = &values[y * width];
+      const int *above = y > 0 ? row - width : nullptr;
+      for (int x = 0; x < width; x++) {
+        const int left = x > 0 ? row[x - 1] : 0;
+        const int up = above ? above[x] : 0;
+        const int corner = above && x > 0 ? above[x - 1] : 0;
+        const int guess = std::max(std::min(left, up),
+                                   std::min(std::max(left, up), left + up - corner));
+        const int d = row[x] - guess;
+        const uint zigzag = (uint(d) << 1) ^ uint(d >> 31);
+        low[y * width + x] = uint8_t(zigzag & 255);
+        if (two_bytes) {
+          high[y * width + x] = uint8_t((zigzag >> 8) & 255);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Light for the page, about a fifth of a Radiance HDR: brightness in steps of 0.7% (a hundred to
+ * the stop), red and blue relative to it at half the resolution, each as the difference from its
+ * neighbours, and all of it deflated. `decodeLight` in the page reads it.
+ */
+static bool pack_light(const ImBuf &ibuf, Vector<uint8_t> &r_data)
+{
+  const float *px = ibuf.float_data();
+  const int channels = ibuf.channels == 0 ? 4 : ibuf.channels;
+  if (px == nullptr || channels < 3) {
+    return false;
+  }
+  const int width = ibuf.x, height = ibuf.y;
+  const auto color = [&](const int x, const int y) {
+    const float *p = px + (int64_t(height - 1 - y) * width + x) * channels;
+    return float3(std::max(p[0], 0.0f), std::max(p[1], 0.0f), std::max(p[2], 0.0f));
+  };
+  const float3 weights(0.2126f, 0.7152f, 0.0722f);
+  Array<int> light(int64_t(width) * height);
+  threading::parallel_for(IndexRange(height), 64, [&](const IndexRange rows) {
+    for (const int64_t y : rows) {
+      for (int x = 0; x < width; x++) {
+        const float v = math::dot(color(x, int(y)), weights);
+        light[y * width + x] = !(v > 6.2e-5f) ?
+                                   0 :
+                                   int(std::lround((std::log2(std::min(v, 60000.0f)) + 14.0f) *
+                                                   100.0f));
+      }
+    }
+  });
+  const int half_width = (width + 1) / 2, half_height = (height + 1) / 2;
+  Array<int> red(int64_t(half_width) * half_height), blue(red.size());
+  threading::parallel_for(IndexRange(half_height), 32, [&](const IndexRange rows) {
+    for (const int64_t y : rows) {
+      for (int x = 0; x < half_width; x++) {
+        float3 sum(0.0f);
+        for (int v = int(y) * 2; v < std::min(int(y) * 2 + 2, height); v++) {
+          for (int u = x * 2; u < std::min(x * 2 + 2, width); u++) {
+            sum += color(u, v);
+          }
+        }
+        const float total = math::dot(sum, weights);
+        const auto share = [&](const float value) {
+          const float s = total > 1e-7f ? value / total : 1.0f;
+          return int(std::lround(std::sqrt(std::clamp(s / 16.0f, 0.0f, 1.0f)) * 255.0f));
+        };
+        red[y * half_width + x] = share(sum.x);
+        blue[y * half_width + x] = share(sum.z);
+      }
+    }
+  });
+
+  Vector<uint8_t> raw;
+  append_residuals(light, width, true, raw);
+  append_residuals(red, half_width, true, raw);
+  append_residuals(blue, half_width, true, raw);
+
+  uLongf size = compressBound(uLong(raw.size()));
+  r_data.resize(16 + int64_t(size));
+  const uint32_t header[3] = {1, uint32_t(width), uint32_t(height)};
+  memcpy(r_data.data(), "WLIT", 4);
+  memcpy(r_data.data() + 4, header, 12);
+  if (compress2(r_data.data() + 16, &size, raw.data(), uLong(raw.size()), 6) != Z_OK) {
+    r_data.clear();
+    return false;
+  }
+  r_data.resize(16 + int64_t(size));
+  return true;
+}
+
+/** Encode an image buffer as PNG, JPEG, WebP or Radiance HDR bytes, through a temporary file. */
 static ImageKind save_ibuf(ImBuf *ibuf, const ImageKind format, Vector<uint8_t> &r_data)
 {
+  if (format == ImageKind::Light) {
+    return pack_light(*ibuf, r_data) ? ImageKind::Light : ImageKind::Unknown;
+  }
+  const bool webp = format == ImageKind::Webp;
   const bool hdr = format == ImageKind::Hdr;
   const bool jpeg = format == ImageKind::Jpeg;
   char temp_path[FILE_MAX];
   BLI_path_join(temp_path,
                 sizeof(temp_path),
                 BKE_tempdir_session(),
-                hdr ? "web_tmp.hdr" : (jpeg ? "web_tmp.jpg" : "web_tmp.png"));
+                hdr ? "web_tmp.hdr" : (jpeg ? "web_tmp.jpg" : (webp ? "web_tmp.webp" : "web_tmp.png")));
 
   ImageFormatData imf;
   BKE_image_format_init(&imf);
-  imf.imtype = hdr ? R_IMF_IMTYPE_RADHDR : (jpeg ? R_IMF_IMTYPE_JPEG90 : R_IMF_IMTYPE_PNG);
+  imf.imtype = hdr ? R_IMF_IMTYPE_RADHDR : (jpeg ? R_IMF_IMTYPE_JPEG90 :
+                                                (webp ? R_IMF_IMTYPE_WEBP : R_IMF_IMTYPE_PNG));
   imf.depth = hdr ? R_IMF_CHAN_DEPTH_32 : R_IMF_CHAN_DEPTH_8;
   imf.color_mode = (hdr || jpeg) ? ImColorMode::RGB : ImColorMode::RGBA;
-  imf.quality = 88;
+  imf.quality = webp ? 84 : 88;
   const bool saved = BKE_imbuf_write_as(ibuf, temp_path, &imf, true);
   BKE_image_format_free(&imf);
 
@@ -185,6 +297,8 @@ static ImageKind save_ibuf(ImBuf *ibuf, const ImageKind format, Vector<uint8_t> 
   BLI_delete(temp_path, false, false);
   return kind;
 }
+
+static const char *image_kind_mime(ImageKind kind);
 
 /** The image's own file bytes (packed or on disk), when it has any. */
 static ImageKind original_bytes(Main *bmain, Image *image, Vector<uint8_t> &r_data)
@@ -219,6 +333,7 @@ static ImageKind web_image_bytes(Main *bmain,
                                  const int max_size,
                                  const bool keep_alpha,
                                  const bool hdr,
+                                 const bool compress,
                                  Vector<uint8_t> &r_data)
 {
   void *lock;
@@ -241,7 +356,9 @@ static ImageKind web_image_bytes(Main *bmain,
     /* JPEGs saved at top quality are several times bigger than the web needs: save them again. */
     const bool lean_jpeg = kind == ImageKind::Jpeg && !keep_alpha &&
                            r_data.size() <= int64_t(ibuf->x) * ibuf->y / 3;
-    const bool usable = hdr ? kind != ImageKind::Unknown : lean_jpeg || lean_png;
+    const bool lean = r_data.size() <= int64_t(ibuf->x) * ibuf->y / 8;
+    const bool usable = hdr ? kind != ImageKind::Unknown && !compress :
+                              (lean_jpeg || lean_png) && (lean || !compress);
     if (usable) {
       BKE_image_release_ibuf(image, ibuf, lock);
       return kind;
@@ -260,8 +377,17 @@ static ImageKind web_image_bytes(Main *bmain,
               IMBScaleFilter::Box,
               true);
   }
-  const ImageKind kind = save_ibuf(
-      copy, hdr ? ImageKind::Hdr : (keep_alpha ? ImageKind::Png : ImageKind::Jpeg), r_data);
+  ImageKind kind = ImageKind::Unknown;
+  if (compress) {
+    if (hdr && copy->float_data() == nullptr) {
+      IMB_float_from_byte(copy);
+    }
+    kind = save_ibuf(copy, hdr ? ImageKind::Light : ImageKind::Webp, r_data);
+  }
+  if (kind == ImageKind::Unknown) {
+    kind = save_ibuf(
+        copy, hdr ? ImageKind::Hdr : (keep_alpha ? ImageKind::Png : ImageKind::Jpeg), r_data);
+  }
   IMB_freeImBuf(copy);
   return kind;
 }
@@ -659,7 +785,11 @@ class SceneExporter {
   /** Where each object that isn't a copy was written. */
   Map<const Object *, float4x4> written_;
   /** Keyed by image pointer, with the lowest bit set when the alpha is kept. */
-  Map<uintptr_t, int> texture_cache_;
+  Map<std::pair<uintptr_t, int>, int> texture_cache_;
+  /** How many metres one unit of a material's texture coordinates covers, where it covers most. */
+  Map<const Material *, float> material_metres_;
+  /** The same for the material being written, 0 when not known. */
+  float metres_ = 0.0f;
   /** Scattered copies of one mesh, drawn with GPU instancing: mesh index and shadow flag. */
   Map<std::pair<int, bool>, Vector<float4x4>> instance_groups_;
   Map<std::string, int> packed_cache_;
@@ -673,6 +803,9 @@ class SceneExporter {
   int animated_count = 0;
   int instance_count = 0;
   int simplified_count = 0;
+  int64_t triangles_before = 0;
+  int64_t triangles_after = 0;
+  int shrunk_textures = 0;
 
   SceneExporter(Main *bmain,
                 Scene *scene,
@@ -682,6 +815,7 @@ class SceneExporter {
                 const LightGroups &light_groups)
       : bmain_(bmain), scene_(scene), depsgraph_(depsgraph), params_(params), lightmap_(lightmap), light_groups_(light_groups)
   {
+    glb_.compress = params.compress;
   }
 
   DEGObjectIterSettings iter_settings() const
@@ -710,6 +844,16 @@ class SceneExporter {
       }
     }
     DEG_OBJECT_ITER_END;
+
+    if (params_.texture_density > 0.0f) {
+      Map<const Mesh *, float> measured;
+      DEG_OBJECT_ITER_BEGIN (&settings, object) {
+        if (!ELEM(object->type, OB_LAMP, OB_CAMERA)) {
+          this->measure_textures(*object, measured);
+        }
+      }
+      DEG_OBJECT_ITER_END;
+    }
 
     DEG_OBJECT_ITER_BEGIN (&settings, object) {
       if (params_.export_selected_objects && !(object->base_flag & BASE_SELECTED)) {
@@ -1024,7 +1168,11 @@ class SceneExporter {
     }
     int mesh_index = mesh_cache_.lookup_default(key.str(), -1);
     if (mesh_index == -1) {
-      mesh_index = this->add_mesh(*mesh, materials, object.id.name + 2, light_uvs);
+      mesh_index = this->add_mesh(*mesh,
+                                  materials,
+                                  object.id.name + 2,
+                                  math::reduce_max(math::to_scale(object.object_to_world())),
+                                  light_uvs);
       if (mesh_index == -1) {
         return;
       }
@@ -1103,9 +1251,139 @@ class SceneExporter {
     }
   }
 
+  /**
+   * Simplify as far as nobody can tell: surfaces move by at most `deviation`, textures shift by a
+   * pixel or two and normals turn by about `turns` (per list of indices, in radians) at most.
+   * Above `max_triangles` in all it goes on, by up to 0.5% of the size of the mesh, so fine shapes
+   * (grilles, lettering) stay.
+   * \return whether it had to go on.
+   */
+  static bool simplify_unseen(MutableSpan<Vector<uint32_t>> indices,
+                              const Span<float> turns,
+                              const Span<float3> positions,
+                              const Span<float3> normals,
+                              const Span<float2> uvs,
+                              const Span<float2> light_uvs,
+                              const float deviation,
+                              const int max_triangles)
+  {
+    const float extent = meshopt_simplifyScale(
+        &positions[0].x, positions.size(), sizeof(float3));
+    if (extent <= 0.0f) {
+      return false;
+    }
+    /* Attributes count relative to the size of the mesh, like positions. */
+    const float limit = deviation / extent;
+    Vector<float> weights(3, 0.0f);
+    if (!uvs.is_empty()) {
+      weights.append_n_times(limit * 1024.0f, 2);
+    }
+    if (!light_uvs.is_empty()) {
+      weights.append_n_times(limit * 4096.0f, 2);
+    }
+    const int width = int(weights.size());
+    Array<float> attributes(positions.size() * width);
+    for (const int64_t i : positions.index_range()) {
+      float *a = &attributes[i * width];
+      for (int k = 0; k < 3; k++) {
+        *a++ = normals[i][k];
+      }
+      if (!uvs.is_empty()) {
+        *a++ = uvs[i].x;
+        *a++ = uvs[i].y;
+      }
+      if (!light_uvs.is_empty()) {
+        *a++ = light_uvs[i].x;
+        *a++ = light_uvs[i].y;
+      }
+    }
+    /* Hard edges give shapes their look and textures their seams: neither may go. */
+    Array<uint8_t> flags(positions.size(), 0);
+    Map<float3, int> first;
+    for (const int i : positions.index_range()) {
+      const int other = first.lookup_or_add(positions[i], i);
+      if (other != i && (math::dot(normals[i], normals[other]) < 0.985f ||
+                         (!uvs.is_empty() && uvs[i] != uvs[other]) ||
+                         (!light_uvs.is_empty() && light_uvs[i] != light_uvs[other])))
+      {
+        flags[i] = flags[other] = meshopt_SimplifyVertex_Protect;
+      }
+    }
+    const auto simplify = [&](const double ratio, const float error) {
+      threading::parallel_for(indices.index_range(), 1, [&](const IndexRange range) {
+        for (const int slot : range) {
+          Vector<uint32_t> &list = indices[slot];
+          if (list.size() < 300) {
+            continue;
+          }
+          Vector<float> slot_weights = weights;
+          slot_weights[0] = slot_weights[1] = slot_weights[2] = limit / turns[slot];
+          Vector<uint32_t> out(list.size());
+          const size_t n = meshopt_simplifyWithAttributes(
+              out.data(),
+              list.data(),
+              list.size(),
+              &positions[0].x,
+              positions.size(),
+              sizeof(float3),
+              attributes.data(),
+              sizeof(float) * width,
+              slot_weights.data(),
+              width,
+              flags.data(),
+              std::max<size_t>(size_t(list.size() * ratio) / 3 * 3, 3),
+              error,
+              meshopt_SimplifyPermissive | meshopt_SimplifyPrune,
+              nullptr);
+          if (n > 0) {
+            out.resize(int64_t(n));
+            list = std::move(out);
+          }
+        }
+      });
+    };
+    simplify(0.0, limit);
+
+    int64_t total = 0;
+    for (const Vector<uint32_t> &list : indices) {
+      total += list.size() / 3;
+    }
+    if (max_triangles <= 0 || total <= max_triangles) {
+      return false;
+    }
+    simplify(double(max_triangles) / double(total), std::max(limit, 0.005f));
+    return true;
+  }
+
+  /** How far normals may turn on a material: mirror-like ones show the slightest bend. */
+  static float unseen_turn(const Material *ma)
+  {
+    const bNodeSocket *surface = nullptr;
+    if (ma && ma->nodetree) {
+      for (const bNode &node : ma->nodetree->nodes) {
+        if (node.type_legacy == SH_NODE_OUTPUT_MATERIAL && (node.flag & NODE_DO_OUTPUT)) {
+          surface = find_input(node, "Surface");
+        }
+      }
+    }
+    Vector<const bNode *> group_path;
+    const bNode *shader = find_surface_bsdf(surface, group_path);
+    if (shader == nullptr) {
+      return 0.03f;
+    }
+    const bool glass = ELEM(shader->type_legacy, SH_NODE_BSDF_GLASS, SH_NODE_BSDF_REFRACTION) ||
+                       input_float(*shader, "Transmission Weight", 0.0f) > 0.5f;
+    const bNodeSocket *rough = find_input(*shader, "Roughness");
+    const bool mirror = rough && linked_node(rough) == nullptr &&
+                        input_float(*shader, "Roughness", 1.0f) < 0.2f;
+    return glass || mirror ? 0.01f : 0.03f;
+  }
+
+  /** \param scale: the largest scale of the object, to know real sizes. */
   int add_mesh(const Mesh &mesh,
                const Span<const Material *> materials,
                const char *name,
+               const float scale,
                const Span<float2> light_uvs = {})
   {
     const bool has_light_uv = !light_uvs.is_empty();
@@ -1169,13 +1447,31 @@ class SceneExporter {
       }
     }
 
-    /* Dense meshes (scans, sculpts, plants): simplify to the triangle limit, keeping UV seams and
-     * material borders, then drop the vertices no longer used. */
+    /* Leave out triangles too fine to see, then dense meshes (scans, sculpts, plants) down to the
+     * triangle limit. */
     int64_t tri_total = 0;
     for (const Vector<uint32_t> &list : indices) {
       tri_total += list.size() / 3;
     }
-    if (params_.max_triangles > 0 && tri_total > params_.max_triangles) {
+    triangles_before += tri_total;
+    if (params_.simplify_deviation > 0.0f && scale > 1e-6f) {
+      Array<float> turns(indices.size());
+      for (const int i : turns.index_range()) {
+        turns[i] = unseen_turn(parts[i].material);
+      }
+      if (simplify_unseen(indices,
+                            turns,
+                            out_positions,
+                            out_normals,
+                            has_uv ? out_uvs.as_span() : Span<float2>(),
+                            has_light_uv ? out_light_uvs.as_span() : Span<float2>(),
+                            params_.simplify_deviation / scale,
+                            params_.max_triangles))
+      {
+        simplified_count++;
+      }
+    }
+    else if (params_.max_triangles > 0 && tri_total > params_.max_triangles) {
       const double ratio = double(params_.max_triangles) / double(tri_total);
       threading::parallel_for(indices.index_range(), 1, [&](const IndexRange range) {
         for (const int slot : range) {
@@ -1203,26 +1499,45 @@ class SceneExporter {
           }
         }
       });
-      Array<int> remap(out_positions.size(), -1);
-      Vector<float3> kept_positions, kept_normals;
-      Vector<float2> kept_uvs, kept_light_uvs;
+      simplified_count++;
+    }
+
+    /* Triangles in an order that draws and packs well, and vertices in the order they come up,
+     * without the ones no longer used. */
+    {
+      Vector<uint32_t> all;
       for (Vector<uint32_t> &list : indices) {
-        for (uint32_t &i : list) {
-          if (remap[i] == -1) {
-            remap[i] = int(kept_positions.size());
-            kept_positions.append(out_positions[i]);
-            kept_normals.append(out_normals[i]);
-            kept_uvs.append(out_uvs[i]);
-            kept_light_uvs.append(out_light_uvs[i]);
+        if (params_.compress && !list.is_empty()) {
+          meshopt_optimizeVertexCache(
+              list.data(), list.data(), list.size(), out_positions.size());
+        }
+        all.extend(list);
+        triangles_after += list.size() / 3;
+      }
+      Array<uint32_t> remap(out_positions.size());
+      const int64_t used = int64_t(meshopt_optimizeVertexFetchRemap(
+          remap.data(), all.data(), all.size(), out_positions.size()));
+      if (used < out_positions.size() || params_.compress) {
+        const auto reorder = [&](auto &values) {
+          auto moved = values;
+          moved.resize(used);
+          for (const int64_t i : values.index_range()) {
+            if (remap[i] != ~uint32_t(0)) {
+              moved[remap[i]] = values[i];
+            }
           }
-          i = uint32_t(remap[i]);
+          values = std::move(moved);
+        };
+        reorder(out_positions);
+        reorder(out_normals);
+        reorder(out_uvs);
+        reorder(out_light_uvs);
+        for (Vector<uint32_t> &list : indices) {
+          for (uint32_t &i : list) {
+            i = remap[i];
+          }
         }
       }
-      out_positions = std::move(kept_positions);
-      out_normals = std::move(kept_normals);
-      out_uvs = std::move(kept_uvs);
-      out_light_uvs = std::move(kept_light_uvs);
-      simplified_count++;
     }
 
     float3 min(FLT_MAX), max(-FLT_MAX);
@@ -1237,40 +1552,44 @@ class SceneExporter {
                                           "VEC3",
                                           GltfTarget::ArrayBuffer,
                                           Span<float>(&min.x, 3),
-                                          Span<float>(&max.x, 3));
+                                          Span<float>(&max.x, 3),
+                                          false,
+                                          0,
+                                          GltfPacking::Floats,
+                                          /* 0.06 mm. */
+                                          0.00006f / std::max(scale, 1e-6f));
     /* Normals as normalized bytes, four per vertex (KHR_mesh_quantization). */
-    Array<int8_t> packed_normals(int64_t(count) * 4, 0);
+    Array<float4> normals4(count);
     for (const int i : IndexRange(count)) {
-      const float3 n = math::normalize(out_normals[i]);
-      for (int k = 0; k < 3; k++) {
-        packed_normals[i * 4 + k] = int8_t(std::lround(std::clamp(n[k], -1.0f, 1.0f) * 127.0f));
-      }
+      normals4[i] = float4(math::normalize(out_normals[i]), 0.0f);
     }
-    const int nor_acc = glb_.add_accessor(
-        Span<uint8_t>(reinterpret_cast<const uint8_t *>(packed_normals.data()),
-                      packed_normals.size()),
-        GltfComponent::Byte,
-        count,
-        "VEC3",
-        GltfTarget::ArrayBuffer,
-        {},
-        {},
-        true,
-        4);
+    const int nor_acc = glb_.add_accessor(GlbBuilder::bytes(normals4.as_span()),
+                                          GltfComponent::Byte,
+                                          count,
+                                          "VEC3",
+                                          GltfTarget::ArrayBuffer,
+                                          {},
+                                          {},
+                                          true,
+                                          4,
+                                          GltfPacking::Normals);
     glb_.use_extension("KHR_mesh_quantization");
-    const int uv_acc = has_uv ? glb_.add_accessor(GlbBuilder::bytes(out_uvs.as_span()),
-                                                  GltfComponent::Float,
-                                                  count,
-                                                  "VEC2",
-                                                  GltfTarget::ArrayBuffer) :
-                                -1;
-    const int light_uv_acc = has_light_uv ?
-                                 glb_.add_accessor(GlbBuilder::bytes(out_light_uvs.as_span()),
-                                                   GltfComponent::Float,
-                                                   count,
-                                                   "VEC2",
-                                                   GltfTarget::ArrayBuffer) :
-                                 -1;
+    const auto add_uvs = [&](const Span<float2> uvs, const float step) {
+      return glb_.add_accessor(GlbBuilder::bytes(uvs),
+                               GltfComponent::Float,
+                               count,
+                               "VEC2",
+                               GltfTarget::ArrayBuffer,
+                               {},
+                               {},
+                               false,
+                               0,
+                               GltfPacking::Floats,
+                               step);
+    };
+    /* A quarter of a pixel of a 2K texture, and a sixteenth of one of the lightmap. */
+    const int uv_acc = has_uv ? add_uvs(out_uvs, 1.0f / 8192.0f) : -1;
+    const int light_uv_acc = has_light_uv ? add_uvs(out_light_uvs, 1.0f / 65536.0f) : -1;
 
     std::shared_ptr<DictionaryValue> gltf_mesh = glb_.meshes->append_dict();
     gltf_mesh->append_str("name", name);
@@ -1294,7 +1613,13 @@ class SceneExporter {
                                                 GltfComponent::Float,
                                                 count,
                                                 "VEC3",
-                                                GltfTarget::ArrayBuffer));
+                                                GltfTarget::ArrayBuffer,
+                                                {},
+                                                {},
+                                                false,
+                                                0,
+                                                GltfPacking::Floats,
+                                                1.0f / 1024.0f));
           }
         }
       }
@@ -1321,14 +1646,24 @@ class SceneExporter {
             GltfComponent::UnsignedShort,
             int(small.size()),
             "SCALAR",
-            GltfTarget::ElementArrayBuffer);
+            GltfTarget::ElementArrayBuffer,
+            {},
+            {},
+            false,
+            0,
+            GltfPacking::Triangles);
       }
       else {
         index_acc = glb_.add_accessor(GlbBuilder::bytes(indices[slot].as_span()),
                                       GltfComponent::UnsignedInt,
                                       int(indices[slot].size()),
                                       "SCALAR",
-                                      GltfTarget::ElementArrayBuffer);
+                                      GltfTarget::ElementArrayBuffer,
+                                      {},
+                                      {},
+                                      false,
+                                      0,
+                                      GltfPacking::Triangles);
       }
       prim->append_int("indices", index_acc);
       prim->append_int("material", this->material_index(parts[slot]));
@@ -1336,19 +1671,125 @@ class SceneExporter {
     return int(glb_.meshes->elements().size()) - 1;
   }
 
-  int texture_index(Image *image, const bool keep_alpha = false)
+  /** Note how large the texture coordinates of an object's materials are in the scene. */
+  void measure_textures(Object &object, Map<const Mesh *, float> &measured)
   {
-    const uintptr_t key = reinterpret_cast<uintptr_t>(image) | (keep_alpha ? 1 : 0);
+    Object *ob_eval = DEG_get_evaluated(depsgraph_, &object);
+    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob_eval);
+    if (mesh == nullptr || mesh->corner_tris().is_empty()) {
+      return;
+    }
+    const float scale = math::reduce_max(math::to_scale(object.object_to_world()));
+    float &known = measured.lookup_or_add(mesh, 0.0f);
+    if (scale <= known * 1.01f) {
+      return;
+    }
+    known = scale;
+
+    const int slots = std::max(BKE_object_material_count_eval(ob_eval), 1);
+    Vector<const Material *> materials;
+    std::string uv_name = mesh->active_uv_map_name();
+    for (const int i : IndexRange(slots)) {
+      materials.append(BKE_object_material_get_eval(ob_eval, short(i + 1)));
+    }
+    const bke::AttributeAccessor attributes = mesh->attributes();
+    for (const Material *ma : materials) {
+      const std::string source = ma && ma->nodetree ? material_uv_source(*ma->nodetree) : "";
+      if (!source.empty() && attributes.contains(source)) {
+        uv_name = source;
+        break;
+      }
+    }
+    const VArraySpan<float2> uvs = *attributes.lookup<float2>(uv_name, bke::AttrDomain::Corner);
+    if (uvs.is_empty()) {
+      return;
+    }
+    const VArraySpan<int> material_indices = *attributes.lookup_or_default<int>(
+        "material_index", bke::AttrDomain::Face, 0);
+    const Span<float3> positions = mesh->vert_positions();
+    const Span<int> corner_verts = mesh->corner_verts();
+    const Span<int> tri_faces = mesh->corner_tri_faces();
+    const Span<int3> tris = mesh->corner_tris();
+    Array<Vector<std::pair<float, float>>> sizes(slots); /* Metres per unit, and area. */
+    for (const int t : tris.index_range()) {
+      const int3 &tri = tris[t];
+      const float3 &a = positions[corner_verts[tri[0]]];
+      const float area = 0.5f * math::length(math::cross(positions[corner_verts[tri[1]]] - a,
+                                                         positions[corner_verts[tri[2]]] - a));
+      const float2 u = uvs[tri[1]] - uvs[tri[0]], v = uvs[tri[2]] - uvs[tri[0]];
+      const float uv_area = 0.5f * std::abs(u.x * v.y - u.y * v.x);
+      if (area > 0.0f && uv_area > 1e-12f) {
+        sizes[std::clamp(material_indices[tri_faces[t]], 0, slots - 1)].append(
+            {std::sqrt(area / uv_area) * scale, area});
+      }
+    }
+    for (const int i : IndexRange(slots)) {
+      if (materials[i] == nullptr || sizes[i].is_empty()) {
+        continue;
+      }
+      /* Leave out the largest twentieth: a few stretched triangles don't need a large texture. */
+      std::sort(sizes[i].begin(), sizes[i].end());
+      double total = 0.0, sum = 0.0;
+      for (const std::pair<float, float> &size : sizes[i]) {
+        total += size.second;
+      }
+      float metres = sizes[i].last().first;
+      for (const std::pair<float, float> &size : sizes[i]) {
+        sum += size.second;
+        if (sum >= total * 0.95) {
+          metres = size.first;
+          break;
+        }
+      }
+      float &most = material_metres_.lookup_or_add(materials[i], 0.0f);
+      most = std::max(most, metres);
+    }
+  }
+
+  /** How often a texture can be halved without showing on the material being written. */
+  int texture_halvings(const int2 size, const UvTransform &uv) const
+  {
+    if (metres_ <= 0.0f || params_.texture_density <= 0.0f || size.x <= 0 || size.y <= 0) {
+      return 0;
+    }
+    const float repeats = std::sqrt(std::abs(math::determinant(uv.matrix)));
+    if (repeats < 1e-6f) {
+      return 0;
+    }
+    const float needed = metres_ / repeats * params_.texture_density;
+    float side = std::sqrt(float(size.x) * float(size.y));
+    int halvings = 0;
+    while (halvings < 6 && side * 0.5f >= needed && std::min(size.x, size.y) >> (halvings + 1) >= 16)
+    {
+      side *= 0.5f;
+      halvings++;
+    }
+    return halvings;
+  }
+
+  int texture_index(Image *image, const UvTransform &uv, const bool keep_alpha = false)
+  {
+    int2 size(0);
+    BKE_image_get_size(image, nullptr, &size.x, &size.y);
+    if (params_.max_texture_size > 0 && math::reduce_max(size) > params_.max_texture_size) {
+      const float fit = float(params_.max_texture_size) / float(math::reduce_max(size));
+      size = int2(float2(size) * fit);
+    }
+    const int halvings = this->texture_halvings(size, uv);
+    const int max_size = halvings > 0 ? std::max(math::reduce_max(size) >> halvings, 1) :
+                                        params_.max_texture_size;
+    const std::pair<uintptr_t, int> key{
+        reinterpret_cast<uintptr_t>(image) | (keep_alpha ? 1 : 0), halvings};
     if (const int *index = texture_cache_.lookup_ptr(key)) {
       return *index;
     }
     Vector<uint8_t> data;
     int index = -1;
     const ImageKind kind = web_image_bytes(
-        bmain_, image, params_.max_texture_size, keep_alpha, false, data);
-    if (ELEM(kind, ImageKind::Png, ImageKind::Jpeg)) {
-      index = glb_.add_texture(
-          data, kind == ImageKind::Png ? "image/png" : "image/jpeg", image->id.name + 2);
+        bmain_, image, max_size, keep_alpha, false, params_.compress, data);
+    shrunk_textures += halvings > 0 ? 1 : 0;
+    if (ELEM(kind, ImageKind::Png, ImageKind::Jpeg, ImageKind::Webp)) {
+      index = glb_.add_texture(data, image_kind_mime(kind), image->id.name + 2);
     }
     else {
       BKE_reportf(params_.reports,
@@ -1362,6 +1803,7 @@ class SceneExporter {
 
   /** Encode a baked texture (RGBA bytes per texel) as JPEG, or PNG when it has alpha. */
   int encode_texture(const int2 size,
+                     const UvTransform &uv,
                      const FunctionRef<void(int64_t, uint8_t *)> texel,
                      const bool with_alpha,
                      const std::string &name)
@@ -1373,11 +1815,22 @@ class SceneExporter {
         texel(i, out + i * 4);
       }
     });
+    if (const int halvings = this->texture_halvings(size, uv)) {
+      IMB_scale(ibuf,
+                int2(std::max(size.x >> halvings, 1), std::max(size.y >> halvings, 1)),
+                IMBScaleFilter::Box,
+                true);
+      shrunk_textures++;
+    }
     Vector<uint8_t> data;
     int index = -1;
-    const ImageKind kind = save_ibuf(ibuf, with_alpha ? ImageKind::Png : ImageKind::Jpeg, data);
-    if (ELEM(kind, ImageKind::Png, ImageKind::Jpeg)) {
-      index = glb_.add_texture(data, kind == ImageKind::Png ? "image/png" : "image/jpeg", name);
+    ImageKind kind = params_.compress ? save_ibuf(ibuf, ImageKind::Webp, data) :
+                                        ImageKind::Unknown;
+    if (kind == ImageKind::Unknown) {
+      kind = save_ibuf(ibuf, with_alpha ? ImageKind::Png : ImageKind::Jpeg, data);
+    }
+    if (ELEM(kind, ImageKind::Png, ImageKind::Jpeg, ImageKind::Webp)) {
+      index = glb_.add_texture(data, image_kind_mime(kind), name);
     }
     IMB_freeImBuf(ibuf);
     return index;
@@ -1448,6 +1901,7 @@ class SceneExporter {
                           STREQ(alpha_link->fromsock->name, "Alpha")));
     if (direct) {
       r.texture = this->texture_index(reinterpret_cast<Image *>(image_node->id),
+                                      image_node_uv_transform(*image_node),
                                       alpha_link != nullptr);
       if (r.texture != -1) {
         r.factor = float4(1.0f, 1.0f, 1.0f, alpha_link ? 1.0f : fallback.w);
@@ -1479,6 +1933,7 @@ class SceneExporter {
     const bool has_alpha = alpha_link != nullptr && !(alp.is_constant() && alp.constant.x >= 1.0f);
     r.texture = this->encode_texture(
         baked.size,
+        baked.uv_transform,
         [&](const int64_t i, uint8_t *p) {
           const float4 c = col.is_constant() ? col.constant : col.pixels[i];
           for (int k = 0; k < 3; k++) {
@@ -1534,6 +1989,7 @@ class SceneExporter {
     }
     r.texture = this->encode_texture(
         baked.size,
+        baked.uv_transform,
         [&](const int64_t i, uint8_t *p) {
           const float rv = rough ? (rf.is_constant() ? rf.constant.x : rf.pixels[i].x) :
                                    rough_value;
@@ -1672,6 +2128,7 @@ class SceneExporter {
                    const AttributeValues *values = nullptr,
                    const int part_number = 0)
   {
+    metres_ = material_metres_.lookup_default(&ma, 0.0f);
     float4 base(ma.r, ma.g, ma.b, ma.a);
     float metallic = ma.metallic;
     float roughness = ma.roughness;
@@ -1809,7 +2266,8 @@ class SceneExporter {
         image_node = find_upstream_image_node(normal_color);
       }
       if (image_node && image_node->id) {
-        const int tex = this->texture_index(reinterpret_cast<Image *>(image_node->id));
+        const int tex = this->texture_index(reinterpret_cast<Image *>(image_node->id),
+                                            image_node_uv_transform(*image_node));
         if (tex != -1) {
           this->add_texture_ref(*mat, "normalTexture", tex, image_node_uv_transform(*image_node))
               ->append_double("scale", normal_strength);
@@ -1952,6 +2410,7 @@ static WorldSun extract_world_sun(ImBuf &ibuf, const float threshold)
 static bool render_world_hdr(Main *bmain,
                              const Scene &scene,
                              const int width,
+                             const bool compress,
                              Vector<uint8_t> &r_hdr,
                              WorldSun &r_sun)
 {
@@ -2012,7 +2471,8 @@ static bool render_world_hdr(Main *bmain,
   RE_AcquireResultImage(re, &rres, 0);
   if (rres.ibuf && rres.ibuf->float_buffer.data) {
     r_sun = extract_world_sun(*const_cast<ImBuf *>(rres.ibuf), scene.world->sun_threshold);
-    ok = save_ibuf(rres.ibuf, ImageKind::Hdr, r_hdr) == ImageKind::Hdr;
+    ok = save_ibuf(rres.ibuf, compress ? ImageKind::Light : ImageKind::Hdr, r_hdr) !=
+         ImageKind::Unknown;
   }
   RE_ReleaseResultImage(re);
   RE_FreeRender(re);
@@ -2026,6 +2486,7 @@ static bool render_world_hdr(Main *bmain,
 static void add_world(Main *bmain,
                       const int max_texture_size,
                       const bool render_world,
+                      const bool compress,
                       const Scene &scene,
                       DictionaryValue &config,
                       Vector<uint8_t> &r_env_data,
@@ -2042,10 +2503,11 @@ static void add_world(Main *bmain,
       render_world_hdr(bmain,
                        scene,
                        max_texture_size > 0 ? std::min(max_texture_size, 4096) : 4096,
+                       compress,
                        r_env_data,
                        sun))
   {
-    r_env_kind = ImageKind::Hdr;
+    r_env_kind = sniff_image(r_env_data);
     const float3 white(1.0f);
     append_floats(*world_cfg, "color", Span<float>(&white.x, 3));
     world_cfg->append_double("strength", 1.0);
@@ -2086,6 +2548,7 @@ static void add_world(Main *bmain,
                                      max_texture_size > 0 ? max_texture_size * 2 : 0,
                                      false,
                                      true,
+                                     compress,
                                      r_env_data);
         /* A Mapping node turning the lookup about Z turns the world the other way. */
         const bNode *mapping = linked_node(find_input(*env, "Vector"));
@@ -2110,6 +2573,8 @@ static const char *image_kind_name(const ImageKind kind)
     case ImageKind::Jpeg: return "jpg";
     case ImageKind::Hdr: return "hdr";
     case ImageKind::Exr: return "exr";
+    case ImageKind::Webp: return "webp";
+    case ImageKind::Light: return "light";
     case ImageKind::Unknown: break;
   }
   return "";
@@ -2120,6 +2585,7 @@ static const char *image_kind_mime(const ImageKind kind)
   switch (kind) {
     case ImageKind::Png: return "image/png";
     case ImageKind::Jpeg: return "image/jpeg";
+    case ImageKind::Webp: return "image/webp";
     default: return "application/octet-stream";
   }
 }
@@ -2238,6 +2704,7 @@ bool export_web(bContext *C, const WebExportParams &params)
   add_world(bmain,
             params.max_texture_size,
             params.render_world,
+            params.compress,
             *scene,
             *config,
             env_data,
@@ -2270,11 +2737,18 @@ bool export_web(bContext *C, const WebExportParams &params)
       group_cfg->append_str("name", group.name);
       append_floats(*group_cfg, "gain", Span<float>(&group.gain.x, 3));
       Vector<uint8_t> data;
-      if (baked && group.ibuf && save_ibuf(group.ibuf, ImageKind::Hdr, data) == ImageKind::Hdr) {
-        const std::string suffix = "_light_" + std::to_string(i + 1) + ".hdr";
+      const ImageKind kind = baked && group.ibuf ?
+                                 save_ibuf(group.ibuf,
+                                           params.compress ? ImageKind::Light : ImageKind::Hdr,
+                                           data) :
+                                 ImageKind::Unknown;
+      if (kind != ImageKind::Unknown) {
+        const std::string suffix = "_light_" + std::to_string(i + 1) + "." + image_kind_name(kind);
+        group_cfg->append_str("format", image_kind_name(kind));
         group_cfg->append_str("image",
                               params.single_file ?
-                                  "data:image/vnd.radiance;base64," + base64_encode(data) :
+                                  std::string("data:") + image_kind_mime(kind) + ";base64," +
+                                      base64_encode(data) :
                                   write_side_file(suffix.c_str(), data));
       }
     }
@@ -2309,6 +2783,11 @@ bool export_web(bContext *C, const WebExportParams &params)
     return false;
   }
 
+  CLOG_INFO(&LOG,
+            "Meshes: %.2f of %.2f million triangles",
+            exporter.triangles_after / 1e6,
+            exporter.triangles_before / 1e6);
+  CLOG_INFO(&LOG, "Textures: %d shrunk to what their size in the scene needs", exporter.shrunk_textures);
   CLOG_INFO(&LOG,
             "Wrote %s: %d objects, %d lights, %.1f MB",
             params.filepath,
