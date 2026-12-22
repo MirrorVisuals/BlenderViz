@@ -137,7 +137,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing } from 'three/tsl';
+import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -210,6 +210,20 @@ THREE.RectAreaLightNode.setLTC(RectAreaLightTexturesLib.init());
     const actual = roughness.toVar();
     roughness.assign(roughness.max(0.2));
     reflect.apply(this, args);
+    roughness.assign(actual);
+  };
+}
+
+/* Highlights are never sharper than the reflection maps, and softer still on curved surfaces. What
+ * is seen through glass has no such limit: only the glass's own roughness blurs it. */
+{
+  const start = THREE.PhysicalLightingModel.prototype.start;
+  THREE.PhysicalLightingModel.prototype.start = function (builder) {
+    if (this.transmission !== true) return start.call(this, builder);
+    const actual = roughness.toVar();
+    roughness.assign(materialRoughness);
+    start.call(this, builder);
+    builder.context.backdrop = builder.context.backdrop.toVar();
     roughness.assign(actual);
   };
 }
@@ -406,8 +420,10 @@ function measureSky(tex) {
 }
 if (lightmap && scene.environment) measureSky(scene.environment);
 const bakedMaterials = new Map();
-function bakedMaterial(mat) {
-  let baked = bakedMaterials.get(mat);
+/* `relief`: Cycles measured how the light changes with the normal, for bumps finer than the map. */
+function bakedMaterial(mat, relief) {
+  const key = `${mat.uuid}:${relief}`;
+  let baked = bakedMaterials.get(key);
   if (baked) return baked;
   baked = new (mat.isMeshPhysicalMaterial ? THREE.MeshPhysicalNodeMaterial : THREE.MeshStandardNodeMaterial)();
   for (const key in mat) baked[key] = mat[key];
@@ -418,13 +434,14 @@ function bakedMaterial(mat) {
     const base = Object.getPrototypeOf(model);
     model.direct = function (input, b) { base.direct.call(this, specularOnly(input), b); };
     model.directRectArea = function (input, b) { base.directRectArea.call(this, specularOnly(input), b); };
-    roomLighting(model, base, baked4.rgb, baked4.a);
+    roomLighting(model, base, relief ? baked4.rgb.mul(bumpLight()) : baked4.rgb, baked4.a);
     return model;
   };
   /* Shaders are shared by material settings; this one's lighting differs. */
   const cacheKey = baked.customProgramCacheKey.bind(baked);
-  baked.customProgramCacheKey = () => cacheKey() + ':baked-light';
-  bakedMaterials.set(mat, baked);
+  baked.customProgramCacheKey = () => cacheKey() + ':baked-light' + (relief ? ':relief' : '');
+  if (relief) baked.probeLightNode = probeLight[0];
+  bakedMaterials.set(key, baked);
   return baked;
 }
 
@@ -452,6 +469,11 @@ function roomLighting(model, base, light, sky) {
  * a probe at their centre looks out in 14 directions and averages what the baked surfaces it
  * meets send back (open directions, through windows, see the sky). */
 const probeMaterials = new Map();
+/* What holds the light Cycles measured for a mesh: the parts of an object share it. */
+function measuredLight(o) {
+  const holder = o.userData.propLight ? o : o.parent;
+  return holder?.userData.propLight?.length === lightMix.groups.length * 12 ? holder : null;
+}
 const probes = [];
 const probeSky = uniform(0).onObjectUpdate(({ object }) => object.userData.probeSky ?? 0);
 /* The mean light, then its change with the X, Y and Z of the normal. */
@@ -459,6 +481,12 @@ const probeLight = [0, 1, 2, 3].map((k) => {
   const node = uniform(new THREE.Color(k ? 0 : 1, k ? 0 : 1, k ? 0 : 1));
   return node.onObjectUpdate(({ object }) => object.userData.probe?.[k] ?? node.value);
 });
+function facingLight(n) {
+  const [mean, x, y, z] = probeLight.map((node) => vec3(node));
+  return mean.add(x.mul(n.x), y.mul(n.y), z.mul(n.z)).max(mean.mul(0.1));
+}
+/* How much more or less light bumps catch than the surface under them. */
+const bumpLight = () => luminance(facingLight(transformedNormalWorld)).div(luminance(facingLight(normalWorld)).max(1e-6)).clamp(0.6, 1.6);
 /* Large detailed things (sofas, rugs) come with the light on every vertex, one attribute per light
  * group, in stops. The groups are mixed into one attribute here. */
 const surfaceLights = new Map();
@@ -509,12 +537,9 @@ function probeMaterial(mat, measured, surface = false, sunBaked = false) {
   probed.setupLightingModel = (builder) => {
     const model = setupModel(builder);
     const base = Object.getPrototypeOf(model);
-    const [mean, x, y, z] = probeLight.map((node) => vec3(node));
-    const facing = (n) => mean.add(x.mul(n.x), y.mul(n.y), z.mul(n.z)).max(mean.mul(0.1));
-    let light = measured ? facing(transformedNormalWorld) : mean;
+    let light = measured ? facingLight(transformedNormalWorld) : vec3(probeLight[0]);
     if (surface) {
-      const bumps = luminance(light).div(luminance(facing(normalWorld)).max(1e-6)).clamp(0.6, 1.6);
-      const detailed = attribute('roomLight', 'vec3').mul(bumps);
+      const detailed = attribute('roomLight', 'vec3').mul(bumpLight());
       light = mat.side === THREE.DoubleSide ? frontFacing.select(detailed, light) : detailed;
     }
     if (measured) {
@@ -559,21 +584,26 @@ function placeProbes(root) {
   const luma = (c) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
   const newProbe = () => ({ layers: layers.map(() => [0, 1, 2, 3].map(() => new THREE.Color(0, 0, 0))), light: [0, 1, 2, 3].map(() => new THREE.Color(0, 0, 0)), sky: 0 });
   const measured = new Map();
+  const useMeasured = (o) => {
+    const holder = measuredLight(o);
+    if (!holder) return null;
+    let probe = measured.get(holder);
+    if (!probe) {
+      const values = holder.userData.propLight;
+      probe = newProbe();
+      layers.forEach((group, k) => probe.layers[k].forEach((c, i) => c.fromArray(values, lightMix.groups.indexOf(group) * 12 + i * 3)));
+      probe.sky = skyLayer >= 0 ? luma(probe.layers[skyLayer][0]) : 0;
+      measured.set(holder, probe);
+      probes.push(probe);
+    }
+    o.userData.probe = probe.light;
+    o.userData.probeSky = probe.sky;
+    return holder;
+  };
+  baked.forEach(useMeasured);
   for (const o of probed) {
-    /* The parts of an object share its light. */
-    const holder = o.userData.propLight ? o : o.parent;
-    const values = holder?.userData.propLight;
-    if (values?.length === lightMix.groups.length * 12) {
-      let probe = measured.get(holder);
-      if (!probe) {
-        probe = newProbe();
-        layers.forEach((group, k) => probe.layers[k].forEach((c, i) => c.fromArray(values, lightMix.groups.indexOf(group) * 12 + i * 3)));
-        probe.sky = skyLayer >= 0 ? luma(probe.layers[skyLayer][0]) : 0;
-        measured.set(holder, probe);
-        probes.push(probe);
-      }
-      o.userData.probe = probe.light;
-      o.userData.probeSky = probe.sky;
+    const holder = useMeasured(o);
+    if (holder) {
       const surface = surfaceLight(o.geometry);
       o.material = probeMaterial(o.material, true, surface, surface && holder.userData.sunBaked === true);
       continue;
@@ -627,7 +657,7 @@ gltf.scene.traverse((obj) => {
      * colour texture's alpha too, dithered so half-transparent parts let half the light through
      * (as the renderer's hashed shadows do). An ordered 4x4 pattern, which the shadow filter
      * smooths out, rather than noise. */
-    if (lightmap && obj.geometry.attributes.uv1) obj.material = bakedMaterial(obj.material);
+    if (lightmap && obj.geometry.attributes.uv1) obj.material = bakedMaterial(obj.material, !!obj.material.normalMap && !!measuredLight(obj));
     const mat = obj.material;
     if (mat && mat.alphaTest > 0 && mat.map && !mat.castShadowNode) {
       const alpha = texture(mat.map, uv()).a;

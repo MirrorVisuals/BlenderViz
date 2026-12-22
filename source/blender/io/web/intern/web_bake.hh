@@ -130,6 +130,9 @@ std::string material_uv_source(const bNodeTree &tree);
  */
 const bNode *find_surface_bsdf(const bNodeSocket *surface, Vector<const bNode *> &r_group_path);
 
+/** Glossy and Metallic: shaders that only mirror. */
+bool is_metal_bsdf(const bNode &node);
+
 /** The UV transform of an Image Texture node, from the Mapping nodes on its Vector input. */
 UvTransform image_node_uv_transform(const bNode &image_node);
 

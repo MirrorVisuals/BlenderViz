@@ -1298,16 +1298,34 @@ BakedInputs bake_inputs(const Span<const bNodeSocket *> sockets,
   return result;
 }
 
-static bool is_bsdf(const bNode &node, const bool principled_only)
+bool is_metal_bsdf(const bNode &node)
 {
-  if (node.type_legacy == SH_NODE_BSDF_PRINCIPLED) {
-    return true;
+  return ELEM(node.type_legacy, SH_NODE_BSDF_GLOSSY, SH_NODE_BSDF_METALLIC);
+}
+
+/** Which shaders to look for, the ones that say most about a surface first. */
+enum class Bsdfs {
+  Principled,
+  Body,
+  /** Only when nothing else is there: often just the shine over a diffuse body. */
+  Metal,
+};
+
+static bool is_bsdf(const bNode &node, const Bsdfs wanted)
+{
+  switch (wanted) {
+    case Bsdfs::Principled:
+      return node.type_legacy == SH_NODE_BSDF_PRINCIPLED;
+    case Bsdfs::Body:
+      return ELEM(node.type_legacy,
+                  SH_NODE_BSDF_DIFFUSE,
+                  SH_NODE_BSDF_GLASS,
+                  SH_NODE_BSDF_HAIR_PRINCIPLED,
+                  SH_NODE_EMISSION);
+    case Bsdfs::Metal:
+      return is_metal_bsdf(node);
   }
-  return !principled_only && ELEM(node.type_legacy,
-                                   SH_NODE_BSDF_DIFFUSE,
-                                   SH_NODE_BSDF_GLASS,
-                                   SH_NODE_BSDF_HAIR_PRINCIPLED,
-                                   SH_NODE_EMISSION);
+  return false;
 }
 
 /** The value of a socket when it is the same all over, through groups and switched-off mixes. */
@@ -1355,9 +1373,29 @@ static std::optional<float> constant_value(const bNodeSocket *socket,
   return std::nullopt;
 }
 
+/** The average of the image that alone feeds a socket. */
+static std::optional<float> image_average(const bNodeSocket *socket, Vector<const bNode *> path)
+{
+  const bNodeLink *link = feeding_link(socket);
+  while (link && link->fromnode->type_legacy == NODE_GROUP_INPUT && !path.is_empty()) {
+    link = feeding_link(socket_by_identifier(path.pop_last()->inputs, link->fromsock->identifier));
+  }
+  if (link == nullptr || link->fromnode->type_legacy != SH_NODE_TEX_IMAGE ||
+      link->fromnode->id == nullptr)
+  {
+    return std::nullopt;
+  }
+  const ImageSampler sampler(reinterpret_cast<Image *>(link->fromnode->id));
+  if (!sampler.valid()) {
+    return std::nullopt;
+  }
+  const float4 color = sampler.average();
+  return STREQ(link->fromsock->name, "Alpha") ? color.w : luminance(color);
+}
+
 static const bNode *find_bsdf(const bNodeSocket *socket,
                               Vector<const bNode *> &path,
-                              const bool principled_only,
+                              const Bsdfs wanted,
                               const int depth)
 {
   const bNodeLink *link = feeding_link(socket);
@@ -1365,7 +1403,7 @@ static const bNode *find_bsdf(const bNodeSocket *socket,
     return nullptr;
   }
   const bNode *node = link->fromnode;
-  if (is_bsdf(*node, principled_only)) {
+  if (is_bsdf(*node, wanted)) {
     return node;
   }
   if (ELEM(node->type_legacy, NODE_GROUP, NODE_CUSTOM_GROUP) && node->id) {
@@ -1373,7 +1411,7 @@ static const bNode *find_bsdf(const bNodeSocket *socket,
     const bNodeSocket *in = out ? socket_by_identifier(out->inputs, link->fromsock->identifier) :
                                   nullptr;
     path.append(node);
-    if (const bNode *found = find_bsdf(in, path, principled_only, depth + 1)) {
+    if (const bNode *found = find_bsdf(in, path, wanted, depth + 1)) {
       return found;
     }
     path.pop_last();
@@ -1382,7 +1420,7 @@ static const bNode *find_bsdf(const bNodeSocket *socket,
   if (node->type_legacy == NODE_GROUP_INPUT && !path.is_empty()) {
     const bNode *group = path.pop_last();
     const bNodeSocket *in = socket_by_identifier(group->inputs, link->fromsock->identifier);
-    const bNode *found = find_bsdf(in, path, principled_only, depth + 1);
+    const bNode *found = find_bsdf(in, path, wanted, depth + 1);
     if (found) {
       /* The BSDF lives outside this group, the path no longer includes it. */
       return found;
@@ -1405,10 +1443,14 @@ static const bNode *find_bsdf(const bNodeSocket *socket,
       if (factor && shaders.size() == 2 && (*factor <= 0.0f || *factor >= 1.0f)) {
         shaders.remove(*factor <= 0.0f ? 0 : 1);
       }
+      else if (!factor && image_average(input_at(*node, 0), path).value_or(1.0f) < 0.5f) {
+        /* An image that mostly shows the first: glass with a printed pattern. */
+        std::reverse(shaders.begin(), shaders.end());
+      }
     }
     for (const bNodeSocket *in : shaders) {
       const int64_t size = path.size();
-      if (const bNode *found = find_bsdf(in, path, principled_only, depth + 1)) {
+      if (const bNode *found = find_bsdf(in, path, wanted, depth + 1)) {
         return found;
       }
       path.resize(size);
@@ -1419,12 +1461,14 @@ static const bNode *find_bsdf(const bNodeSocket *socket,
 
 const bNode *find_surface_bsdf(const bNodeSocket *surface, Vector<const bNode *> &r_group_path)
 {
-  r_group_path.clear();
-  if (const bNode *found = find_bsdf(surface, r_group_path, true, 0)) {
-    return found;
+  for (const Bsdfs wanted : {Bsdfs::Principled, Bsdfs::Body, Bsdfs::Metal}) {
+    r_group_path.clear();
+    if (const bNode *found = find_bsdf(surface, r_group_path, wanted, 0)) {
+      return found;
+    }
   }
   r_group_path.clear();
-  return find_bsdf(surface, r_group_path, false, 0);
+  return nullptr;
 }
 
 const bNode *find_upstream_image_node(const bNodeSocket *socket)

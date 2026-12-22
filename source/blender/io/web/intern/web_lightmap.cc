@@ -252,6 +252,59 @@ class MetalFreeMaterials {
     return false;
   }
 
+  /** Glossy and Metallic shaders have no metal to switch off: a diffuse one takes their place. */
+  void replace_mirrors(bNodeTree &tree)
+  {
+    Vector<bNode *> mirrors;
+    for (bNode &node : tree.nodes) {
+      if (is_metal_bsdf(node)) {
+        mirrors.append(&node);
+      }
+    }
+    for (bNode *mirror : mirrors) {
+      bNode *diffuse = bke::node_add_static_node(nullptr, tree, SH_NODE_BSDF_DIFFUSE);
+      bNodeSocket *to = const_cast<bNodeSocket *>(input_socket(*diffuse, "Color"));
+      const bNodeSocket *from = input_socket(
+          *mirror, mirror->type_legacy == SH_NODE_BSDF_METALLIC ? "Base Color" : "Color");
+      if (to == nullptr || from == nullptr) {
+        continue;
+      }
+      copy_v4_v4(to->default_value_typed<bNodeSocketValueRGBA>()->value,
+                 from->default_value_typed<bNodeSocketValueRGBA>()->value);
+      if (const bNodeLink *link = from->link) {
+        bke::node_add_link(tree, *link->fromnode, *link->fromsock, *diffuse, *to);
+      }
+      Vector<std::pair<bNode *, bNodeSocket *>> users;
+      for (bNodeLink &link : tree.links) {
+        if (link.fromnode == mirror) {
+          users.append({link.tonode, link.tosock});
+        }
+      }
+      for (const auto &[node, socket] : users) {
+        bke::node_remove_socket_links(tree, *socket);
+        bke::node_add_link(tree,
+                           *diffuse,
+                           *static_cast<bNodeSocket *>(diffuse->outputs.first()),
+                           *node,
+                           *socket);
+      }
+    }
+  }
+
+  /** Nothing but a mirror on the surface. */
+  static bool is_mirror(const bNodeTree &tree)
+  {
+    for (const bNode &node : tree.nodes) {
+      if (node.type_legacy == SH_NODE_OUTPUT_MATERIAL && (node.flag & NODE_DO_OUTPUT)) {
+        Vector<const bNode *> path;
+        const bNode *bsdf = find_surface_bsdf(input_socket(node, "Surface"), path);
+        /* Inside a node group they stay: those are often shared with other materials. */
+        return bsdf && path.is_empty() && is_metal_bsdf(*bsdf);
+      }
+    }
+    return false;
+  }
+
   void remove_metal(bNodeTree &tree)
   {
     for (bNode &node : tree.nodes) {
@@ -283,11 +336,18 @@ class MetalFreeMaterials {
 
   Material *get(Material *ma)
   {
-    if (ma == nullptr || ma->nodetree == nullptr || !has_metal(*ma->nodetree)) {
+    if (ma == nullptr || ma->nodetree == nullptr) {
+      return ma;
+    }
+    const bool mirror = is_mirror(*ma->nodetree);
+    if (!mirror && !has_metal(*ma->nodetree)) {
       return ma;
     }
     Material *copy = reinterpret_cast<Material *>(BKE_id_copy(bmain_, &ma->id));
     materials_.append(copy);
+    if (mirror) {
+      replace_mirrors(*copy->nodetree);
+    }
     remove_metal(*copy->nodetree);
     return copy;
   }
@@ -1147,7 +1207,7 @@ static void limit_outliers(SurfaceLight &light)
   const int64_t groups = light.values.size() / num;
   const Array<float3> before = light.values;
   threading::parallel_for(IndexRange(num), 512, [&](const IndexRange range) {
-    constexpr int around = 16;
+    constexpr int around = 32;
     KDTreeNearest<float3> nearest[around];
     for (const int64_t i : range) {
       const int found = kdtree_find_nearest_n(tree, light.positions[i], nearest, around);
@@ -1155,7 +1215,11 @@ static void limit_outliers(SurfaceLight &light)
         float levels[around];
         int n = 0;
         for (int k = 0; k < found; k++) {
-          if (math::dot(light.normals[nearest[k].index], light.normals[i]) > 0.5f) {
+          /* Not those on a layer just in front or behind, which may well be in the dark. */
+          const float3 way = light.positions[nearest[k].index] - light.positions[i];
+          if (math::dot(light.normals[nearest[k].index], light.normals[i]) > 0.5f &&
+              std::abs(math::dot(way, light.normals[i])) < light.spacing * 0.3f)
+          {
             levels[n++] = level(before[g * num + nearest[k].index]);
           }
         }
@@ -1167,6 +1231,92 @@ static void limit_outliers(SurfaceLight &light)
         if (own > most) {
           light.values[g * num + i] *= most / own;
         }
+      }
+    }
+  });
+  kdtree_free(tree);
+}
+
+/**
+ * The denoiser needs images, so the points get their own: each becomes the average of those around
+ * it that differ by no more than the noise there. The noise is what a slope can't explain, so where
+ * the light is clean, shadows stay as sharp as they are.
+ */
+static void smooth_noise(SurfaceLight &light)
+{
+  const int64_t num = light.positions.size();
+  if (num == 0) {
+    return;
+  }
+  KDTree<float3> *tree = kdtree_new<float3>(uint(num));
+  for (const int64_t i : light.positions.index_range()) {
+    kdtree_insert(tree, int(i), light.positions[i]);
+  }
+  kdtree_balance(tree);
+  const int64_t groups = light.values.size() / num;
+  const Array<float3> before = light.values;
+  Array<float> stops(before.size());
+  for (const int64_t i : stops.index_range()) {
+    stops[i] = std::log(math::reduce_add(before[i]) + 1e-4f);
+  }
+  threading::parallel_for(IndexRange(num), 512, [&](const IndexRange range) {
+    constexpr int around = 48;
+    KDTreeNearest<float3> nearest[around];
+    for (const int64_t i : range) {
+      const float3 &normal = light.normals[i];
+      const float3 side = math::normalize(math::orthogonal(normal));
+      const float3 up = math::cross(normal, side);
+      int same[around], n = 0;
+      float2 at[around];
+      const int found = kdtree_find_nearest_n(tree, light.positions[i], nearest, around);
+      for (int k = 0; k < found; k++) {
+        const int other = nearest[k].index;
+        const float3 way = light.positions[other] - light.positions[i];
+        if (nearest[k].dist < light.spacing * 3.5f && math::dot(light.normals[other], normal) > 0.9f &&
+            std::abs(math::dot(way, normal)) < light.spacing * 0.3f)
+        {
+          at[n] = float2(math::dot(way, side), math::dot(way, up)) / light.spacing;
+          same[n++] = other;
+        }
+      }
+      if (n < 8) {
+        continue;
+      }
+      float3x3 square = float3x3::zero();
+      for (int k = 0; k < n; k++) {
+        const float3 row(1.0f, at[k].x, at[k].y);
+        for (int a = 0; a < 3; a++) {
+          for (int b = 0; b < 3; b++) {
+            square[a][b] += row[a] * row[b];
+          }
+        }
+      }
+      for (int a = 0; a < 3; a++) {
+        square[a][a] += 1e-3f * float(n);
+      }
+      const float3x3 inverse = math::invert(square);
+      for (int64_t g = 0; g < groups; g++) {
+        const Span<float> level = stops.as_span().slice(g * num, num);
+        float3 sums(0.0f);
+        for (int k = 0; k < n; k++) {
+          sums += float3(1.0f, at[k].x, at[k].y) * level[same[k]];
+        }
+        const float3 slope = inverse * sums;
+        float noise = 0.0f;
+        for (int k = 0; k < n; k++) {
+          const float off = level[same[k]] - math::dot(slope, float3(1.0f, at[k].x, at[k].y));
+          noise += off * off;
+        }
+        noise = std::sqrt(noise / float(n - 3)) * 2.0f + 1e-3f;
+        float3 sum(0.0f);
+        float weights = 0.0f;
+        for (int k = 0; k < n; k++) {
+          const float off = (level[same[k]] - level[i]) / noise;
+          const float weight = std::exp(-0.5f * off * off);
+          sum += before[g * num + same[k]] * weight;
+          weights += weight;
+        }
+        light.values[g * num + i] = sum / weights;
       }
     }
   });
@@ -1186,7 +1336,7 @@ Array<float3> SurfaceLight::sample(const Span<float3> at, const Span<float3> at_
   }
   kdtree_balance(tree);
   threading::parallel_for(at.index_range(), 512, [&](const IndexRange range) {
-    constexpr int around = 24;
+    constexpr int around = 64;
     KDTreeNearest<float3> nearest[around];
     for (const int64_t i : range) {
       const int found = kdtree_find_nearest_n(tree, at[i], nearest, around);
@@ -1200,7 +1350,11 @@ Array<float3> SurfaceLight::sample(const Span<float3> at, const Span<float3> at_
         const float far = nearest[k].dist / reach;
         /* The other side of a cushion or a fold has a light of its own. */
         const float facing = std::max(math::dot(at_normals[i], normals[other]), 0.0f);
-        const float weight = std::exp(-0.5f * far * far) * (facing * facing * facing + 1e-4f);
+        /* So has a layer just in front or behind: a clock's dial, its glass and its back. */
+        const float apart = math::dot(positions[other] - at[i], at_normals[i]) / (spacing * 0.2f);
+        const float layer = std::exp(-0.5f * apart * apart);
+        const float weight = std::exp(-0.5f * far * far) *
+                             (facing * facing * facing * layer + 1e-4f);
         weights += weight;
         for (int64_t g = 0; g < groups; g++) {
           result[g * at.size() + i] += values[g * num + other] * weight;
@@ -1242,6 +1396,126 @@ static Array<float3> fit_probe(const Span<ProbePoint> points, const Span<float3>
     for (int a = 0; a < 4; a++) {
       fit[a][k] = x[a];
     }
+  }
+  return fit;
+}
+
+/** Whether bumps from an image shape the light on a material. */
+static bool has_relief(const Material *ma)
+{
+  if (ma == nullptr || ma->nodetree == nullptr) {
+    return false;
+  }
+  for (const bNode &node : ma->nodetree->nodes) {
+    if (node.type_legacy == SH_NODE_OUTPUT_MATERIAL && (node.flag & NODE_DO_OUTPUT)) {
+      Vector<const bNode *> path;
+      const bNode *bsdf = find_surface_bsdf(input_socket(node, "Surface"), path);
+      const bNodeSocket *normal = bsdf ? input_socket(*bsdf, "Normal") : nullptr;
+      return normal && normal->link;
+    }
+  }
+  return false;
+}
+
+/** Places on a baked object with bumps where the light is measured, and the ways to turn there. */
+constexpr int relief_places = 48;
+constexpr int relief_turns = 5;
+
+/**
+ * At each place the light is measured straight on and tilted to four sides, which tells how bumps
+ * catch it. Always adds `relief_places * relief_turns` points, or none.
+ */
+static bool find_relief_points(const Source &src,
+                               const Span<bool> visible,
+                               Vector<ProbePoint> &r_points)
+{
+  const Mesh &mesh = *src.mesh;
+  const Span<int> corner_verts = mesh.corner_verts();
+  const Span<int3> tris = mesh.corner_tris();
+  const Span<int> tri_faces = mesh.corner_tri_faces();
+  const VArraySpan<int> face_material = *mesh.attributes().lookup_or_default<int>(
+      "material_index", bke::AttrDomain::Face, 0);
+  Array<bool> wanted(src.materials.size());
+  for (const int i : wanted.index_range()) {
+    wanted[i] = !src.see_through[i] && has_relief(src.materials[i]);
+  }
+  Array<double> sums(tris.size());
+  double area = 0.0;
+  for (const int t : tris.index_range()) {
+    const int face = tri_faces[t];
+    const int slot = std::clamp(face_material[face], 0, int(wanted.size()) - 1);
+    if (wanted[slot] && (visible.is_empty() || visible[face])) {
+      const float3 &p0 = src.positions[corner_verts[tris[t][0]]];
+      area += 0.5 * math::length(math::cross(src.positions[corner_verts[tris[t][1]]] - p0,
+                                             src.positions[corner_verts[tris[t][2]]] - p0));
+    }
+    sums[t] = area;
+  }
+  if (area <= 0.0) {
+    return false;
+  }
+  const Span<float3> corner_normals = mesh.corner_normals();
+  const float3x3 normal_matrix = math::transpose(math::invert(float3x3(src.matrix)));
+  RandomNumberGenerator rng(7);
+  for (const int i : IndexRange(relief_places)) {
+    const double at = area * (double(i) + rng.get_float()) / relief_places;
+    const int t = std::min(int(std::upper_bound(sums.begin(), sums.end(), at) - sums.begin()),
+                           int(tris.size()) - 1);
+    const int3 &tri = tris[t];
+    const float3 w = rng.get_barycentric_coordinates();
+    float3 normal = math::normalize(normal_matrix *
+                                    (corner_normals[tri[0]] * w.x + corner_normals[tri[1]] * w.y +
+                                     corner_normals[tri[2]] * w.z));
+    if (math::is_zero(normal)) {
+      normal = float3(0.0f, 0.0f, 1.0f);
+    }
+    const float3 point = src.positions[corner_verts[tri[0]]] * w.x +
+                         src.positions[corner_verts[tri[1]]] * w.y +
+                         src.positions[corner_verts[tri[2]]] * w.z + normal * 0.001f;
+    const float3 side = math::normalize(math::orthogonal(normal));
+    const float3 up = math::cross(normal, side);
+    r_points.append({point, normal});
+    for (const float3 &way : {side, up, -side, -up}) {
+      r_points.append({point, math::normalize(normal + way * 0.6f)});
+    }
+  }
+  return true;
+}
+
+/** Like #fit_probe, from how the light changes with the tilt at each place. */
+static Array<float3> fit_relief(const Span<ProbePoint> points, const Span<float3> values)
+{
+  float3x3 square = float3x3::zero();
+  float3 sums[3] = {float3(0.0f), float3(0.0f), float3(0.0f)};
+  float3 mean_value(0.0f), mean_normal(0.0f);
+  for (int64_t p = 0; p < points.size(); p += relief_turns) {
+    mean_value += values[p];
+    mean_normal += points[p].normal;
+    for (int64_t i = p + 1; i < p + relief_turns; i++) {
+      const float3 turn = points[i].normal - points[p].normal;
+      const float3 change = values[i] - values[p];
+      for (int a = 0; a < 3; a++) {
+        for (int b = 0; b < 3; b++) {
+          square[a][b] += turn[a] * turn[b];
+        }
+        for (int k = 0; k < 3; k++) {
+          sums[k][a] += turn[a] * change[k];
+        }
+      }
+    }
+  }
+  const float places = float(points.size() / relief_turns);
+  for (int a = 0; a < 3; a++) {
+    square[a][a] += 0.002f * places;
+  }
+  const float3x3 inverse = math::invert(square);
+  Array<float3> fit(4);
+  for (int k = 0; k < 3; k++) {
+    const float3 change = inverse * sums[k];
+    for (int a = 0; a < 3; a++) {
+      fit[a + 1][k] = change[a];
+    }
+    fit[0][k] = (mean_value[k] - math::dot(change, mean_normal)) / places;
   }
   return fit;
 }
@@ -2059,6 +2333,17 @@ bool bake_lightmap(Main *bmain,
     }
   }
   panes.clear();
+  /* Bumps on baked surfaces: too fine for the atlas, the page adds them. */
+  Vector<const Object *> reliefs;
+  const int64_t first_relief_point = probe_points_all.size();
+  for (const int s : sources.index_range()) {
+    if (find_relief_points(
+            sources[s], in_sight.is_empty() ? Span<bool>() : in_sight[s].as_span(), probe_points_all))
+    {
+      reliefs.append(sources[s].object);
+    }
+  }
+  CLOG_DEBUG(&LOG, "Lightmap: bumps on %d surfaces", int(reliefs.size()));
   CLOG_DEBUG(&LOG, "Lightmap: visible faces found in %.1fs", BLI_time_now_seconds() - t_start);
   Vector<Chart> charts;
   for (const int s : sources.index_range()) {
@@ -2378,9 +2663,11 @@ bool bake_lightmap(Main *bmain,
       surface.values = Array<float3>(light_groups.groups.size() * surface.positions.size(),
                                      float3(0.0f));
     }
-    for (const Object *ob : props) {
-      r_lightmap.prop_light.add(
-          ob, Array<float3>(light_groups.groups.size() * 4, float3(0.0f)));
+    for (const Span<const Object *> objects : {props.as_span(), reliefs.as_span()}) {
+      for (const Object *ob : objects) {
+        r_lightmap.prop_light.add(
+            ob, Array<float3>(light_groups.groups.size() * 4, float3(0.0f)));
+      }
     }
     const auto add_glow = [&](ImBuf &ibuf, const float factor) {
       float *px = ibuf.float_data_for_write();
@@ -2442,7 +2729,20 @@ bool bake_lightmap(Main *bmain,
             .slice(g * 4, 4)
             .copy_from(fit_probe(points, values));
       }
-      if (suns && r_lightmap.surface_has_suns) {
+      const auto store_surfaces = [&]() {
+        int64_t from = first_surface_point;
+        for (const DenseObject &dense : dense_objects) {
+          SurfaceLight &surface = r_lightmap.surface_light.lookup(dense.object);
+          const int64_t num = surface.positions.size();
+          surface.values.as_mutable_span().slice(g * num, num).copy_from(
+              light.as_span().slice(from, num));
+          from += num;
+        }
+      };
+      if (!r_lightmap.surface_has_suns) {
+        store_surfaces();
+      }
+      if (suns && (r_lightmap.surface_has_suns || !reliefs.is_empty())) {
         add(bake_probes(g, Lit::Suns, R_BAKE_PASS_FILTER_DIRECT), 1.0f);
         add(glow_all, -1.0f);
         add(glow_indirect, 1.0f);
@@ -2450,13 +2750,17 @@ bool bake_lightmap(Main *bmain,
           value = math::max(value, float3(0.0f));
         }
       }
-      int64_t from = first_surface_point;
-      for (const DenseObject &dense : dense_objects) {
-        SurfaceLight &surface = r_lightmap.surface_light.lookup(dense.object);
-        const int64_t num = surface.positions.size();
-        surface.values.as_mutable_span().slice(g * num, num).copy_from(
-            light.as_span().slice(from, num));
-        from += num;
+      if (r_lightmap.surface_has_suns) {
+        store_surfaces();
+      }
+      constexpr int relief_points = relief_places * relief_turns;
+      for (const int r : reliefs.index_range()) {
+        const IndexRange range(first_relief_point + r * relief_points, relief_points);
+        r_lightmap.prop_light.lookup(reliefs[r])
+            .as_mutable_span()
+            .slice(g * 4, 4)
+            .copy_from(fit_relief(probe_points_all.as_span().slice(range),
+                                  light.as_span().slice(range)));
       }
     }
     if (glow) {
@@ -2486,6 +2790,7 @@ bool bake_lightmap(Main *bmain,
   }
   for (SurfaceLight &surface : r_lightmap.surface_light.values()) {
     limit_outliers(surface);
+    smooth_noise(surface);
   }
   if (ok && !probes_ok) {
     BKE_report(params.reports, RPT_WARNING, "Web Export: measuring the light on props failed");

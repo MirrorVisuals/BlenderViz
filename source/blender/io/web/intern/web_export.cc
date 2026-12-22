@@ -49,6 +49,7 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_math_quaternion.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_ordered_edge.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_string.hh"
 #include "BLI_function_ref.hh"
@@ -698,6 +699,12 @@ static bool shader_inputs(const Material &ma,
     r_sockets.append(find_input(*shader, "Color"));
     return true;
   }
+  if (is_metal_bsdf(*shader)) {
+    r_sockets.append(find_input(
+        *shader, shader->type_legacy == SH_NODE_BSDF_METALLIC ? "Base Color" : "Color"));
+    r_sockets.append(find_input(*shader, "Roughness"));
+    return true;
+  }
   if (shader->type_legacy == SH_NODE_BSDF_HAIR_PRINCIPLED) {
     r_sockets.append(find_input(*shader, "Color"));
     r_sockets.append(find_input(*shader, "Tint"));
@@ -1203,7 +1210,7 @@ class SceneExporter {
     if (!light_uvs.is_empty()) {
       extras->append_bool("lightmap", true);
     }
-    else if (lightmap_) {
+    if (lightmap_) {
       if (surface_light && lightmap_->surface_has_suns) {
         extras->append_bool("sunBaked", true);
       }
@@ -1395,6 +1402,71 @@ class SceneExporter {
     return glass || mirror ? 0.01f : 0.03f;
   }
 
+  /**
+   * Large flat faces have corners only where things meet, which is where it is dark. Halve edges
+   * longer than `longest` (in the world), so their light is known in between too.
+   */
+  static void split_long_edges(MutableSpan<Vector<uint32_t>> indices,
+                               const float4x4 &matrix,
+                               const float longest,
+                               Vector<float3> &positions,
+                               Vector<float3> &normals,
+                               Vector<float2> &uvs,
+                               Vector<float2> &light_uvs)
+  {
+    const float3x3 to_world(matrix);
+    Map<OrderedEdge, int> middles;
+    /* Only the length counts, so faces that meet are split alike and no gaps open up. */
+    const auto middle = [&](const uint32_t a, const uint32_t b) {
+      if (math::length(to_world * (positions[a] - positions[b])) <= longest) {
+        return -1;
+      }
+      return middles.lookup_or_add_cb(OrderedEdge(int(a), int(b)), [&]() {
+        const float3 normal = normals[a] + normals[b];
+        positions.append(float3((positions[a] + positions[b]) * 0.5f));
+        normals.append(math::is_zero(normal) ? float3(normals[a]) : math::normalize(normal));
+        uvs.append(float2((uvs[a] + uvs[b]) * 0.5f));
+        light_uvs.append(float2((light_uvs[a] + light_uvs[b]) * 0.5f));
+        return int(positions.size()) - 1;
+      });
+    };
+    for (Vector<uint32_t> &list : indices) {
+      for (int pass = 0; pass < 10; pass++) {
+        Vector<uint32_t> split;
+        split.reserve(list.size());
+        for (int64_t t = 0; t + 2 < list.size(); t += 3) {
+          uint32_t v[3] = {list[t], list[t + 1], list[t + 2]};
+          int m[3] = {middle(v[0], v[1]), middle(v[1], v[2]), middle(v[2], v[0])};
+          const int num = (m[0] != -1) + (m[1] != -1) + (m[2] != -1);
+          /* Turn it so one split is on the first side, and two are on the first and second. */
+          while ((num == 1 && m[0] == -1) || (num == 2 && m[2] != -1)) {
+            std::rotate(v, v + 1, v + 3);
+            std::rotate(m, m + 1, m + 3);
+          }
+          const uint32_t a = v[0], b = v[1], c = v[2];
+          const uint32_t ab = uint32_t(m[0]), bc = uint32_t(m[1]), ca = uint32_t(m[2]);
+          if (num == 0) {
+            split.extend({a, b, c});
+          }
+          else if (num == 1) {
+            split.extend({a, ab, c, ab, b, c});
+          }
+          else if (num == 2) {
+            split.extend({ab, b, bc, a, ab, bc, a, bc, c});
+          }
+          else {
+            split.extend({a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca});
+          }
+        }
+        const bool done = split.size() == list.size();
+        list = std::move(split);
+        if (done) {
+          break;
+        }
+      }
+    }
+  }
+
   /** Added to light before taking its logarithm; the page takes it off again. */
   static constexpr float light_floor = 1.0f / 1024.0f;
 
@@ -1471,6 +1543,13 @@ class SceneExporter {
     /* The light on it, one list per light group. */
     Vector<Vector<float3>> out_lights;
     if (surface_light) {
+      split_long_edges(indices,
+                       matrix,
+                       std::max(surface_light->spacing * 2.0f, 0.02f),
+                       out_positions,
+                       out_normals,
+                       out_uvs,
+                       out_light_uvs);
       const float3x3 normal_matrix = math::transpose(math::invert(float3x3(matrix)));
       Array<float3> at(out_positions.size()), at_normals(out_positions.size());
       for (const int64_t i : at.index_range()) {
@@ -2250,6 +2329,14 @@ class SceneExporter {
         base_socket = find_input(*shader, "Color");
         metallic = 0.0f;
         roughness = 1.0f;
+      }
+      else if (shader && is_metal_bsdf(*shader)) {
+        const char *color = shader->type_legacy == SH_NODE_BSDF_METALLIC ? "Base Color" : "Color";
+        base = input_color(*shader, color, base);
+        base_socket = find_input(*shader, color);
+        rough_socket = find_input(*shader, "Roughness");
+        roughness = input_float(*shader, "Roughness", roughness);
+        metallic = 1.0f;
       }
       else if (shader && shader->type_legacy == SH_NODE_BSDF_HAIR_PRINCIPLED) {
         /* Fur: matte, in the colour Cycles gives the hair. */

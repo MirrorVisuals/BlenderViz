@@ -104,6 +104,9 @@ struct Lightmap {
    * colours per light group: the mean, and how it changes with the X, Y and Z of the normal
    * (Blender's world axes). Same unit as the layers. Direct sunlight is left out: the page adds
    * that live, with its shadows. Keyed by the original object.
+   *
+   * Objects in the atlas have it too when they have bumps, sunlight included: how the light changes
+   * with the normal is all that counts there.
    */
   Map<const Object *, Array<float3>> prop_light;
   /** For the large ones among those, their light in detail. */
