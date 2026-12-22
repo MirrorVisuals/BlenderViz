@@ -16,6 +16,50 @@ Y_UP = Matrix.Rotation(math.radians(90.0), 4, 'X')
 FPS_CLIP = 30.0
 
 
+def ground_under(nd, ln, ground, pos):
+    """Nodes that find the ground (an object) under points: (is there any, where). First the floor
+    just below head height, so that people inside a building stay on their own floor; where there is
+    none, the highest ground (a hill above the points)."""
+    og = nd.new('GeometryNodeObjectInfo')
+    og.transform_space = 'RELATIVE'
+    og.inputs['Object'].default_value = ground
+    rays = []
+    for above in (1.7, 50.0):
+        rc = nd.new('GeometryNodeRaycast')
+        ln.new(og.outputs['Geometry'], rc.inputs['Target Geometry'])
+        up = nd.new('ShaderNodeVectorMath')
+        up.operation = 'ADD'
+        ln.new(pos, up.inputs[0])
+        up.inputs[1].default_value = (0.0, 0.0, above)
+        ln.new(up.outputs[0], rc.inputs['Source Position'])
+        rc.inputs['Ray Direction'].default_value = (0.0, 0.0, -1.0)
+        rc.inputs['Ray Length'].default_value = 500.0
+        rays.append(rc)
+    near, far = rays
+    # From inside a solid (a hill) the first hit is its underside: that is no floor.
+    nz = nd.new('ShaderNodeSeparateXYZ')
+    ln.new(near.outputs['Hit Normal'], nz.inputs[0])
+    top = nd.new('FunctionNodeCompare')
+    top.data_type = 'FLOAT'
+    top.operation = 'GREATER_THAN'
+    ln.new(nz.outputs['Z'], top.inputs['A'])
+    top.inputs['B'].default_value = 0.0
+    floor = nd.new('FunctionNodeBooleanMath')
+    floor.operation = 'AND'
+    ln.new(near.outputs['Is Hit'], floor.inputs[0])
+    ln.new(top.outputs['Result'], floor.inputs[1])
+    hit = nd.new('FunctionNodeBooleanMath')
+    hit.operation = 'OR'
+    ln.new(floor.outputs[0], hit.inputs[0])
+    ln.new(far.outputs['Is Hit'], hit.inputs[1])
+    sw = nd.new('GeometryNodeSwitch')
+    sw.input_type = 'VECTOR'
+    ln.new(floor.outputs[0], sw.inputs['Switch'])
+    ln.new(far.outputs['Hit Position'], sw.inputs['False'])
+    ln.new(near.outputs['Hit Position'], sw.inputs['True'])
+    return hit.outputs[0], sw.outputs[0]
+
+
 def _cache_dir(name):
     path = bpy.utils.user_resource('DATAFILES', path=os.path.join("blenderviz_people", name), create=True)
     return path

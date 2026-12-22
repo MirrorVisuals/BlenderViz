@@ -112,10 +112,10 @@ def path_intervals(curve, step=0.05):
     found = [(o, i) for o, i in found if i]
     if not found:
         return []
-    dg = bpy.context.evaluated_depsgraph_get()
-    ev = curve.evaluated_get(dg)
+    from viz_people_paths import curve_mesh_owner, curve_matrix
+    ev = curve_mesh_owner(curve)
     me = ev.to_mesh()
-    mw = curve.matrix_world
+    mw = curve_matrix(curve)
     pts = [mw @ v.co for v in me.vertices]
     edges = [(e.vertices[0], e.vertices[1]) for e in me.edges]
     ev.to_mesh_clear()

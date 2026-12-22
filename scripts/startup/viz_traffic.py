@@ -393,6 +393,7 @@ def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0), wide=
         for o in dst.objects:
             if o is not None:
                 bpy.context.scene.collection.objects.link(o)
+        bpy.context.view_layer.update()           # (where its parts are is not stored in the file)
     else:
         return None
     new = [o for o in bpy.data.objects if o not in before]
@@ -465,6 +466,8 @@ def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0), wide=
     bmesh.ops.transform(bm, matrix=Matrix.Diagonal((k, k, k, 1.0)) @ Matrix.Translation(
         (-(lo.x + hi.x) / 2, -(lo.y + hi.y) / 2, -lo.z)), verts=bm.verts)
     old = bpy.data.meshes.get(name)
+    if old is not None:
+        old.name = name + " Old"                  # (the new one is looked up by this name)
     me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     bm.free()
@@ -1062,15 +1065,11 @@ class Line:
     """A road's centre line, sampled every STEP metres: position, direction and left at any s."""
 
     def __init__(self, curve):
-        dg = bpy.context.evaluated_depsgraph_get()
-        ev = curve.evaluated_get(dg)
-        me = ev.to_mesh()
         mw = curve.matrix_world
-        pts = [mw @ v.co for v in me.vertices]
-        ev.to_mesh_clear()
+        pts = [mw @ co for co in self._centre(curve)]
         sp = curve.data.splines[0] if curve.data.splines else None
         self.cyclic = bool(sp and sp.use_cyclic_u)
-        if len(pts) < 2:
+        if len(pts) < 2 or sum((b - a).length for a, b in zip(pts, pts[1:])) < STEP:
             raise ValueError("%s is too short for a road" % curve.name)
         if self.cyclic:
             pts.append(pts[0].copy())
@@ -1099,6 +1098,32 @@ class Line:
             t = t.normalized() if t.length > 1e-9 else Vector((1, 0, 0))
             self.T.append(t)
             self.N.append(Vector((-t.y, t.x, 0.0)))
+
+    @staticmethod
+    def _centre(curve):
+        """The points along the curve's first spline (in the curve's own space)."""
+        cd = curve.data
+        tmp = None
+        if cd.bevel_depth or cd.extrude or cd.bevel_object or cd.taper_object:
+            # A curve with a thickness is a surface: its centre is the same curve without it.
+            cd = cd.copy()
+            cd.bevel_depth = cd.extrude = 0.0
+            cd.bevel_object = cd.taper_object = None
+            tmp = bpy.data.objects.new("Traffic Line", cd)
+            ob = tmp
+        else:
+            ob = curve.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        me = ob.to_mesh()
+        pts = [v.co.copy() for v in me.vertices]
+        if len(curve.data.splines) > 1:
+            joined = {tuple(sorted(e.vertices)) for e in me.edges}
+            n = next((i for i in range(1, len(pts)) if (i - 1, i) not in joined), len(pts))
+            pts = pts[:n]
+        ob.to_mesh_clear()
+        if tmp is not None:
+            bpy.data.objects.remove(tmp)
+            bpy.data.curves.remove(cd)
+        return pts
 
     def at(self, s):
         """(point, direction, left) at s along the centre line."""
@@ -1379,7 +1404,9 @@ def tram_platforms(r, line_length):
     if not tram_middle(r):
         return []
     hl = TRAM_TYPE[1] / 2 + 1.0
-    return [(max(0.0, st.s - hl), min(line_length, st.s + hl)) for st in r.tram_stops]
+    if _SPAN.get(r.id_data.name, (0.0, 0.0, False))[2]:
+        return [(st.s - hl, st.s + hl) for st in tram_stops(r)]
+    return [(max(0.0, st.s - hl), min(line_length, st.s + hl)) for st in tram_stops(r)]
 
 
 def car_half(r):
@@ -1552,6 +1579,7 @@ def layout(scene):
         if J.ring:
             J.corners = _ring_corners(J)
         juncs.append(J)
+    _SPAN.clear()
     cuts = {c.name: [] for c, _ in roads}
     for J in juncs:
         done = set()
@@ -1563,6 +1591,10 @@ def layout(scene):
             s_c = a["s"] - a["side"] * J.R
             lo, hi = s_c - J.R, s_c + J.R
             cuts[a["road"].name].append((lo, hi, J))
+    for c, line in roads:
+        cs = cuts[c.name]
+        start = min(cs, key=lambda x: x[0])[1] if line.cyclic and cs else 0.0
+        _SPAN[c.name] = (start, line.length, line.cyclic)
     # Roundabouts: a zebra on every arm, a car length out from the ring.
     _RING_X.clear()
     for J in juncs:
@@ -1581,6 +1613,45 @@ class _Zebra:
         self.s = s
 
 
+class _At:
+    """A crossing or a stop of the road, with its position (`s`) as `along` gives it."""
+
+    def __init__(self, src, s):
+        self.s = s
+        for k in ("signals", "green", "walk", "offset", "dwell"):
+            if hasattr(src, k):
+                setattr(self, k, getattr(src, k))
+
+
+_SPAN = {}                      # road name -> (where its first stretch starts, its length, goes round)
+
+
+def along(name, s):
+    """A position along a road the way its stretches count it: the last stretch of a closed road goes
+    on past where the curve starts. None: past the end of the road."""
+    start, length, cyclic = _SPAN.get(name, (0.0, 1e18, False))
+    if cyclic:
+        return start + (s - start) % length
+    return s if s <= length else None
+
+
+def _placed(r, items):
+    out = []
+    for it in items:
+        s = along(r.id_data.name, it.s)
+        if s is not None:
+            out.append(_At(it, s))
+    return out
+
+
+def bus_stops(r):
+    return _placed(r, r.bus_stops)
+
+
+def tram_stops(r):
+    return _placed(r, r.tram_stops)
+
+
 _RING_X = {}
 RING_ZEBRA = 6.0                # roundabout zebras: this far out from where the arm meets the ring
 
@@ -1591,13 +1662,13 @@ def platform_zebras(r):
     if not tram_middle(r) or not r.tram_zebras:
         return []
     hl = TRAM_TYPE[1] / 2 + 1.0
-    return [st.s + hl + ZEBRA / 2 + 0.3 for st in r.tram_stops]
+    return [st.s + hl + ZEBRA / 2 + 0.3 for st in tram_stops(r)]
 
 
 def road_crossings(r):
     """The road's crossings: those set on it, then the zebras its roundabouts and tram platforms add."""
-    return (list(r.crossings) + [_Zebra(s) for s in _RING_X.get(r.id_data.name, ())] +
-            [_Zebra(s) for s in platform_zebras(r)])
+    return _placed(r, list(r.crossings) + [_Zebra(s) for s in _RING_X.get(r.id_data.name, ())] +
+                   [_Zebra(s) for s in platform_zebras(r)])
 
 
 # ---------------------------------------------------------------- roundabouts
@@ -2195,16 +2266,53 @@ def arm_at(J, road, s):
 
 # ---------------------------------------------------------------- building
 
-def _root():
-    col = bpy.data.collections.get(ROOT)
-    if col is None:
-        col = bpy.data.collections.new(ROOT)
-        bpy.context.scene.collection.children.link(col)
+_SCENE = [None]                 # the scene being built
+
+
+def _scene():
+    return _SCENE[0] or bpy.context.scene
+
+
+def _named(cols, name):
+    """The collection called `name` (or name.001...: every scene has its own)."""
+    return next((c for c in cols if c.name == name or c.name.rpartition(".")[0] == name), None)
+
+
+def _root(create=True):
+    """The scene's collection of everything built."""
+    scene = _scene()
+    col = _named(scene.collection.children_recursive, ROOT)
+    if col is None and create:
+        col = bpy.data.collections.get(ROOT)
+        if col is None or col.library or any(col in s.collection.children_recursive for s in bpy.data.scenes):
+            col = bpy.data.collections.new(ROOT)
+        scene.collection.children.link(col)
     return col
 
 
+def _part(name, create=True):
+    """A collection in the scene's traffic collection ("Traffic Cars", "Traffic People")."""
+    root = _root(create)
+    if root is None:
+        return None
+    col = _named(root.children, name)
+    if col is None and create:
+        col = bpy.data.collections.new(name)
+        root.children.link(col)
+    return col
+
+
+def _built():
+    """The objects of the scene, with those built for it wherever they are now."""
+    out = dict.fromkeys(_scene().objects)
+    root = _root(False)
+    if root is not None:
+        out.update(dict.fromkeys(root.all_objects))
+    return list(out)
+
+
 def _owned(tag, kind):
-    return [o for o in bpy.data.objects if o.get("traffic_owner") == tag and o.get("traffic_kind") == kind]
+    return [o for o in _built() if o.get("traffic_owner") == tag and o.get("traffic_kind") == kind]
 
 
 def _own_object(tag, kind, data, name=None):
@@ -2224,7 +2332,7 @@ def _own_object(tag, kind, data, name=None):
 
 def _clear_owned(keep):
     """Remove generated objects whose (owner, kind) is not in keep."""
-    for o in list(bpy.data.objects):
+    for o in _built():
         tag, kind = o.get("traffic_owner"), o.get("traffic_kind")
         if tag is None or kind == "Car" or (tag, kind) in keep:
             continue
@@ -2747,7 +2855,7 @@ def make_tracks(roads, juncs, cuts):
                 t.bus = r.bus and not bike and not own_tram and k == (r.lanes - 1)
                 if t.bus:
                     # stops: the bus's middle level with the shelter
-                    for st in r.bus_stops:
+                    for st in bus_stops(r):
                         if a + 8.0 < st.s < b - 8.0:
                             ss = (st.s + 6.0 - a) if d > 0 else (b - (st.s - 6.0))
                             t.stops.append((ss, "bus", st.dwell))
@@ -2760,7 +2868,7 @@ def make_tracks(roads, juncs, cuts):
                 if t.tram:
                     # stops: the tram's middle level with the shelter
                     hl = TRAM_TYPE[1] / 2
-                    for st in r.tram_stops:
+                    for st in tram_stops(r):
                         if a + hl + 2.0 < st.s < b - hl - 2.0:
                             ss = (st.s + hl - a) if d > 0 else (b - (st.s - hl))
                             t.stops.append((ss, "tram", st.dwell))
@@ -3209,7 +3317,10 @@ def _native_description(scene, tracks, juncs, peds=None):
             if not tram_middle(r):
                 continue
             hl = TRAM_TYPE[1] / 2 + 1.0
-            for st, xs in zip(r.tram_stops, platform_zebras(r)):
+            for st, xs in zip(tram_stops(r), platform_zebras(r)):
+                xs = along(w.road.name, xs)
+                if xs is None:
+                    continue
                 if not (w.a + 1.0 < xs < w.b - 1.0):
                     continue
                 xi = [xref(key, ref, arm, road_of(w.road)) for s_c, key, ref, arm in w.crossings if abs(s_c - xs) < 0.01]
@@ -3523,11 +3634,15 @@ def make_walklines(scene, roads, cuts):
         for curve, line in roads:
             r = curve.traffic_road
             for s_w, s_r, sin in _seg_hits(wl.line, line):
-                if any(lo + 0.5 <= s_r <= hi - 0.5 for lo, hi, J in cuts.get(curve.name, ())):
+                s_r = along(curve.name, s_r)
+                # (a closed road's first junction is also at the end of its last stretch)
+                near = [(lo + x, hi + x, J) for lo, hi, J in cuts.get(curve.name, ())
+                        for x in ((0.0, line.length) if line.cyclic else (0.0,))]
+                if any(lo + 0.5 <= s_r <= hi - 0.5 for lo, hi, J in near):
                     continue                             # inside a junction: not here
                 # on a junction's own zebra: the junction's lights decide
                 jx = None
-                for lo, hi, J in cuts.get(curve.name, ()):
+                for lo, hi, J in near:
                     if not J.signals or J.jp.walk <= 0:
                         continue
                     for edge, sg in ((lo, -1), (hi, 1)):
@@ -3693,10 +3808,7 @@ def _input_path(mod_name, ident):
 
 
 def build_peds(scene, peds, types):
-    col = bpy.data.collections.get("Traffic People")
-    if col is None:
-        col = bpy.data.collections.new("Traffic People")
-        _root().children.link(col)
+    col = _part("Traffic People")
     for o in list(col.objects):
         act = o.animation_data.action if o.animation_data else None
         me = o.data
@@ -3734,10 +3846,7 @@ def build_peds(scene, peds, types):
 
 
 def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=()):
-    col = bpy.data.collections.get("Traffic Cars")
-    if col is None:
-        col = bpy.data.collections.new("Traffic Cars")
-        _root().children.link(col)
+    col = _part("Traffic Cars")
     for o in list(col.objects):
         act = o.animation_data.action if o.animation_data else None
         bpy.data.objects.remove(o)
@@ -3835,6 +3944,27 @@ def _build_tram(scene, col, c, lights, layout):
                         ("hide_render", 0, vis, True), ("hide_viewport", 0, vis, True)])
 
 
+JUNCTION_GAP = 6.0              # junctions nearer than this are the same one
+
+
+def _junction_near(scene, p):
+    return next((o for o in _junction_objects(scene)
+                 if (p.xy - o.matrix_world.translation.xy).length < JUNCTION_GAP), None)
+
+
+def _no_junctions(scene):
+    """Where the user removed a junction: none is made there by itself again."""
+    v = list(scene.get("traffic_no_junctions", ()))
+    return [Vector(v[i:i + 2]) for i in range(0, len(v) - 1, 2)]
+
+
+def _set_no_junctions(scene, pts):
+    if pts:
+        scene["traffic_no_junctions"] = [float(x) for p in pts for x in (p[0], p[1])]
+    elif "traffic_no_junctions" in scene:
+        del scene["traffic_no_junctions"]
+
+
 def auto_junctions(scene):
     """A junction wherever two car lines cross, or one ends on another (unless one is there)."""
     roads = []
@@ -3843,7 +3973,7 @@ def auto_junctions(scene):
             roads.append((c, Line(c)))
         except Exception:
             pass
-    have = [o.matrix_world.translation.copy() for o in _junction_objects(scene)]
+    have = [o.matrix_world.translation.copy() for o in _junction_objects(scene)] + _no_junctions(scene)
     for i, (ca, la) in enumerate(roads):
         for cb, lb in roads[i + 1:]:
             pts = [la.at(sa)[0] for sa, sb, sin in _seg_hits(la, lb)]
@@ -3856,7 +3986,7 @@ def auto_junctions(scene):
                     if d < 3.0:
                         pts.append(l2.at(s2)[0])
             for p in pts:
-                if any((p.xy - h.xy).length < 6.0 for h in have):
+                if any((p.xy - h.xy).length < JUNCTION_GAP for h in have):
                     continue
                 ob = bpy.data.objects.new("Junction", None)
                 ob.empty_display_type = 'CIRCLE'
@@ -3918,6 +4048,7 @@ def rebuild_all(scene=None):
         return None
     scene = scene or bpy.context.scene
     _BUSY = True
+    _SCENE[0] = scene
     try:
         if scene.traffic_auto_junctions:
             auto_junctions(scene)
@@ -3951,6 +4082,7 @@ def rebuild_all(scene=None):
         return roads, juncs
     finally:
         _BUSY = False
+        _SCENE[0] = None
 
 
 def rebuild(curve):
@@ -4031,6 +4163,12 @@ def junction_point(scene, near, reach=20.0):
     return min(cands, key=lambda p: (p.xy - near.xy).length)
 
 
+def _tell_splines(op, obs):
+    several = [o.name for o in obs if o.type == 'CURVE' and len(o.data.splines) > 1]
+    if several:
+        op.report({'WARNING'}, "Only the first line of %s is used: separate the others" % ", ".join(several))
+
+
 class TRAFFIC_OT_new_road(bpy.types.Operator):
     """Turn the selected curve into a street with lanes, kerbs, pavements and cars"""
     bl_idname = "traffic.new_road"
@@ -4054,6 +4192,7 @@ class TRAFFIC_OT_new_road(bpy.types.Operator):
         except Exception as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
+        _tell_splines(self, context.selected_objects)
         return {'FINISHED'}
 
 
@@ -4179,9 +4318,15 @@ class TRAFFIC_OT_remove_bus_stop(bpy.types.Operator):
 
 def add_junction(context, at):
     global _BUSY
-    p = junction_point(context.scene, at)
+    scene = context.scene
+    p = junction_point(scene, at)
     if p is None:
         return None
+    _set_no_junctions(scene, [q for q in _no_junctions(scene) if (p.xy - q).length >= JUNCTION_GAP])
+    ob = _junction_near(scene, p)
+    if ob is not None:                          # there is one already
+        rebuild_all(scene)
+        return ob
     ob = bpy.data.objects.new("Junction", None)
     ob.empty_display_type = 'CIRCLE'
     ob.empty_display_size = 3.0
@@ -4225,8 +4370,10 @@ class TRAFFIC_OT_remove_junction(bpy.types.Operator):
         return _junction(context) is not None
 
     def execute(self, context):
-        bpy.data.objects.remove(_junction(context))
-        rebuild_all(context.scene)
+        ob, scene = _junction(context), context.scene
+        _set_no_junctions(scene, _no_junctions(scene) + [ob.matrix_world.translation.xy])
+        bpy.data.objects.remove(ob)
+        rebuild_all(scene)
         return {'FINISHED'}
 
 
@@ -4311,6 +4458,7 @@ class TRAFFIC_OT_car_line(bpy.types.Operator):
         finally:
             _BUSY = False
         rebuild_all(context.scene)
+        _tell_splines(self, context.selected_objects)
         return {'FINISHED'}
 
 
@@ -4335,6 +4483,7 @@ class TRAFFIC_OT_walk_line(bpy.types.Operator):
         finally:
             _BUSY = False
         rebuild_all(context.scene)
+        _tell_splines(self, context.selected_objects)
         return {'FINISHED'}
 
 
@@ -4560,8 +4709,8 @@ class TRAFFIC_PT_road(bpy.types.Panel):
             VM.draw(lay, context)
         except ImportError:
             pass
-        cars = bpy.data.collections.get("Traffic Cars")
-        peds = bpy.data.collections.get("Traffic People")
+        cars = _part("Traffic Cars", False)
+        peds = _part("Traffic People", False)
         box.label(text="%d cars, %d people in the scene" % (cars.get("traffic_cars", 0) if cars else 0,
                                                              peds.get("traffic_people", 0) if peds else 0))
         row = lay.row(align=True)

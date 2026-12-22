@@ -327,11 +327,59 @@ def is_closed(curve):
     return bool(sp) and all(s.use_cyclic_u for s in sp)
 
 
+def path_line(ob):
+    """The curve people walk along. One with a thickness is a surface to the nodes, and of one with
+    several lines they would only walk the first but be counted for all: those get a hidden copy,
+    the first line without the thickness (made again by every update)."""
+    curve = ob.people_path.curve
+    cd = curve.data
+    line = ob.get("people_line")
+    if not (cd.bevel_depth or cd.extrude or cd.bevel_object or len(cd.splines) > 1):
+        if isinstance(line, bpy.types.Object):
+            old = line.data
+            bpy.data.objects.remove(line)
+            if old.users == 0:
+                bpy.data.curves.remove(old)
+            del ob["people_line"]
+        return curve
+    cd = cd.copy()
+    cd.bevel_depth = cd.extrude = 0.0
+    cd.bevel_object = None
+    for sp in list(cd.splines)[:0:-1]:
+        cd.splines.remove(sp)
+    if not isinstance(line, bpy.types.Object):
+        line = bpy.data.objects.new(ob.name + " Line", cd)
+        walkers_root().objects.link(line)
+        ob["people_line"] = line
+    else:
+        old, line.data = line.data, cd
+        if old.users == 0:
+            bpy.data.curves.remove(old)
+    line.parent = curve      # it goes where the curve goes
+    line.matrix_parent_inverse.identity()
+    line.matrix_basis.identity()
+    bpy.context.view_layer.update()
+    return line
+
+
+def curve_matrix(curve):
+    """Where the curve is; the hidden copy's own matrix is not kept up to date."""
+    if curve.parent and curve.name not in bpy.context.view_layer.objects:
+        return curve.parent.matrix_world @ curve.matrix_parent_inverse @ curve.matrix_basis
+    return curve.matrix_world
+
+
+def curve_mesh_owner(curve):
+    """The object to take the curve's mesh from: one in a switched off collection is not evaluated."""
+    if curve.name in bpy.context.view_layer.objects:
+        return curve.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    return curve
+
+
 def curve_length(curve):
-    dg = bpy.context.evaluated_depsgraph_get()
-    ev = curve.evaluated_get(dg)
+    ev = curve_mesh_owner(curve)
     me = ev.to_mesh()
-    mw = curve.matrix_world
+    mw = curve_matrix(curve)
     L = sum(((mw @ me.vertices[e.vertices[1]].co) - (mw @ me.vertices[e.vertices[0]].co)).length for e in me.edges)
     ev.to_mesh_clear()
     return L
@@ -465,14 +513,15 @@ def rebuild(ob):
         c = w.collection
         if c and w.weight > 0 and c.get("people_frames") and c.name not in seen:
             seen.add(c.name); types.append((c, w.weight))
-    L = curve_length(p.curve)
+    line = path_line(ob)
+    L = curve_length(line)
     cyclic = is_closed(p.curve)
     ext = 0.0 if cyclic else p.past_ends
     Lt = L + 2 * ext          # length a walker covers before coming back in
     stairs, cycles = [], {}
     if p.use_stairs and types:
         import viz_people_stairs as ST
-        stairs = ST.path_intervals(p.curve)[:4]
+        stairs = ST.path_intervals(line)[:4]
         for i, iv in enumerate(stairs):
             cycles[i] = ST.stair_cycles(bpy.context, [t for t, _ in types], iv["info"]["rise"], iv["info"]["going"],
                                         iv["info"]["risers"])
@@ -592,7 +641,7 @@ def _nodes(ob, types, cyclic=True, ext=0.0, stairs=(), cycles=None):
         return m.outputs['Vector'] if kind not in ('LENGTH', 'DOT_PRODUCT') else m.outputs['Value']
 
     frame = nd.new('GeometryNodeInputSceneTime').outputs['Frame']
-    oi = nd.new('GeometryNodeObjectInfo'); oi.transform_space = 'RELATIVE'; oi.inputs['Object'].default_value = p.curve
+    oi = nd.new('GeometryNodeObjectInfo'); oi.transform_space = 'RELATIVE'; oi.inputs['Object'].default_value = ob.get("people_line") or p.curve
     clen = nd.new('GeometryNodeCurveLength'); ln.new(oi.outputs['Geometry'], clen.inputs[0])
     s0, lat, d, vel = attr("s0"), attr("lat"), attr("dir"), attr("vel")
     d_attr = d
@@ -731,15 +780,11 @@ def _nodes(ob, types, cyclic=True, ext=0.0, stairs=(), cycles=None):
         shift = op('MULTIPLY', op('MULTIPLY', away, op('MULTIPLY', need, 0.5)), closeness)
         pos = vop('ADD', pos, vop('SCALE', side, scale=shift))
     if p.ground is not None:
-        og = nd.new('GeometryNodeObjectInfo'); og.transform_space = 'RELATIVE'; og.inputs['Object'].default_value = p.ground
-        rc = nd.new('GeometryNodeRaycast')
-        ln.new(og.outputs['Geometry'], rc.inputs['Target Geometry'])
-        ln.new(vop('ADD', pos, (0.0, 0.0, 50.0)), rc.inputs['Source Position'])
-        rc.inputs['Ray Direction'].default_value = (0.0, 0.0, -1.0)
-        rc.inputs['Ray Length'].default_value = 500.0
+        import viz_people
+        hit, there = viz_people.ground_under(nd, ln, p.ground, pos)
         sw = nd.new('GeometryNodeSwitch'); sw.input_type = 'VECTOR'
-        ln.new(rc.outputs['Is Hit'], sw.inputs['Switch'])
-        ln.new(pos, sw.inputs['False']); ln.new(rc.outputs['Hit Position'], sw.inputs['True'])
+        ln.new(hit, sw.inputs['Switch'])
+        ln.new(pos, sw.inputs['False']); ln.new(there, sw.inputs['True'])
         pos = sw.outputs[0]
     # stairs: on a flight, people follow the slope of the stairs, and the frame of their stair
     # walk comes from where they are on it, so each foot lands on a tread

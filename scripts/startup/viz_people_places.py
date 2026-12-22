@@ -223,6 +223,22 @@ def _inside(tris, p):
     return False
 
 
+def _on_floor(p, obs):
+    """Is the point on the floor: on the world's ground, or on one of the objects?"""
+    if abs(p.z) < 0.15:
+        return True
+    dg = bpy.context.evaluated_depsgraph_get()
+    for o in obs:
+        if o is None or o.type != 'MESH' or not o.data.polygons:
+            continue
+        ev = o.evaluated_get(dg)
+        inv = ev.matrix_world.inverted_safe()
+        a, b = inv @ (p + Vector((0.0, 0.0, 0.15))), inv @ (p - Vector((0.0, 0.0, 0.15)))
+        if (b - a).length > 1e-9 and ev.ray_cast(a, (b - a).normalized(), distance=(b - a).length)[0]:
+            return True
+    return False
+
+
 def rebuild(ob):
     pa = ob.people_area
     if pa.area is None:
@@ -323,7 +339,7 @@ def rebuild(ob):
             if s.type == 'MESH':
                 top = max((mw @ v.co).z for v in s.data.vertices) if s.data.vertices else seat_z
                 seat_z = top if top - mw.translation.z < 1.2 else mw.translation.z + pa.seat_height
-            elif mw.translation.z < 0.15:      # a marker on the floor: the seat is seat height above it
+            elif _on_floor(mw.translation, (pa.ground, pa.area)):      # a marker on the floor: the seat is seat height above it
                 seat_z = mw.translation.z + pa.seat_height
             # otherwise the marker is the seat surface itself
             sit = types[t].get("people_hip_z", 0.55) - 0.09   # seat surface in the baked person
@@ -394,21 +410,15 @@ def _nodes(ob, types):
         return m.outputs[0]
     frame = nd.new('GeometryNodeInputSceneTime').outputs['Frame']
     pos = nd.new('GeometryNodeInputPosition').outputs[0]
-    ground = pa.ground or pa.area
-    og = nd.new('GeometryNodeObjectInfo'); og.transform_space = 'RELATIVE'; og.inputs['Object'].default_value = ground
-    rc = nd.new('GeometryNodeRaycast')
-    ln.new(og.outputs['Geometry'], rc.inputs['Target Geometry'])
-    up = nd.new('ShaderNodeVectorMath'); up.operation = 'ADD'; ln.new(pos, up.inputs[0]); up.inputs[1].default_value = (0, 0, 50)
-    ln.new(up.outputs[0], rc.inputs['Source Position'])
-    rc.inputs['Ray Direction'].default_value = (0.0, 0.0, -1.0)
-    rc.inputs['Ray Length'].default_value = 500.0
+    import viz_people
+    hit, there = viz_people.ground_under(nd, ln, pa.ground or pa.area, pos)
     snap = attr("snap")
     use = nd.new('FunctionNodeCompare'); use.data_type = 'FLOAT'; use.operation = 'GREATER_THAN'
     ln.new(snap, use.inputs['A']); use.inputs['B'].default_value = 0.5
     both = nd.new('FunctionNodeBooleanMath'); both.operation = 'AND'
-    ln.new(use.outputs['Result'], both.inputs[0]); ln.new(rc.outputs['Is Hit'], both.inputs[1])
+    ln.new(use.outputs['Result'], both.inputs[0]); ln.new(hit, both.inputs[1])
     sw = nd.new('GeometryNodeSwitch'); sw.input_type = 'VECTOR'
-    ln.new(both.outputs[0], sw.inputs['Switch']); ln.new(pos, sw.inputs['False']); ln.new(rc.outputs['Hit Position'], sw.inputs['True'])
+    ln.new(both.outputs[0], sw.inputs['Switch']); ln.new(pos, sw.inputs['False']); ln.new(there, sw.inputs['True'])
     zoff = nd.new('ShaderNodeCombineXYZ'); ln.new(attr("zoff"), zoff.inputs['Z'])
     final = nd.new('ShaderNodeVectorMath'); final.operation = 'ADD'
     ln.new(sw.outputs[0], final.inputs[0]); ln.new(zoff.outputs[0], final.inputs[1])
@@ -420,7 +430,6 @@ def _nodes(ob, types):
     t = op('FLOORED_MODULO', op('FLOOR', op('ADD', op('MULTIPLY', frame, attr("rate")), attr("offset"))),
            op('MAXIMUM', op('MULTIPLY', n1, 2.0), 1.0))
     idx = op('SUBTRACT', n1, op('ABSOLUTE', op('SUBTRACT', t, n1)))
-    import viz_people
     ln.new(viz_people.instance_by_type(nd, ln, setp.outputs[0], types, attr("kind"), idx, e2r.outputs[0]), go.inputs[0])
     for i, n in enumerate(nd):
         n.location = ((i % 8) * 220, -(i // 8) * 260)

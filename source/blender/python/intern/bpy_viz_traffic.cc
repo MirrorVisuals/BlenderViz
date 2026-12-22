@@ -211,6 +211,9 @@ struct Track {
   int ring_band = 0;
   std::vector<V3> pts;
   std::vector<double> acc;
+  /* A lane beside a bend is shorter or longer than the road's own line, which s is measured along:
+   * the lane's real length up to each point of the line (empty: the same as s). */
+  std::vector<double> real;
 
   int sibling(int k2) const
   {
@@ -703,6 +706,84 @@ struct Sim {
     fwd = unit(lerp(t0, t1, f), d);
   }
 
+  /** The real length of each lane on a bend (see #Track::real). */
+  void measure_lanes()
+  {
+    for (Track &tr : tracks) {
+      tr.real.clear();
+      if (!tr.lane || tr.off == 0.0) {
+        continue;
+      }
+      const Line &ln = lines[tr.line];
+      const int num = int(ln.S.size());
+      std::vector<double> real(num, 0.0);
+      bool bends = false;
+      for (int i = 1; i < num; i++) {
+        const double len = ln.S[i] - ln.S[i - 1];
+        const V3 n0{-ln.T[i - 1].y, ln.T[i - 1].x, 0.0}, n1{-ln.T[i].y, ln.T[i].x, 0.0};
+        const V3 along = ln.P[i] - ln.P[i - 1];
+        const V3 side = (n1 - n0) * tr.off;
+        /* Never less than a fifth: inside a very tight bend the lane folds over itself. */
+        const double scale = len > 1e-9 ?
+                                 std::min(5.0, std::max(0.2, 1.0 + side.dot(along) / (len * len))) :
+                                 1.0;
+        bends |= std::abs(scale - 1.0) > 1e-3;
+        real[i] = real[i - 1] + len * scale;
+      }
+      if (bends) {
+        tr.real = std::move(real);
+      }
+    }
+  }
+
+  /** How long the lane really is at s, for each metre of the road's line. */
+  double lane_scale(const Track &tr, double s) const
+  {
+    if (tr.real.empty()) {
+      return 1.0;
+    }
+    const Line &ln = lines[tr.line];
+    double sr = tr.d > 0 ? tr.a + s : tr.b - s;
+    if (ln.cyclic) {
+      sr = pymod(sr, ln.length);
+    }
+    else if (sr < 0.0 || sr > ln.length) {
+      return 1.0;
+    }
+    const int i = std::min(int(ln.S.size()) - 2, std::max(0, bisect_right(ln.S, sr) - 1));
+    const double len = ln.S[i + 1] - ln.S[i];
+    return len > 1e-9 ? (tr.real[i + 1] - tr.real[i]) / len : 1.0;
+  }
+
+  /** The real distance from s to dist metres further along the road's line. */
+  double lane_dist(const Track &tr, double s, double dist) const
+  {
+    if (tr.real.empty() || dist <= 0.0) {
+      return dist;
+    }
+    const Line &ln = lines[tr.line];
+    auto real_at = [&](double sr) {
+      double turns = 0.0;
+      if (ln.cyclic) {
+        turns = std::floor(sr / ln.length);
+        sr -= turns * ln.length;
+      }
+      else if (sr < 0.0) {
+        return sr;
+      }
+      else if (sr > ln.length) {
+        return tr.real.back() + (sr - ln.length);
+      }
+      const int i = std::min(int(ln.S.size()) - 2, std::max(0, bisect_right(ln.S, sr) - 1));
+      const double len = ln.S[i + 1] - ln.S[i];
+      const double f = len > 1e-9 ? (sr - ln.S[i]) / len : 0.0;
+      return turns * tr.real.back() + tr.real[i] + (tr.real[i + 1] - tr.real[i]) * f;
+    };
+    const double s0 = tr.d > 0 ? tr.a + s : tr.b - s;
+    const double s1 = tr.d > 0 ? s0 + dist : s0 - dist;
+    return std::abs(real_at(s1) - real_at(s0));
+  }
+
   int match(int tin, char want) const
   {
     for (int t2 : tracks[tin].turns) {
@@ -765,6 +846,28 @@ struct Sim {
     c.stuck = 0.0;
   }
 
+  /** A new car goes no faster than lets it brake in time for the next line it may have to stop at,
+   * and for the turn it takes: on a short street it would drive through the queue. */
+  double start_speed(const Car &c) const
+  {
+    const double brake = 5.0;
+    const Track &tr = tracks[c.track];
+    const double front = c.s + c.L / 2;
+    double v = c.v;
+    for (const Stop &st : tr.stops) {
+      if (st.kind == STOP_BUS || st.kind == STOP_TRAM || st.ss < front) {
+        continue;
+      }
+      v = std::min(v, std::sqrt(2.0 * brake * (st.ss - front)));
+    }
+    if (tr.end_kind == END_JUNCTION) {
+      const double rem = std::max(0.0, tr.length - c.s);
+      const double v_turn = c.next >= 0 ? std::min(c.v, tracks[c.next].vmax) : 0.0;
+      v = std::min(v, std::sqrt(v_turn * v_turn + 2.0 * brake * rem));
+    }
+    return v;
+  }
+
   int new_car(int track, double s, double v, int force_kind = -1)
   {
     Car c;
@@ -782,6 +885,7 @@ struct Sim {
     c.next_check = t + uniform(0.0, 1.0);
     cars.push_back(c);
     choose(cars.back());
+    cars.back().v = start_speed(cars.back());
     return c.id;
   }
 
@@ -885,6 +989,10 @@ struct Sim {
     if (best < 0) {
       r_gap = 1e9;
       return -1;
+    }
+    if (!tr.real.empty()) {
+      const double here = tr.cyclic ? bd : std::min(bd, std::max(0.0, rem));
+      bd = lane_dist(tr, s, here) + (bd - here);
     }
     r_gap = bd - (c.L + cars[best].L) / 2;
     return best;
@@ -1219,7 +1327,7 @@ struct Sim {
       r_gap = 1e9;
       return -1;
     }
-    r_gap = bd - (c.L + cars[best].L) / 2;
+    r_gap = lane_dist(tr, s - bd, bd) - (c.L + cars[best].L) / 2;
     return best;
   }
 
@@ -2519,6 +2627,7 @@ struct Sim {
         }
       }
     }
+    measure_lanes();
     if (peds_on) {
       peds_init();
     }
@@ -2541,7 +2650,7 @@ struct Sim {
       double s = uniform(2.0, spacing);
       while (s < tracks[tr].length - 8.0 && !error) {
         alive.push_back(new_car(tr, s, tracks[tr].vmax * 0.7));
-        s += spacing * uniform(0.7, 1.3);
+        s += spacing * uniform(0.7, 1.3) / std::min(1.0, lane_scale(tracks[tr], s));
       }
     }
     /* Buses and trams: some already on their routes, then arriving at the open ends. */
@@ -3112,7 +3221,7 @@ struct Sim {
       for (int ci : alive) {
         Car &c = cars[ci];
         const double v = std::max(0.0, c.v + c.a * dt);
-        c.s += (c.v + v) / 2 * dt;
+        c.s += (c.v + v) / 2 * dt / lane_scale(tracks[c.track], c.s);
         c.v = v;
         if (c.lc.active) {
           LaneChange &lc = c.lc;

@@ -557,7 +557,10 @@ def load(scene, entry):
             o.data.pose_position = 'REST'
     bpy.context.view_layer.update()
     fr = _frame(coll)
-    if fr is None:
+    if fr is None:                               # nothing to see in it: leave nothing behind
+        entry.collection = coll
+        unload(entry)
+        _exclude(scene, lib, True)
         return False
     to_car, size = fr
     _patch_materials(coll, to_car)
@@ -683,7 +686,9 @@ class TRAFFIC_OT_unload_car_model(bpy.types.Operator):
     def execute(self, context):
         sc = context.scene
         if 0 <= sc.viz_car_models_index < len(sc.viz_car_models):
-            unload(sc.viz_car_models[sc.viz_car_models_index])
+            entry = sc.viz_car_models[sc.viz_car_models_index]
+            unload(entry)
+            entry.use = False                    # (else the next build would set it up again)
         return {'FINISHED'}
 
 
