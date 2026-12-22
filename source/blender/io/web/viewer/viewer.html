@@ -428,6 +428,56 @@ if (handheld) loader.register(smallTextures);
 const gltf = await loader.loadAsync(config.scene, (e) => {
   if (e.total) progressBar.style.width = `${(e.loaded / e.total) * 100}%`;
 });
+/* Dense meshes bring coarser versions of themselves: other triangles between the same vertices. All of
+ * them go into one list, and what is drawn is a stretch of it. */
+const detailed = [];
+{
+  const known = new Map(), meshes = [];
+  gltf.scene.traverse((o) => { if (o.isMesh && o.geometry.userData.coarser) meshes.push(o); });
+  for (const o of meshes) {
+    const { geometry } = o;
+    let made = known.get(geometry);
+    if (!made) {
+      const { index } = geometry, coarser = geometry.userData.coarser;
+      const lists = [index, ...await Promise.all(coarser.map(({ indices }) => gltf.parser.getDependency('accessor', indices)))];
+      const all = new index.array.constructor(lists.reduce((sum, { count }) => sum + count, 0)), levels = [];
+      let start = 0;
+      lists.forEach(({ array, count }, i) => {
+        all.set(array.subarray(0, count), start);
+        levels.push({ start, count, deviation: i ? coarser[i - 1].deviation : 0 });
+        start += count;
+      });
+      geometry.setIndex(new THREE.BufferAttribute(all, 1));
+      known.set(geometry, made = { levels, used: false });
+    }
+    /* Copies stand at different distances, so each has a stretch of its own. */
+    if (made.used) {
+      const own = new THREE.BufferGeometry();
+      own.setIndex(geometry.index);
+      for (const name in geometry.attributes) own.setAttribute(name, geometry.attributes[name]);
+      own.userData = geometry.userData;
+      o.geometry = own;
+    }
+    made.used = true;
+    o.geometry.computeBoundingSphere();
+    o.geometry.setDrawRange(0, made.levels[0].count);
+    detailed.push({ o, levels: made.levels });
+  }
+}
+/** Draw each dense mesh with the coarsest version that looks the same from here. */
+const _middle = new THREE.Vector3(), _eye = new THREE.Vector3();
+function pickDetail() {
+  camera.getWorldPosition(_eye);
+  /* How large a pixel is one metre away, and how many pixels surfaces may be off. */
+  const pixel = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) / renderer.domElement.height;
+  const allowed = pixel * (handheld ? 1 : 0.5);
+  for (const { o, levels } of detailed) {
+    const { center, radius } = o.geometry.boundingSphere, scale = o.matrixWorld.getMaxScaleOnAxis();
+    const away = _middle.copy(center).applyMatrix4(o.matrixWorld).distanceTo(_eye) - radius * scale;
+    const level = levels.findLast(({ deviation }) => deviation * scale <= Math.max(away, 0) * allowed);
+    o.geometry.setDrawRange(level.start, level.count);
+  }
+}
 await loadWorld();
 scene.add(gltf.scene);
 
@@ -928,6 +978,13 @@ gltf.scene.traverse((obj) => {
   obj.add(light);
 });
 
+/* So do bulbs. */
+if (lampsInPicture) gltf.scene.traverse((obj) => {
+  if (!obj.isPointLight) return;
+  obj.visible = false;
+  lamps.push({ light: obj, node: obj.parent });
+});
+
 /* ---------------------------------------------------------------- Light mix
  * A brightness and a colour per light group, for its lamps, its baked light and, for the group the
  * world is in, the sky. */
@@ -937,7 +994,7 @@ function addGroupLight(light, node = light) {
   groupLights.push({ light, group: node?.userData.lightGroup ?? -1, color: light.color.clone() });
 }
 gltf.scene.traverse((obj) => { if (obj.isLight) addGroupLight(obj); });
-lamps.forEach(({ light, node }) => addGroupLight(light, node));
+lamps.forEach(({ light, node }) => { if (light.isRectAreaLight) addGroupLight(light, node); });
 sunLights.forEach(({ light }) => {
   if (groupLights.some((entry) => entry.light === light)) return;
   const group = light.userData.lightGroup ?? (light.name === 'World Sun' ? lightMix.world : -1);
@@ -1528,8 +1585,17 @@ function plainMaterial(o) {
 if (lightmap) gltf.scene.traverse((o) => { if (o.isMesh) pictured.push({ o, full: o.material, plain: o.material.transmission > 0.5 ? null : plainMaterial(o) }); });
 lamps.forEach((lamp) => {
   const { light, node } = lamp, material = new THREE.MeshBasicNodeMaterial();
-  lamp.shape = new THREE.Mesh(new THREE.PlaneGeometry(light.width, light.height), material);
-  lamp.shape.rotation.y = Math.PI;
+  if (light.isPointLight) {
+    const radius = 0.05;
+    lamp.shape = new THREE.Mesh(new THREE.SphereGeometry(radius, 12, 8), material);
+    lamp.shape.position.copy(light.position);
+    lamp.radiance = 1 / (Math.PI * radius * radius);
+  }
+  else {
+    lamp.shape = new THREE.Mesh(new THREE.PlaneGeometry(light.width, light.height), material);
+    lamp.shape.rotation.y = Math.PI;
+    lamp.radiance = 1;
+  }
   lamp.shape.visible = false;
   node.add(lamp.shape);
 });
@@ -1564,7 +1630,7 @@ function takeRoomPicture() {
     if (entry.plain) entry.o.material = entry.plain;
     else entry.o.visible = false;
   });
-  lamps.forEach(({ shape, light }) => { shape.visible = true; shape.material.color.copy(light.color).multiplyScalar(light.intensity); });
+  lamps.forEach(({ shape, light, radiance }) => { shape.visible = true; shape.material.color.copy(light.color).multiplyScalar(light.intensity * radiance); });
   room.take(scene, room.now.position, room.pictures[1]);
   pictured.forEach(({ o, full, shown }) => { o.material = full; o.visible = shown; });
   lamps.forEach(({ shape }) => (shape.visible = false));
@@ -1647,6 +1713,7 @@ renderer.setAnimationLoop(() => {
   fitSunShadows();
   refreshShadows();
   updateRoom(dt);
+  pickDetail();
   postProcessing.render();
   frames++; fpsTime += dt;
   if (fpsTime > 0.5) { $('fps').textContent = `${Math.round(frames / fpsTime)} fps`; frames = 0; fpsTime = 0; }

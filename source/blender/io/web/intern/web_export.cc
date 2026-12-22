@@ -1268,11 +1268,31 @@ class SceneExporter {
     }
   }
 
+  /** Hard edges give shapes their look and textures their seams: neither may go. */
+  static Array<uint8_t> protected_vertices(const Span<float3> positions,
+                                           const Span<float3> normals,
+                                           const Span<float2> uvs,
+                                           const Span<float2> light_uvs)
+  {
+    Array<uint8_t> flags(positions.size(), 0);
+    Map<float3, int> first;
+    for (const int i : positions.index_range()) {
+      const int other = first.lookup_or_add(positions[i], i);
+      if (other != i && (math::dot(normals[i], normals[other]) < 0.985f ||
+                         (!uvs.is_empty() && uvs[i] != uvs[other]) ||
+                         (!light_uvs.is_empty() && light_uvs[i] != light_uvs[other])))
+      {
+        flags[i] = flags[other] = meshopt_SimplifyVertex_Protect;
+      }
+    }
+    return flags;
+  }
+
   /**
    * Simplify as far as nobody can tell: surfaces move by at most `deviation`, textures shift by a
    * pixel or two and normals turn by about `turns` (per list of indices, in radians) at most.
    * Above `max_triangles` in all it goes on, by up to 0.5% of the size of the mesh, so fine shapes
-   * (grilles, lettering) stay.
+   * (grilles, lettering) stay. Where hard edges keep it far above that, they may go as well.
    * \return whether it had to go on.
    */
   static bool simplify_unseen(MutableSpan<Vector<uint32_t>> indices,
@@ -1320,18 +1340,7 @@ class SceneExporter {
         *a++ = light[i].y;
       }
     }
-    /* Hard edges give shapes their look and textures their seams: neither may go. */
-    Array<uint8_t> flags(positions.size(), 0);
-    Map<float3, int> first;
-    for (const int i : positions.index_range()) {
-      const int other = first.lookup_or_add(positions[i], i);
-      if (other != i && (math::dot(normals[i], normals[other]) < 0.985f ||
-                         (!uvs.is_empty() && uvs[i] != uvs[other]) ||
-                         (!light_uvs.is_empty() && light_uvs[i] != light_uvs[other])))
-      {
-        flags[i] = flags[other] = meshopt_SimplifyVertex_Protect;
-      }
-    }
+    Array<uint8_t> flags = protected_vertices(positions, normals, uvs, light_uvs);
     const auto simplify = [&](const double ratio, const float error) {
       threading::parallel_for(indices.index_range(), 1, [&](const IndexRange range) {
         for (const int slot : range) {
@@ -1375,7 +1384,136 @@ class SceneExporter {
       return false;
     }
     simplify(double(max_triangles) / double(total), std::max(limit, 0.005f));
+    total = 0;
+    for (const Vector<uint32_t> &list : indices) {
+      total += list.size() / 3;
+    }
+    if (total > int64_t(max_triangles) * 2) {
+      flags.fill(0);
+      simplify(double(max_triangles) / double(total), std::max(limit, 0.005f));
+    }
     return true;
+  }
+
+  /** A mesh as it may look from further away: other triangles between the same vertices. */
+  struct CoarserTriangles {
+    Vector<uint32_t> indices;
+    /** How far surfaces moved, in the mesh's own space. */
+    float deviation;
+  };
+
+  /**
+   * How much of the surface is wide faces whose shading isn't their own, 0 to 1. It grows when small
+   * bevels go: their soft shading then stretches over the flat faces next to them. On faces narrower
+   * than `width` nobody can tell.
+   */
+  static float wrongly_shaded(const Span<uint32_t> triangles,
+                              const Span<float3> positions,
+                              const Span<float3> normals,
+                              const float width)
+  {
+    double wrong = 0.0, total = 0.0;
+    for (int64_t i = 0; i + 2 < triangles.size(); i += 3) {
+      const float3 &a = positions[triangles[i]];
+      const float3 &b = positions[triangles[i + 1]];
+      const float3 &c = positions[triangles[i + 2]];
+      const float3 cross = math::cross(b - a, c - a);
+      const float area = math::length(cross);
+      const float longest = std::max(
+          {math::distance(a, b), math::distance(b, c), math::distance(c, a)});
+      total += area;
+      if (area <= width * longest) {
+        continue;
+      }
+      float worst = 1.0f;
+      for (int k = 0; k < 3; k++) {
+        worst = std::min(worst, math::dot(cross, normals[triangles[i + k]]) / area);
+      }
+      if (worst < 0.94f) {
+        wrong += area;
+      }
+    }
+    return total > 0.0 ? float(wrong / total) : 0.0f;
+  }
+
+  /**
+   * Coarser versions of dense triangles, for the page to pick from by how large things are on
+   * screen. A version that saves little is left out.
+   */
+  static Vector<CoarserTriangles> coarser_triangles(const Span<uint32_t> triangles,
+                                                    const Span<float3> positions,
+                                                    const Span<float3> normals,
+                                                    const Span<float2> uvs,
+                                                    const Span<Vector<float3>> lights,
+                                                    const Span<float> deviations)
+  {
+    Vector<CoarserTriangles> versions;
+    const float extent = meshopt_simplifyScale(
+        &positions[0].x, positions.size(), sizeof(float3));
+    if (triangles.size() < 2000 * 3 || extent <= 0.0f) {
+      return versions;
+    }
+    const int width = 3 + (uvs.is_empty() ? 0 : 2) + int(lights.size());
+    Array<float> attributes(positions.size() * width);
+    for (const int64_t i : positions.index_range()) {
+      float *a = &attributes[i * width];
+      for (int k = 0; k < 3; k++) {
+        *a++ = normals[i][k];
+      }
+      if (!uvs.is_empty()) {
+        *a++ = uvs[i].x;
+        *a++ = uvs[i].y;
+      }
+      for (const Vector<float3> &light : lights) {
+        *a++ = light[i].y;
+      }
+    }
+    const Array<uint8_t> flags = protected_vertices(positions, normals, uvs, {});
+    Span<uint32_t> last = triangles;
+    for (const float deviation : deviations) {
+      const float limit = deviation / extent;
+      /* Up to about 6 degrees, 8 pixels of a texture and half a stop. */
+      Vector<float> weights(3, limit * 10.0f);
+      if (!uvs.is_empty()) {
+        weights.append_n_times(limit * 128.0f, 2);
+      }
+      weights.append_n_times(limit * 2.0f, lights.size());
+      Vector<uint32_t> out(last.size());
+      const size_t n = meshopt_simplifyWithAttributes(
+          out.data(),
+          last.data(),
+          last.size(),
+          &positions[0].x,
+          positions.size(),
+          sizeof(float3),
+          attributes.data(),
+          sizeof(float) * width,
+          weights.data(),
+          width,
+          flags.data(),
+          /* Leaves, grass and wicker are all thin: they would be gone altogether. */
+          last.size() / 12 * 3,
+          limit,
+          meshopt_SimplifyPermissive,
+          nullptr);
+      if (n == 0 || double(n) > double(last.size()) * 0.6) {
+        continue;
+      }
+      out.resize(int64_t(n));
+      const float width = deviation * 5.0f;
+      if (wrongly_shaded(out, positions, normals, width) >
+          wrongly_shaded(triangles, positions, normals, width) + 0.05f)
+      {
+        break;
+      }
+      meshopt_optimizeVertexCache(out.data(), out.data(), out.size(), positions.size());
+      versions.append({std::move(out), deviation});
+      last = versions.last().indices;
+      if (last.size() < 500 * 3) {
+        break;
+      }
+    }
+    return versions;
   }
 
   /** How far normals may turn on a material: mirror-like ones show the slightest bend. */
@@ -1667,6 +1805,25 @@ class SceneExporter {
       }
     }
 
+    /* Not for baked surfaces: their light is laid out over these very triangles. */
+    Array<Vector<CoarserTriangles>> coarser(indices.size());
+    if (params_.simplify_deviation > 0.0f && scale > 1e-6f && !has_light_uv) {
+      const float deviations[2] = {params_.simplify_deviation * 4.0f / scale,
+                                   params_.simplify_deviation * 16.0f / scale};
+      threading::parallel_for(indices.index_range(), 1, [&](const IndexRange range) {
+        for (const int slot : range) {
+          if (!indices[slot].is_empty()) {
+            coarser[slot] = coarser_triangles(indices[slot],
+                                              out_positions,
+                                              out_normals,
+                                              has_uv ? out_uvs.as_span() : Span<float2>(),
+                                              out_lights,
+                                              Span<float>(deviations, 2));
+          }
+        }
+      });
+    }
+
     float3 min(FLT_MAX), max(-FLT_MAX);
     for (const float3 &p : out_positions) {
       min = math::min(min, p);
@@ -1733,6 +1890,29 @@ class SceneExporter {
                                           1.0f / 32.0f));
     }
 
+    const auto add_indices = [&](const Span<uint32_t> list) {
+      Array<uint16_t> small;
+      if (count <= 65535) {
+        /* Small meshes: 16-bit indices. */
+        small.reinitialize(list.size());
+        for (const int64_t i : list.index_range()) {
+          small[i] = uint16_t(list[i]);
+        }
+      }
+      return glb_.add_accessor(small.is_empty() ? GlbBuilder::bytes(list) :
+                                                  GlbBuilder::bytes(small.as_span()),
+                               small.is_empty() ? GltfComponent::UnsignedInt :
+                                                  GltfComponent::UnsignedShort,
+                               int(list.size()),
+                               "SCALAR",
+                               GltfTarget::ElementArrayBuffer,
+                               {},
+                               {},
+                               false,
+                               0,
+                               GltfPacking::Triangles);
+    };
+
     std::shared_ptr<DictionaryValue> gltf_mesh = glb_.meshes->append_dict();
     gltf_mesh->append_str("name", name);
     std::shared_ptr<ArrayValue> primitives = gltf_mesh->append_array("primitives");
@@ -1782,38 +1962,15 @@ class SceneExporter {
           attrs->append_int("_LIGHT_" + std::to_string(g), light_accs[g]);
         }
       }
-      int index_acc;
-      if (count <= 65535) {
-        /* Small meshes: 16-bit indices. */
-        Array<uint16_t> small(indices[slot].size());
-        for (const int64_t i : indices[slot].index_range()) {
-          small[i] = uint16_t(indices[slot][i]);
+      prim->append_int("indices", add_indices(indices[slot]));
+      if (!coarser[slot].is_empty()) {
+        std::shared_ptr<ArrayValue> versions = prim->append_dict("extras")->append_array("coarser");
+        for (const CoarserTriangles &version : coarser[slot]) {
+          std::shared_ptr<DictionaryValue> entry = versions->append_dict();
+          entry->append_int("indices", add_indices(version.indices));
+          entry->append_double("deviation", version.deviation);
         }
-        index_acc = glb_.add_accessor(
-            Span<uint8_t>(reinterpret_cast<const uint8_t *>(small.data()), small.size() * 2),
-            GltfComponent::UnsignedShort,
-            int(small.size()),
-            "SCALAR",
-            GltfTarget::ElementArrayBuffer,
-            {},
-            {},
-            false,
-            0,
-            GltfPacking::Triangles);
       }
-      else {
-        index_acc = glb_.add_accessor(GlbBuilder::bytes(indices[slot].as_span()),
-                                      GltfComponent::UnsignedInt,
-                                      int(indices[slot].size()),
-                                      "SCALAR",
-                                      GltfTarget::ElementArrayBuffer,
-                                      {},
-                                      {},
-                                      false,
-                                      0,
-                                      GltfPacking::Triangles);
-      }
-      prim->append_int("indices", index_acc);
       prim->append_int("material", this->material_index(parts[slot]));
     }
     return int(glb_.meshes->elements().size()) - 1;
