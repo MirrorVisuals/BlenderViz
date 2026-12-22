@@ -30,6 +30,8 @@
 
 #include "DEG_depsgraph_query.hh"
 
+#include "DNA_light_types.h"
+
 #include "RE_engine.h"
 
 using blender::Object;
@@ -95,6 +97,27 @@ bool BlenderSync::object_is_light(blender::Object &b_ob)
   blender::ID *b_ob_data = object_get_data(b_ob, true);
 
   return (b_ob_data && b_ob_data->id_type() == blender::ID_LA);
+}
+
+/* The surface of a Cylinder light without the object's scale, divided by the scaled one. Its shader
+ * is shared by all objects using the light, so the brightness that keeps the power the same comes
+ * from the object (as its alpha). */
+static float cylinder_light_scale_factor(blender::Object &b_ob, const Transform &tfm)
+{
+  const blender::Light &b_light = *blender::id_cast<blender::Light *>(b_ob.data);
+  const float r = max(b_light.radius, 1e-5f);
+  const float h = max(b_light.area_size, 1e-5f);
+  const float3 x = transform_get_column(&tfm, 0);
+  const float3 y = transform_get_column(&tfm, 1);
+  const float3 z = transform_get_column(&tfm, 2);
+  const int n = 48;
+  float around = 0.0f;
+  for (int i = 0; i < n; i++) {
+    const float a = M_2PI_F * (float(i) + 0.5f) / float(n);
+    around += len(cross(y * cosf(a) - x * sinf(a), z)) / float(n);
+  }
+  const float scaled = around * h + len(cross(x, y)) * r;
+  return (scaled > 0.0f) ? (h + r) / scaled : 0.0f;
 }
 
 bool BlenderSync::object_is_mesh_light(blender::Object &b_ob)
@@ -367,7 +390,8 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
     object->set_pass_id(b_ob.index);
     const float *object_color = b_ob.color;
     object->set_color(make_float3(object_color[0], object_color[1], object_color[2]));
-    object->set_alpha(object_color[3]);
+    object->set_alpha(is_cylinder_light ? cylinder_light_scale_factor(b_ob, tfm) :
+                                          object_color[3]);
     object->set_tfm(tfm);
 
     /* dupli texture coordinates and random_id */

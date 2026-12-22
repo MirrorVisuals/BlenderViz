@@ -81,7 +81,7 @@ static Shader *get_default_shader(const Scene *scene, const blender::Object &b_o
   return scene->default_surface;
 }
 
-array<Node *> BlenderSync::find_used_shaders(blender::Object &b_ob)
+array<Node *> BlenderSync::find_used_shaders(blender::Object &b_ob, blender::Object &b_real_ob)
 {
   array<Node *> used_shaders;
 
@@ -90,9 +90,11 @@ array<Node *> BlenderSync::find_used_shaders(blender::Object &b_ob)
     return used_shaders;
   }
 
-  /* BlenderViz: Mesh Light, the object's own emission shader on all its faces. */
-  if (object_is_mesh_light(b_ob)) {
-    find_shader(&b_ob.id, used_shaders, scene->default_surface);
+  /* BlenderViz: Mesh Light, the object's own emission shader on all its faces. Instances (and the
+   * meshes of text and curves) come as a temporary copy of the object, the shader belongs to the
+   * real one. */
+  if (object_is_mesh_light(b_real_ob)) {
+    find_shader(&b_real_ob.id, used_shaders, scene->default_surface);
     return used_shaders;
   }
 
@@ -129,15 +131,17 @@ Geometry *BlenderSync::sync_geometry(BObjectInfo &b_ob_info,
   /* Test if we can instance or if the object is modified. */
   const Geometry::Type geom_type = determine_geom_type(b_ob_info, use_particle_hair);
   /* A Mesh Light has its own shader, so its geometry is not shared with other objects. */
+  const bool is_mesh_light = object_is_mesh_light(*b_ob_info.real_object);
   blender::ID *const b_key_id = (b_ob_info.is_real_object_data() &&
                                  (BKE_object_is_modified(*b_ob_info.real_object) ||
-                                  object_is_mesh_light(*b_ob_info.real_object))) ?
+                                  is_mesh_light)) ?
                                     &b_ob_info.real_object->id :
                                     b_ob_info.object_data;
-  const GeometryKey key(b_key_id, geom_type);
+  const GeometryKey key(
+      b_key_id, geom_type, is_mesh_light ? &b_ob_info.real_object->id : nullptr);
 
   /* Find shader indices. */
-  array<Node *> used_shaders = find_used_shaders(*b_ob_info.iter_object);
+  array<Node *> used_shaders = find_used_shaders(*b_ob_info.iter_object, *b_ob_info.real_object);
 
   /* Ensure we only sync instanced geometry once. */
   Geometry *geom = geometry_map.find(key);

@@ -185,7 +185,7 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
           /* Need to recompute geometry if the geometry changed, or the transform changed
            * and using adaptive subdivision. */
           if (updated_geometry || (updated_transform && use_adaptive_subdiv)) {
-            blender::ID *key = BKE_object_is_modified(*b_ob) ?
+            blender::ID *key = (BKE_object_is_modified(*b_ob) || object_is_mesh_light(*b_ob)) ?
                                    &b_ob->id :
                                    object_get_data(*b_ob, use_adaptive_subdiv);
             geometry_map.set_recalc(key);

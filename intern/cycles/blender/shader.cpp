@@ -36,8 +36,12 @@
 
 #include "DEG_depsgraph_query.hh"
 
+#include "BKE_geometry_set.hh"
+#include "BKE_instances.hh"
+#include "BKE_lib_id.hh"
 #include "BKE_mesh.hh"
 #include "BKE_object.hh"
+#include "BKE_object_types.hh"
 
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
@@ -2279,6 +2283,19 @@ void BlenderSync::sync_lights(blender::Depsgraph &b_depsgraph, bool update_all, 
           strength *= M_1_PI_F / area;
         }
         build_emitter_graph(graph.get(), color, false, 0.0f, strength, false);
+        if (!(b_light.mode & blender::LA_UNNORMALIZED)) {
+          /* The object's scale doesn't change the power, see #cylinder_light_scale_factor. */
+          ShaderInput *surface = graph->output()->input("Surface");
+          EmissionNode *emission = static_cast<EmissionNode *>(surface->link->parent);
+          ShaderOutput *front = emission->input("Strength")->link;
+          ObjectInfoNode *info = graph->create_node<ObjectInfoNode>();
+          MathNode *scaled = graph->create_node<MathNode>();
+          scaled->set_math_type(NODE_MATH_MULTIPLY);
+          graph->disconnect(emission->input("Strength"));
+          graph->connect(front, scaled->input("Value1"));
+          graph->connect(info->output("Alpha"), scaled->input("Value2"));
+          graph->connect(scaled->output("Value"), emission->input("Strength"));
+        }
         shader->set_emission_sampling_method(EMISSION_SAMPLING_FRONT);
       }
       /* create nodes */
@@ -2321,21 +2338,66 @@ void BlenderSync::sync_shaders(blender::Depsgraph &b_depsgraph,
 }
 
 /* BlenderViz: Mesh Light. Any mesh made a light (Object > Cycles > Mesh Light): its faces get this emission instead of their materials, the materials are kept. */
-static float object_surface_area(blender::Object &b_ob)
+static double mesh_surface_area(const blender::Mesh &mesh, const blender::float4x4 &mat)
 {
-  const blender::Mesh *mesh = blender::BKE_object_get_evaluated_mesh(&b_ob);
-  if (mesh == nullptr) {
-    return 0.0f;
-  }
-  const blender::float4x4 &mat = b_ob.object_to_world();
-  const blender::Span<blender::float3> positions = mesh->vert_positions();
-  const blender::Span<int> corner_verts = mesh->corner_verts();
+  const blender::Span<blender::float3> positions = mesh.vert_positions();
+  const blender::Span<int> corner_verts = mesh.corner_verts();
   double area = 0.0;
-  for (const blender::int3 &tri : mesh->corner_tris()) {
+  for (const blender::int3 &tri : mesh.corner_tris()) {
     const blender::float3 a = blender::math::transform_point(mat, positions[corner_verts[tri[0]]]);
     const blender::float3 b = blender::math::transform_point(mat, positions[corner_verts[tri[1]]]);
     const blender::float3 c = blender::math::transform_point(mat, positions[corner_verts[tri[2]]]);
     area += 0.5 * blender::math::length(blender::math::cross(b - a, c - a));
+  }
+  return area;
+}
+
+/** The area of what Geometry Nodes instances, which gives light like the mesh itself. */
+static double instances_surface_area(const blender::bke::Instances &instances,
+                                     const blender::float4x4 &mat)
+{
+  const blender::Span<blender::bke::InstanceReference> references = instances.references();
+  blender::Array<blender::bke::GeometrySet> geometries(references.size());
+  for (const int i : references.index_range()) {
+    references[i].to_geometry_set(geometries[i]);
+  }
+  const blender::Span<int> handles = instances.reference_handles();
+  const blender::Span<blender::float4x4> transforms = instances.transforms();
+  double area = 0.0;
+  for (const int i : handles.index_range()) {
+    if (!geometries.index_range().contains(handles[i])) {
+      continue;
+    }
+    const blender::float4x4 instance_mat = mat * transforms[i];
+    const blender::bke::GeometrySet &geometry = geometries[handles[i]];
+    if (const blender::Mesh *mesh = geometry.get_mesh()) {
+      area += mesh_surface_area(*mesh, instance_mat);
+    }
+    if (const blender::bke::Instances *nested = geometry.get_instances()) {
+      area += instances_surface_area(*nested, instance_mat);
+    }
+  }
+  return area;
+}
+
+static float object_surface_area(blender::Object &b_ob)
+{
+  const blender::float4x4 &mat = b_ob.object_to_world();
+  double area = 0.0;
+  if (const blender::Mesh *mesh = blender::BKE_object_get_evaluated_mesh(&b_ob)) {
+    area += mesh_surface_area(*mesh, mat);
+  }
+  else if (blender::Mesh *converted = blender::BKE_mesh_new_from_object(
+               nullptr, &b_ob, false, false, true))
+  {
+    /* Metaballs and other objects without a mesh of their own: the mesh they render as. */
+    area += mesh_surface_area(*converted, mat);
+    BKE_id_free(nullptr, &converted->id);
+  }
+  if (const blender::bke::GeometrySet *geometry = b_ob.runtime->geometry_set_eval) {
+    if (const blender::bke::Instances *instances = geometry->get_instances()) {
+      area += instances_surface_area(*instances, mat);
+    }
   }
   return float(area);
 }

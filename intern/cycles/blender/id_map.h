@@ -257,26 +257,30 @@ struct ObjectKey {
 /* Geometry Key
  *
  * We export separate geometry for a mesh and its particle hair, so key needs to
- * distinguish between them. */
+ * distinguish between them.
+ *
+ * BlenderViz: `owner` is the Mesh Light that instances this geometry: it gives it its own shader,
+ * so it can't share it with other objects. */
 
 struct GeometryKey {
   void *id;
   Geometry::Type geometry_type;
+  void *owner;
 
-  GeometryKey(void *id, Geometry::Type geometry_type) : id(id), geometry_type(geometry_type) {}
+  GeometryKey(void *id, Geometry::Type geometry_type, void *owner = nullptr)
+      : id(id), geometry_type(geometry_type), owner(owner)
+  {
+  }
 
   bool operator<(const GeometryKey &k) const
   {
-    if (id < k.id) {
-      return true;
+    if (id != k.id) {
+      return id < k.id;
     }
-    if (id == k.id) {
-      if (geometry_type < k.geometry_type) {
-        return true;
-      }
+    if (geometry_type != k.geometry_type) {
+      return geometry_type < k.geometry_type;
     }
-
-    return false;
+    return owner < k.owner;
   }
 };
 

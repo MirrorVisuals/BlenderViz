@@ -148,7 +148,7 @@ class BlenderSync {
   void sync_view();
 
   /* Shader */
-  array<Node *> find_used_shaders(blender::Object &b_ob);
+  array<Node *> find_used_shaders(blender::Object &b_ob, blender::Object &b_real_ob);
   void sync_world(blender::Depsgraph &b_depsgraph,
                   blender::bScreen *b_screen,
                   blender::View3D *b_v3d,
