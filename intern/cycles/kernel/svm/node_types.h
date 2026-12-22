@@ -886,6 +886,8 @@ struct SVMNodeTexSkyCloudsData {
   float loop_shift_y;
   float loop_w;
   int loop_repeat;
+  /* Procedural cirrus: 0 combed, 1 natural. */
+  int style;
 };
 static_assert(alignof(SVMNodeTexSkyCloudsData) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexSkyCloudsData) % sizeof(uint) == 0);

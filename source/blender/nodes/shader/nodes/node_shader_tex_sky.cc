@@ -155,6 +155,7 @@ static void node_shader_buts_tex_sky(ui::Layout &layout, bContext * /*C*/, Point
         col2.prop(ptr, "cloud_seed", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
         return;
       }
+      layout.prop(ptr, "cloud_style", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       ui::Layout &col = layout.column(true);
       col.prop(ptr, "cloud_amount", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
       col.prop(ptr, "cloud_density", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);

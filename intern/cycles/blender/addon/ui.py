@@ -2293,6 +2293,7 @@ class CYCLES_WORLD_PT_clouds(SkyButtonsPanel, Panel):
             col.prop(sky, "cloud_scale", text="Detail Size")
             col.prop(sky, "cloud_seed", text="Seed")
         else:
+            layout.prop(sky, "cloud_style")
             col = layout.column(align=True)
             col.prop(sky, "cloud_amount", text="Amount")
             col.prop(sky, "cloud_density", text="Density")

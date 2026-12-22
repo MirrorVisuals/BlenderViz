@@ -1143,6 +1143,7 @@ SVMNodeTexSkyCloudsData SkyTextureNode::clouds_data()
       .layer1 = max(cloud_density, 0.0f),
       .layer2 = max(cloud_density2, 0.0f),
       .cell_size = max(cloud_cell_size, 0.0f) / 1000.0f,
+      .style = cloud_style,
   };
   if (loop_period > 0.0f) {
     /* A map does not repeat: its clouds always cross-fade. */
@@ -1399,6 +1400,7 @@ NODE_DEFINE(SkyTextureNode)
   SOCKET_FLOAT(cloud_turbulence, "Cloud Turbulence", 0.3f);
   SOCKET_FLOAT(cloud_dapple, "Cloud Dapple", 0.0f);
   SOCKET_FLOAT(cloud_comb, "Cloud Comb", 0.6f);
+  SOCKET_INT(cloud_style, "Cloud Style", 0);
   SOCKET_FLOAT(cloud_offset_x, "Cloud Offset X", 0.0f);
   SOCKET_FLOAT(cloud_offset_y, "Cloud Offset Y", 0.0f);
   SOCKET_INT(cloud_seed, "Cloud Seed", 0);

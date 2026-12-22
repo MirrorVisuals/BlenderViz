@@ -70,7 +70,7 @@ float sky_noise(float x, float y, uint s)
 
 /* Octaves fade out where they are smaller than the footprint of a pixel (in noise units), and are
  * then not evaluated at all. */
-float sky_fbm(float x, float y, int octaves, uint s, float footprint)
+float sky_fbm_gain(float x, float y, int octaves, uint s, float footprint, float gain)
 {
   float total = 0.0f;
   float amp = 1.0f;
@@ -89,10 +89,15 @@ float sky_fbm(float x, float y, int octaves, uint s, float footprint)
                          s + uint(o));
     }
     norm += amp;
-    amp *= 0.5f;
+    amp *= gain;
     freq *= 2.0f;
   }
   return total / norm;
+}
+
+float sky_fbm(float x, float y, int octaves, uint s, float footprint)
+{
+  return sky_fbm_gain(x, y, octaves, s, footprint, 0.5f);
 }
 
 float sky_smoothstep(float a, float b, float x)

@@ -261,6 +261,171 @@ ccl_device float cirrus_density(const ccl_global SVMNodeTexSkyCloudsData &c,
   return saturatef(shape * resolved + average * (1.0f - resolved));
 }
 
+/* Natural cirrus: ice falls from small cells and the wind, changing with height, draws it out into
+ * long curved trails, thick at the cell and fading along the way. So the cells (noise of width
+ * `width`, `stretch` times as long) are smeared along such a trail: from `angle`, turning by
+ * `bend` over its `reach`. Several sizes of cells give the bands, the strands in them and the
+ * fibres. */
+ccl_device float cirrus_trails(float u,
+                               float v,
+                               float reach,
+                               float width,
+                               float stretch,
+                               int steps,
+                               float angle,
+                               float bend,
+                               int octaves,
+                               float gain,
+                               float fade,
+                               uint s,
+                               float footprint)
+{
+  /* All of it smaller than a pixel. */
+  if (width <= 2.5f * footprint) {
+    return 0.0f;
+  }
+  float total = 0.0f;
+  float weight_sum = 0.0f;
+  for (int k = 0; k < steps; k++) {
+    float h = (float(k) + 0.5f) / float(steps);
+    float a = angle + bend * h;
+    float x = u - reach * h * cosf(a);
+    float y = v - reach * h * sinf(a);
+    float weight = expf(-fade * h) * fminf(1.0f, 5.0f * h);
+    float freq = 1.0f;
+    float freq_along = 1.0f;
+    float amp = 1.0f;
+    for (int o = 0; o < octaves; o++) {
+      float w = saturatef(width / (freq * 2.5f * footprint) - 1.0f);
+      if (w > 0.0f) {
+        total += weight * amp * w *
+                 cirrus_noise(x * freq_along / (width * stretch) + 31.0f * float(o),
+                              y * freq / width - 17.0f * float(o),
+                              s + uint(o));
+      }
+      amp *= gain;
+      freq *= 2.1f;
+      /* The finer, the longer for their width: hairs, not dabs. */
+      freq_along *= 1.6f;
+    }
+    weight_sum += weight;
+  }
+  return total / weight_sum;
+}
+
+/* Density (0..1) of natural cirrus: silky sheets and bands of trails (see above), or with dapple a
+ * rippled sheet broken into cloudlets (cirrocumulus, "mackerel sky"). The thickness follows the
+ * exponential of the noise, as in nature: a wide range from faint veils to bright cores. */
+ccl_device float cirrus_natural_density(const ccl_global SVMNodeTexSkyCloudsData &c,
+                                        float px,
+                                        float py,
+                                        float footprint)
+{
+  uint s = c.seed * 131u + 1009u;
+  float x = px + c.offset_x;
+  float y = py + c.offset_y;
+  float ca = cosf(c.direction);
+  float sa = sinf(c.direction);
+  float u = (x * ca + y * sa) / c.scale;
+  float v = (-x * sa + y * ca) / c.scale;
+  float fp = footprint / c.scale;
+  float turb = c.turbulence / 0.6f;
+  float dp = c.dapple;
+
+  /* The bands bend gently, and the wind that draws the trails turns from place to place. */
+  float uw = u + 7.0f * cirrus_fbm(u / 34.0f, v / 34.0f, 2, s + 1u, fp / 34.0f);
+  float vw = v + 9.0f * cirrus_fbm(u / 34.0f + 5.0f, v / 34.0f - 3.0f, 2, s + 5u, fp / 34.0f);
+  /* Rougher or smoother parts of the sky. */
+  float rough = cirrus_smoothstep(
+      -0.25f, 0.4f, cirrus_fbm(uw / 13.0f, vw / 9.0f, 2, s + 61u, fp / 9.0f));
+
+  float density = 0.0f;
+  if (dp < 1.0f) {
+    /* Eddies, large ones first: each carries the smaller ones along, so the fibres curl, gather
+     * and spread instead of running side by side. */
+    float2 e = make_float2(uw, vw);
+    float size = 12.0f;
+    float push = 3.2f * turb;
+    for (int k = 0; k < 3; k++) {
+      uint se = s + 101u + uint(k) * 4u;
+      e += push *
+           make_float2(cirrus_noise(e.x / size + 3.7f, e.y / size, se) * 1.5f,
+                       cirrus_noise(e.x / size, e.y / size - 5.1f, se + 1u)) *
+           saturatef(size / (2.5f * fp) - 1.0f);
+      size *= 0.4f;
+      push *= 0.2f + 0.12f * rough;
+    }
+    float angle = 0.9f * cirrus_fbm(u / 26.0f, v / 20.0f, 2, s + 11u, fp / 20.0f);
+    float bend = c.comb * (1.0f + 0.8f * cirrus_noise(u / 17.0f, v / 12.0f, s + 15u));
+    float bands = cirrus_trails(
+        uw, vw, 16.0f, 3.2f, 2.2f, 8, angle, bend, 2, 0.5f, 2.0f, s + 21u, fp);
+    /* The fibres cross the band they fall from at an angle: two sets of them, of all sizes, that
+     * mingle and take turns. */
+    float cross_angle = angle + 0.4f + 0.5f * cirrus_noise(u / 21.0f, v / 15.0f, s + 17u);
+    float set1 = cirrus_trails(
+        e.x, e.y, 9.0f, 1.5f, 3.6f, 13, cross_angle, bend, 5, 0.78f, 1.7f, s + 31u, fp);
+    float set2 = cirrus_trails(e.x,
+                               e.y,
+                               6.0f,
+                               1.1f,
+                               3.8f,
+                               11,
+                               cross_angle - 0.55f,
+                               1.4f * bend,
+                               5,
+                               0.78f,
+                               1.5f,
+                               s + 41u,
+                               fp);
+    float turns = cirrus_smoothstep(
+        -0.25f, 0.25f, cirrus_fbm(e.x / 5.0f, e.y / 3.0f, 2, s + 45u, fp / 3.0f));
+    float fibres = mix(set1, set2, 0.15f + 0.7f * turns);
+    /* Here clear, there lost in the haze. */
+    float clear = 0.45f + 1.1f * cirrus_smoothstep(
+                                     -0.3f,
+                                     0.35f,
+                                     cirrus_fbm(e.x / 7.0f, e.y / 4.0f, 2, s + 47u, fp / 4.0f));
+    /* A soft veil, thick only in the middle of the bands. */
+    float cover = 1.5f * cirrus_fbm(uw / 36.0f, vw / 16.0f, 3, s + 51u, fp / 16.0f) +
+                  1.9f * bands + 0.35f * fibres - (0.85f - 1.15f * c.amount);
+    float veil = 0.17f * expf(fminf(2.8f * cover, 2.0f));
+    /* The fibres are fine changes in it, stronger in the rough parts. */
+    float d = veil * expf((0.7f + 0.7f * rough) * clear * 2.0f * fibres);
+    density += (1.0f - dp) * fmaxf(d / (1.0f + 0.8f * d) - 0.015f, 0.0f);
+  }
+  if (dp > 0.0f) {
+    /* The footprint is that along the view: across it the cloudlets are seen much further away. */
+    fp *= 0.45f;
+    /* Ripples across the wind, broken up by turbulence of about their own size. */
+    float ur = uw + 0.8f * cirrus_fbm(uw / 3.6f, vw / 3.6f, 2, s + 81u, fp / 3.6f);
+    float vr = vw + 0.8f * cirrus_fbm(uw / 3.6f + 7.0f, vw / 3.6f, 2, s + 83u, fp / 3.6f);
+    float ripple = sinf(ur * (2.0f * M_PI_F / 0.95f) +
+                        5.0f * cirrus_fbm(uw / 9.0f, vw / 9.0f, 2, s + 87u, fp / 9.0f)) *
+                   saturatef(0.47f / (2.5f * fp) - 1.0f);
+    float n = cirrus_fbm(ur / 0.55f, vr / 0.8f, 5, s + 85u, fp / 0.55f, 0.62f);
+    /* How filled in the field is: from single cloudlets at its edges to a sheet with gaps. */
+    float fill = 1.6f * cirrus_fbm(uw / 24.0f, vw / 17.0f, 3, s + 89u, fp / 17.0f) +
+                 1.1f * (c.amount - 0.5f) + 0.25f * (rough - 0.5f);
+    float low = -1.5f * fill - 0.05f;
+    float seen = saturatef(0.55f / (2.5f * fp) - 1.0f);
+    float lets = cirrus_smoothstep(low, low + 1.5f, 0.32f * ripple + 2.0f * n) * seen +
+                 saturatef(0.38f + 0.6f * fill) * (1.0f - seen);
+    density += dp * cirrus_smoothstep(-0.42f, 0.12f, fill) *
+               (0.05f + 0.9f * lets * (0.55f + 0.45f * lets));
+  }
+  return saturatef(density);
+}
+
+/* The cirrus density in the chosen style. */
+ccl_device_inline float cirrus_style_density(const ccl_global SVMNodeTexSkyCloudsData &c,
+                                             const float x,
+                                             const float y,
+                                             const float footprint)
+{
+  return (c.style == 1) ? cirrus_natural_density(c, x, y, footprint) :
+                          cirrus_density(c, x, y, footprint);
+}
+
 /* The cirrus density with Sky Loop: cross-faded with the clouds one loop of the wind back, or a
  * sky that repeats along the wind. */
 ccl_device float cirrus_density_loop(const ccl_global SVMNodeTexSkyCloudsData &c,
@@ -275,17 +440,17 @@ ccl_device float cirrus_density_loop(const ccl_global SVMNodeTexSkyCloudsData &c
     w = sky_loop_band(make_float2(x + c.offset_x, y + c.offset_y), 0.0f, shift, &band);
     x += band.x;
     y += band.y;
-    const float d = (w < 0.999f) ? cirrus_density(c, x, y, footprint) : 0.0f;
+    const float d = (w < 0.999f) ? cirrus_style_density(c, x, y, footprint) : 0.0f;
     if (w <= 0.0f) {
       return d;
     }
-    return sky_loop_join(d, cirrus_density(c, x + shift.x, y + shift.y, footprint), w);
+    return sky_loop_join(d, cirrus_style_density(c, x + shift.x, y + shift.y, footprint), w);
   }
-  const float d = cirrus_density(c, x, y, footprint);
+  const float d = cirrus_style_density(c, x, y, footprint);
   if (w <= 0.0f) {
     return d;
   }
-  return mix(d, cirrus_density(c, x + shift.x, y + shift.y, footprint), w);
+  return mix(d, cirrus_style_density(c, x + shift.x, y + shift.y, footprint), w);
 }
 
 /* Light around the clouds (XYZ radiance): the sky above them, and below them the air near the
@@ -751,7 +916,8 @@ ccl_device float3 sky_cirrus(KernelGlobals kg,
   }
 
   /* Thin layer: optical depth along the view. */
-  const float tau = c.density * density / fmaxf(cos_incidence, 0.15f);
+  const float strength = c.density;
+  const float tau = strength * density / fmaxf(cos_incidence, 0.15f);
   const float alpha = 1.0f - expf(-tau);
 
   /* Relief: a second sample a little toward the sun along the layer. Where the cloud thins
@@ -761,10 +927,14 @@ ccl_device float3 sky_cirrus(KernelGlobals kg,
     const float2 sun_h = make_float2(sun_dir.x, sun_dir.y);
     const float sun_h_len = len(sun_h);
     if (sun_h_len > 1e-4f) {
-      const float step = 0.06f * c.scale;
+      const float step = ((c.style == 1) ? 0.12f : 0.06f) * c.scale;
       const float toward_sun = cirrus_density_loop(
           c, lx + sun_h.x / sun_h_len * step, ly + sun_h.y / sun_h_len * step, footprint);
       relief = clamp(1.0f + 2.5f * (density - toward_sun), 0.55f, 1.35f);
+      if (c.style == 1) {
+        /* Thin edges let the light through: no dark outlines. */
+        relief = mix(1.0f, relief, 0.8f * cirrus_smoothstep(0.05f, 0.6f, density));
+      }
     }
   }
 

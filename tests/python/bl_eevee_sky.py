@@ -104,6 +104,8 @@ cases = (
     ("Moon", dict(moon_elevation=R(30), moon_rotation=R(70), **night), 35, 0.06),
     ("Aurora", dict(use_moon=False, use_aurora=True, **night), 35, 0.12),
     ("Cirrus", dict(use_clouds=True, **day), 35, 0.05),
+    ("Natural cirrus", dict(use_clouds=True, cloud_style='NATURAL', **day), 35, 0.05),
+    ("Natural cirrus, cloudlets", dict(use_clouds=True, cloud_style='NATURAL', cloud_dapple=1.0, **day), 35, 0.05),
     ("Cumulus", dict(use_cumulus=True, **day), 25, 0.06),
     ("Cumulus in moonlight", dict(use_cumulus=True, moon_elevation=R(30), moon_rotation=R(70), **night), 25, 0.10),
 )

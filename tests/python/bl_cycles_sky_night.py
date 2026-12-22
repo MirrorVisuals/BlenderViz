@@ -149,6 +149,12 @@ for y in range(HEIGHT):
         else:
             right += value
 check(right > 3.0 * left, "first quarter: lit on the right")
+def around(px, x0, y0, size=6):
+    return sum(px[(y * WIDTH + x) * 4 + 1]
+               for y in range(y0, y0 + size) for x in range(x0, x0 + size)) / size ** 2
+dark_side, corner = patch(quarter, -0.5, 0.0), around(quarter, 0, HEIGHT - 6)
+check(corner > 0.0 and dark_side > 0.95 * corner,
+      "its dark side is not darker than the sky around it (%.5f, %.5f)" % (dark_side, corner))
 sky.moon_phase = 0.5
 sky.moon_size = math.radians(0.53)
 

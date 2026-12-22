@@ -1215,6 +1215,7 @@ static ShaderNode *add_node(Scene *scene,
     sky->set_cloud_turbulence(storage.cloud_turbulence);
     sky->set_cloud_dapple(storage.cloud_dapple);
     sky->set_cloud_comb(storage.cloud_comb);
+    sky->set_cloud_style(storage.cloud_style);
     sky->set_cloud_offset_x(storage.cloud_offset[0]);
     sky->set_cloud_offset_y(storage.cloud_offset[1]);
     sky->set_cloud_seed(storage.cloud_seed);

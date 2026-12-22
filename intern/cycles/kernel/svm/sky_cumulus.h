@@ -362,7 +362,7 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   const float kd = (k <= 1.5f) ? k : 1.5f + (k - 1.5f) * 0.35f;
   /* The bases wander a little from cloud to cloud, so far rows do not line up in stripes. */
   const float bw = cirrus_fbm(p.x / (2.6f * k), p.y / (2.6f * k), 1, c.seed + 530u, 1e-6f);
-  const float above = p.z - c.base - 0.2f * kv * saturatef(0.5f + bw);
+  float above = p.z - c.base - 0.2f * kv * saturatef(0.5f + bw);
   if (above <= 0.0f) {
     return 0.0f;
   }
@@ -377,8 +377,15 @@ ccl_device float cumulus_density_les(KernelGlobals kg,
   const float wc = cirrus_fbm(
       p.x / (4.3f * T) + wc_move.x, p.y / (4.3f * T) + wc_move.y, 2, c.seed + 520u, 1e-6f);
   const float lean = above * 0.25f;
-  const float x = (p.x + lean + 0.45f * T * wx) / T;
-  const float y = (p.y + 0.45f * T * wy) / T;
+  /* Lumps push the outline of the simulated clouds in and out (its cells are far coarser): else
+   * near clouds have smooth walls and shelves. */
+  const float mx = p.x + 0.45f * T * wx + lean;
+  const float my = p.y + 0.45f * T * wy;
+  const float4 lumps = cumulus_noise(
+      kg, sd, c.noise_id, make_float3(mx, my, p.z) / (1.7f * kd) + 0.29f);
+  above = fmaxf(above + (lumps.z - 0.5f) * 0.16f * kd * saturatef(above / (0.12f * kd)), 1e-4f);
+  const float x = (mx + (lumps.y - 0.5f) * 0.55f * kd) / T;
+  const float y = (my + (lumps.z - 0.5f) * 0.55f * kd) / T;
   const float fx = x - floorf(x), fy = y - floorf(y);
   const float4 fp4 = cumulus_les_slice(kg, sd, c.les_id, fx, fy, 70);
   const float4 tp4 = cumulus_les_slice(kg, sd, c.les_id, fx, fy, 71);
@@ -578,7 +585,8 @@ ccl_device float cumulus_density_loop(KernelGlobals kg,
   const bool field = c.les_id >= 0 || c.stamp_id >= 0;
   if (c.loop_repeat) {
     float2 band;
-    const float s = sky_loop_band(make_float2(p.x, p.y), p.z, make_float2(shift.x, shift.y), &band);
+    const float s = sky_loop_band(
+        make_float2(p.x, p.y), p.z, make_float2(shift.x, shift.y), &band);
     const float3 p0 = p + make_float3(band.x, band.y, 0.0f);
     float d = cumulus_density(
         kg, sd, c, p0, field ? weather : cumulus_weather(c, p0.x, p0.y), detail, blur);
@@ -678,8 +686,17 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
   float transmittance = 1.0f;
   float3 light = zero_float3();
   float t_sum = 0.0f, w_sum = 0.0f;
-  for (int i = 0; i < steps; i++) {
-    const float t = t0 + (float(i) + jitter) * dt;
+  /* Wide steps through clear air, short ones once there is cloud, so near clouds stay crisp. */
+  const int budget = camera ? 2 * steps : steps;
+  float t_next = t0 + jitter * dt;
+  float clear = 0.0f;
+  bool inside = !camera;
+  for (int i = 0; i < budget && t_next < t1; i++) {
+    const float t = t_next;
+    const float fine = camera ? clamp(0.001f * t, 0.2f * dt, dt) : dt;
+    /* Never run out of steps before the end. */
+    const float ds = fmaxf(inside ? fine : dt, (t1 - t) / float(budget - i));
+    t_next = t + ds;
     float3 p = dir * t;
     p.z = t * dir.z + t * t * (1.0f - dir.z * dir.z) / (2.0f * earth);
     p.x += c.offset_x + eye.x;
@@ -689,11 +706,22 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
     /* The simulated field carries its own coverage and heights. */
     const float2 weather = (c.les_id >= 0 || c.stamp_id >= 0) ? make_float2(1.0f, 0.75f) :
                                                                 cumulus_weather(c, p.x, p.y);
-    if (weather.x < 1e-3f) {
+    const float rho = (weather.x < 1e-3f) ?
+                          0.0f :
+                          cumulus_density_loop(
+                              kg, sd, c, p, weather, camera && inside && t < 60.0f, 0.7f * ds);
+    if (rho < 1e-3f) {
+      clear += ds;
+      if (camera && clear > 1.5f * dt) {
+        inside = false;
+      }
       continue;
     }
-    const float rho = cumulus_density_loop(kg, sd, c, p, weather, camera && t < 60.0f, 0.7f * dt);
-    if (rho < 1e-3f) {
+    clear = 0.0f;
+    if (!inside) {
+      /* The cloud starts somewhere in the last wide step: go through that one again. */
+      inside = true;
+      t_next = fmaxf(t - dt, t0) + fine;
       continue;
     }
     /* Toward the sun: the cloud in between (its shape only), at growing steps. */
@@ -760,7 +788,7 @@ ccl_device float3 sky_cumulus(KernelGlobals kg,
                      sun_xyz.z * powf(sun_top.z / sun_xyz.z, fh) :
                      sun_xyz.z + (sun_top.z - sun_xyz.z) * fh;
     const float3 source = sun_here * scatter + amb * (c.amb_gain / M_2PI_F);
-    const float step_t = expf(-rho * c.sigma * dt);
+    const float step_t = expf(-rho * c.sigma * ds);
     const float absorbed = transmittance * (1.0f - step_t);
     light += source * absorbed;
     t_sum += t * absorbed;

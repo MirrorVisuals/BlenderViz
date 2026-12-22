@@ -184,6 +184,18 @@ sky.cloud_seed = 0
 sky.cloud_dapple = 1.0
 check(difference(render("dapple"), cloudy) > 0.005, "Dapple changes the clouds")
 sky.cloud_dapple = 0.0
+
+check(sky.cloud_style == 'COMBED', "the style of old files is kept")
+sky.cloud_style = 'NATURAL'
+natural = render("natural")
+check(difference(natural, cloudy) > 0.005, "Natural: another kind of cirrus")
+check(difference(natural, clear) > 0.005, "that shows in the sky ({:.3f})".format(difference(natural, clear)))
+sky.cloud_dapple = 1.0
+check(difference(render("natural_dapple"), natural) > 0.005, "with Dapple in cloudlets")
+sky.cloud_dapple = 0.0
+sky.cloud_density = 0.0
+check(difference(render("natural_none"), clear) < 1e-6, "Natural, Density 0: exactly the clear sky")
+sky.cloud_style = 'COMBED'
 sky.cloud_density = 0.0
 check(difference(render("no_density"), clear) < 1e-6, "Density 0: exactly the clear sky")
 sky.cloud_density = 1.0

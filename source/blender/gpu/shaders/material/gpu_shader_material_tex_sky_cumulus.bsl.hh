@@ -151,8 +151,13 @@ float sky_cumulus_density(const SkyCumulus &c,
   float kv = sky_cumulus_height_scale(k);
   float kd = (k <= 1.5f) ? k : 1.5f + (k - 1.5f) * 0.35f;
   float2 moved = p.xy + place.warp + float2(above * 0.25f, 0.0f);
+  /* Lumps push the outline of the simulated clouds in and out (its cells are far coarser): else
+   * near clouds have smooth walls and shelves. */
+  float4 lumps = textureLod(shapes, float3(moved, p.z) / (1.7f * kd) + 0.29f, 0.0f);
+  float2 outline = moved + (lumps.yz - 0.5f) * (0.55f * kd);
+  above = max(above + (lumps.z - 0.5f) * 0.16f * kd * saturate(above / (0.12f * kd)), 1e-4f);
   /* The footprint and the tops, at two moments of the simulation. */
-  float4 f = textureLod(field, moved / tile, 0.0f);
+  float4 f = textureLod(field, outline / tile, 0.0f);
   float cov = place.coverage;
   /* Scattered cumulus from the moment at 46% cover (thinned or swollen), toward a closed deck the
    * one at 96%. Stored as square roots. */
@@ -356,16 +361,36 @@ void node_tex_sky_cumulus(float3 co,
   float3 light = float3(0.0f);
   float t_sum = 0.0f;
   float w_sum = 0.0f;
-  for (int i = 0; i < steps; i++) {
-    float t = t0 + (float(i) + jitter) * dt;
+  /* Wide steps through clear air, short ones once there is cloud, so near clouds stay crisp. */
+  int budget = camera ? 2 * steps : steps;
+  float t_next = t0 + jitter * dt;
+  float clear = 0.0f;
+  bool inside = !camera;
+  for (int i = 0; i < budget && t_next < t1; i++) {
+    float t = t_next;
+    float fine = camera ? clamp(0.001f * t, 0.2f * dt, dt) : dt;
+    /* Never run out of steps before the end. */
+    float ds = max(inside ? fine : dt, (t1 - t) / float(budget - i));
+    t_next = t + ds;
     float3 p = dir * t;
     p.z += t * t * (1.0f - dir.z * dir.z) / (2.0f * c.earth);
     p += float3(c.offset, 0.0f);
     SkyCumulusPlace place = sky_cumulus_place(c, p.xy);
     /* Edges no sharper than a step can resolve. */
     float rho = sky_cumulus_density_loop(
-        c, place, shapes, field, p, camera && t < 60.0f, 0.7f * dt);
+        c, place, shapes, field, p, camera && inside && t < 60.0f, 0.7f * ds);
     if (rho < 1e-3f) {
+      clear += ds;
+      if (camera && clear > 1.5f * dt) {
+        inside = false;
+      }
+      continue;
+    }
+    clear = 0.0f;
+    if (!inside) {
+      /* The cloud starts somewhere in the last wide step: go through that one again. */
+      inside = true;
+      t_next = max(t - dt, t0) + fine;
       continue;
     }
     /* Toward the sun: the cloud in between (its shape only), at growing steps. */
@@ -413,7 +438,7 @@ void node_tex_sky_cumulus(float3 co,
     float fh = saturate((p.z - c.base) / layer_h);
     float3 sun_here = exp(mix(log_sun, log_sun_top, fh));
     float3 source = sun_here * scatter + amb * (7.0f / (2.0f * M_PI));
-    float step_t = exp(-rho * c.sigma * dt);
+    float step_t = exp(-rho * c.sigma * ds);
     float absorbed = transmittance * (1.0f - step_t);
     light += source * absorbed;
     t_sum += t * absorbed;

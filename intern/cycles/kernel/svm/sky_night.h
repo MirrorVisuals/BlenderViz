@@ -51,8 +51,12 @@ ccl_device float3 night_stars(const ccl_global SVMNodeTexSkyNightData &n,
   v = atanf(v / w) * (2.0f * M_2_PI_F);
 
   /* No smaller than a pixel: else they flicker in small renders. */
-  const float size = fmaxf(n.star_size, 0.6f * pixel);
-  const float spread = powf(n.star_size / size, 1.4f);
+  float size = fmaxf(n.star_size, 0.6f * pixel);
+  if (pixel > 0.0f) {
+    /* Stars are points, however long the lens: no blurry discs up close. */
+    size = fminf(size, 1.3f * pixel * fmaxf(n.star_size / 0.0004f, 1.0f));
+  }
+  const float spread = fminf(powf(n.star_size / size, 1.4f), 4.0f);
 
   float3 sum = zero_float3();
   float cells = 5.0f;
@@ -331,18 +335,25 @@ ccl_device float night_aurora_curtain(const ccl_global SVMNodeTexSkyNightData &n
       continue;
     }
     const float shift = 37.0f * k;
+    /* Off the grid of the noise, where it is always zero, and not quite straight across the
+     * veil: else they line up in a dark seam overhead. */
+    const float along = a + 16.0f * cirrus_noise(d / 25.0f, 0.5f, h) +
+                        61.8f * (cirrus_unit(hash_uint2(h, 1u)) + 0.2f);
+    const float row = shift + 0.43f;
     /* Where along the curtain it is lit, slowly changing. */
-    const float lit = 0.5f +
-                      0.75f * night_noise_moving(a / 230.0f + shift, shift, t, 0.0f, 0.006f, n.seed + 25u);
+    const float lit = 0.5f + 0.75f * night_noise_moving(
+                                         a / 230.0f + shift, shift, t, 0.0f, 0.006f, n.seed + 25u);
     const float on = cirrus_smoothstep(
         1.0f - n.aurora_amount - 0.18f, 1.0f - n.aurora_amount + 0.22f, lit);
     if (on <= 0.0f) {
       continue;
     }
     /* Rays: streaks along the field lines, the same at every height. */
-    float ray = 0.5f + 0.9f * night_noise_moving(a / 21.0f, shift, t, 0.05f, 0.02f, n.seed + 26u);
+    float ray = 0.5f +
+                0.9f * night_noise_moving(along / 21.0f, row, t, 0.05f, 0.02f, n.seed + 26u);
     if (detail) {
-      ray *= 0.75f + 0.8f * night_noise_moving(a / 5.0f, shift, t, -0.16f, 0.05f, n.seed + 27u);
+      ray *= 0.75f + 0.8f * night_noise_moving(along / 5.0f, row, t, -0.16f, 0.05f, n.seed + 27u);
+      ray *= 0.9f + 0.7f * night_noise_moving(along / 1.7f, row, t, -0.3f, 0.09f, n.seed + 28u);
     }
     sum += sheet * on * clamp(ray, 0.06f, 1.4f);
   }
@@ -375,7 +386,7 @@ ccl_device float3 night_aurora(const ccl_global SVMNodeTexSkyNightData &n,
       continue;
     }
     const float above = h - 103.0f;
-    const float rise = cirrus_smoothstep(-8.0f, 4.0f, above);
+    const float rise = cirrus_smoothstep(-7.0f, 1.0f, above);
     const float up = fmaxf(above, 0.0f);
     /* Oxygen green, nitrogen pink at the lower edge, and oxygen red high up. */
     const float3 green = make_float3(0.12f, 1.0f, 0.36f) * (rise * expf(-up / 30.0f));
@@ -408,6 +419,7 @@ ccl_device float3 sky_night(KernelGlobals kg,
   const float3 air = make_float3(expf(-0.06f * mass), expf(-0.085f * mass), expf(-0.135f * mass));
 
   float3 night = zero_float3();
+  float3 front = zero_float3();
   if (n.night > 0.0f) {
     float density = n.star_amount;
     float3 distant = zero_float3();
@@ -432,13 +444,19 @@ ccl_device float3 sky_night(KernelGlobals kg,
     }
     /* The glow of the night air, stronger low down where there is more of it. */
     const float low = expf(-fmaxf(dir.z, 0.0f) * 5.0f);
-    night += make_float3(n.glow_r, n.glow_g, n.glow_b) * (0.45f + low);
-    night *= n.night;
+    front = make_float3(n.glow_r, n.glow_g, n.glow_b) * ((0.45f + low) * n.night);
+    night = night * n.night + front;
   }
 
   /* The moon. */
   if (n.moon_half_angle > 0.0f) {
     const float angle = precise_angle(dir, moon_dir);
+    const float3 face_rgb = xyz_to_rgb_clamped(
+        kg, make_float3(n.moon_face_x, n.moon_face_y, n.moon_face_z));
+    /* The glow around it, in thin haze. */
+    const float r = angle / n.moon_half_angle;
+    const float3 halo = face_rgb * (n.moon_halo * (0.05f / (1.0f + sqr(r * 0.45f)) +
+                                                   0.012f * expf(-angle * 9.0f)));
     if (angle < n.moon_half_angle) {
       if (sharp) {
         const float3 right = safe_normalize(cross(moon_dir, make_float3(0.0f, 0.0f, 1.0f)));
@@ -450,21 +468,16 @@ ccl_device float3 sky_night(KernelGlobals kg,
                                             dot(dir, right) * inv,
                                             dot(dir, up) * inv,
                                             make_float3(n.moon_light_x, 0.0f, n.moon_light_z));
-        /* It hides the stars behind it. */
-        night = xyz_to_rgb_clamped(kg, make_float3(n.moon_face_x, n.moon_face_y, n.moon_face_z)) *
-                face;
+        /* It hides the stars behind it, not the glow of the air in front: its dark side is never
+         * darker than the sky around it. */
+        night = front + halo + face_rgb * face;
       }
       else if (n.moon_guided && !(bake && kernel_data.background.use_sun_guiding)) {
         night += xyz_to_rgb_clamped(kg, make_float3(n.moon_x, n.moon_y, n.moon_z));
       }
     }
-    else if (n.moon_halo > 0.0f) {
-      /* The glow around it, in thin haze. */
-      const float r = angle / n.moon_half_angle;
-      const float halo = n.moon_halo *
-                         (0.05f / (1.0f + sqr(r * 0.45f)) + 0.012f * expf(-angle * 9.0f));
-      night += xyz_to_rgb_clamped(kg, make_float3(n.moon_face_x, n.moon_face_y, n.moon_face_z)) *
-               halo;
+    else {
+      night += halo;
     }
   }
   return sky_rgb + night;

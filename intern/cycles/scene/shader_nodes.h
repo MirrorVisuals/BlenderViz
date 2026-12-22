@@ -209,6 +209,7 @@ class SkyTextureNode : public TextureNode {
   NODE_SOCKET_API(float, cloud_turbulence)
   NODE_SOCKET_API(float, cloud_dapple)
   NODE_SOCKET_API(float, cloud_comb)
+  NODE_SOCKET_API(int, cloud_style)
   NODE_SOCKET_API(float, cloud_offset_x)
   NODE_SOCKET_API(float, cloud_offset_y)
   NODE_SOCKET_API(int, cloud_seed)

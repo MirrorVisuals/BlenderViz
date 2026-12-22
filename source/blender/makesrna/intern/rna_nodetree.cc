@@ -5781,6 +5781,21 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
       prop, "Cloud Density", "Thickness of the clouds: low is a thin veil, high bright and solid");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
+  static const EnumPropertyItem cloud_style_items[] = {
+      {0, "COMBED", 0, "Combed", "Long torn bands with fibres combed through them"},
+      {1,
+       "NATURAL",
+       0,
+       "Natural",
+       "Silky trails of falling ice drawn out by the wind, and rippled cloudlets with Dapple"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "cloud_style", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "cloud_style");
+  RNA_def_property_enum_items(prop, cloud_style_items);
+  RNA_def_property_ui_text(prop, "Style", "How the procedural cirrus is shaped");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
   prop = RNA_def_property(srna, "cloud_dapple", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_range(prop, 0.0f, 1.0f);
   RNA_def_property_ui_text(prop,

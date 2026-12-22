@@ -70,7 +70,9 @@ float3 sky_night_stars(float3 q, float density, float star_size, uint seed, floa
 
   /* No smaller than a pixel: else they flicker. */
   float size = max(star_size, 0.6f * pixel);
-  float spread = pow(star_size / size, 1.4f);
+  /* Stars are points, however long the lens: no blurry discs up close. */
+  size = min(size, 1.3f * pixel * max(star_size / 0.0004f, 1.0f));
+  float spread = min(pow(star_size / size, 1.4f), 4.0f);
 
   float3 sum = float3(0.0f);
   float cells = 5.0f;
@@ -107,6 +109,29 @@ float3 sky_night_stars(float3 q, float density, float star_size, uint seed, floa
   return sum * spread;
 }
 
+/* A map smoothly (cubic B-spline, as in Cycles), from four samples: no blocky pixels up close. */
+float3 sky_night_map_cubic(sampler2D map, float2 uv)
+{
+  float2 size = float2(textureSize(map, 0).xy);
+  float2 p = uv * size - 0.5f;
+  float2 i = floor(p);
+  float2 f = p - i;
+  float2 g = 1.0f - f;
+  float2 w0 = g * g * g / 6.0f;
+  float2 w1 = (4.0f - 6.0f * f * f + 3.0f * f * f * f) / 6.0f;
+  float2 w3 = f * f * f / 6.0f;
+  float2 w2 = 1.0f - w0 - w1 - w3;
+  float2 s0 = w0 + w1;
+  float2 s1 = w2 + w3;
+  float2 a = (i - 0.5f + w1 / s0) / size;
+  float2 b = (i + 1.5f + w3 / s1) / size;
+  float3 low = textureLod(map, float2(a.x, a.y), 0.0f).rgb * s0.x +
+               textureLod(map, float2(b.x, a.y), 0.0f).rgb * s1.x;
+  float3 high = textureLod(map, float2(a.x, b.y), 0.0f).rgb * s0.x +
+                textureLod(map, float2(b.x, b.y), 0.0f).rgb * s1.x;
+  return low * s0.y + high * s1.y;
+}
+
 /* The Milky Way from its map; `q` in its own frame: x to the core, z to the pole. Returns the
  * light in xyz and how dense the stars are in w. */
 float4 sky_night_milky_way(sampler2D map, float3 q)
@@ -118,7 +143,7 @@ float4 sky_night_milky_way(sampler2D map, float3 q)
              float3(-0.8676661f, -0.1980764f, 0.4559838f) * q.z;
   float2 uv = float2(0.5f - atan(e.y, e.x) / (2.0f * M_PI),
                      0.5f + asin(clamp(e.z, -1.0f, 1.0f)) / M_PI);
-  float3 c = max(textureLod(map, uv, 0.0f).rgb, float3(0.0f));
+  float3 c = max(sky_night_map_cubic(map, uv), float3(0.0f));
   return float4(c * 3.4f, sky_smoothstep(0.02f, 0.12f, c.y));
 }
 
@@ -198,6 +223,11 @@ float sky_night_aurora_curtain(const SkyAurora &n, float x, float y, bool detail
       continue;
     }
     float shift = 37.0f * k;
+    /* Off the grid of the noise, where it is always zero, and not quite straight across the
+     * veil: else they line up in a dark seam overhead. */
+    float along = a + 16.0f * sky_noise(d / 25.0f, 0.5f, h) +
+                  61.8f * (sky_unit(hash_uint2(h, 1u)) + 0.2f);
+    float row = shift + 0.43f;
     /* Where along the curtain it is lit, slowly changing. */
     float lit = 0.5f + 0.75f * sky_night_noise_moving(
                                    a / 230.0f + shift, shift, t, 0.0f, 0.006f, n.seed + 25u);
@@ -207,10 +237,12 @@ float sky_night_aurora_curtain(const SkyAurora &n, float x, float y, bool detail
     }
     /* Rays: streaks along the field lines, the same at every height. */
     float ray = 0.5f +
-                0.9f * sky_night_noise_moving(a / 21.0f, shift, t, 0.05f, 0.02f, n.seed + 26u);
+                0.9f * sky_night_noise_moving(along / 21.0f, row, t, 0.05f, 0.02f, n.seed + 26u);
     if (detail) {
       ray *= 0.75f +
-             0.8f * sky_night_noise_moving(a / 5.0f, shift, t, -0.16f, 0.05f, n.seed + 27u);
+             0.8f * sky_night_noise_moving(along / 5.0f, row, t, -0.16f, 0.05f, n.seed + 27u);
+      ray *= 0.9f +
+             0.7f * sky_night_noise_moving(along / 1.7f, row, t, -0.3f, 0.09f, n.seed + 28u);
     }
     sum += sheet * on * clamp(ray, 0.06f, 1.4f);
   }
@@ -239,7 +271,7 @@ float3 sky_night_aurora(const SkyAurora &n, float3 dir, float earth, bool detail
       continue;
     }
     float above = h - 103.0f;
-    float rise = sky_smoothstep(-8.0f, 4.0f, above);
+    float rise = sky_smoothstep(-7.0f, 1.0f, above);
     float up = max(above, 0.0f);
     /* Oxygen green, nitrogen pink at the lower edge, and oxygen red high up. */
     float3 green = float3(0.12f, 1.0f, 0.36f) * (rise * exp(-up / 30.0f));
@@ -289,6 +321,7 @@ void node_tex_sky_night(float3 co,
   float3 air = exp(float3(-0.06f, -0.085f, -0.135f) * mass);
 
   float3 night = float3(0.0f);
+  float3 front = float3(0.0f);
   if (night_amount > 0.0f) {
     float density = stars.w;
     float3 distant = float3(0.0f);
@@ -321,8 +354,8 @@ void node_tex_sky_night(float3 co,
       night += sky_night_aurora(aurora, dir, settings.z, sharp) * air;
     }
     /* The glow of the night air, stronger low down where there is more of it. */
-    night += glow_light.xyz * (0.45f + exp(-max(dir.z, 0.0f) * 5.0f));
-    night *= night_amount;
+    front = glow_light.xyz * (0.45f + exp(-max(dir.z, 0.0f) * 5.0f)) * night_amount;
+    night = night * night_amount + front;
   }
 
   /* The moon. */
@@ -337,24 +370,26 @@ void node_tex_sky_night(float3 co,
         night += moon_disc * square(radius / wide);
       }
     }
+    /* The glow around it, in thin haze. */
+    float r = angle / radius;
+    float3 halo = moon_face * (pole_halo.w *
+                               (0.05f / (1.0f + square(r * 0.45f)) + 0.012f * exp(-angle * 9.0f)));
     if (angle < radius) {
       if (sharp) {
         float3 right = normalize(cross(moon_dir, float3(0.0f, 1e-5f, 1.0f)));
         float3 up = cross(right, moon_dir);
         float inv = 1.0f / sin(radius);
-        /* It hides the stars behind it. */
-        night = moon_face * sky_night_moon_face(moon_map,
+        /* It hides the stars behind it, not the glow of the air in front: its dark side is never
+         * darker than the sky around it. */
+        night = front + halo +
+                moon_face * sky_night_moon_face(moon_map,
                                                 dot(dir, right) * inv,
                                                 dot(dir, up) * inv,
                                                 float3(phase_aurora.x, 0.0f, phase_aurora.y));
       }
     }
-    else if (pole_halo.w > 0.0f) {
-      /* The glow around it, in thin haze. */
-      float r = angle / radius;
-      float halo = pole_halo.w *
-                   (0.05f / (1.0f + square(r * 0.45f)) + 0.012f * exp(-angle * 9.0f));
-      night += moon_face * halo;
+    else {
+      night += halo;
     }
   }
   color = float4(sky_color.rgb + night, 1.0f);
