@@ -203,6 +203,8 @@ static void node_shader_init_tex_sky(bNodeTree * /*ntree*/, bNode *node)
   tex->cloud_scale = 1.0f;
   tex->cloud_turbulence = 0.3f;
   tex->cloud_dapple = 0.0f;
+  /* Natural. Older files have 0 (Combed) and keep their look. */
+  tex->cloud_style = 1;
   tex->cloud_comb = DEG2RADF(35.0f);
   tex->cloud_map_shading = 0.5f;
   tex->cloud_detail = 0.3f;

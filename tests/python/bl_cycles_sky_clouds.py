@@ -49,11 +49,13 @@ world = scene.world
 sky = next(n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeTexSky")
 check(sky.use_clouds and sky.sky_type == 'MULTIPLE_SCATTERING', "a sky with clouds, in the world")
 check(abs(sky.cloud_altitude - 9000.0) < 1e-3 and abs(sky.cloud_amount - 0.45) < 1e-6, "cirrus defaults")
+check(sky.cloud_style == 'NATURAL', "Natural is the style of new skies")
 check(sky.cloud_map is not None, "with clouds from a photo, that come with BlenderViz")
 check(sky.cloud_map is not None and sky.cloud_map.packed_file is not None,
       "the cloud map is packed into the file")
 sky.sun_elevation = math.radians(40.0)
 sky.sun_rotation = math.radians(180.0)
+sky.cloud_style = 'COMBED'
 
 
 def render(name):
@@ -185,7 +187,6 @@ sky.cloud_dapple = 1.0
 check(difference(render("dapple"), cloudy) > 0.005, "Dapple changes the clouds")
 sky.cloud_dapple = 0.0
 
-check(sky.cloud_style == 'COMBED', "the style of old files is kept")
 sky.cloud_style = 'NATURAL'
 natural = render("natural")
 check(difference(natural, cloudy) > 0.005, "Natural: another kind of cirrus")
