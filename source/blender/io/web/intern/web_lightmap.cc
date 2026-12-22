@@ -145,6 +145,9 @@ void find_light_groups(const Scene &scene,
     const Object *ob = DEG_get_original(ob_eval);
     const StringRef name = membership_name(ob->lightgroup);
     if (ob->type == OB_LAMP) {
+      if (math::is_zero(lamp_shader(*reinterpret_cast<const Light *>(ob->data)).factor)) {
+        continue;
+      }
       lamps.append_non_duplicates(ob);
       grouped |= !name.is_empty();
     }

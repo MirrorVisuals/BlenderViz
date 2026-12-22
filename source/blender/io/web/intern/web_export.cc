@@ -1027,13 +1027,25 @@ class SceneExporter {
   void add_light(const Object &object)
   {
     const Light &light = *reinterpret_cast<const Light *>(object.data);
-    const float3 color = BKE_light_color(light);
-    const float exposure = std::pow(2.0f, light.exposure);
+    const LampShader shader = lamp_shader(light);
+    if (math::is_zero(shader.factor)) {
+      return;
+    }
+    /* Colour up to 1, the rest is power. */
+    float3 color = BKE_light_color(light) * shader.factor;
+    float exposure = std::pow(2.0f, light.exposure);
+    if (const float brightest = math::reduce_max(color); brightest > 1.0f) {
+      color /= brightest;
+      exposure *= brightest;
+    }
 
     std::shared_ptr<DictionaryValue> node = this->add_node(object, true);
     std::shared_ptr<DictionaryValue> extras = add_extras(*node, object);
     extras->append_bool("castShadow", (light.mode & LA_SHADOW) != 0);
     extras->append_int("lightGroup", light_groups_.of_lamp(*DEG_get_original(&object)));
+    if ((object.visibility_flag & OB_HIDE_GLOSSY) || light.spec_fac <= 0.0f) {
+      extras->append_bool("reflected", false);
+    }
 
     if (light.type == LA_AREA) {
       /* Not in glTF: the viewer makes a rectangular area light from these. Luminance is the
@@ -1073,6 +1085,12 @@ class SceneExporter {
         const float outer = light.spotsize * 0.5f;
         spot->append_double("outerConeAngle", outer);
         spot->append_double("innerConeAngle", outer * (1.0f - light.spotblend));
+      }
+      else if (shader.outer_angle > 0.0f) {
+        gltf_light->append_str("type", "spot");
+        std::shared_ptr<DictionaryValue> spot = gltf_light->append_dict("spot");
+        spot->append_double("outerConeAngle", shader.outer_angle);
+        spot->append_double("innerConeAngle", shader.inner_angle);
       }
       else {
         gltf_light->append_str("type", "point");

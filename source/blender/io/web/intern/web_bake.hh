@@ -24,6 +24,7 @@
 #include "BLI_vector.hh"
 
 struct Image;
+struct Light;
 struct bNode;
 struct bNodeSocket;
 
@@ -129,6 +130,18 @@ std::string material_uv_source(const bNodeTree &tree);
  * node groups. `r_group_path` gets the group nodes entered on the way.
  */
 const bNode *find_surface_bsdf(const bNodeSocket *surface, Vector<const bNode *> &r_group_path);
+
+/** What a lamp's shader nodes make of its power and colour, for the room it lights. */
+struct LampShader {
+  /** Times the lamp's own power and colour; zero when it lights nothing (a portal, no power). */
+  float3 factor = float3(1.0f);
+  /**
+   * A light profile that points one way makes a bulb a spotlight, along the lamp's own -Z: half
+   * angles where it is full and where it ends. Zero: the same all around.
+   */
+  float inner_angle = 0.0f, outer_angle = 0.0f;
+};
+LampShader lamp_shader(const Light &light);
 
 /** Glossy and Metallic: shaders that only mirror. */
 bool is_metal_bsdf(const bNode &node);

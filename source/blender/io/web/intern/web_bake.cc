@@ -12,11 +12,15 @@
 
 #include "BKE_colorband.hh"
 #include "BKE_colortools.hh"
+#include "BKE_global.hh"
 #include "BKE_image.hh"
+#include "BKE_main.hh"
 #include "BKE_material.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
+#include "BKE_text.h"
 
+#include "BLI_fileops.hh"
 #include "BLI_function_ref.hh"
 #include "BLI_hash.hh"
 #include "BLI_listbase.hh"
@@ -25,18 +29,23 @@
 #include "BLI_math_euler.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_string.hh"
 #include "BLI_task.hh"
 
 #include "DNA_color_types.h"
 #include "DNA_customdata_types.h"
 #include "DNA_image_types.h"
+#include "DNA_light_types.h"
 #include "DNA_material_types.h"
 #include "DNA_node_types.h"
+#include "DNA_text_types.h"
 
 #include "IMB_colormanagement.hh"
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
+
+#include "RNA_access.hh"
 
 #include "web_bake.hh"
 
@@ -356,6 +365,111 @@ class ImageSampler {
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name Light profiles
+ * \{ */
+
+/** The brightness of a lamp by angle from its axis (0 down, pi up), the same all around it. */
+struct LightProfile {
+  Vector<float> angles;
+  Vector<float> values;
+
+  float at(const float angle) const
+  {
+    if (angles.is_empty() || angle < angles.first() || angle > angles.last()) {
+      return 0.0f;
+    }
+    for (int64_t i = 1; i < angles.size(); i++) {
+      if (angle <= angles[i]) {
+        const float t = (angle - angles[i - 1]) / std::max(angles[i] - angles[i - 1], 1e-6f);
+        return math::interpolate(values[i - 1], values[i], t);
+      }
+    }
+    return values.last();
+  }
+};
+
+/** Read an IES file, in the renderer's units. Empty when it can't be read. */
+static LightProfile parse_light_profile(std::string text)
+{
+  std::replace(text.begin(), text.end(), ',', ' ');
+  size_t start = text.find("\nTILT=");
+  if (start == std::string::npos) {
+    return {};
+  }
+  const bool tilt = text.compare(start, 13, "\nTILT=INCLUDE") == 0;
+  start = text.find('\n', start + 1);
+  if (start == std::string::npos) {
+    return {};
+  }
+  const char *data = text.c_str() + start;
+  bool failed = false;
+  const auto next = [&]() {
+    char *end;
+    const double value = std::strtod(data, &end);
+    failed |= end == data;
+    data = end;
+    return value;
+  };
+  if (tilt) {
+    next();
+    const int num = int(next());
+    for (int i = 0; i < num * 2 && !failed; i++) {
+      next();
+    }
+  }
+  /* Lamps, lumens, multiplier, numbers of angles, type; unit, width, length, height, ballast twice,
+   * watts. Candela to the watts lamps are set in: 4 pi / 177.83. */
+  double head[13];
+  for (double &value : head) {
+    value = next();
+  }
+  const int v_num = int(head[3]), h_num = int(head[4]), type = int(head[5]);
+  if (failed || v_num < 2 || h_num < 1 || v_num > 10000 || h_num > 10000) {
+    return {};
+  }
+  const double factor = head[2] * head[10] * head[11] * 0.0706650768394;
+  LightProfile profile;
+  /* Types A and B count from the horizon. */
+  for (int i = 0; i < v_num; i++) {
+    profile.angles.append(float((next() + (type == 1 ? 0.0 : 90.0)) * M_PI / 180.0));
+  }
+  for (int i = 0; i < h_num; i++) {
+    next();
+  }
+  profile.values.append_n_times(0.0f, v_num);
+  for (int h = 0; h < h_num; h++) {
+    for (int v = 0; v < v_num && !failed; v++) {
+      profile.values[v] += float(next() * factor / h_num);
+    }
+  }
+  return failed ? LightProfile() : profile;
+}
+
+static LightProfile read_light_profile(const bNode &node)
+{
+  const NodeShaderTexIES *data = static_cast<const NodeShaderTexIES *>(node.storage);
+  std::string text;
+  size_t size = 0;
+  char *buffer = nullptr;
+  if (data && data->mode == NODE_IES_EXTERNAL) {
+    char path[FILE_MAX];
+    STRNCPY(path, data->filepath);
+    BLI_path_abs(path, BKE_main_blendfile_path_from_global());
+    buffer = BLI_file_read_text_as_mem(path, 0, &size);
+  }
+  else if (node.id) {
+    buffer = txt_to_buf(reinterpret_cast<Text *>(node.id), &size);
+  }
+  if (buffer) {
+    text.assign(buffer, size);
+    MEM_delete(buffer);
+  }
+  return parse_light_profile(std::move(text));
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name Evaluation
  * \{ */
 
@@ -398,6 +512,10 @@ class Evaluator {
   /** Values carry which images (bits, by index into `traced`) feed them. */
   bool trace = false;
   Vector<const bNode *> traced;
+
+  /** The nodes of a lamp, as the room it lights sees it. */
+  bool lamp = false;
+  LampShader profile_shape;
 
  private:
   Vector<const bNode *> group_stack_;
@@ -546,7 +664,7 @@ class Evaluator {
     if (!sampler.valid()) {
       return constant(float4(1.0f, 0.0f, 1.0f, 1.0f));
     }
-    if (average_elsewhere && this->is_elsewhere(node)) {
+    if (lamp || (average_elsewhere && this->is_elsewhere(node))) {
       const float4 c = sampler.average();
       return constant(alpha ? float4(c.w, c.w, c.w, 1.0f) : float4(c.x, c.y, c.z, 1.0f));
     }
@@ -592,6 +710,128 @@ class Evaluator {
     return f;
   }
 
+  /** The brightness of a light profile, and in `profile_shape` where it points. */
+  float light_profile(const bNode &node)
+  {
+    const LightProfile profile = read_light_profile(node);
+    if (profile.angles.is_empty()) {
+      /* What the renderer makes of a missing file. */
+      return 100.0f;
+    }
+    const int steps = 720;
+    float peak = 0.0f;
+    for (int i = 0; i <= steps; i++) {
+      peak = std::max(peak, profile.at(float(M_PI) * i / steps));
+    }
+    if (peak <= 0.0f) {
+      return 0.0f;
+    }
+    /* Full where it falls below 80% of its peak, over where nearly all its light is inside. */
+    float inner = 0.0f, outer = 0.0f;
+    double flux = 0.0, inside = 0.0;
+    const auto ring = [&](const float angle) {
+      return std::sin(angle) * M_PI / steps * 2.0 * M_PI;
+    };
+    for (int i = 0; i < steps; i++) {
+      const float angle = float(M_PI) * (i + 0.5f) / steps;
+      flux += profile.at(angle) * ring(angle);
+    }
+    bool full = profile.at(0.0f) >= peak * 0.5f;
+    for (int i = 0; i < steps; i++) {
+      const float angle = float(M_PI) * (i + 0.5f) / steps;
+      full = full && profile.at(angle) >= peak * 0.8f;
+      inner = full ? angle : inner;
+      inside += profile.at(angle) * ring(angle);
+      if (inside >= flux * 0.97) {
+        outer = angle;
+        break;
+      }
+    }
+    if (outer <= 0.0f || outer > 80.0f * float(M_PI) / 180.0f) {
+      return float(flux / (4.0 * M_PI));
+    }
+    /* As much light in all as the profile sends out. */
+    double spot = 0.0;
+    for (int i = 0; i < steps; i++) {
+      const float angle = float(M_PI) * (i + 0.5f) / steps;
+      const float t = std::clamp((std::cos(angle) - std::cos(outer)) /
+                                     std::max(std::cos(inner) - std::cos(outer), 1e-4f),
+                                 0.0f,
+                                 1.0f);
+      spot += t * t * (3.0f - 2.0f * t) * ring(angle);
+    }
+    profile_shape.inner_angle = inner;
+    profile_shape.outer_angle = outer;
+    return float(flux / std::max(spot, 1e-6));
+  }
+
+ public:
+  /** All the light a lamp's shader sends out. */
+  float3 emission(const bNodeSocket *surface, const int depth = 0)
+  {
+    const bNodeLink *link = feeding_link(surface);
+    if (link == nullptr || depth > 32) {
+      return float3(0.0f);
+    }
+    const bNode &node = *link->fromnode;
+    if (node.flag & NODE_MUTED) {
+      for (const bNodeSocket &in : node.inputs) {
+        if (in.type == SOCK_SHADER) {
+          return this->emission(&in, depth + 1);
+        }
+      }
+      return float3(0.0f);
+    }
+    switch (node.type_legacy) {
+      case SH_NODE_EMISSION: {
+        const float strength = this->input(node, "Strength").constant.x;
+        return strength == 0.0f ? float3(0.0f) :
+                                  this->input(node, "Color").constant.xyz() * strength;
+      }
+      case SH_NODE_ADD_SHADER:
+        return this->emission(input_at(node, 0), depth + 1) +
+               this->emission(input_at(node, 1), depth + 1);
+      case SH_NODE_MIX_SHADER: {
+        const float t = std::clamp(this->input(input_at(node, 0)).constant.x, 0.0f, 1.0f);
+        float3 sum(0.0f);
+        if (t < 1.0f) {
+          sum += this->emission(input_at(node, 1), depth + 1) * (1.0f - t);
+        }
+        if (t > 0.0f) {
+          sum += this->emission(input_at(node, 2), depth + 1) * t;
+        }
+        return sum;
+      }
+      case NODE_GROUP:
+      case NODE_CUSTOM_GROUP: {
+        const bNodeTree *tree = reinterpret_cast<const bNodeTree *>(node.id);
+        const bNode *out = tree ? group_output_node(*tree) : nullptr;
+        const bNodeSocket *in =
+            out ? socket_by_identifier(out->inputs, link->fromsock->identifier) : nullptr;
+        if (in == nullptr || group_stack_.size() > 16) {
+          return float3(0.0f);
+        }
+        group_stack_.append(&node);
+        const float3 sum = this->emission(in, depth + 1);
+        group_stack_.pop_last();
+        return sum;
+      }
+      case NODE_GROUP_INPUT: {
+        if (group_stack_.is_empty()) {
+          return float3(0.0f);
+        }
+        const bNode *group = group_stack_.pop_last();
+        const bNodeSocket *in = socket_by_identifier(group->inputs, link->fromsock->identifier);
+        const float3 sum = this->emission(in, depth + 1);
+        group_stack_.append(group);
+        return sum;
+      }
+      default:
+        return float3(0.0f);
+    }
+  }
+
+ private:
   static float math_op(const int op, const float a, const float b, const float c)
   {
     switch (op) {
@@ -1032,6 +1272,41 @@ class Evaluator {
         return map([axis](const float4 v) { return float4(v[axis]); },
                    this->input(node, "Vector"));
       }
+      case SH_NODE_BLACKBODY:
+        return map(
+            [](const float4 v) {
+              float4 c(1.0f);
+              IMB_colormanagement_blackbody_temperature_to_rgb(&c.x, v.x);
+              return float4(math::max(c.xyz(), float3(0.0f)), 1.0f);
+            },
+            this->input(node, "Temperature"));
+      case SH_NODE_LIGHT_PATH:
+        if (lamp) {
+          /* Light that lands on a surface, and is seen from there. */
+          const StringRef name = socket.name;
+          return constant(float4(
+              ELEM(name, "Is Diffuse Ray", "Is Reflection Ray", "Ray Length", "Ray Depth") ? 1.0f :
+                                                                                            0.0f));
+        }
+        return constant(grey);
+      case SH_NODE_LIGHT_FALLOFF:
+        if (lamp) {
+          /* Falloffs a page has no lamp for: right at two metres. */
+          const float at = 2.0f;
+          const float gain = STREQ(socket.name, "Linear")   ? at :
+                             STREQ(socket.name, "Constant") ? at * at :
+                                                              1.0f;
+          return map([gain](const float4 v) { return float4(v.x * gain); },
+                     this->input(node, "Strength"));
+        }
+        return constant(grey);
+      case SH_NODE_TEX_IES:
+        if (lamp) {
+          const float gain = this->light_profile(node);
+          return map([gain](const float4 v) { return float4(v.x * gain); },
+                     this->input(node, "Strength"));
+        }
+        return constant(grey);
       default:
         /* Depends on more than the UV (noise, geometry, light paths, randomness): neutral. */
         return constant(grey);
@@ -1061,6 +1336,48 @@ Array<float3> bake_position_colors(const bNodeSocket *socket,
     colors[i] = math::clamp(f.pixels[i].xyz(), 0.0f, 1.0f);
   }
   return colors;
+}
+
+LampShader lamp_shader(const Light &light)
+{
+  LampShader result;
+  if (light.energy == 0.0f) {
+    result.factor = float3(0.0f);
+    return result;
+  }
+  if (light.type == LA_AREA) {
+    /* Portals only show the renderer where the sky comes in. */
+    PointerRNA ptr = RNA_id_pointer_create(const_cast<ID *>(&light.id));
+    PropertyRNA *prop = RNA_struct_find_property(&ptr, "cycles");
+    if (prop && RNA_property_type(prop) == PROP_POINTER) {
+      PointerRNA settings = RNA_property_pointer_get(&ptr, prop);
+      PropertyRNA *portal = settings.data ? RNA_struct_find_property(&settings, "is_portal") :
+                                            nullptr;
+      if (portal && RNA_property_boolean_get(&settings, portal)) {
+        result.factor = float3(0.0f);
+        return result;
+      }
+    }
+  }
+  if (light.nodetree == nullptr) {
+    return result;
+  }
+  const bNode *output = nullptr;
+  for (const bNode &node : light.nodetree->nodes) {
+    if (node.type_legacy == SH_NODE_OUTPUT_LIGHT && (!output || (node.flag & NODE_DO_OUTPUT))) {
+      output = &node;
+    }
+  }
+  if (output == nullptr) {
+    return result;
+  }
+  Evaluator eval;
+  eval.collect = false;
+  eval.lamp = true;
+  const float3 factor = eval.emission(socket_by_name(output->inputs, "Surface"));
+  result = eval.profile_shape;
+  result.factor = factor;
+  return result;
 }
 
 const bNodeSocket *resolve_group_input(const bNodeSocket *socket,

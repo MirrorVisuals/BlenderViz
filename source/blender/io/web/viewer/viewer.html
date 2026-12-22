@@ -967,11 +967,14 @@ function refreshShadows() {
  * takes a phone more than half of every frame. Where all their light is baked, a phone gets them as
  * bright shapes in the picture of the room (see Room reflections) instead. */
 const lamps = [];
-let lampsInPicture = handheld && !!lightmap;
-if (lampsInPicture) gltf.scene.traverse((o) => { if (o.isMesh && o.userData.probe && !measuredLight(o)) lampsInPicture = false; });
+let allBaked = !!lightmap;
+if (allBaked) gltf.scene.traverse((o) => { if (o.isMesh && o.userData.probe && !measuredLight(o)) allBaked = false; });
+const lampsInPicture = handheld && allBaked;
+/* Then lamps set not to show in reflections have nothing left to add. */
+const unseen = (node) => allBaked && node.userData?.reflected === false;
 gltf.scene.traverse((obj) => {
   const area = obj.userData?.areaLight;
-  if (!area) return;
+  if (!area || unseen(obj)) return;
   const light = new THREE.RectAreaLight(linearColor(area.color), area.intensity, area.width, area.height);
   if (lampsInPicture) { lamps.push({ light, node: obj }); return; }
   /* RectAreaLight emits along its local -Z, the same as Blender's area light. */
@@ -979,10 +982,11 @@ gltf.scene.traverse((obj) => {
 });
 
 /* So do bulbs. */
-if (lampsInPicture) gltf.scene.traverse((obj) => {
-  if (!obj.isPointLight) return;
-  obj.visible = false;
-  lamps.push({ light: obj, node: obj.parent });
+gltf.scene.traverse((obj) => {
+  if (!obj.isPointLight && !obj.isSpotLight) return;
+  const hidden = unseen(obj) || unseen(obj.parent);
+  if (hidden || lampsInPicture) obj.visible = false;
+  if (!hidden && lampsInPicture) lamps.push({ light: obj, node: obj.parent });
 });
 
 /* ---------------------------------------------------------------- Light mix
@@ -1585,7 +1589,7 @@ function plainMaterial(o) {
 if (lightmap) gltf.scene.traverse((o) => { if (o.isMesh) pictured.push({ o, full: o.material, plain: o.material.transmission > 0.5 ? null : plainMaterial(o) }); });
 lamps.forEach((lamp) => {
   const { light, node } = lamp, material = new THREE.MeshBasicNodeMaterial();
-  if (light.isPointLight) {
+  if (light.isPointLight || light.isSpotLight) {
     const radius = 0.05;
     lamp.shape = new THREE.Mesh(new THREE.SphereGeometry(radius, 12, 8), material);
     lamp.shape.position.copy(light.position);
