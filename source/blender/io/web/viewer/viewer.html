@@ -137,7 +137,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing } from 'three/tsl';
+import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, materialRoughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing, pmremTexture, positionWorld, positionViewDirection, transformedNormalView, cameraViewMatrix, smoothstep, materialColor, materialEmissive } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -440,22 +440,52 @@ function bakedMaterial(mat, relief) {
   /* Shaders are shared by material settings; this one's lighting differs. */
   const cacheKey = baked.customProgramCacheKey.bind(baked);
   baked.customProgramCacheKey = () => cacheKey() + ':baked-light' + (relief ? ':relief' : '');
-  if (relief) baked.probeLightNode = probeLight[0];
   bakedMaterials.set(key, baked);
   return baked;
 }
 
-/* Indoors, what a surface reflects is mostly the room around it, lit as brightly as the baked light
- * says, not the sky: the sky only shows in reflections where the spot is as bright as open air. */
+/* Indoors, what a surface reflects is the room around it, not the sky: the sky only shows in
+ * reflections where the spot is as bright as open air. The room comes from a picture taken of it (see
+ * Room reflections); without one, it is an even tone as bright as the baked light says. */
 const roomAlbedo = 0.5;
 const specularOnly = (input) => ({ ...input, reflectedLight: { ...input.reflectedLight, directDiffuse: vec3(0).toVar() } });
+/* `unturn` takes back the world's rotation, which the renderer applies to every such picture. */
+const room = { unturn: uniform(new THREE.Matrix4().makeRotationFromEuler(worldRotation).transpose()), on: uniform(0), min: uniform(new THREE.Vector3()), max: uniform(new THREE.Vector3()), position: uniform(new THREE.Vector3()), pictures: [], nodes: [] };
+if (lightmap) {
+  /* Two pictures, so one can be taken while the surfaces in it still read the other. */
+  room.maker = new THREE.PMREMGenerator(renderer);
+  const size = matchMedia('(pointer: coarse)').matches ? 256 : 512;
+  room.take = (from, options) => room.maker.fromScene(from, 0, 0.05, sceneSize * 2, { size, ...options });
+  room.pictures = [room.take(new THREE.Scene()), room.take(new THREE.Scene())];
+}
+/** The room as seen from this pixel along its reflection: the picture was taken from one spot, so
+ * look up where the reflected ray meets the walls. */
+function roomReflection(light) {
+  const n = transformedNormalView, bent = positionViewDirection.negate().reflect(n);
+  const ray = roughness.mul(roughness).mix(bent, n).normalize().transformDirection(cameraViewMatrix).toVar();
+  const from = positionWorld.clamp(room.min.add(0.02), room.max.sub(0.02));
+  const walls = room.max.sub(from).div(ray).max(room.min.sub(from).div(ray));
+  const seen = from.add(ray.mul(walls.x.min(walls.y).min(walls.z))).sub(room.position);
+  const picture = (direction, level) => {
+    const node = pmremTexture(room.pictures[0].texture, room.unturn.mul(vec4(direction, 0)).xyz, level);
+    room.nodes.push(node);
+    return node;
+  };
+  /* Spots darker than the room (inside an oven, under a shelf) see less of it. Rough surfaces only
+   * take from the picture how it changes with the direction: its brightness there is the baked
+   * light's, which knows what is around this very spot. */
+  const around = vec3(picture(ray, 1)).max(1e-5);
+  const reached = luminance(light).div(luminance(around)).clamp(0, 1);
+  const local = light.mul(roomAlbedo).div(around).clamp(0, 4);
+  return picture(seen, roughness).mul(mix(vec3(reached), local, smoothstep(0.1, 0.5, roughness)));
+}
 function roomLighting(model, base, light, sky) {
   const share = sky.div(skyRadiance).clamp(0, 1), openness = share.mul(share);
   model.indirectSpecular = function (b) {
     const ctx = b.context, radiance = ctx.radiance, ibl = ctx.iblIrradiance, reflected = ctx.reflectedLight;
     /* The base adds a diffuse share of its own here, which the baked light already holds. */
     ctx.reflectedLight = { ...reflected, indirectDiffuse: vec3(0).toVar() };
-    ctx.radiance = mix(light.mul(roomAlbedo), radiance, openness);
+    ctx.radiance = mix(mix(light.mul(roomAlbedo), roomReflection(light), room.on), radiance, openness);
     ctx.iblIrradiance = mix(light.mul(Math.PI * roomAlbedo), ibl, openness);
     base.indirectSpecular.call(this, b);
     ctx.radiance = radiance;
@@ -552,9 +582,6 @@ function probeMaterial(mat, measured, surface = false, sunBaked = false) {
   };
   const cacheKey = probed.customProgramCacheKey.bind(probed);
   probed.customProgramCacheKey = () => cacheKey() + (measured ? ':measured-light' : ':probe-light') + (surface ? ':surface' : '') + (sunBaked ? ':sun' : '');
-  /* Shown as a property too: the renderer only refreshes per-object values of materials it can see
-   * nodes on, and every prop would keep the light of its first frame. */
-  probed.probeLightNode = probeLight[0];
   probeMaterials.set(key, probed);
   return probed;
 }
@@ -657,6 +684,9 @@ gltf.scene.traverse((obj) => {
      * colour texture's alpha too, dithered so half-transparent parts let half the light through
      * (as the renderer's hashed shadows do). An ordered 4x4 pattern, which the shadow filter
      * smooths out, rather than noise. */
+    /* The renderer only keeps refreshing the values of materials it can see nodes on. Others would
+     * keep the light and the sky of their first frame when a slider moves. */
+    if (obj.material) obj.material.refreshNode = probeLight[0];
     if (lightmap && obj.geometry.attributes.uv1) obj.material = bakedMaterial(obj.material, !!obj.material.normalMap && !!measuredLight(obj));
     const mat = obj.material;
     if (mat && mat.alphaTest > 0 && mat.map && !mat.castShadowNode) {
@@ -802,6 +832,7 @@ function mixLights() {
     });
   });
   mixSurfaceLights();
+  room.changed = performance.now();
   if (mixQuad) {
     renderer.setRenderTarget(mixTarget);
     mixQuad.render(renderer);
@@ -1273,6 +1304,110 @@ if (gltf.animations.length) {
   $('btn-play').onclick = togglePlay;
 }
 
+/* ---------------------------------------------------------------- Room reflections
+ * A picture of the room the viewer is in, all around, taken in the page: it costs no download and
+ * follows the light sliders. Entering another room takes a new one. */
+const walls = [];
+if (lightmap) gltf.scene.traverse((o) => {
+  if (!o.isMesh) return;
+  if (o.geometry.attributes.uv1 || o.material.transmission > 0.5) walls.push(o);
+});
+const roomRay = new THREE.Raycaster();
+function wallHit(from, dir, far = sceneSize) {
+  roomRay.set(from, dir);
+  roomRay.far = far;
+  return roomRay.intersectObjects(walls, false)[0] ?? null;
+}
+const UP = new THREE.Vector3(0, 1, 0), rooms = [];
+/** The box of the room around a point and a clear spot in it for the picture, or null outdoors. */
+function findRoom(from) {
+  if (!wallHit(from, UP)) return null;
+  const known = rooms.find((r) => r.box.containsPoint(from));
+  if (known) return known;
+  const sides = [];
+  for (let side = 0; side < 6; side++) {
+    const axis = side >> 1, sign = side & 1 ? 1 : -1, found = [];
+    for (let i = 0; i < 16; i++) {
+      const d = new THREE.Vector3().setComponent(axis, sign);
+      d.setComponent((axis + 1) % 3, ((i & 3) - 1.5) * 0.4).setComponent((axis + 2) % 3, ((i >> 2) - 1.5) * 0.4);
+      const hit = wallHit(from, d.normalize());
+      if (hit) found.push(hit.point.getComponent(axis));
+    }
+    if (!found.length) return null;
+    /* Furniture stops many rays short of the wall; a single one may slip out through a gap. */
+    found.sort((a, b) => (a - b) * sign);
+    sides[side] = found[Math.max(found.length - 2, 0)];
+  }
+  const box = new THREE.Box3(new THREE.Vector3(sides[0], sides[2], sides[4]), new THREE.Vector3(sides[1], sides[3], sides[5]));
+  if (!box.containsPoint(from)) return null;
+  const middle = box.getCenter(new THREE.Vector3());
+  middle.y = Math.min(middle.y, box.min.y + 1.5);
+  const way = middle.clone().sub(from), length = way.length();
+  const clear = length < 0.01 || (!castRay(from, way.normalize(), length)
+    && [0, 1, 2, 3, 4, 5].every((s) => !castRay(middle, new THREE.Vector3().setComponent(s >> 1, s & 1 ? 1 : -1), 0.4)));
+  const found = { box, position: clear ? middle : from.clone() };
+  rooms.push(found);
+  return found;
+}
+/* In the picture everything shows its colour times the light on it, without reflections: a handful
+ * of small shaders, where the full materials would all have to be compiled once more. */
+const plainMaterials = new Map(), pictured = [];
+function plainMaterial(o) {
+  const mat = o.material, kind = o.geometry.attributes.uv1 ? 'baked' : o.geometry.attributes.roomLight ? 'surface' : o.userData.probe ? 'probe' : null;
+  if (!kind) return null;
+  const key = `${mat.uuid}:${kind}`;
+  let plain = plainMaterials.get(key);
+  if (!plain) {
+    plain = new THREE.NodeMaterial();
+    for (const name of ['map', 'color', 'alphaMap', 'alphaTest', 'opacity', 'side', 'emissive', 'emissiveMap', 'emissiveIntensity']) plain[name] = mat[name];
+    const light = kind === 'baked' ? texture(lightmap, uv(1)).rgb : kind === 'surface' ? attribute('roomLight', 'vec3') : vec3(probeLight[0]);
+    plain.colorNode = vec4(materialColor.rgb.mul(light).add(materialEmissive), materialColor.a);
+    plain.lights = plain.fog = false;
+    plainMaterials.set(key, plain);
+  }
+  return plain;
+}
+if (lightmap) gltf.scene.traverse((o) => { if (o.isMesh) pictured.push({ o, full: o.material, plain: o.material.transmission > 0.5 ? null : plainMaterial(o) }); });
+function takeRoomPicture() {
+  room.taken = performance.now();
+  /* Glass is left out: the view through it counts. */
+  pictured.forEach((entry) => {
+    entry.shown = entry.o.visible;
+    if (entry.plain) entry.o.material = entry.plain;
+    else entry.o.visible = false;
+  });
+  room.take(scene, { position: room.now.position, renderTarget: room.pictures[1] });
+  pictured.forEach(({ o, full, shown }) => { o.material = full; o.visible = shown; });
+  room.pictures.reverse();
+  room.nodes.forEach((node) => (node.value = room.pictures[0].texture));
+}
+const roomSeenFrom = new THREE.Vector3(Infinity, 0, 0);
+let roomWait = 3;
+function updateRoom(dt) {
+  /* The renderer prepares the sky in its first normal frames; a picture before that has none. */
+  if (!lightmap || roomWait-- > 0) return;
+  if (camera.position.distanceTo(roomSeenFrom) > 0.5 && !room.now?.box.containsPoint(camera.position)) {
+    roomSeenFrom.copy(camera.position);
+    room.next = findRoom(camera.position) ?? (mode === 'orbit' ? findRoom(orbit.target) : null);
+  } else if (room.now?.box.containsPoint(camera.position)) {
+    room.next = room.now;
+  }
+  /* Fade out, take the picture, fade in. */
+  const settled = room.next === room.now;
+  room.on.value = THREE.MathUtils.clamp(room.on.value + (settled && room.now ? dt : -dt) * 5, 0, 1);
+  if (!settled && room.on.value === 0) {
+    room.now = room.next;
+    if (room.now) {
+      room.min.value.copy(room.now.box.min);
+      room.max.value.copy(room.now.box.max);
+      room.position.value.copy(room.now.position);
+      takeRoomPicture();
+    }
+  } else if (room.now && room.changed > room.taken && performance.now() - room.taken > 150) {
+    takeRoomPicture();
+  }
+}
+
 /* ---------------------------------------------------------------- Loop */
 
 resetView();
@@ -1286,6 +1421,7 @@ renderer.setAnimationLoop(() => {
   if (mode === 'orbit') orbit.update();
   updateWalk(dt);
   fitSunShadows();
+  updateRoom(dt);
   postProcessing.render();
   frames++; fpsTime += dt;
   if (fpsTime > 0.5) { $('fps').textContent = `${Math.round(frames / fpsTime)} fps`; frames = 0; fpsTime = 0; }
