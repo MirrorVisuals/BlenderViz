@@ -42,6 +42,10 @@
     content: attr(data-tip); position: absolute; bottom: 50px; white-space: nowrap;
     background: #000; color: #fff; font-size: 12px; padding: 4px 8px; border-radius: 6px; pointer-events: none;
   }
+  @media (max-width: 520px) {
+    #toolbar { width: calc(100vw - 16px); justify-content: center; gap: 0; }
+    #toolbar button { flex: 0 1 40px; min-width: 0; }
+  }
   .sep { width: 1px; margin: 8px 4px; background: rgba(255,255,255,0.15); }
   #info { position: fixed; top: 70px; right: 16px; width: 260px; padding: 14px 16px; display: none; }
   #info h2 { margin: 0 0 6px; font-size: 14px; }
@@ -147,8 +151,10 @@ $('title').querySelector('h1').textContent = config.title;
 
 /* ---------------------------------------------------------------- Renderer */
 
+/* Phones and tablets: little graphics memory, and a browser that closes pages that use too much. */
+const handheld = matchMedia('(pointer: coarse)').matches;
 const renderer = new THREE.WebGPURenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, handheld ? 1.5 : 2));
 {
   /* Mirrored objects show their triangles the other way round. With WebGPU this three.js version
    * doesn't account for that, and lights them from the wrong side. */
@@ -289,7 +295,7 @@ function uniformEnvironment(color) {
 
 /** Light as the exporter packs it (pack_light in web_export.cc), unpacked beside the page's work. */
 function decodeLight() {
-  onmessage = async ({ data: file }) => {
+  onmessage = async ({ data: { file, small } }) => {
     const [width, height] = new Uint32Array(file, 8, 2);
     const stream = new Blob([new Uint8Array(file, 16)]).stream().pipeThrough(new DecompressionStream('deflate'));
     const raw = new Uint8Array(await new Response(stream).arrayBuffer());
@@ -323,10 +329,20 @@ function decodeLight() {
         out[o] = half(r); out[o + 1] = half((v - 0.2126 * r - 0.0722 * b) / 0.7152); out[o + 2] = half(b); out[o + 3] = 0x3c00;
       }
     }
+    if (small) {
+      const fromHalf = (h) => { bits[0] = h ? (h << 13) + 0x38000000 : 0; return f[0]; };
+      const w = width >> 1, h = height >> 1, less = new Uint16Array(w * h * 4);
+      for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < w; x++) for (let k = 0; k < 4; k++, o++) {
+        const i = (y * 2 * width + x * 2) * 4 + k, j = i + width * 4;
+        less[o] = half((fromHalf(out[i]) + fromHalf(out[i + 4]) + fromHalf(out[j]) + fromHalf(out[j + 4])) / 4);
+      }
+      postMessage({ width: w, height: h, out: less }, [less.buffer]);
+      return;
+    }
     postMessage({ width, height, out }, [out.buffer]);
   };
 }
-async function loadLight(url, format) {
+async function loadLight(url, format, small = false) {
   if (format !== 'light') return new RGBELoader().loadAsync(url);
   const file = await (await fetch(url)).arrayBuffer();
   const script = URL.createObjectURL(new Blob([`(${decodeLight})()`], { type: 'text/javascript' }));
@@ -334,7 +350,7 @@ async function loadLight(url, format) {
   const { width, height, out } = await new Promise((resolve, reject) => {
     worker.onmessage = ({ data }) => resolve(data);
     worker.onerror = reject;
-    worker.postMessage(file, [file]);
+    worker.postMessage({ file, small }, [file]);
   });
   worker.terminate();
   URL.revokeObjectURL(script);
@@ -367,7 +383,49 @@ async function loadWorld() {
 /* ---------------------------------------------------------------- Scene */
 
 const progressBar = $('loader').querySelector('.bar div');
-const gltf = await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).loadAsync(config.scene, (e) => {
+/* On a phone, textures are made smaller as they are read, a few at a time: colours up to 1024 pixels,
+ * bumps and roughness up to 512. */
+function smallTextures(parser) {
+  const { json } = parser, load = parser.loadImageSource.bind(parser), colours = new Set();
+  for (const mat of json.materials ?? []) {
+    for (const map of [mat.pbrMetallicRoughness?.baseColorTexture, mat.emissiveTexture]) {
+      const def = json.textures?.[map?.index];
+      if (def) colours.add(def.extensions?.EXT_texture_webp?.source ?? def.source);
+    }
+  }
+  const waiting = [];
+  let busy = 0;
+  const next = () => { if (busy < 3 && waiting.length) { busy++; waiting.shift()().finally(() => { busy--; next(); }); } };
+  parser.loadImageSource = (index, loader) => {
+    const def = json.images[index];
+    if (def.bufferView === undefined) return load(index, loader);
+    const known = parser.sourceCache[index];
+    if (known) return known.then((tex) => tex.clone());
+    return parser.sourceCache[index] = new Promise((resolve, reject) => {
+      waiting.push(async () => {
+        try {
+          const options = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }, limit = colours.has(index) ? 1024 : 512;
+          let image = await createImageBitmap(new Blob([await parser.getDependency('bufferView', def.bufferView)], { type: def.mimeType }), options);
+          const share = limit / Math.max(image.width, image.height);
+          if (share < 1) {
+            const full = image;
+            image = await createImageBitmap(full, { ...options, resizeWidth: Math.max(1, Math.round(full.width * share)), resizeHeight: Math.max(1, Math.round(full.height * share)), resizeQuality: 'high' });
+            full.close();
+          }
+          const tex = new THREE.Texture(image);
+          tex.needsUpdate = true;
+          tex.userData.mimeType = def.mimeType;
+          resolve(tex);
+        } catch (error) { reject(error); }
+      });
+      next();
+    });
+  };
+  return { name: 'small_textures' };
+}
+const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+if (handheld) loader.register(smallTextures);
+const gltf = await loader.loadAsync(config.scene, (e) => {
   if (e.total) progressBar.style.width = `${(e.loaded / e.total) * 100}%`;
 });
 await loadWorld();
@@ -409,7 +467,13 @@ if (config.lightmap?.image) {
   lightMix.groups = [{ name: 'Light', gain: [1, 1, 1], image: config.lightmap.image }];
   lightMix.world = lightMix.glow = 0;
 }
-for (const group of lightMix.groups) group.loading = group.image ? loadLight(group.image, group.format) : null;
+/* All at once, but one by one and at half size on a phone. */
+let lastLoading = null;
+for (const group of lightMix.groups) {
+  const load = () => loadLight(group.image, group.format, handheld);
+  group.loading = !group.image ? null : handheld ? Promise.resolve(lastLoading).then(load) : load();
+  lastLoading = group.loading ?? lastLoading;
+}
 for (const group of lightMix.groups) {
   group.color = uniform(new THREE.Color(1, 1, 1));
   group.layer = await group.loading;
@@ -489,7 +553,7 @@ const room = { unturn: uniform(new THREE.Matrix4().makeRotationFromEuler(worldRo
 if (lightmap) {
   /* Two pictures, so one can be taken while the surfaces in it still read the other. */
   room.maker = new THREE.PMREMGenerator(renderer);
-  const size = matchMedia('(pointer: coarse)').matches ? 256 : 512;
+  const size = handheld ? 256 : 512;
   room.take = (from, options) => room.maker.fromScene(from, 0, 0.05, sceneSize * 2, { size, ...options });
   room.pictures = [room.take(new THREE.Scene()), room.take(new THREE.Scene())];
 }
@@ -708,7 +772,7 @@ function placeProbes(root) {
 
 const shadowLights = [];
 const sunLights = [];
-const sunShadowSize = matchMedia('(pointer: coarse)').matches ? 2048 : 4096;
+const sunShadowSize = handheld ? 2048 : 4096;
 gltf.scene.traverse((obj) => {
   const extras = obj.userData ?? {};
   if (obj.isMesh) {
@@ -817,7 +881,28 @@ function fitSunShadows() {
     });
     light.shadow.camera.updateProjectionMatrix();
     light.shadow.normalBias = texel * 1.5;
+    const fitted = [...eye.toArray(), side].join();
+    if (fitted !== light.userData.fitted) light.shadow.needsUpdate = true;
+    light.userData.fitted = fitted;
   }
+}
+/* Shadows are most of the drawing, so they are only drawn again when something moved: the view, for a
+ * sun, or an animated object. */
+shadowLights.forEach((light) => (light.shadow.autoUpdate = false));
+let moving = null, shadowsDrawn = 0;
+function refreshShadows() {
+  moving ??= [...new Set(gltf.animations.flatMap((clip) => clip.tracks.map((track) => THREE.PropertyBinding.findNode(gltf.scene, THREE.PropertyBinding.parseTrackName(track.name).nodeName))))]
+    .filter((node) => { let casts = !!node?.isBone; node?.traverse((o) => { casts ||= o.castShadow; }); return casts; })
+    .map((node) => ({ node, was: '' }));
+  /* The first frames settle the scene. */
+  let moved = shadowsDrawn++ < 3;
+  for (const entry of moving) {
+    const { position, quaternion, scale, morphTargetInfluences } = entry.node;
+    const now = [...position, ...quaternion, ...scale, ...(morphTargetInfluences ?? [])].join();
+    if (now !== entry.was) moved = true;
+    entry.was = now;
+  }
+  if (moved) shadowLights.forEach((light) => (light.shadow.needsUpdate = true));
 }
 
 /* Area lights are not part of glTF; they come through as node extras. */
@@ -1216,7 +1301,7 @@ function setMode(next) {
   $('btn-orbit').classList.toggle('active', mode === 'orbit');
   $('btn-walk').classList.toggle('active', mode === 'walk');
   $('btn-fly').classList.toggle('active', mode === 'fly');
-  $('stick').style.display = mode !== 'orbit' && matchMedia('(pointer: coarse)').matches ? 'block' : 'none';
+  $('stick').style.display = mode !== 'orbit' && handheld ? 'block' : 'none';
   orbit.enabled = mode === 'orbit';
   fitFov();
   $('crosshair').style.display = mode !== 'orbit' ? 'block' : 'none';
@@ -1514,6 +1599,7 @@ renderer.setAnimationLoop(() => {
   if (mode === 'orbit') orbit.update();
   updateWalk(dt);
   fitSunShadows();
+  refreshShadows();
   updateRoom(dt);
   postProcessing.render();
   frames++; fpsTime += dt;
