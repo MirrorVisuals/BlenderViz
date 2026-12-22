@@ -1157,13 +1157,18 @@ class SceneExporter {
       }
     }
 
+    const SurfaceLight *surface_light =
+        lightmap_ && light_uvs.is_empty() && !(object.base_flag & BASE_FROM_DUPLI) ?
+            lightmap_->surface_light.lookup_ptr(DEG_get_original(&object)) :
+            nullptr;
+
     /* Instances share their glTF mesh. */
     std::stringstream key;
     key << static_cast<const void *>(mesh);
     for (const Material *ma : materials) {
       key << ":" << static_cast<const void *>(ma);
     }
-    if (!light_uvs.is_empty()) {
+    if (!light_uvs.is_empty() || surface_light) {
       key << ":lightmap:" << static_cast<const void *>(&object);
     }
     int mesh_index = mesh_cache_.lookup_default(key.str(), -1);
@@ -1172,7 +1177,9 @@ class SceneExporter {
                                   materials,
                                   object.id.name + 2,
                                   math::reduce_max(math::to_scale(object.object_to_world())),
-                                  light_uvs);
+                                  light_uvs,
+                                  surface_light,
+                                  object.object_to_world());
       if (mesh_index == -1) {
         return;
       }
@@ -1197,6 +1204,9 @@ class SceneExporter {
       extras->append_bool("lightmap", true);
     }
     else if (lightmap_) {
+      if (surface_light && lightmap_->surface_has_suns) {
+        extras->append_bool("sunBaked", true);
+      }
       /* The measured light around it, with the normal in glTF's axes. */
       if (const Array<float3> *light = lightmap_->prop_light.lookup_ptr(DEG_get_original(&object)))
       {
@@ -1264,6 +1274,7 @@ class SceneExporter {
                               const Span<float3> normals,
                               const Span<float2> uvs,
                               const Span<float2> light_uvs,
+                              const Span<Vector<float3>> lights,
                               const float deviation,
                               const int max_triangles)
   {
@@ -1281,6 +1292,8 @@ class SceneExporter {
     if (!light_uvs.is_empty()) {
       weights.append_n_times(limit * 4096.0f, 2);
     }
+    /* Shadows on flat surfaces need vertices as well: a sixth of a stop. */
+    weights.append_n_times(limit * 6.0f, lights.size());
     const int width = int(weights.size());
     Array<float> attributes(positions.size() * width);
     for (const int64_t i : positions.index_range()) {
@@ -1295,6 +1308,9 @@ class SceneExporter {
       if (!light_uvs.is_empty()) {
         *a++ = light_uvs[i].x;
         *a++ = light_uvs[i].y;
+      }
+      for (const Vector<float3> &light : lights) {
+        *a++ = light[i].y;
       }
     }
     /* Hard edges give shapes their look and textures their seams: neither may go. */
@@ -1379,12 +1395,17 @@ class SceneExporter {
     return glass || mirror ? 0.01f : 0.03f;
   }
 
+  /** Added to light before taking its logarithm; the page takes it off again. */
+  static constexpr float light_floor = 1.0f / 1024.0f;
+
   /** \param scale: the largest scale of the object, to know real sizes. */
   int add_mesh(const Mesh &mesh,
                const Span<const Material *> materials,
                const char *name,
                const float scale,
-               const Span<float2> light_uvs = {})
+               const Span<float2> light_uvs = {},
+               const SurfaceLight *surface_light = nullptr,
+               const float4x4 &matrix = float4x4::identity())
   {
     const bool has_light_uv = !light_uvs.is_empty();
     const Span<float3> positions = mesh.vert_positions();
@@ -1447,6 +1468,29 @@ class SceneExporter {
       }
     }
 
+    /* The light on it, one list per light group. */
+    Vector<Vector<float3>> out_lights;
+    if (surface_light) {
+      const float3x3 normal_matrix = math::transpose(math::invert(float3x3(matrix)));
+      Array<float3> at(out_positions.size()), at_normals(out_positions.size());
+      for (const int64_t i : at.index_range()) {
+        at[i] = math::transform_point(matrix, out_positions[i]);
+        at_normals[i] = math::normalize(normal_matrix * out_normals[i]);
+      }
+      const Array<float3> light = surface_light->sample(at, at_normals);
+      for (int64_t from = 0; from < light.size(); from += at.size()) {
+        out_lights.append({});
+        Vector<float3> &list = out_lights.last();
+        list.reserve(at.size());
+        /* In stops, as eyes see it: rounding is even over dark and bright. */
+        for (const float3 &value : light.as_span().slice(from, at.size())) {
+          list.append(float3(std::log2(value.x + light_floor),
+                             std::log2(value.y + light_floor),
+                             std::log2(value.z + light_floor)));
+        }
+      }
+    }
+
     /* Leave out triangles too fine to see, then dense meshes (scans, sculpts, plants) down to the
      * triangle limit. */
     int64_t tri_total = 0;
@@ -1465,6 +1509,7 @@ class SceneExporter {
                             out_normals,
                             has_uv ? out_uvs.as_span() : Span<float2>(),
                             has_light_uv ? out_light_uvs.as_span() : Span<float2>(),
+                            out_lights,
                             params_.simplify_deviation / scale,
                             params_.max_triangles))
       {
@@ -1532,6 +1577,9 @@ class SceneExporter {
         reorder(out_normals);
         reorder(out_uvs);
         reorder(out_light_uvs);
+        for (Vector<float3> &light : out_lights) {
+          reorder(light);
+        }
         for (Vector<uint32_t> &list : indices) {
           for (uint32_t &i : list) {
             i = remap[i];
@@ -1591,6 +1639,21 @@ class SceneExporter {
     const int uv_acc = has_uv ? add_uvs(out_uvs, 1.0f / 8192.0f) : -1;
     const int light_uv_acc = has_light_uv ? add_uvs(out_light_uvs, 1.0f / 65536.0f) : -1;
 
+    Vector<int> light_accs;
+    for (const Vector<float3> &light : out_lights) {
+      light_accs.append(glb_.add_accessor(GlbBuilder::bytes(light.as_span()),
+                                          GltfComponent::Float,
+                                          count,
+                                          "VEC3",
+                                          GltfTarget::ArrayBuffer,
+                                          {},
+                                          {},
+                                          false,
+                                          0,
+                                          GltfPacking::Floats,
+                                          1.0f / 32.0f));
+    }
+
     std::shared_ptr<DictionaryValue> gltf_mesh = glb_.meshes->append_dict();
     gltf_mesh->append_str("name", name);
     std::shared_ptr<ArrayValue> primitives = gltf_mesh->append_array("primitives");
@@ -1627,12 +1690,18 @@ class SceneExporter {
       if (uv_acc != -1) {
         attrs->append_int("TEXCOORD_0", uv_acc);
       }
-      if (light_uv_acc != -1) {
+      /* The glass in a baked window frame gets its light like any other glass. */
+      if (light_uv_acc != -1 && !is_see_through(parts[slot].material)) {
         /* A lightmap needs a first UV set before it, even an unused one. */
         if (uv_acc == -1) {
           attrs->append_int("TEXCOORD_0", light_uv_acc);
         }
         attrs->append_int("TEXCOORD_1", light_uv_acc);
+      }
+      if (!is_see_through(parts[slot].material)) {
+        for (const int g : light_accs.index_range()) {
+          attrs->append_int("_LIGHT_" + std::to_string(g), light_accs[g]);
+        }
       }
       int index_acc;
       if (count <= 65535) {

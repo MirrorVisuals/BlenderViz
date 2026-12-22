@@ -26,6 +26,7 @@ namespace blender {
 struct Depsgraph;
 struct ImBuf;
 struct Main;
+struct Material;
 struct Object;
 struct Scene;
 struct ViewLayer;
@@ -72,6 +73,26 @@ void find_light_groups(const Scene &scene,
                        Depsgraph *depsgraph,
                        LightGroups &r_groups);
 
+/** Glass, cut-outs and see-through surfaces: light passes them, so they stay real-time. */
+bool is_see_through(const Material *ma);
+
+/**
+ * The light on a large object too detailed for the atlas (sofas, rugs, plants), measured by Cycles
+ * at points all over it. Direct sunlight is only in it with #Lightmap::surface_has_suns.
+ */
+struct SurfaceLight {
+  /** World space. */
+  Vector<float3> positions;
+  Vector<float3> normals;
+  /** The points' values, one light group after the other. */
+  Array<float3> values;
+  /** The mean distance between points. */
+  float spacing = 0.01f;
+
+  /** The light at other places of the surface, one light group after the other. */
+  Array<float3> sample(Span<float3> at, Span<float3> at_normals) const;
+};
+
 struct Lightmap {
   /**
    * The atlas UV of every corner of each baked object's evaluated mesh (as the export depsgraph
@@ -85,6 +106,9 @@ struct Lightmap {
    * that live, with its shadows. Keyed by the original object.
    */
   Map<const Object *, Array<float3>> prop_light;
+  /** For the large ones among those, their light in detail. */
+  Map<const Object *, SurfaceLight> surface_light;
+  bool surface_has_suns = false;
   int surfaces = 0;
   double seconds = 0.0;
 };

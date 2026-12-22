@@ -137,7 +137,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
-import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, luminance, uniform, texture3D, mix, transformedNormalWorld } from 'three/tsl';
+import { pass, mrt, output, normalView, texture, uv, vec3, vec4, step, screenCoordinate, diffuseColor, roughness, luminance, uniform, texture3D, mix, transformedNormalWorld, normalWorld, attribute, frontFacing } from 'three/tsl';
 
 const config = JSON.parse(document.getElementById('web-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -149,6 +149,23 @@ $('title').querySelector('h1').textContent = config.title;
 
 const renderer = new THREE.WebGPURenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+{
+  /* Mirrored objects show their triangles the other way round. With WebGPU this three.js version
+   * doesn't account for that, and lights them from the wrong side. */
+  const { backend } = renderer, pipelines = backend.pipelineUtils;
+  if (pipelines?._getPrimitiveState && backend.getRenderCacheKey) {
+    const isMirrored = (object) => object.isMesh && object.matrixWorld.determinant() < 0;
+    const primitiveState = pipelines._getPrimitiveState, cacheKey = backend.getRenderCacheKey;
+    pipelines._getPrimitiveState = function (object, ...args) {
+      const state = primitiveState.call(this, object, ...args);
+      if (isMirrored(object)) state.frontFace = 'cw';
+      return state;
+    };
+    backend.getRenderCacheKey = function (renderObject) {
+      return `${cacheKey.call(this, renderObject)},${isMirrored(renderObject.object)}`;
+    };
+  }
+}
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = config.shadows;
 renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -185,6 +202,17 @@ document.body.prepend(renderer.domElement);
 await renderer.init();
 $('backend').textContent = renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGL 2';
 THREE.RectAreaLightNode.setLTC(RectAreaLightTexturesLib.init());
+/* The reflection of an area light is worked out from a fitted table that turns into noise on
+ * near-perfect mirrors (glass hobs, oven doors), so there it is as soft as on polished stone. */
+{
+  const reflect = THREE.PhysicalLightingModel.prototype.directRectArea;
+  THREE.PhysicalLightingModel.prototype.directRectArea = function (...args) {
+    const actual = roughness.toVar();
+    roughness.assign(roughness.max(0.2));
+    reflect.apply(this, args);
+    roughness.assign(actual);
+  };
+}
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.05, 2000);
@@ -431,9 +459,48 @@ const probeLight = [0, 1, 2, 3].map((k) => {
   const node = uniform(new THREE.Color(k ? 0 : 1, k ? 0 : 1, k ? 0 : 1));
   return node.onObjectUpdate(({ object }) => object.userData.probe?.[k] ?? node.value);
 });
-/* `measured`: Cycles measured the light around the prop, all of it except direct sunlight. */
-function probeMaterial(mat, measured) {
-  const key = `${mat.uuid}:${measured}`;
+/* Large detailed things (sofas, rugs) come with the light on every vertex, one attribute per light
+ * group, in stops. The groups are mixed into one attribute here. */
+const surfaceLights = new Map();
+function surfaceLight(geometry) {
+  if (geometry.attributes.roomLight) return true;
+  const parts = lightMix.groups.map((_, g) => geometry.attributes[`_light_${g}`]);
+  if (!parts.length || parts.some((part) => !part)) return false;
+  let surface = surfaceLights.get(parts[0]);
+  if (!surface) {
+    const { count } = parts[0];
+    const read = (part) => {
+      const values = new Float32Array(count * 3);
+      for (let i = 0; i < count * 3; i++) values[i] = Math.max(2 ** part.getComponent(Math.floor(i / 3), i % 3) - 1 / 1024, 0);
+      return values;
+    };
+    surface = { mixed: new THREE.BufferAttribute(new Float32Array(count * 3), 3), layers: layers.map((group) => read(parts[lightMix.groups.indexOf(group)])) };
+    surfaceLights.set(parts[0], surface);
+  }
+  parts.forEach((_, g) => geometry.deleteAttribute(`_light_${g}`));
+  geometry.setAttribute('roomLight', surface.mixed);
+  return true;
+}
+function mixSurfaceLights() {
+  const gains = layers.map(({ color }) => color.value.toArray());
+  for (const { mixed, layers: parts } of surfaceLights.values()) {
+    const { array } = mixed;
+    array.fill(0);
+    parts.forEach((values, k) => {
+      const gain = gains[k];
+      for (let i = 0; i < array.length; i += 3) {
+        array[i] += values[i] * gain[0];
+        array[i + 1] += values[i + 1] * gain[1];
+        array[i + 2] += values[i + 2] * gain[2];
+      }
+    });
+    mixed.needsUpdate = true;
+  }
+}
+/* `measured`: Cycles measured the light around the prop, all of it except direct sunlight.
+ * `surface`: and on every vertex; what is around it then only tells how bumps catch the light. */
+function probeMaterial(mat, measured, surface = false, sunBaked = false) {
+  const key = `${mat.uuid}:${measured}:${surface}:${sunBaked}`;
   let probed = probeMaterials.get(key);
   if (probed) return probed;
   probed = new (mat.isMeshPhysicalMaterial ? THREE.MeshPhysicalNodeMaterial : THREE.MeshStandardNodeMaterial)();
@@ -443,10 +510,15 @@ function probeMaterial(mat, measured) {
     const model = setupModel(builder);
     const base = Object.getPrototypeOf(model);
     const [mean, x, y, z] = probeLight.map((node) => vec3(node));
-    const n = transformedNormalWorld;
-    const light = measured ? mean.add(x.mul(n.x), y.mul(n.y), z.mul(n.z)).max(mean.mul(0.1)) : mean;
+    const facing = (n) => mean.add(x.mul(n.x), y.mul(n.y), z.mul(n.z)).max(mean.mul(0.1));
+    let light = measured ? facing(transformedNormalWorld) : mean;
+    if (surface) {
+      const bumps = luminance(light).div(luminance(facing(normalWorld)).max(1e-6)).clamp(0.6, 1.6);
+      const detailed = attribute('roomLight', 'vec3').mul(bumps);
+      light = mat.side === THREE.DoubleSide ? frontFacing.select(detailed, light) : detailed;
+    }
     if (measured) {
-      const sun = (input) => { const l = input.lightNode?.light; return l?.isDirectionalLight && l.name !== 'World Sun'; };
+      const sun = (input) => { const l = input.lightNode?.light; return !sunBaked && l?.isDirectionalLight && l.name !== 'World Sun'; };
       model.direct = function (input, b) { base.direct.call(this, sun(input) ? input : specularOnly(input), b); };
       model.directRectArea = function (input, b) { base.directRectArea.call(this, specularOnly(input), b); };
     }
@@ -454,7 +526,7 @@ function probeMaterial(mat, measured) {
     return model;
   };
   const cacheKey = probed.customProgramCacheKey.bind(probed);
-  probed.customProgramCacheKey = () => cacheKey() + (measured ? ':measured-light' : ':probe-light');
+  probed.customProgramCacheKey = () => cacheKey() + (measured ? ':measured-light' : ':probe-light') + (surface ? ':surface' : '') + (sunBaked ? ':sun' : '');
   /* Shown as a property too: the renderer only refreshes per-object values of materials it can see
    * nodes on, and every prop would keep the light of its first frame. */
   probed.probeLightNode = probeLight[0];
@@ -502,7 +574,8 @@ function placeProbes(root) {
       }
       o.userData.probe = probe.light;
       o.userData.probeSky = probe.sky;
-      o.material = probeMaterial(o.material, true);
+      const surface = surfaceLight(o.geometry);
+      o.material = probeMaterial(o.material, true, surface, surface && holder.userData.sunBaked === true);
       continue;
     }
     box.setFromObject(o).getCenter(center);
@@ -698,6 +771,7 @@ function mixLights() {
       layers.forEach((group, k) => light.add(_gain.copy(probe.layers[k][i]).multiply(group.color.value)));
     });
   });
+  mixSurfaceLights();
   if (mixQuad) {
     renderer.setRenderTarget(mixTarget);
     mixQuad.render(renderer);

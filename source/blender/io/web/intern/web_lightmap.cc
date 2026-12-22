@@ -18,13 +18,16 @@
 #include "BKE_material.hh"
 #include "BKE_mesh.h"
 #include "BKE_mesh.hh"
+#include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
+#include "BKE_node_tree_update.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
 
 #include "BLI_disjoint_set.hh"
 #include "BLI_kdopbvh.hh"
+#include "BLI_kdtree.hh"
 #include "BLI_map.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
@@ -201,8 +204,108 @@ static const bNodeSocket *input_socket(const bNode &node, const StringRef name)
   return nullptr;
 }
 
-/** Glass, cut-outs and see-through surfaces: light passes them, so they stay real-time. */
-static bool is_see_through(const Material *ma)
+/** Leaves and other cut-outs on cards: their two sides share vertices, but not light. */
+static bool has_cut_outs(const Material *ma)
+{
+  if (ma == nullptr || ma->nodetree == nullptr) {
+    return false;
+  }
+  for (const bNode &node : ma->nodetree->nodes) {
+    if (node.type_legacy == SH_NODE_BSDF_TRANSPARENT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Metals have no diffuse light to bake, which leaves their reflections black in the page. These are
+ * copies of such materials without the metal, for the bake only. Colours stay, so what bounces off
+ * them does too.
+ */
+class MetalFreeMaterials {
+  Main *bmain_;
+  Vector<Material *> materials_;
+  Map<bNodeTree *, bNodeTree *> groups_;
+
+  static bNodeSocket *metallic(bNode &node)
+  {
+    if (node.type_legacy != SH_NODE_BSDF_PRINCIPLED) {
+      return nullptr;
+    }
+    bNodeSocket *socket = const_cast<bNodeSocket *>(input_socket(node, "Metallic"));
+    return socket && (socket->link ||
+                      socket->default_value_typed<bNodeSocketValueFloat>()->value > 0.0f) ?
+               socket :
+               nullptr;
+  }
+
+  static bool has_metal(bNodeTree &tree)
+  {
+    for (bNode &node : tree.nodes) {
+      if (metallic(node) || (node.type_legacy == NODE_GROUP && node.id &&
+                             has_metal(*reinterpret_cast<bNodeTree *>(node.id))))
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void remove_metal(bNodeTree &tree)
+  {
+    for (bNode &node : tree.nodes) {
+      if (bNodeSocket *socket = metallic(node)) {
+        bke::node_remove_socket_links(tree, *socket);
+        socket->default_value_typed<bNodeSocketValueFloat>()->value = 0.0f;
+      }
+      else if (node.type_legacy == NODE_GROUP && node.id) {
+        bNodeTree *group = reinterpret_cast<bNodeTree *>(node.id);
+        if (!has_metal(*group)) {
+          continue;
+        }
+        bNodeTree *copy = groups_.lookup_default(group, nullptr);
+        if (copy == nullptr) {
+          copy = reinterpret_cast<bNodeTree *>(BKE_id_copy(bmain_, &group->id));
+          groups_.add(group, copy);
+          remove_metal(*copy);
+        }
+        id_us_min(node.id);
+        node.id = &copy->id;
+        id_us_plus(node.id);
+      }
+    }
+    BKE_ntree_update_after_single_tree_change(*bmain_, tree);
+  }
+
+ public:
+  MetalFreeMaterials(Main *bmain) : bmain_(bmain) {}
+
+  Material *get(Material *ma)
+  {
+    if (ma == nullptr || ma->nodetree == nullptr || !has_metal(*ma->nodetree)) {
+      return ma;
+    }
+    Material *copy = reinterpret_cast<Material *>(BKE_id_copy(bmain_, &ma->id));
+    materials_.append(copy);
+    remove_metal(*copy->nodetree);
+    return copy;
+  }
+
+  void free()
+  {
+    for (Material *ma : materials_) {
+      BKE_id_delete(bmain_, ma);
+    }
+    for (bNodeTree *group : groups_.values()) {
+      BKE_id_delete(bmain_, group);
+    }
+    materials_.clear();
+    groups_.clear();
+  }
+};
+
+bool is_see_through(const Material *ma)
 {
   if (ma == nullptr || ma->nodetree == nullptr) {
     return false;
@@ -253,6 +356,8 @@ struct Source {
   const Mesh *mesh; /* Evaluated, in the export depsgraph. */
   float4x4 matrix;
   Vector<Material *> materials;
+  /** Per material: glass and the like, which keeps its real-time light. */
+  Vector<bool> see_through;
   /** World positions. */
   Array<float3> positions;
   /** Per corner: position on its chart's plane in metres, and the global chart index. */
@@ -372,6 +477,26 @@ class Sight {
     return !eyes_.is_empty();
   }
 
+  /** Whether another surface goes through a point of a surface, or right beside it. */
+  bool at_joint(const float3 &point, const float3 &normal, const float3 &along) const
+  {
+    constexpr float reach = 0.001f;
+    const float3 center = point + normal * 0.002f;
+    for (const float3 &direction : {along, math::cross(normal, along)}) {
+      if (this->cast(center - direction * reach, direction, 2.0f * reach) < 2.0f * reach) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether a point of a surface lies right behind another one, which `sees` looks past. */
+  bool is_covered(const float3 &point, const float3 &normal) const
+  {
+    constexpr float start = 0.0001f, lift = 0.002f;
+    return this->cast(point + normal * start, normal, lift - start) < lift - start;
+  }
+
   /** \param r_eye: the eye to try first, and the one that saw the point (for the next one). */
   bool sees(const float3 &point, const float3 &normal, int &r_eye) const
   {
@@ -393,13 +518,17 @@ class Sight {
 /**
  * Which faces can be seen. Large parts of a model (floor under and around the house, insides of
  * cabinets) never are, and would take most of the atlas.
+ * \param r_itself: Without the neighbours of what can be seen, which count as seen too.
  */
-static Array<Array<bool>> find_seen_faces(const Span<Source> sources, const Sight &sight)
+static Array<Array<bool>> find_seen_faces(const Span<Source> sources,
+                                          const Sight &sight,
+                                          Array<Array<bool>> &r_itself)
 {
   Array<Array<bool>> seen(sources.size());
   for (const int s : sources.index_range()) {
     seen[s] = Array<bool>(sources[s].mesh->faces_num, true);
   }
+  r_itself = seen;
   if (!sight.is_valid()) {
     return seen;
   }
@@ -432,6 +561,7 @@ static Array<Array<bool>> find_seen_faces(const Span<Source> sources, const Sigh
         seen[s][f] = any;
       }
     });
+    r_itself[s] = seen[s];
     /* Their neighbours too: a border between sharp and coarse belongs out of sight. */
     Array<bool> edge_seen(src.mesh->edges_num, false);
     for (const int f : faces.index_range()) {
@@ -450,7 +580,10 @@ static Array<Array<bool>> find_seen_faces(const Span<Source> sources, const Sigh
   return seen;
 }
 
-static void make_charts(Source &src, const Span<bool> seen, Vector<Chart> &charts)
+static void make_charts(Source &src,
+                        const Span<bool> seen,
+                        const Span<bool> in_sight,
+                        Vector<Chart> &charts)
 {
   const Mesh &mesh = *src.mesh;
   const OffsetIndices faces = mesh.faces();
@@ -515,6 +648,10 @@ static void make_charts(Source &src, const Span<bool> seen, Vector<Chart> &chart
           for (const int g : edge_faces[corner_edges[corner]]) {
             if (g == f || face_dir[g] == face_dir[f] || area[g] <= best_area || seen[g] != seen[f])
             {
+              continue;
+            }
+            /* Not a face out of sight: the back of a cornice, say, with daylight behind it. */
+            if (thin && in_sight[f] && !in_sight[g]) {
               continue;
             }
             /* Not the face at the end of a strip: seen from there its whole length is one texel,
@@ -956,6 +1093,128 @@ static void find_probe_points(const Mesh &mesh,
   r_points.extend(points);
 }
 
+/** An object that gets its light measured all over. */
+struct DenseObject {
+  const Object *object;
+  const Mesh *mesh;
+  float4x4 matrix;
+  Array<float3> positions;
+  double area;
+};
+
+/** Points spread evenly over the triangles of a mesh. */
+static void find_surface_points(const DenseObject &dense, const float spacing, SurfaceLight &r_light)
+{
+  const Span<int> corner_verts = dense.mesh->corner_verts();
+  const Span<float3> corner_normals = dense.mesh->corner_normals();
+  const float3x3 normal_matrix = math::transpose(math::invert(float3x3(dense.matrix)));
+  RandomNumberGenerator rng(11);
+  const float share = 1.0f / (spacing * spacing);
+  float due = rng.get_float();
+  for (const int3 &tri : dense.mesh->corner_tris()) {
+    const float3 &p0 = dense.positions[corner_verts[tri[0]]];
+    const float3 &p1 = dense.positions[corner_verts[tri[1]]];
+    const float3 &p2 = dense.positions[corner_verts[tri[2]]];
+    const float3 cross = math::cross(p1 - p0, p2 - p0);
+    due += math::length(cross) * 0.5f * share;
+    for (; due >= 1.0f; due -= 1.0f) {
+      float3 w = rng.get_barycentric_coordinates();
+      const float3 normal = math::normalize(
+          normal_matrix * (corner_normals[tri[0]] * w.x + corner_normals[tri[1]] * w.y +
+                           corner_normals[tri[2]] * w.z));
+      if (math::is_zero(normal)) {
+        continue;
+      }
+      r_light.positions.append(p0 * w.x + p1 * w.y + p2 * w.z);
+      r_light.normals.append(normal);
+    }
+  }
+}
+
+/** Single points that caught far too much light would show as bright dots. */
+static void limit_outliers(SurfaceLight &light)
+{
+  const int64_t num = light.positions.size();
+  if (num == 0) {
+    return;
+  }
+  KDTree<float3> *tree = kdtree_new<float3>(uint(num));
+  for (const int64_t i : light.positions.index_range()) {
+    kdtree_insert(tree, int(i), light.positions[i]);
+  }
+  kdtree_balance(tree);
+  const auto level = [](const float3 &v) { return math::reduce_add(v); };
+  const int64_t groups = light.values.size() / num;
+  const Array<float3> before = light.values;
+  threading::parallel_for(IndexRange(num), 512, [&](const IndexRange range) {
+    constexpr int around = 16;
+    KDTreeNearest<float3> nearest[around];
+    for (const int64_t i : range) {
+      const int found = kdtree_find_nearest_n(tree, light.positions[i], nearest, around);
+      for (int64_t g = 0; g < groups; g++) {
+        float levels[around];
+        int n = 0;
+        for (int k = 0; k < found; k++) {
+          if (math::dot(light.normals[nearest[k].index], light.normals[i]) > 0.5f) {
+            levels[n++] = level(before[g * num + nearest[k].index]);
+          }
+        }
+        if (n < 4) {
+          continue;
+        }
+        std::nth_element(levels, levels + n / 2, levels + n);
+        const float most = levels[n / 2] * 3.0f, own = level(before[g * num + i]);
+        if (own > most) {
+          light.values[g * num + i] *= most / own;
+        }
+      }
+    }
+  });
+  kdtree_free(tree);
+}
+
+Array<float3> SurfaceLight::sample(const Span<float3> at, const Span<float3> at_normals) const
+{
+  const int64_t num = positions.size(), groups = num ? values.size() / num : 0;
+  Array<float3> result(at.size() * groups, float3(0.0f));
+  if (num == 0) {
+    return result;
+  }
+  KDTree<float3> *tree = kdtree_new<float3>(uint(num));
+  for (const int64_t i : positions.index_range()) {
+    kdtree_insert(tree, int(i), positions[i]);
+  }
+  kdtree_balance(tree);
+  threading::parallel_for(at.index_range(), 512, [&](const IndexRange range) {
+    constexpr int around = 24;
+    KDTreeNearest<float3> nearest[around];
+    for (const int64_t i : range) {
+      const int found = kdtree_find_nearest_n(tree, at[i], nearest, around);
+      if (found == 0) {
+        continue;
+      }
+      const float reach = std::max(spacing * 1.3f, nearest[0].dist);
+      float weights = 0.0f;
+      for (int k = 0; k < found; k++) {
+        const int other = nearest[k].index;
+        const float far = nearest[k].dist / reach;
+        /* The other side of a cushion or a fold has a light of its own. */
+        const float facing = std::max(math::dot(at_normals[i], normals[other]), 0.0f);
+        const float weight = std::exp(-0.5f * far * far) * (facing * facing * facing + 1e-4f);
+        weights += weight;
+        for (int64_t g = 0; g < groups; g++) {
+          result[g * at.size() + i] += values[g * num + other] * weight;
+        }
+      }
+      for (int64_t g = 0; g < groups; g++) {
+        result[g * at.size() + i] /= std::max(weights, 1e-20f);
+      }
+    }
+  });
+  kdtree_free(tree);
+  return result;
+}
+
 /** The mean light and its change with the normal that fit the measured points best. */
 static Array<float3> fit_probe(const Span<ProbePoint> points, const Span<float3> values)
 {
@@ -1126,9 +1385,68 @@ static void denoise(ImBuf &ibuf)
 }
 
 /**
+ * Texels a face only partly covers are measured at its rim. Right on an edge, rounding can put that
+ * point behind the next face, out of the room.
+ */
+static void keep_off_edges(const Mesh &mesh, MutableSpan<BakePixel> pixels)
+{
+  const Span<int3> tris = mesh.corner_tris();
+  const Span<float3> positions = mesh.vert_positions();
+  const Span<int> corner_verts = mesh.corner_verts();
+  threading::parallel_for(pixels.index_range(), 4096, [&](const IndexRange range) {
+    for (BakePixel &pixel : pixels.slice(range)) {
+      if (pixel.primitive_id < 0) {
+        continue;
+      }
+      const int3 &tri = tris[pixel.primitive_id];
+      /* A bevel can be a meter long and a millimeter wide: in single precision, this would move
+       * points along it by centimeters. */
+      const double3 p[3] = {double3(positions[corner_verts[tri[0]]]),
+                            double3(positions[corner_verts[tri[1]]]),
+                            double3(positions[corner_verts[tri[2]]])};
+      /* For each corner, the way to it from the edge across. */
+      double3 inwards[3];
+      double height[3];
+      bool is_flat = false;
+      for (int k = 0; k < 3; k++) {
+        const double3 &from = p[(k + 1) % 3];
+        const double3 along = math::normalize(p[(k + 2) % 3] - from);
+        const double3 side = p[k] - from;
+        inwards[k] = math::normalize_and_get_length(side - along * math::dot(side, along),
+                                                    height[k]);
+        is_flat |= height[k] < 1e-6;
+      }
+      if (is_flat) {
+        continue;
+      }
+      const double u = pixel.uv[0], v = pixel.uv[1];
+      const double3 point = p[0] * u + p[1] * v + p[2] * (1.0 - u - v);
+      const auto distance = [&](const double3 &at, const int k) {
+        return math::dot(at - p[(k + 1) % 3], inwards[k]);
+      };
+      /* Straight away from the edge, by less where a sliver has no room for it. */
+      for (const double margin : {0.0003, 0.0001, 0.00003, 0.00001}) {
+        double3 moved = point;
+        for (int k = 0; k < 3; k++) {
+          moved += inwards[k] * std::max(margin - distance(point, k), 0.0);
+        }
+        if (distance(moved, 0) > margin * 0.4 && distance(moved, 1) > margin * 0.4 &&
+            distance(moved, 2) > margin * 0.4 && math::distance(moved, point) < 0.002)
+        {
+          pixel.uv[0] = float(distance(moved, 0) / height[0]);
+          pixel.uv[1] = float(distance(moved, 1) / height[1]);
+          break;
+        }
+      }
+    }
+  });
+}
+
+/**
  * Texels nobody can see, of faces that are partly in sight: the top of a skirting board goes on
- * behind the plaster, where daylight may come in. Texels that are partly in sight themselves get
- * baked at a point that is, instead of all over.
+ * behind the plaster, where daylight may come in. Texels at the border of what is in sight, and at
+ * the outline of a chart, get baked at one point that is in sight and clear of other surfaces: their
+ * centers often lie right where two walls meet, and half the light found there comes from behind.
  */
 static Array<bool> find_hidden_texels(const Sight &sight,
                                       const Mesh &mesh,
@@ -1167,7 +1485,8 @@ static Array<bool> find_hidden_texels(const Sight &sight,
         const float3 &p2 = positions[corner_verts[tri[2]]];
         const float3 normal = math::normalize(math::cross(p1 - p0, p2 - p0));
         const float3 point = p0 * uv.x + p1 * uv.y + p2 * (1.0f - uv.x - uv.y);
-        return sight.sees(point + normal * 0.002f, normal, eye);
+        return !sight.is_covered(point, normal) &&
+               sight.sees(point + normal * 0.002f, normal, eye);
       };
 
       /* The centers: 0 for no surface, 1 for out of sight, 2 for in sight. */
@@ -1184,8 +1503,13 @@ static Array<bool> find_hidden_texels(const Sight &sight,
         }
       });
 
-      /* Where that changes, or the surface ends, look at eight more points, as far as
-       * the bake spreads its samples. */
+      /* Where that changes, or the surface ends, step towards what is in sight. */
+      struct Moved {
+        int64_t index;
+        int primitive_id;
+        float2 uv;
+      };
+      Array<Vector<Moved>> moved(dim.y);
       threading::parallel_for(IndexRange(dim.y), 16, [&](const IndexRange rows) {
         int eye = 0;
         for (const int y : rows) {
@@ -1195,38 +1519,92 @@ static Array<bool> find_hidden_texels(const Sight &sight,
               continue;
             }
             bool closer = false;
-            for (int v = std::max(y - 1, 0); v <= std::min(y + 1, dim.y - 1) && !closer; v++) {
-              for (int u = std::max(x - 1, 0); u <= std::min(x + 1, dim.x - 1); u++) {
-                closer |= center[int64_t(v) * dim.x + u] != center[at];
+            float2 inwards(0.0f), outwards(0.0f);
+            for (int v = y - 1; v <= y + 1; v++) {
+              for (int u = x - 1; u <= x + 1; u++) {
+                const bool inside = u >= 0 && v >= 0 && u < dim.x && v < dim.y;
+                const char other = inside ? center[int64_t(v) * dim.x + u] : 0;
+                closer |= other != center[at];
+                if (other == 2) {
+                  inwards += float2(u - x, v - y);
+                }
+                else if (other == 0) {
+                  outwards += float2(u - x, v - y);
+                }
               }
             }
-            BakePixel &pixel = pixel_at(x, y);
-            bool any = center[at] == 2;
-            if (closer) {
-              float2 in_sight = float2(pixel.uv);
-              bool all = any;
-              for (int i = 0; i < 9; i++) {
-                const float2 uv = uv_at(pixel, float2(float(i % 3 - 1), float(i / 3 - 1)) * 0.49f);
-                if (i == 4 || uv.x < 0.0f || uv.y < 0.0f || uv.x + uv.y > 1.0f) {
-                  continue;
-                }
-                if (!sees(pixel, uv, eye)) {
-                  all = false;
-                }
-                else if (!any) {
-                  in_sight = uv;
-                  any = true;
+            const int64_t index = int64_t(begin.y + y) * size + begin.x + x;
+            if (!closer) {
+              hidden[index] = center[at] != 2;
+              continue;
+            }
+            const float longest = math::reduce_max(math::abs(inwards));
+            inwards = longest > 0.0f ? inwards / longest : float2(0.0f);
+            const int2 next(int(std::lround(inwards.x)), int(std::lround(inwards.y)));
+            const int2 beside = int2(x, y) + next;
+            const bool has_beside = beside.x >= 0 && beside.y >= 0 && beside.x < dim.x &&
+                                    beside.y < dim.y && next != int2(0) &&
+                                    center[int64_t(beside.y) * dim.x + beside.x] != 0;
+            const auto usable = [&](const BakePixel &pixel, const float2 &uv) {
+              if (uv.x < 0.0f || uv.y < 0.0f || uv.x + uv.y > 1.0f || !sees(pixel, uv, eye)) {
+                return false;
+              }
+              const int3 &tri = tris[pixel.primitive_id];
+              const float3 &p0 = positions[corner_verts[tri[0]]];
+              const float3 &p1 = positions[corner_verts[tri[1]]];
+              const float3 &p2 = positions[corner_verts[tri[2]]];
+              return !sight.at_joint(p0 * uv.x + p1 * uv.y + p2 * (1.0f - uv.x - uv.y),
+                                     math::normalize(math::cross(p1 - p0, p2 - p0)),
+                                     math::normalize(p1 - p0));
+            };
+            bool found = false;
+            for (const float step : {0.0f, 0.25f, 0.45f, 0.7f, 1.0f}) {
+              const BakePixel &own = pixel_at(x, y);
+              const float2 uv = uv_at(own, inwards * step);
+              if (usable(own, uv)) {
+                moved[y].append({index, own.primitive_id, uv});
+                found = true;
+                break;
+              }
+              if (has_beside) {
+                const BakePixel &other = pixel_at(beside.x, beside.y);
+                const float2 uv_other = uv_at(other, inwards * step - float2(next));
+                if (usable(other, uv_other)) {
+                  moved[y].append({index, other.primitive_id, uv_other});
+                  found = true;
+                  break;
                 }
               }
-              if (any && !all) {
-                copy_v2_v2(pixel.uv, in_sight);
-                pixel.du_dx = pixel.du_dy = pixel.dv_dx = pixel.dv_dy = 0.0f;
+              if (next == int2(0)) {
+                break;
               }
             }
-            hidden[int64_t(begin.y + y) * size + begin.x + x] = !any;
+            /* Of a skirting board's top or a cornice's underside only the rim shows, which may be
+             * narrower than a texel. */
+            const float outmost = math::reduce_max(math::abs(outwards));
+            if (!found && outmost > 0.0f) {
+              const BakePixel &own = pixel_at(x, y);
+              for (const float step : {0.15f, 0.3f, 0.45f, 0.65f, 0.85f}) {
+                const float2 uv = uv_at(own, outwards * (step / outmost));
+                if (usable(own, uv)) {
+                  moved[y].append({index, own.primitive_id, uv});
+                  found = true;
+                  break;
+                }
+              }
+            }
+            hidden[index] = !found;
           }
         }
       });
+      for (const Vector<Moved> &row : moved) {
+        for (const Moved &place : row) {
+          BakePixel &pixel = pixels[place.index];
+          pixel.primitive_id = place.primitive_id;
+          copy_v2_v2(pixel.uv, place.uv);
+          pixel.du_dx = pixel.du_dy = pixel.dv_dx = pixel.dv_dy = 0.0f;
+        }
+      }
     }
   });
   return hidden;
@@ -1276,27 +1654,130 @@ static void replace_hidden_texels(ImBuf &ibuf,
 }
 
 /**
+ * Grow the charts into the gaps between them, as mirror images of themselves. Repeating their
+ * outermost texels draws the noise of those out into streaks, which the denoiser takes for detail.
+ */
+static void mirror_margins(ImBuf &ibuf,
+                           const Span<char> mask,
+                           const Span<Chart> charts,
+                           const float density,
+                           const int pad,
+                           const int margin)
+{
+  const int size = ibuf.x;
+  float *px = ibuf.float_data_for_write();
+  const auto index = [&](const int2 &p) { return int64_t(p.y) * size + p.x; };
+
+  Array<int> chart_of(int64_t(size) * size, -1);
+  threading::parallel_for(charts.index_range(), 32, [&](const IndexRange range) {
+    for (const int c : range) {
+      const int2 begin = math::max(charts[c].pos, int2(0));
+      const int2 end = math::min(charts[c].pos + chart_cells(charts[c], density, pad), int2(size));
+      for (int y = begin.y; y < end.y; y++) {
+        for (int x = begin.x; x < end.x; x++) {
+          if (mask[index({x, y})]) {
+            chart_of[index({x, y})] = c;
+          }
+        }
+      }
+    }
+  });
+
+  /* The way to the nearest texel of a chart, passed on from neighbor to neighbor. */
+  constexpr int far = 10000;
+  Array<int2> way(chart_of.size());
+  for (const int64_t i : way.index_range()) {
+    way[i] = chart_of[i] >= 0 ? int2(0) : int2(far);
+  }
+  const auto pass_on = [&](const int2 &p, const int2 &step) {
+    const int2 from = p + step;
+    if (from.x < 0 || from.y < 0 || from.x >= size || from.y >= size) {
+      return;
+    }
+    const int2 other = way[index(from)];
+    int2 &here = way[index(p)];
+    if (other.x == far) {
+      return;
+    }
+    const int2 longer = other + step;
+    if (here.x == far || math::length_squared(float2(longer)) < math::length_squared(float2(here)))
+    {
+      here = longer;
+    }
+  };
+  for (int y = 0; y < size; y++) {
+    for (int x = 0; x < size; x++) {
+      for (const int2 &step : {int2(-1, 0), int2(0, -1), int2(-1, -1), int2(1, -1)}) {
+        pass_on({x, y}, step);
+      }
+    }
+    for (int x = size - 1; x >= 0; x--) {
+      pass_on({x, y}, {1, 0});
+    }
+  }
+  for (int y = size - 1; y >= 0; y--) {
+    for (int x = size - 1; x >= 0; x--) {
+      for (const int2 &step : {int2(1, 0), int2(0, 1), int2(1, 1), int2(-1, 1)}) {
+        pass_on({x, y}, step);
+      }
+    }
+    for (int x = 0; x < size; x++) {
+      pass_on({x, y}, {-1, 0});
+    }
+  }
+
+  threading::parallel_for(IndexRange(size), 32, [&](const IndexRange rows) {
+    for (const int y : rows) {
+      for (int x = 0; x < size; x++) {
+        const int2 to = way[index({x, y})];
+        if (to == int2(0) || to.x == far) {
+          continue;
+        }
+        const float distance = math::length(float2(to));
+        if (distance > float(margin)) {
+          continue;
+        }
+        const int2 edge = int2(x, y) + to;
+        const int chart = chart_of[index(edge)];
+        /* As far in as it is out, or as far as a narrow chart goes. */
+        int2 source = edge;
+        for (float depth = distance; depth > 0.5f; depth -= 1.0f) {
+          const float2 in = float2(to) * (depth / distance);
+          const int2 p = edge + int2(int(std::lround(in.x)), int(std::lround(in.y)));
+          if (p.x >= 0 && p.y >= 0 && p.x < size && p.y < size && chart_of[index(p)] == chart) {
+            source = p;
+            break;
+          }
+        }
+        copy_v3_v3(px + index({x, y}) * 4, px + index(source) * 4);
+      }
+    }
+  });
+}
+
+/**
  * Smooth the noise in narrow charts (door rails, trims, shelf edges). They are only a few texels
  * wide, so the denoiser takes their noise for detail. Each is averaged within itself; steps much
- * stronger than noise, such as shadow edges, stay.
+ * stronger than noise, such as shadow edges, stay. Narrow is what shows: of the side of a cabinet
+ * next to a wall that may be a strip of two texels.
  */
 static void smooth_narrow_charts(ImBuf &ibuf,
                                  const Span<char> mask,
+                                 const Span<bool> hidden,
                                  const Span<Chart> charts,
                                  const float density,
                                  const int pad)
 {
-  constexpr int narrow = 56, reach_long = 24, reach_short = 8;
+  constexpr int narrow = 56, narrow_part = 24, very_narrow = 4;
   const int size = ibuf.x;
   float *px = ibuf.float_data_for_write();
   threading::parallel_for(charts.index_range(), 16, [&](const IndexRange range) {
     Vector<float3> color;
     Vector<float> level, guide;
+    Vector<int2> run;
     for (const int c : range) {
       const int2 cells = chart_cells(charts[c], density, pad);
-      if (std::min(cells.x, cells.y) - 2 * pad > narrow) {
-        continue;
-      }
+      const int limit = std::min(cells.x, cells.y) - 2 * pad > narrow ? narrow_part : narrow;
       const int2 begin = math::max(charts[c].pos, int2(0));
       const int2 end = math::min(charts[c].pos + cells, int2(size));
       const int2 extent = end - begin;
@@ -1312,22 +1793,50 @@ static void smooth_narrow_charts(ImBuf &ibuf,
           color[int64_t(y) * extent.x + x] = value;
           /* Below zero: not part of the chart. */
           level[int64_t(y) * extent.x + x] =
-              mask[at] ? std::log2(1.0f + 1e4f * math::reduce_add(math::max(value, float3(0.0f)))) :
+              mask[at] && (hidden.is_empty() || !hidden[at]) ?
+                         std::log2(1.0f + 1e4f * math::reduce_add(math::max(value, float3(0.0f)))) :
                          -1.0f;
         }
       }
+      /* How far the surface goes on from each texel, in rows and in columns. */
+      run.reinitialize(color.size());
+      run.fill(int2(0));
+      for (const int axis : IndexRange(2)) {
+        const int along = extent[axis], across = extent[1 - axis];
+        const int64_t step = axis == 0 ? 1 : extent.x, next = axis == 0 ? extent.x : 1;
+        for (int line = 0; line < across; line++) {
+          for (int from = 0; from < along;) {
+            int to = from;
+            while (to < along && level[line * next + to * step] >= 0.0f) {
+              to++;
+            }
+            for (int k = from; k < to; k++) {
+              run[line * next + k * step][axis] = to - from;
+            }
+            from = to + 1;
+          }
+        }
+      }
+      const auto is_narrow = [&](const int64_t at) {
+        return level[at] >= 0.0f && std::min(run[at].x, run[at].y) <= limit;
+      };
       /* Steps are judged on the median around: single texels are all noise, and an average would
        * let sunlight outside a wall spread into the room. */
       guide = level;
       for (int y = 0; y < extent.y; y++) {
         for (int x = 0; x < extent.x; x++) {
-          if (level[int64_t(y) * extent.x + x] < 0.0f) {
+          const int64_t at = int64_t(y) * extent.x + x;
+          if (level[at] < 0.0f) {
             continue;
           }
-          float around[49];
+          const bool thin = std::min(run[at].x, run[at].y) <= very_narrow;
+          const int around_x = thin && run[at].x >= run[at].y ? 12 : 3;
+          const int around_y = thin && run[at].x < run[at].y ? 12 : 3;
+          float around[25 * 7];
           int num = 0;
-          for (int v = std::max(y - 3, 0); v <= std::min(y + 3, extent.y - 1); v++) {
-            for (int u = std::max(x - 3, 0); u <= std::min(x + 3, extent.x - 1); u++) {
+          for (int v = std::max(y - around_y, 0); v <= std::min(y + around_y, extent.y - 1); v++) {
+            for (int u = std::max(x - around_x, 0); u <= std::min(x + around_x, extent.x - 1); u++)
+            {
               const int64_t other = int64_t(v) * extent.x + u;
               if (level[other] >= 0.0f) {
                 around[num++] = level[other];
@@ -1338,14 +1847,16 @@ static void smooth_narrow_charts(ImBuf &ibuf,
           guide[int64_t(y) * extent.x + x] = around[num / 2];
         }
       }
-      const int reach_x = extent.x >= extent.y ? reach_long : reach_short;
-      const int reach_y = extent.x >= extent.y ? reach_short : reach_long;
       for (int y = 0; y < extent.y; y++) {
         for (int x = 0; x < extent.x; x++) {
-          const float here = guide[int64_t(y) * extent.x + x];
-          if (here < 0.0f) {
+          const int64_t at = int64_t(y) * extent.x + x;
+          if (!is_narrow(at)) {
             continue;
           }
+          const float here = guide[at];
+          const int reach_long = std::min(run[at].x, run[at].y) <= very_narrow ? 48 : 24;
+          const int reach_x = run[at].x >= run[at].y ? reach_long : 8;
+          const int reach_y = run[at].x >= run[at].y ? 8 : reach_long;
           float3 sum(0.0f);
           float weights = 0.0f;
           for (int v = std::max(y - reach_y, 0); v <= std::min(y + reach_y, extent.y - 1); v++) {
@@ -1386,6 +1897,8 @@ bool bake_lightmap(Main *bmain,
   Vector<Source> sources, panes;
   Vector<const Object *> props;
   Vector<ProbePoint> probe_points_all;
+  Vector<DenseObject> dense_objects;
+  Map<const Mesh *, int> mesh_users;
   DEGObjectIterSettings settings{};
   settings.depsgraph = depsgraph;
   settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY | DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET |
@@ -1403,6 +1916,7 @@ bool bake_lightmap(Main *bmain,
     if (mesh == nullptr || mesh->faces_num == 0 || r_lightmap.corner_uvs.contains(ob)) {
       continue;
     }
+    mesh_users.lookup_or_add(mesh, 0)++;
     /* The rest gets the light around it measured instead. */
     const auto add_prop = [&]() {
       const int64_t before = probe_points_all.size();
@@ -1424,29 +1938,46 @@ bool bake_lightmap(Main *bmain,
     src.mesh = mesh;
     src.matrix = ob_eval->object_to_world();
     const int mat_count = std::max(BKE_object_material_count_eval(ob_eval), 1);
-    bool see_through = false;
+    bool any_see_through = false;
     for (int i = 0; i < mat_count; i++) {
       Material *ma = BKE_object_material_get_eval(ob_eval, short(i + 1));
       src.materials.append(ma ? DEG_get_original(ma) : nullptr);
-      see_through |= is_see_through(ma);
+      src.see_through.append(is_see_through(ma));
+      any_see_through |= src.see_through.last();
     }
     src.positions.reinitialize(mesh->verts_num);
     const Span<float3> local = mesh->vert_positions();
     for (const int v : local.index_range()) {
       src.positions[v] = math::transform_point(src.matrix, local[v]);
     }
-    if (see_through) {
-      add_prop();
-      panes.append(std::move(src));
-      continue;
+    /* Window frames often come with their glass: the solid part decides. */
+    const VArraySpan<int> face_material = *mesh->attributes().lookup_or_default<int>(
+        "material_index", bke::AttrDomain::Face, 0);
+    double area = 0.0, tris = 0.0, cut_out_area = 0.0, coarse_area = 0.0;
+    Array<bool> cut_outs(mat_count);
+    for (const int i : cut_outs.index_range()) {
+      cut_outs[i] = has_cut_outs(src.materials[i]);
     }
-    double area = 0.0;
     const OffsetIndices faces = mesh->faces();
     const Span<int> corner_verts = mesh->corner_verts();
     for (const int f : faces.index_range()) {
-      area += bke::mesh::face_area_calc(src.positions, corner_verts.slice(faces[f]));
+      const int slot = std::clamp(face_material[f], 0, mat_count - 1);
+      if (!src.see_through[slot]) {
+        const float face_area = bke::mesh::face_area_calc(src.positions,
+                                                          corner_verts.slice(faces[f]));
+        area += face_area;
+        cut_out_area += cut_outs[slot] ? face_area : 0.0f;
+        const Span<int> verts = corner_verts.slice(faces[f]);
+        float longest = 0.0f;
+        for (const int i : verts.index_range()) {
+          longest = std::max(longest,
+                             math::distance(src.positions[verts[i]],
+                                            src.positions[verts[(i + 1) % verts.size()]]));
+        }
+        coarse_area += longest > 0.05f ? face_area : 0.0f;
+        tris += double(faces[f].size() - 2);
+      }
     }
-    const double tris = double(mesh->corner_tris().size());
     /* Long trims (cornices, shelves, skirting) are baked even when they have little surface: one
      * average can't describe them, least of all when their ends go through a wall. */
     float3 min(FLT_MAX), max(-FLT_MAX);
@@ -1454,8 +1985,22 @@ bool bake_lightmap(Main *bmain,
       math::min_max(co, min, max);
     }
     const bool is_long = math::reduce_max(max - min) > 0.75f && area > 0.1;
-    if ((area < params.lightmap_min_area && !is_long) || tris / std::max(area, 1e-6) > 5000.0) {
+    /* Cabinet doors have fine details on large flat faces. Those are too coarse to hold the light
+     * on their vertices, so more triangles are fine for the atlas, as long as that doesn't take too
+     * many charts. */
+    const bool is_coarse = coarse_area > area * 0.5;
+    const double max_density = is_coarse && tris < 40000.0 ? 10000.0 : 5000.0;
+    if ((area < params.lightmap_min_area && !is_long) || tris / std::max(area, 1e-6) > max_density)
+    {
       add_prop();
+      if (area > 0.15 && math::reduce_max(max - min) > 0.35f && cut_out_area < area * 0.5 &&
+          !fur.contains(ob))
+      {
+        dense_objects.append({ob, mesh, src.matrix, src.positions, area});
+      }
+      if (any_see_through) {
+        panes.append(std::move(src));
+      }
       continue;
     }
     sources.append(std::move(src));
@@ -1463,19 +2008,55 @@ bool bake_lightmap(Main *bmain,
   }
   DEG_OBJECT_ITER_END;
 
+  /* Copies share one mesh, which has room for the light of one of them only. */
+  dense_objects.remove_if(
+      [&](const DenseObject &dense) { return mesh_users.lookup(dense.mesh) > 1; });
+  const int first_surface_point = int(probe_points_all.size());
+  double dense_area = 0.0;
+  for (const DenseObject &dense : dense_objects) {
+    dense_area += dense.area;
+  }
+  constexpr double max_surface_points = 400000.0;
+  const float point_spacing = std::max(0.01f, float(std::sqrt(dense_area / max_surface_points)));
+  for (const DenseObject &dense : dense_objects) {
+    SurfaceLight &light = r_lightmap.surface_light.lookup_or_add_default(dense.object);
+    light.spacing = point_spacing;
+    find_surface_points(dense, point_spacing, light);
+    for (const int64_t i : light.positions.index_range()) {
+      probe_points_all.append({light.positions[i], light.normals[i]});
+    }
+  }
+  CLOG_DEBUG(&LOG,
+             "Light on %d detailed objects: %d points, %.1f mm apart",
+             int(dense_objects.size()),
+             int(probe_points_all.size()) - first_surface_point,
+             point_spacing * 1000.0f);
+
   if (sources.is_empty()) {
+    r_lightmap.surface_light.clear();
     BKE_report(params.reports, RPT_WARNING, "Web Export: no surfaces large enough to bake light");
     r_lightmap.corner_uvs.clear();
     return false;
   }
 
   /* Atlas. Two texels of padding per side at 4096, so filtering and denoising stay inside. */
-  Array<Array<bool>> seen;
+  Array<Array<bool>> seen, in_sight;
   Sight sight;
   if (scene->camera) {
     const Object *camera = DEG_get_evaluated(depsgraph, scene->camera);
     sight.init(sources, panes, camera->object_to_world().location());
-    seen = find_seen_faces(sources, sight);
+    seen = find_seen_faces(sources, sight, in_sight);
+    /* Glass gets no baked light, so few texels do. */
+    for (const int s : sources.index_range()) {
+      const Source &src = sources[s];
+      const VArraySpan<int> face_material = *src.mesh->attributes().lookup_or_default<int>(
+          "material_index", bke::AttrDomain::Face, 0);
+      for (const int f : seen[s].index_range()) {
+        if (src.see_through[std::clamp(face_material[f], 0, int(src.see_through.size()) - 1)]) {
+          seen[s][f] = false;
+        }
+      }
+    }
   }
   panes.clear();
   CLOG_DEBUG(&LOG, "Lightmap: visible faces found in %.1fs", BLI_time_now_seconds() - t_start);
@@ -1484,10 +2065,11 @@ bool bake_lightmap(Main *bmain,
     Source &src = sources[s];
     const int before = int(charts.size());
     if (seen.is_empty()) {
-      make_charts(src, Array<bool>(src.mesh->faces_num, true), charts);
+      const Array<bool> all(src.mesh->faces_num, true);
+      make_charts(src, all, all, charts);
     }
     else {
-      make_charts(src, seen[s], charts);
+      make_charts(src, seen[s], in_sight[s], charts);
     }
     double box = 0.0;
     for (const int c : IndexRange(before, int(charts.size()) - before)) {
@@ -1536,6 +2118,10 @@ bool bake_lightmap(Main *bmain,
     materials.append(nullptr);
     return int(materials.size()) - 1;
   });
+  MetalFreeMaterials metal_free(bmain);
+  for (Material *&ma : materials) {
+    ma = metal_free.get(ma);
+  }
   Mesh *joined = join_sources(
       sources, atlas_uvs, materials, material_slot, probe_points_all, probe_material);
   Mesh *mesh = BKE_mesh_add(bmain, "Web Export Lightmap");
@@ -1743,12 +2329,11 @@ bool bake_lightmap(Main *bmain,
       }
       CLOG_INFO(&LOG, "Lightmap: %d of %d charts got no texel", empty, int(charts.size()));
     }
+    smooth_narrow_charts(*ibuf, mask, hidden, charts, density, pad);
     if (sight.is_valid()) {
       replace_hidden_texels(*ibuf, hidden, mask, charts, density, pad);
     }
-    smooth_narrow_charts(*ibuf, mask, charts, density, pad);
-    const float uv_offset[2] = {0.0f, 0.0f};
-    RE_bake_margin(ibuf, mask.data(), pad * 8, R_BAKE_EXTEND, bake_mesh, "LightUV", uv_offset);
+    mirror_margins(*ibuf, mask, charts, density, pad, pad * 8);
     const double t_denoise = BLI_time_now_seconds();
     denoise(*ibuf);
     denoise_seconds += BLI_time_now_seconds() - t_denoise;
@@ -1768,15 +2353,30 @@ bool bake_lightmap(Main *bmain,
                  int(std::count(hidden.begin(), hidden.end(), true)),
                  BLI_time_now_seconds() - t_hidden);
     }
+    /* Not earlier: what is in sight is judged right at the rims. */
+    keep_off_edges(*bake_mesh, pixels);
     ImBuf *glow = bake_layer(-1);
     ok = glow != nullptr;
     const bool any_sun = std::any_of(lamps.begin(), lamps.end(), is_sun);
+    /* A wide sun's shadows are too soft for the page's own, but not for the points on detailed
+     * objects. */
+    r_lightmap.surface_has_suns = !dense_objects.is_empty() && any_sun &&
+                                  std::all_of(lamps.begin(), lamps.end(), [&](const Lamp &lamp) {
+                                    return !is_sun(lamp) ||
+                                           reinterpret_cast<const Light *>(lamp.object->data)
+                                                   ->sun_angle >= DEG2RADF(1.0f);
+                                  });
     Array<float3> glow_all, glow_indirect;
     if (ok) {
       glow_all = bake_probes(-1, Lit::All, all_light);
       if (any_sun) {
         glow_indirect = bake_probes(-1, Lit::All, R_BAKE_PASS_FILTER_INDIRECT);
       }
+    }
+    for (const DenseObject &dense : dense_objects) {
+      SurfaceLight &surface = r_lightmap.surface_light.lookup(dense.object);
+      surface.values = Array<float3>(light_groups.groups.size() * surface.positions.size(),
+                                     float3(0.0f));
     }
     for (const Object *ob : props) {
       r_lightmap.prop_light.add(
@@ -1842,6 +2442,22 @@ bool bake_lightmap(Main *bmain,
             .slice(g * 4, 4)
             .copy_from(fit_probe(points, values));
       }
+      if (suns && r_lightmap.surface_has_suns) {
+        add(bake_probes(g, Lit::Suns, R_BAKE_PASS_FILTER_DIRECT), 1.0f);
+        add(glow_all, -1.0f);
+        add(glow_indirect, 1.0f);
+        for (float3 &value : light) {
+          value = math::max(value, float3(0.0f));
+        }
+      }
+      int64_t from = first_surface_point;
+      for (const DenseObject &dense : dense_objects) {
+        SurfaceLight &surface = r_lightmap.surface_light.lookup(dense.object);
+        const int64_t num = surface.positions.size();
+        surface.values.as_mutable_span().slice(g * num, num).copy_from(
+            light.as_span().slice(from, num));
+        from += num;
+      }
     }
     if (glow) {
       IMB_freeImBuf(glow);
@@ -1853,6 +2469,7 @@ bool bake_lightmap(Main *bmain,
   DEG_graph_free(bake_graph);
   BKE_id_delete(bmain, bake_ob);
   BKE_id_delete(bmain, mesh);
+  metal_free.free();
   DEG_relations_tag_update(bmain);
   if (has_samples) {
     rna_int(scene_ptr, "cycles.samples", nullptr, &samples);
@@ -1865,6 +2482,10 @@ bool bake_lightmap(Main *bmain,
   if (!ok || !probes_ok) {
     /* The page estimates it from the baked surfaces then. */
     r_lightmap.prop_light.clear();
+    r_lightmap.surface_light.clear();
+  }
+  for (SurfaceLight &surface : r_lightmap.surface_light.values()) {
+    limit_outliers(surface);
   }
   if (ok && !probes_ok) {
     BKE_report(params.reports, RPT_WARNING, "Web Export: measuring the light on props failed");

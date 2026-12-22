@@ -1310,6 +1310,51 @@ static bool is_bsdf(const bNode &node, const bool principled_only)
                                    SH_NODE_EMISSION);
 }
 
+/** The value of a socket when it is the same all over, through groups and switched-off mixes. */
+static std::optional<float> constant_value(const bNodeSocket *socket,
+                                           Vector<const bNode *> path,
+                                           const int depth = 0)
+{
+  while (const bNodeLink *link = feeding_link(socket)) {
+    const bNode *node = link->fromnode;
+    if (depth > 16) {
+      return std::nullopt;
+    }
+    if (node->type_legacy == NODE_GROUP_INPUT && !path.is_empty()) {
+      socket = socket_by_identifier(path.pop_last()->inputs, link->fromsock->identifier);
+      continue;
+    }
+    if (ELEM(node->type_legacy, SH_NODE_MIX, SH_NODE_MIX_RGB_LEGACY)) {
+      /* Only the inputs of the node's own data type count. */
+      Vector<const bNodeSocket *> inputs;
+      for (const bNodeSocket &in : node->inputs) {
+        if (!(in.flag & SOCK_UNAVAIL)) {
+          inputs.append(&in);
+        }
+      }
+      if (inputs.size() != 3) {
+        return std::nullopt;
+      }
+      const std::optional<float> factor = constant_value(inputs[0], path, depth + 1);
+      if (factor && *factor <= 0.0f) {
+        return constant_value(inputs[1], path, depth + 1);
+      }
+    }
+    return std::nullopt;
+  }
+  if (socket == nullptr) {
+    return std::nullopt;
+  }
+  if (socket->type == SOCK_FLOAT) {
+    return socket->default_value_typed<bNodeSocketValueFloat>()->value;
+  }
+  if (socket->type == SOCK_RGBA) {
+    const float *color = socket->default_value_typed<bNodeSocketValueRGBA>()->value;
+    return (color[0] + color[1] + color[2]) / 3.0f;
+  }
+  return std::nullopt;
+}
+
 static const bNode *find_bsdf(const bNodeSocket *socket,
                               Vector<const bNode *> &path,
                               const bool principled_only,
@@ -1355,6 +1400,11 @@ static const bNode *find_bsdf(const bNodeSocket *socket,
     }
     if (node->type_legacy == SH_NODE_MIX_SHADER) {
       std::reverse(shaders.begin(), shaders.end());
+      /* Layers that are switched off (no dust, no dirt) don't show at all. */
+      const std::optional<float> factor = constant_value(input_at(*node, 0), path);
+      if (factor && shaders.size() == 2 && (*factor <= 0.0f || *factor >= 1.0f)) {
+        shaders.remove(*factor <= 0.0f ? 0 : 1);
+      }
     }
     for (const bNodeSocket *in : shaders) {
       const int64_t size = path.size();
