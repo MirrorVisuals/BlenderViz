@@ -5996,7 +5996,8 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
                            "Loop",
                            "The clouds and the aurora come back to where they were after Loop "
                            "Length frames: frame 1 and the frame after the loop are the same");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  /* Skies from older files have no loop length yet. */
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeTexSky_clouds_update");
 
   prop = RNA_def_property(srna, "loop_frames", PROP_INT, PROP_NONE);
   RNA_def_property_range(prop, 2, 1000000);
@@ -6040,7 +6041,7 @@ static void def_sh_tex_sky(BlenderRNA *brna, StructRNA *srna)
   prop = RNA_def_property(srna, "use_night", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "use_night", 1);
   RNA_def_property_ui_text(
-      prop, "Night Sky", "Stars, the Milky Way, the moon and the aurora (Cycles)");
+      prop, "Night Sky", "Stars, the Milky Way, the moon and the aurora");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeTexSky_clouds_update");
 
   prop = RNA_def_property(srna, "use_night_sun_down", PROP_BOOLEAN, PROP_NONE);

@@ -31,6 +31,8 @@
 #include "DNA_image_types.h"
 #include "DNA_node_types.h"
 
+#include "GPU_capabilities.hh"
+
 #include "IMB_colormanagement.hh"
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
@@ -92,7 +94,12 @@ static gpu::Texture *sky_map_create(const char *name, const std::string &path, c
   if (ibuf) {
     IMB_freeImBuf(ibuf);
   }
-  for (int step = 0; step < shrink && size.x >= 2 && size.y >= 2; step++) {
+  /* Also as often as the graphics card needs: not all take the full 16K map. */
+  const int max_size = GPU_max_texture_size();
+  for (int step = 0; (step < shrink || std::max(size.x, size.y) > max_size) && size.x >= 2 &&
+                     size.y >= 2;
+       step++)
+  {
     const int2 half = size / 2;
     Array<float4> smaller(int64_t(half.x) * half.y);
     threading::parallel_for(IndexRange(half.y), 64, [&](const IndexRange rows) {
