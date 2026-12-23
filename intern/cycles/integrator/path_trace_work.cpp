@@ -50,6 +50,12 @@ PathTraceWork::PathTraceWork(Device *device,
 
 PathTraceWork::~PathTraceWork() = default;
 
+bool PathTraceWork::is_stop_requested() const
+{
+  return use_stop_requested && stop_requested_cb &&
+         device_scene_->data.film.pass_sample_count != PASS_UNUSED && stop_requested_cb();
+}
+
 RenderBuffers *PathTraceWork::get_render_buffers()
 {
   return buffers_.get();

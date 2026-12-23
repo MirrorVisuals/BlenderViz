@@ -136,6 +136,10 @@ class PathTrace {
    */
   void cancel();
 
+  /* Check this while sampling, to stop early with valid render buffers (see
+   * #PathTraceWork::is_stop_requested). */
+  void set_stop_requested_cb(const std::function<bool()> &stop_requested_cb);
+
   /* Copy an entire render buffer to/from the path trace. */
 
   /* Copy happens via CPU side buffer: data will be copied from every device of the path trace, and

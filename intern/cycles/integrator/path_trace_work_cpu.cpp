@@ -84,7 +84,7 @@ void PathTraceWorkCPU::render_samples(RenderStatistics &statistics,
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
   local_arena.execute([&]() {
     parallel_for(int64_t(0), total_pixels_num, [&](int64_t work_index) {
-      if (is_cancel_requested()) {
+      if (is_cancel_requested() || is_stop_requested()) {
         return;
       }
 
@@ -138,7 +138,7 @@ void PathTraceWorkCPU::render_samples_full_pipeline(ThreadKernelGlobalsCPU *kern
   fast_timer render_timer;
 
   for (int sample = 0; sample < samples_num; ++sample) {
-    if (is_cancel_requested()) {
+    if (is_cancel_requested() || (sample > 0 && is_stop_requested())) {
       break;
     }
 

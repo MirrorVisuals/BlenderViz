@@ -68,6 +68,7 @@ bool BlenderOutputDriver::update_render_tile(const Tile &tile)
    * the region. */
   if (RE_engine_use_result_display(&b_engine_)) {
     write_render_tile(tile);
+    RE_engine_tag_display_ready(&b_engine_);
     return true;
   }
 
@@ -106,13 +107,11 @@ void BlenderOutputDriver::write_render_tile(const Tile &tile)
 
   blender::RenderLayer *b_rlay = b_rr->layers.first();
 
-  vector<float> pixels(static_cast<size_t>(tile.size.x) * tile.size.y * 4);
-
   /* Combined as rendered, for the light groups: Light Mix changes them on their own, and their
    * ghosts have to follow. */
   vector<float> guide;
   if (combined_post && tile.size == tile.full_size) {
-    guide.resize(pixels.size());
+    guide.resize(static_cast<size_t>(tile.size.x) * tile.size.y * 4);
     if (!tile.get_pass_pixels("Combined", 4, guide.data())) {
       guide.clear();
     }
@@ -120,18 +119,21 @@ void BlenderOutputDriver::write_render_tile(const Tile &tile)
 
   /* Copy each pass. */
   for (blender::RenderPass &b_pass : b_rlay->passes) {
-    if (!tile.get_pass_pixels(b_pass.name, b_pass.channels, pixels.data())) {
-      memset(pixels.data(), 0, pixels.size() * sizeof(float));
+    if (b_pass.ibuf == nullptr || b_pass.ibuf->float_data() == nullptr) {
+      continue;
+    }
+    /* Straight into the pass, without a copy in between. */
+    float *rect = b_pass.ibuf->float_data_for_write();
+    if (!tile.get_pass_pixels(b_pass.name, b_pass.channels, rect)) {
+      memset(rect,
+             0,
+             sizeof(float) * size_t(b_pass.rectx) * size_t(b_pass.recty) *
+                 size_t(b_pass.channels));
     }
     else if (!guide.empty() &&
              (strcmp(b_pass.name, "Combined") == 0 || strncmp(b_pass.name, "Combined_", 9) == 0))
     {
-      combined_post(tile, pixels.data(), b_pass.channels, guide.data());
-    }
-    if (b_pass.ibuf && b_pass.ibuf->float_data()) {
-      float *rect = b_pass.ibuf->float_data_for_write();
-      const size_t size_in_bytes = sizeof(float) * b_pass.rectx * b_pass.recty * b_pass.channels;
-      memcpy(rect, pixels.data(), size_in_bytes);
+      combined_post(tile, rect, b_pass.channels, guide.data());
     }
   }
 

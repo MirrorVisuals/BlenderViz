@@ -131,6 +131,10 @@ class Session {
    * transferring the information when it needs to re-create session during rendering. */
   std::function<void(string_view)> full_buffer_written_cb;
 
+  /* Background render only: whether it is paused. Called between works, and repeatedly while it
+   * is paused. */
+  std::function<bool()> background_pause_cb;
+
   explicit Session(const SessionParams &params, const SceneParams &scene_params);
   ~Session();
 
@@ -211,6 +215,9 @@ class Session {
    *
    * The `render_work` is the work which was scheduled by the render scheduler right before
    * checking the pause. */
+  /* Wait while a background render is paused. */
+  void run_background_pause();
+
   bool run_wait_for_work(const RenderWork &render_work);
 
   void run_main_render_loop();

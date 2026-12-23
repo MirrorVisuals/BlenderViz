@@ -51,6 +51,12 @@ void render_result_passes_allocated_ensure(struct RenderResult *rr);
 bool render_result_is_kept_uncropped(const struct Render *re);
 
 /**
+ * Scale the Combined passes of a result to another size, the other passes are cleared: to keep
+ * showing the previous render when the resolution of an interactive render changes.
+ */
+void render_result_scale_combined(struct RenderResult *rr, int rectx, int recty);
+
+/**
  * From `imbuf`, if a handle was returned and
  * it's not a single-layer multi-view we convert this to render result.
  */

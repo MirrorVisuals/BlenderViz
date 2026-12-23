@@ -473,6 +473,9 @@ void PathTrace::path_trace(RenderWork &render_work)
       return;
     }
 
+    path_trace_work->use_stop_requested = render_work.path_trace.start_sample >
+                                          render_work.path_trace.sample_offset;
+
     PathTraceWork::RenderStatistics statistics;
     path_trace_work->render_samples(statistics,
                                     render_work.path_trace.start_sample,
@@ -1010,6 +1013,13 @@ void PathTrace::finalize_full_buffer_on_disk(const RenderWork &render_work)
   /* NOTE: The rest of full-frame post-processing (such as full-frame denoising) will be done after
    * all scenes and layers are rendered by the Session (which happens after freeing Session memory,
    * so that we never hold scene and full-frame buffer in memory at the same time). */
+}
+
+void PathTrace::set_stop_requested_cb(const std::function<bool()> &stop_requested_cb)
+{
+  for (auto &&path_trace_work : path_trace_works_) {
+    path_trace_work->stop_requested_cb = stop_requested_cb;
+  }
 }
 
 void PathTrace::cancel()

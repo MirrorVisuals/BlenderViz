@@ -889,7 +889,11 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
   }
 
   /* handle UI stuff */
-  WM_cursor_wait(true);
+  /* Not for an interactive render, the cursor would flicker with every change. */
+  const bool use_wait_cursor = !RE_render_keep_result_get();
+  if (use_wait_cursor) {
+    WM_cursor_wait(true);
+  }
 
   /* Flush sculpt and editmode changes. */
   ED_editors_flush_edits(bmain);
@@ -1008,7 +1012,9 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
 
   WM_jobs_start(CTX_wm_manager(C), wm_job);
 
-  WM_cursor_wait(false);
+  if (use_wait_cursor) {
+    WM_cursor_wait(false);
+  }
   WM_event_add_notifier(C, NC_SCENE | ND_RENDER_RESULT, scene);
 
   /* we set G.is_rendering here already instead of only in the job, this ensure

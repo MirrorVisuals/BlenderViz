@@ -78,6 +78,8 @@ class BlenderSession {
   void draw(blender::bScreen &b_screen, blender::SpaceImage &space_image);
   void view_draw(const int w, const int h);
   void view_pause(const bool pause);
+  /* Pass changes of the Light Mix on to the render in progress. */
+  void update_light_mix();
   void tag_redraw();
   void tag_update();
   void get_status(string &status, string &substatus);

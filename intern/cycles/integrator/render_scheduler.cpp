@@ -763,6 +763,11 @@ string RenderScheduler::full_report() const
   return result;
 }
 
+void RenderScheduler::request_fast_display_updates()
+{
+  fast_display_updates_until_ = time_dt() + 2.0;
+}
+
 double RenderScheduler::guess_display_update_interval_in_seconds() const
 {
   return guess_display_update_interval_in_seconds_for_num_samples(state_.num_rendered_samples);
@@ -807,6 +812,10 @@ double RenderScheduler::guess_display_update_interval_in_seconds_for_num_samples
     return 30.0;
   }
 
+  if (time_dt() < fast_display_updates_until_) {
+    return 0.1;
+  }
+
   if (background_ && !background_interactive_) {
     if (num_rendered_samples < 32) {
       return 1.0;
@@ -825,7 +834,8 @@ double RenderScheduler::guess_display_update_interval_in_seconds_for_num_samples
   if (render_time < 2) {
     return 0.25;
   }
-  if (render_time < 4) {
+  if (render_time < 4 || background_interactive_) {
+    /* An interactive render is stopped and changed at any time, so no long works. */
     return 0.5;
   }
   if (render_time < 8 || num_rendered_samples < 32) {

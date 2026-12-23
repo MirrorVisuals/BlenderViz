@@ -104,7 +104,8 @@ class BlenderSync {
                                       blender::Main &b_data,
                                       blender::Scene &b_scene,
                                       const bool background,
-                                      const bool use_developer_ui);
+                                      const bool use_developer_ui,
+                                      const bool background_interactive);
   static SessionParams get_session_params(blender::RenderEngine &b_engine,
                                           blender::UserDef &b_preferences,
                                           blender::Scene &b_scene,

@@ -7,6 +7,7 @@
 #include "DEG_depsgraph_query.hh"
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
+#include "RE_pipeline.h"
 #include "RNA_prototypes.hh"
 
 #include "device/device.h"
@@ -120,7 +121,12 @@ void BlenderSession::create_session()
   const SessionParams session_params = BlenderSync::get_session_params(
       b_engine, b_userpref, *b_scene, background, pixelsize);
   const SceneParams scene_params = BlenderSync::get_scene_params(
-      b_userpref, *b_data, *b_scene, background, use_developer_ui);
+      b_userpref,
+      *b_data,
+      *b_scene,
+      background,
+      use_developer_ui,
+      session_params.background_interactive);
 
   /* reset status/progress */
   last_status = "";
@@ -206,7 +212,12 @@ void BlenderSession::reset_session(blender::Main &b_data, blender::Depsgraph &b_
   const SessionParams session_params = BlenderSync::get_session_params(
       b_engine, b_userpref, *b_scene, background, pixelsize);
   const SceneParams scene_params = BlenderSync::get_scene_params(
-      b_userpref, b_data, *b_scene, background, use_developer_ui);
+      b_userpref,
+      b_data,
+      *b_scene,
+      background,
+      use_developer_ui,
+      session_params.background_interactive);
 
   if (scene->params.modified(scene_params) || session->params.modified(session_params) ||
       (this->b_render->mode & blender::R_PERSISTENT_DATA) == 0)
@@ -374,6 +385,15 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
   }
 
   session->full_buffer_written_cb = [&](string_view filename) { full_buffer_written(filename); };
+  if ((b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0) {
+    session->background_pause_cb = [this] {
+      if (!blender::RE_render_pause_get()) {
+        return false;
+      }
+      update_light_mix();
+      return true;
+    };
+  }
 
   blender::ViewLayer &b_view_layer = *DEG_get_evaluated_view_layer(b_depsgraph);
 
@@ -533,6 +553,7 @@ void BlenderSession::render_frame_finish()
   /* Clear output driver. */
   session->set_output_driver(nullptr);
   session->full_buffer_written_cb = nullptr;
+  session->background_pause_cb = nullptr;
 
   /* The display driver is the source of drawing context for both drawing and possible graphics
    * interoperability objects in the path trace. Once the frame is finished the OpenGL context
@@ -806,7 +827,12 @@ void BlenderSession::synchronize(blender::Depsgraph &b_depsgraph_)
   const SessionParams session_params = BlenderSync::get_session_params(
       b_engine, b_userpref, *b_scene, background, pixelsize);
   const SceneParams scene_params = BlenderSync::get_scene_params(
-      b_userpref, *b_data, *b_scene, background, use_developer_ui);
+      b_userpref,
+      *b_data,
+      *b_scene,
+      background,
+      use_developer_ui,
+      session_params.background_interactive);
 
   if (session->params.modified(session_params) || scene->params.modified(scene_params)) {
     free_session();
@@ -1111,6 +1137,14 @@ void BlenderSession::tag_update()
   b_engine.flag |= blender::RE_ENGINE_DO_UPDATE;
 }
 
+void BlenderSession::update_light_mix()
+{
+  /* Its settings change without a scene update, pick them up while rendering. */
+  if (b_scene_orig && !b_rlay_name.empty() && (b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0) {
+    session->set_light_mix(BlenderSync::get_light_mix(*b_scene_orig, b_rlay_name.c_str()));
+  }
+}
+
 void BlenderSession::tag_redraw()
 {
   if (background) {
@@ -1118,11 +1152,7 @@ void BlenderSession::tag_redraw()
      * in 3d view we do it in draw for thread safety reasons */
     update_status_progress();
 
-    /* Light Mix: its settings change without a scene update, pick them up while rendering. */
-    if (b_scene_orig && !b_rlay_name.empty() && (b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0)
-    {
-      session->set_light_mix(BlenderSync::get_light_mix(*b_scene_orig, b_rlay_name.c_str()));
-    }
+    update_light_mix();
 
     /* offline render, redraw if timeout passed */
     if (time_dt() - last_redraw_time > 1.0) {
@@ -1140,7 +1170,8 @@ void BlenderSession::test_cancel()
 {
   /* test if we need to cancel rendering */
   if (background) {
-    if (RE_engine_test_break(&b_engine)) {
+    /* A pause is handled between works, see #Session::background_pause_cb. */
+    if (RE_engine_test_break_no_pause(&b_engine)) {
       session->progress.set_cancel("Cancelled");
     }
   }

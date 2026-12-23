@@ -223,6 +223,9 @@ void RE_engine_get_camera_model_matrix(RenderEngine *engine,
 bool RE_engine_get_spherical_stereo(RenderEngine *engine, struct Object *camera);
 
 bool RE_engine_test_break(RenderEngine *engine);
+/** As #RE_engine_test_break, but does not wait while the render is paused: for engines that check
+ * #RE_render_pause_get on their own. */
+bool RE_engine_test_break_no_pause(RenderEngine *engine);
 void RE_engine_update_stats(RenderEngine *engine, const char *stats, const char *info);
 void RE_engine_update_progress(RenderEngine *engine, float progress);
 void RE_engine_update_memory_stats(RenderEngine *engine, float mem_used, float mem_peak);
@@ -269,6 +272,9 @@ bool RE_engine_draw_acquire(struct Render *re);
  * previous result, instead of an empty display at the start of every render.
  */
 void RE_engine_tag_display_ready(RenderEngine *engine);
+/** Whether the final render in progress shows pixels of its own yet. Cleared when it starts. */
+void RE_engine_display_ready_clear();
+bool RE_engine_display_ready_get();
 /**
  * True for an interactive render (#RE_render_keep_result_get) of a render region that is not
  * cropped: the result keeps the size of the frame with the previous render around the region, and

@@ -6,6 +6,7 @@
  * \ingroup render
  */
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include "BLI_hash_md5.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_math_vector_types.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_rect.hh"
 #include "BLI_string.hh"
@@ -374,6 +376,77 @@ bool render_result_is_kept_uncropped(const Render *re)
   }
   return re->result->rectx == re->winx && re->result->recty == re->winy &&
          re->result->layers.first() != nullptr;
+}
+
+static float *render_pass_scaled_pixels(
+    const float *src, const int channels, const int2 src_size, const int2 size, const char *name)
+{
+  float *dst = MEM_new_array_uninitialized<float>(size_t(size.x) * size.y * channels, name);
+  const float2 scale = float2(src_size) / float2(size);
+  threading::parallel_for(IndexRange(size.y), 32, [&](const IndexRange rows) {
+    for (const int64_t y : rows) {
+      const float fy = std::clamp((y + 0.5f) * scale.y - 0.5f, 0.0f, float(src_size.y - 1));
+      const int y0 = int(fy);
+      const float ty = fy - y0;
+      const float *row0 = src + size_t(y0) * src_size.x * channels;
+      const float *row1 = src + size_t(std::min(y0 + 1, src_size.y - 1)) * src_size.x * channels;
+      float *out = dst + size_t(y) * size.x * channels;
+      for (int x = 0; x < size.x; x++) {
+        const float fx = std::clamp((x + 0.5f) * scale.x - 0.5f, 0.0f, float(src_size.x - 1));
+        const int x0 = int(fx) * channels;
+        const int x1 = std::min(int(fx) + 1, src_size.x - 1) * channels;
+        const float tx = fx - int(fx);
+        for (int c = 0; c < channels; c++) {
+          const float bottom = row0[x0 + c] + (row0[x1 + c] - row0[x0 + c]) * tx;
+          const float top = row1[x0 + c] + (row1[x1 + c] - row1[x0 + c]) * tx;
+          *(out++) = bottom + (top - bottom) * ty;
+        }
+      }
+    }
+  });
+  return dst;
+}
+
+void render_result_scale_combined(RenderResult *rr, const int rectx, const int recty)
+{
+  const int2 src_size(rr->rectx, rr->recty);
+  const int2 size(rectx, recty);
+  rr->rectx = rectx;
+  rr->recty = recty;
+
+  for (RenderView &rv : rr->views) {
+    /* The composited image, it is made again when the render ends. */
+    IMB_freeImBuf(rv.ibuf);
+    rv.ibuf = nullptr;
+  }
+
+  for (RenderLayer &rl : rr->layers) {
+    rl.rectx = rectx;
+    rl.recty = recty;
+    for (RenderPass &rp : rl.passes) {
+      const bool use_pixels = STREQ(rp.name, RE_PASSNAME_COMBINED) && rp.ibuf &&
+                              rp.ibuf->float_data() && int2(rp.rectx, rp.recty) == src_size;
+      ImBuf *ibuf_src = rp.ibuf;
+      float *base_src = rp.light_mix_base;
+      rp.ibuf = nullptr;
+      rp.light_mix_base = nullptr;
+      rp.light_mix_denoised = false;
+      rp.rectx = rectx;
+      rp.recty = recty;
+      render_layer_allocate_pass(rr, &rp);
+      if (use_pixels) {
+        rp.ibuf->assign_float_data(render_pass_scaled_pixels(
+            ibuf_src->float_data(), rp.channels, src_size, size, rp.name));
+        if (base_src) {
+          rp.light_mix_base = render_pass_scaled_pixels(
+              base_src, rp.channels, src_size, size, "light mix base");
+        }
+      }
+      IMB_freeImBuf(ibuf_src);
+      MEM_SAFE_DELETE(base_src);
+    }
+  }
+  rr->passes_allocated = true;
 }
 
 void render_result_passes_allocated_ensure(RenderResult *rr)

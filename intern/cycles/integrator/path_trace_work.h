@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "integrator/pass_accessor.h"
 #include "scene/pass.h"
 #include "session/buffers.h"
@@ -143,6 +145,16 @@ class PathTraceWork {
      * threaded environment. */
     return *cancel_requested_flag_;
   }
+
+  /* Whether to stop early, but in a way that keeps the render buffers valid: no new paths are
+   * started, the ones in progress are finished. The pixels have a different number of samples
+   * then, so this needs the sample count pass. */
+  bool is_stop_requested() const;
+
+  /* See #is_stop_requested. Called from the threads that render. */
+  std::function<bool()> stop_requested_cb;
+  /* False for the first sample: pixels without any would be black. */
+  bool use_stop_requested = false;
 
   /* Access to the device which is used to path trace this work on. */
   Device *get_device() const

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "integrator/adaptive_sampling.h"
 #include "integrator/denoiser.h"
 
@@ -223,6 +225,10 @@ class RenderScheduler {
   /* Generate full multi-line report of the rendering process, including rendering parameters,
    * times, and so on. */
   string full_report() const;
+
+  /* Update the display often for a moment, for settings that are dragged and only show in the
+   * display (the Light Mix). Can be called from any thread. */
+  void request_fast_display_updates();
 
   void set_limit_samples_per_update(const int limit_samples);
 
@@ -479,6 +485,9 @@ class RenderScheduler {
    * #SessionParams::background_interactive. Display updates, denoising and the amount of work
    * scheduled at once follow the viewport. */
   bool background_interactive_;
+
+  /* Until this time the display is updated often. */
+  std::atomic<double> fast_display_updates_until_ = 0.0;
 
   /* Pixel size is used to force lower resolution render for final pass. Useful for retina or other
    * types of hi-dpi displays. */

@@ -68,6 +68,10 @@ Session::Session(const SessionParams &params_, const SceneParams &scene_params)
                                        tile_manager_);
   path_trace_->set_progress(&progress);
   path_trace_->progress_update_cb = [&]() { update_status_time(); };
+  if (params.background_interactive) {
+    /* It is started again after every change: do not wait for all the samples of a work. */
+    path_trace_->set_stop_requested_cb([&]() { return progress.get_cancel(); });
+  }
 
   tile_manager_.full_buffer_written_cb = [&](string_view filename) {
     if (!full_buffer_written_cb) {
@@ -195,6 +199,9 @@ void Session::run_main_render_loop()
       if (!render_work) {
         break;
       }
+    }
+    else if (params.background) {
+      run_background_pause();
     }
     else if (run_wait_for_work(render_work)) {
       continue;
@@ -437,6 +444,37 @@ RenderWork Session::run_update_for_next_iteration()
   return render_work;
 }
 
+void Session::run_background_pause()
+{
+  if (!background_pause_cb) {
+    return;
+  }
+
+  while (background_pause_cb() && !progress.get_cancel()) {
+    const scoped_timer pause_timer;
+
+    bool do_refresh = false;
+    {
+      thread_scoped_lock pause_lock(pause_mutex_);
+      if (!display_refresh_requested_) {
+        pause_cond_.wait_for(pause_lock, std::chrono::milliseconds(20));
+      }
+      std::swap(do_refresh, display_refresh_requested_);
+    }
+
+    if (do_refresh) {
+      /* Light Mix changed: show it on what is rendered so far. */
+      {
+        const thread_scoped_lock buffers_lock(buffers_mutex_);
+        path_trace_->refresh_display();
+      }
+      progress.set_update();
+    }
+
+    progress.add_skip_time(pause_timer, false);
+  }
+}
+
 bool Session::run_wait_for_work(const RenderWork &render_work)
 {
   /* In an offline rendering there is no pause, and no tiles will mean the job is fully done. */
@@ -650,6 +688,7 @@ void Session::set_light_mix(const LightMix &light_mix)
   if (!path_trace_->set_light_mix(light_mix)) {
     return;
   }
+  render_scheduler_.request_fast_display_updates();
   /* While rendering, the next display update uses the new mix. When waiting (finished or paused)
    * there is no next update: wake up the render thread to update the display. */
   {
@@ -747,7 +786,8 @@ bool Session::update_scene(const bool reset_samples)
 
   /* When multiple tiles are used SAMPLE_COUNT pass is used to keep track of possible partial
    * tile results. */
-  scene->film->set_use_sample_count(tile_manager_.has_multiple_tiles());
+  scene->film->set_use_sample_count(tile_manager_.has_multiple_tiles() ||
+                                    params.background_interactive);
 
   const bool reset = scene->need_reset(false);
 

@@ -18,12 +18,31 @@ Pause (`RenderSettings.render_pause`) holds the render in progress; changes made
 rendered when it is resumed.
 """
 
+import time
+
 import bpy
 from bpy.types import Operator
 
 # How often changes are looked for, in seconds. Also the delay before a render starts again, so
 # that dragging a value does not restart the render for every step.
-_INTERVAL = 0.03
+_INTERVAL = 0.02
+# A value is still being dragged when the last change is not older than this (seconds).
+_DRAG_TIME = 0.25
+# Engines that report the first pixels, see `render_has_pixels`.
+_ENGINES_WITH_PIXELS = {'CYCLES'}
+
+# Settings with no dependency graph update, that show in the render.
+_RENDER_PROPS = (
+    "resolution_x", "resolution_y", "resolution_percentage", "pixel_aspect_x", "pixel_aspect_y",
+    "use_border", "use_crop_to_border",
+    "border_min_x", "border_max_x", "border_min_y", "border_max_y",
+    "engine", "film_transparent", "filter_size", "use_motion_blur", "motion_blur_shutter",
+    "motion_blur_position", "use_simplify", "simplify_subdivision_render",
+    "simplify_child_particles_render", "simplify_volumes",
+)
+# Settings of the engine for the viewport or the interface only.
+_ENGINE_PROPS_SKIP = {"name", "rna_type", "texture_limit", "texture_resolution", "ao_bounces"}
+_LAYER_PROPS_SKIP = {"name", "rna_type", "use_light_mix", "use_light_mix_denoise"}
 
 
 class _State:
@@ -34,6 +53,10 @@ class _State:
     stop_requested = False
     # Settings of the scene that have no dependency graph update, to see them change.
     signature = None
+    # Names of the simple properties of a type, see `_values`.
+    names = {}
+    # Time of the last change.
+    change_time = 0.0
     # Options to put back when stopped.
     restore = {}
 
@@ -47,14 +70,38 @@ def _scene():
     return bpy.data.scenes.get(_State.scene_name)
 
 
+def _values(data, skip):
+    """Values of the simple properties of a data-block's settings."""
+    if data is None:
+        return ()
+    names = _State.names.get(data.rna_type.identifier)
+    if names is None:
+        names = _State.names[data.rna_type.identifier] = tuple(
+            prop.identifier for prop in data.rna_type.properties
+            if prop.type in {'BOOLEAN', 'INT', 'FLOAT', 'ENUM'} and not getattr(prop, "is_array", False) and
+            prop.identifier not in skip and
+            not prop.identifier.startswith(("preview_", "use_preview_", "light_mix_", "active_"))
+        )
+    return tuple(getattr(data, name) for name in names)
+
+
 def _signature(scene):
     render = scene.render
+    layers = tuple(
+        (
+            layer.name,
+            layer.material_override.name if layer.material_override else "",
+            layer.world_override.name if layer.world_override else "",
+            _values(layer, _LAYER_PROPS_SKIP),
+            _values(getattr(layer, "cycles", None), _LAYER_PROPS_SKIP),
+        )
+        for layer in scene.view_layers
+    )
     return (
-        render.resolution_x, render.resolution_y, render.resolution_percentage,
-        render.use_border, render.use_crop_to_border,
-        render.border_min_x, render.border_max_x, render.border_min_y, render.border_max_y,
+        tuple(getattr(render, name) for name in _RENDER_PROPS),
         scene.camera.name if scene.camera else "",
-        render.engine,
+        _values(getattr(scene, "cycles", None), _ENGINE_PROPS_SKIP) if render.engine == 'CYCLES' else (),
+        layers,
     )
 
 
@@ -80,6 +127,7 @@ def _on_depsgraph_update(scene, depsgraph):
             continue
         if update.is_updated_transform or update.is_updated_geometry or update.is_updated_shading:
             _State.dirty = True
+            _State.change_time = time.monotonic()
             return
 
 
@@ -109,6 +157,7 @@ def _tick():
     if signature != _State.signature:
         _State.signature = signature
         _State.dirty = True
+        _State.change_time = time.monotonic()
 
     # While paused, changes wait for the render to be resumed.
     if _State.dirty and not scene.render.render_pause:
@@ -116,6 +165,15 @@ def _tick():
             # Ask the render in progress to stop, and start the next one once it has. Waiting
             # for it here would freeze the whole interface for every change.
             if not _State.stop_requested:
+                # While a value is dragged there is a change all the time: let the renders show
+                # their first pixels, or the picture would not change until the end.
+                has_pixels = (
+                    scene.render.render_has_pixels or
+                    scene.render.engine not in _ENGINES_WITH_PIXELS
+                )
+                is_dragging = time.monotonic() - _State.change_time < _DRAG_TIME
+                if is_dragging and not has_pixels:
+                    return _INTERVAL
                 _State.stop_requested = True
                 window = _window(scene)
                 if window is not None:

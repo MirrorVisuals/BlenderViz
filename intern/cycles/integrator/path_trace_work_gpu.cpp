@@ -860,7 +860,7 @@ bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
   const int num_active_paths = num_active_main_paths_paths();
 
   /* Don't schedule more work if canceling. */
-  if (is_cancel_requested()) {
+  if (is_cancel_requested() || is_stop_requested()) {
     if (num_active_paths == 0) {
       finished = true;
     }

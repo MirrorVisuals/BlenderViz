@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "BKE_compositor.hh"
 #include "MEM_guardedalloc.h"
@@ -40,6 +41,7 @@
 #  include "BPY_extern.hh"
 #endif
 
+#include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
 
 #include "RE_bake.h"
@@ -531,6 +533,11 @@ bool RE_engine_test_break(RenderEngine *engine)
   }
 
   return false;
+}
+
+bool RE_engine_test_break_no_pause(RenderEngine *engine)
+{
+  return engine->re && engine->re->display->test_break();
 }
 
 /* Statistics */
@@ -1030,46 +1037,42 @@ static void engine_render_add_result_pass_cb(void *user_data,
 }
 
 /**
- * Copy the pixels of the previous result into a new one with the same size, so it keeps showing
- * the previous render until the engine writes new pixels (see #RE_render_keep_result_set).
+ * Move the pixels of the previous result into a new one with the same size, so it keeps showing
+ * the previous render until the engine writes new pixels (see #RE_render_keep_result_set). The
+ * previous result is freed afterwards.
  */
-static void engine_render_result_copy_previous(RenderResult *rr, const RenderResult *rr_prev)
+static void engine_render_result_move_previous(RenderResult *rr, RenderResult *rr_prev)
 {
   if (rr->rectx != rr_prev->rectx || rr->recty != rr_prev->recty) {
     return;
   }
-  render_result_passes_allocated_ensure(rr);
 
   for (RenderLayer &rl : rr->layers) {
-    const RenderLayer *rl_prev = RE_GetRenderLayer(const_cast<RenderResult *>(rr_prev), rl.name);
+    RenderLayer *rl_prev = RE_GetRenderLayer(rr_prev, rl.name);
     if (rl_prev == nullptr) {
       continue;
     }
     for (RenderPass &rp : rl.passes) {
-      if (rp.ibuf == nullptr || rp.ibuf->float_data() == nullptr) {
-        continue;
-      }
-      for (const RenderPass &rp_prev : rl_prev->passes) {
+      for (RenderPass &rp_prev : rl_prev->passes) {
         if (!STREQ(rp.fullname, rp_prev.fullname)) {
           continue;
         }
         if (rp_prev.ibuf && rp_prev.ibuf->float_data() && rp.channels == rp_prev.channels &&
             rp.rectx == rp_prev.rectx && rp.recty == rp_prev.recty)
         {
-          memcpy(rp.ibuf->float_data_for_write(),
-                 rp_prev.ibuf->float_data(),
-                 sizeof(float) * size_t(rp.rectx) * size_t(rp.recty) * size_t(rp.channels));
+          std::swap(rp.ibuf, rp_prev.ibuf);
+          IMB_free_gpu_textures(rp.ibuf);
           /* With the Light Mix, the pass as rendered too. */
           rp.light_mix_denoised = rp_prev.light_mix_denoised;
-          MEM_SAFE_DELETE(rp.light_mix_base);
-          if (rp_prev.light_mix_base) {
-            rp.light_mix_base = MEM_dupalloc(rp_prev.light_mix_base);
-          }
+          std::swap(rp.light_mix_base, rp_prev.light_mix_base);
         }
         break;
       }
     }
   }
+
+  /* The passes that are new. */
+  render_result_passes_allocated_ensure(rr);
 }
 
 static RenderResult *engine_render_create_result(Render *re)
@@ -1144,7 +1147,7 @@ bool RE_engine_render(Render *re, bool do_all)
   if (create_new_result) {
     if (re->result) {
       if (new_result && RE_render_keep_result_get()) {
-        engine_render_result_copy_previous(new_result, re->result);
+        engine_render_result_move_previous(new_result, re->result);
       }
       render_result_free(re->result);
     }
@@ -1347,6 +1350,16 @@ void RE_engine_tag_display_ready(RenderEngine *engine)
   if ((engine->flag & RE_ENGINE_PREVIEW) == 0 && engine->re) {
     g_engine_display_ready = true;
   }
+}
+
+void RE_engine_display_ready_clear()
+{
+  g_engine_display_ready = false;
+}
+
+bool RE_engine_display_ready_get()
+{
+  return g_engine_display_ready;
 }
 
 bool RE_engine_draw_acquire(Render *re)

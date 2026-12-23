@@ -1541,6 +1541,11 @@ static void rna_RenderSettings_render_pause_set(PointerRNA * /*ptr*/, bool value
   RE_render_pause_set(value);
 }
 
+static bool rna_RenderSettings_render_has_pixels_get(PointerRNA * /*ptr*/)
+{
+  return RE_engine_display_ready_get();
+}
+
 static bool rna_RenderSettings_render_keep_result_get(PointerRNA * /*ptr*/)
 {
   return RE_render_keep_result_get();
@@ -7899,6 +7904,14 @@ static void rna_def_scene_render_data(BlenderRNA *brna)
       "Keep Previous Result",
       "When a render of the same size starts, show the previous result until new pixels are "
       "rendered instead of an empty image (not saved in the file, the same for all scenes)");
+
+  prop = RNA_def_property(srna, "render_has_pixels", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop, "rna_RenderSettings_render_has_pixels_get", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop,
+                           "Render Has Pixels",
+                           "The render in progress shows pixels of its own (the same for all "
+                           "scenes)");
 
   prop = RNA_def_property(srna, "preview_pixel_size", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "preview_pixel_size");

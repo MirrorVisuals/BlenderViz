@@ -785,6 +785,14 @@ void render_copy_renderdata(RenderData *to, const RenderData *from)
   BKE_curvemapping_copy_data(&to->mblur_shutter_curve, &from->mblur_shutter_curve);
 }
 
+/** True when a result shows the frame at another resolution, up to the rounding of the size. */
+static bool render_result_has_aspect(const RenderResult *rr, const int winx, const int winy)
+{
+  const float scale_x = float(winx) / float(rr->rectx);
+  const float scale_y = float(winy) / float(rr->recty);
+  return fabsf(scale_x - scale_y) * std::min(rr->rectx, rr->recty) <= 1.0f + scale_x;
+}
+
 void RE_InitState(Render *re,
                   Render *source,
                   const RenderData *rd,
@@ -882,6 +890,16 @@ void RE_InitState(Render *re,
     /* Keep the previous result of the same size on display until the engine replaces it,
      * see #RE_render_keep_result_set. */
   }
+  else if (RE_render_keep_result_get() && re->result && re->result->layers.first() &&
+           re->result->passes_allocated && !had_freestyle && !(re->r.mode & R_EDGE_FRS) &&
+           !(re->r.mode & R_CROP && re->r.mode & R_BORDER) &&
+           render_result_has_aspect(re->result, re->winx, re->winy))
+  {
+    /* Same picture at another resolution: scale the previous result. With a region that is not
+     * cropped the result has the size of the frame. */
+    render_result_scale_combined(re->result, re->winx, re->winy);
+    BKE_scene_ppm_get(&re->r, re->result->ppm);
+  }
   else {
 
     /* make empty render result, so display callbacks can initialize */
@@ -949,6 +967,7 @@ void RE_display_init(Render *re)
 {
   re->display_shared = false;
   re->display = std::make_shared<RenderDisplay>();
+  RE_engine_display_ready_clear();
 
   re->display->display_update_cb = result_rcti_nothing;
   re->display->current_scene_update_cb = current_scene_nothing;

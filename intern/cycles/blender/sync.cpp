@@ -1016,7 +1016,8 @@ SceneParams BlenderSync::get_scene_params(blender::UserDef &b_preferences,
                                           blender::Main &b_data,
                                           blender::Scene &b_scene,
                                           const bool background,
-                                          const bool use_developer_ui)
+                                          const bool use_developer_ui,
+                                          const bool background_interactive)
 {
   SceneParams params;
   blender::PointerRNA scene_rna_ptr = RNA_id_pointer_create(&b_scene.id);
@@ -1030,7 +1031,11 @@ SceneParams BlenderSync::get_scene_params(blender::UserDef &b_preferences,
     params.shadingsystem = SHADINGSYSTEM_OSL;
   }
 
-  if (background || (use_developer_ui && get_enum(cscene, "debug_bvh_type"))) {
+  /* The interactive render uses the BVH of the viewport: a static one is built again for the
+   * whole scene after every change, which takes seconds in a large scene. */
+  if ((background && !background_interactive) ||
+      (use_developer_ui && get_enum(cscene, "debug_bvh_type")))
+  {
     params.bvh_type = BVH_TYPE_STATIC;
   }
   else {
@@ -1208,6 +1213,11 @@ SessionParams BlenderSync::get_session_params(blender::RenderEngine &b_engine,
   if (background) {
     params.use_auto_tile = true;
     params.tile_size = max(get_int(cscene, "tile_size"), 8);
+    if (params.background_interactive) {
+      /* Show the whole image from the first sample on. Tiles also go through a file on disk, which
+       * makes every restart wait. Larger images still use them, to limit the memory. */
+      params.tile_size = max(params.tile_size, 4096);
+    }
   }
   else {
     params.use_auto_tile = false;
