@@ -123,8 +123,8 @@ void BlenderOutputDriver::write_render_tile(const Tile &tile)
     if (!tile.get_pass_pixels(b_pass.name, b_pass.channels, pixels.data())) {
       memset(pixels.data(), 0, pixels.size() * sizeof(float));
     }
-    else if (!guide.empty() && (strcmp(b_pass.name, "Combined") == 0 ||
-                                strncmp(b_pass.name, "Combined_", 9) == 0))
+    else if (!guide.empty() &&
+             (strcmp(b_pass.name, "Combined") == 0 || strncmp(b_pass.name, "Combined_", 9) == 0))
     {
       combined_post(tile, pixels.data(), b_pass.channels, guide.data());
     }

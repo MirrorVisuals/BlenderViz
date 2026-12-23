@@ -101,9 +101,8 @@ struct GhostImage {
           const int x0 = clamp(ix, 0, src.width - 1) * 3;
           const int x1 = clamp(ix + 1, 0, src.width - 1) * 3;
           for (int c = 0; c < 3; c++) {
-            out[x * 3 + c] += mix(mix(row0[x0 + c], row0[x1 + c], tx),
-                                  mix(row1[x0 + c], row1[x1 + c], tx),
-                                  ty);
+            out[x * 3 + c] += mix(
+                mix(row0[x0 + c], row0[x1 + c], tx), mix(row1[x0 + c], row1[x1 + c], tx), ty);
           }
         }
       });
@@ -230,8 +229,7 @@ static float2 ghost_raster_to_film(const KernelLens &L,
   return film;
 }
 
-static void ghost_add(
-    GhostImage::Level &img, const int x, const int y, const int c, const float v)
+static void ghost_add(GhostImage::Level &img, const int x, const int y, const int c, const float v)
 {
   if (x < 0 || y < 0 || x >= img.width || y >= img.height) {
     return;
@@ -239,7 +237,10 @@ static void ghost_add(
   atomic_add_and_fetch_float(&img.rgb[(size_t(y) * img.width + x) * 3 + c], v);
 }
 
-static void ghost_splat_point(GhostImage::Level &img, const float2 r, const int c, const float energy)
+static void ghost_splat_point(GhostImage::Level &img,
+                              const float2 r,
+                              const int c,
+                              const float energy)
 {
   const float fx = r.x - 0.5f;
   const float fy = r.y - 0.5f;
@@ -661,9 +662,7 @@ void lens_ghost_pass(const KernelLens &L,
     float2 direct_centroid;
     float direct_sum;
     float4 db;
-    if (!ghost_centroid(
-            L, cameratoraster, plane, D, -1, -1, &direct_centroid, &direct_sum, &db))
-    {
+    if (!ghost_centroid(L, cameratoraster, plane, D, -1, -1, &direct_centroid, &direct_sum, &db)) {
       continue;
     }
     const int Nd = 64;

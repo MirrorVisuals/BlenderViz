@@ -480,43 +480,44 @@ bool lens_build(const LensParams &params, KernelLens &r_lens)
       L.surf_geom[L.stop_index].z = (scan == 0) ? max(stop_radius, 0.15f * A) : stop_radius;
       lo = make_float2(FLT_MAX, FLT_MAX);
       hi = make_float2(-FLT_MAX, -FLT_MAX);
-    /* A spherical lens is the same at every film angle. An anamorphic one is not: take the
-     * union over angles, in the frame of the film point. */
-    const int num_angles = anamorphic ? 9 : 1;
-    for (int j = 0; j <= 3; j++) {
-      const float r = L.film_radius * (float(b) + float(j) / 3.0f) / LENS_PUPIL_BINS;
-      for (int ai = 0; ai < num_angles; ai++) {
-        const float ang = M_PI_F * float(ai) / float(max(num_angles - 1, 1)) * (anamorphic ? 0.5f : 0.0f);
-        const float ca = cosf(ang), sa = sinf(ang);
-        for (int mirror = 0; mirror < (anamorphic ? 2 : 1); mirror++) {
-          const float sy = mirror ? -1.0f : 1.0f;
-          for (int gy = 0; gy < grid; gy++) {
-            for (int gx = 0; gx < grid; gx++) {
-              /* In the frame where the film point is on +x, then to the lens. */
-              const float lx = box.x + (gx + 0.5f) * cell.x;
-              const float ly = box.y + (gy + 0.5f) * cell.y;
-              if (lx * lx + ly * ly > A * A) {
-                continue;
-              }
-              const float c = ca, s = sy * sa;
-              const float px = c * lx - s * ly;
-              const float py = s * lx + c * ly;
-              float3 P = make_float3(r * ca, sy * r * sa, 0.0f);
-              float3 D = normalize(make_float3(px, py, L.rear_z) - P);
-              float3 w = one_float3();
-              uint rng = 0;
-              int bounces = 0;
-              if (lens_trace(&L, &P, &D, 0, 1, 550.0f, rgb, 0, 1.0f, 1.0f, &rng, &w, &bounces) ==
-                  LENS_TRACE_FRONT)
-              {
-                lo = min(lo, make_float2(lx, ly));
-                hi = max(hi, make_float2(lx, ly));
+      /* A spherical lens is the same at every film angle. An anamorphic one is not: take the
+       * union over angles, in the frame of the film point. */
+      const int num_angles = anamorphic ? 9 : 1;
+      for (int j = 0; j <= 3; j++) {
+        const float r = L.film_radius * (float(b) + float(j) / 3.0f) / LENS_PUPIL_BINS;
+        for (int ai = 0; ai < num_angles; ai++) {
+          const float ang = M_PI_F * float(ai) / float(max(num_angles - 1, 1)) *
+                            (anamorphic ? 0.5f : 0.0f);
+          const float ca = cosf(ang), sa = sinf(ang);
+          for (int mirror = 0; mirror < (anamorphic ? 2 : 1); mirror++) {
+            const float sy = mirror ? -1.0f : 1.0f;
+            for (int gy = 0; gy < grid; gy++) {
+              for (int gx = 0; gx < grid; gx++) {
+                /* In the frame where the film point is on +x, then to the lens. */
+                const float lx = box.x + (gx + 0.5f) * cell.x;
+                const float ly = box.y + (gy + 0.5f) * cell.y;
+                if (lx * lx + ly * ly > A * A) {
+                  continue;
+                }
+                const float c = ca, s = sy * sa;
+                const float px = c * lx - s * ly;
+                const float py = s * lx + c * ly;
+                float3 P = make_float3(r * ca, sy * r * sa, 0.0f);
+                float3 D = normalize(make_float3(px, py, L.rear_z) - P);
+                float3 w = one_float3();
+                uint rng = 0;
+                int bounces = 0;
+                if (lens_trace(&L, &P, &D, 0, 1, 550.0f, rgb, 0, 1.0f, 1.0f, &rng, &w, &bounces) ==
+                    LENS_TRACE_FRONT)
+                {
+                  lo = min(lo, make_float2(lx, ly));
+                  hi = max(hi, make_float2(lx, ly));
+                }
               }
             }
           }
         }
       }
-    }
       if (lo.x > hi.x) {
         break;
       }
