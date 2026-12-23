@@ -15,12 +15,14 @@
 
 #include "BLI_ghash.hh"
 #include "BLI_linklist.hh"
+#include "BLI_map.hh"
 #include "BLI_path_utils.hh" /* Only for assertions. */
 #include "BLI_set.hh"
 #include "BLI_string.hh"
 #include "BLI_utildefines.hh"
 
 #include "DNA_genfile.h"
+#include "DNA_object_types.h"
 
 #include "BKE_asset.hh"
 #include "BKE_idtype.hh"
@@ -151,6 +153,82 @@ LinkNode *BLO_blendhandle_get_datablock_names(BlendHandle *bh,
 
   *r_tot_names = tot;
   return names;
+}
+
+/** Whether the object stored at `id_bhead` has the property that marks a group box. */
+static bool blendhandle_object_is_group_box(FileData *fd, BHead *id_bhead)
+{
+  const int sdna_nr_property = DNA_struct_find_with_alias(fd->filesdna.get(), "IDProperty");
+  for (BHead *bhead = blo_bhead_next(fd, id_bhead); bhead && bhead->code == BLO_CODE_DATA;
+       bhead = blo_bhead_next(fd, bhead))
+  {
+    if (bhead->SDNAnr != sdna_nr_property) {
+      continue;
+    }
+    IDProperty *prop = static_cast<IDProperty *>(BLO_library_read_struct(fd, bhead, __func__));
+    if (prop == nullptr) {
+      continue;
+    }
+    const bool is_group = prop->type == IDP_INT && STREQ(prop->name, "viz_group");
+    MEM_delete(prop);
+    if (is_group) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Vector<std::string> BLO_blendhandle_get_group_box_members(BlendHandle *bh,
+                                                          const Set<std::string> &object_names)
+{
+  FileData *fd = reinterpret_cast<FileData *>(bh);
+  struct ObjectInfo {
+    std::string name;
+    /** Addresses from when the file was written, only good for comparing. */
+    const void *parent;
+  };
+  Map<const void *, ObjectInfo> objects;
+  Set<const void *> groups;
+  for (BHead *bhead = blo_bhead_first(fd); bhead && bhead->code != BLO_CODE_ENDB;
+       bhead = blo_bhead_next(fd, bhead))
+  {
+    if (bhead->code != ID_OB) {
+      continue;
+    }
+    Object *ob = static_cast<Object *>(BLO_library_read_struct(fd, bhead, __func__));
+    if (ob == nullptr) {
+      continue;
+    }
+    /* Objects with a library are linked data packed in the file. */
+    if (ob->id.lib == nullptr) {
+      std::string name = ob->id.name + 2;
+      if (ob->type == OB_EMPTY && ob->id.system_properties && object_names.contains(name) &&
+          blendhandle_object_is_group_box(fd, bhead))
+      {
+        groups.add(bhead->old);
+      }
+      objects.add(bhead->old, {std::move(name), ob->parent});
+    }
+    MEM_delete(ob);
+  }
+
+  Vector<std::string> members;
+  if (groups.is_empty()) {
+    return members;
+  }
+  for (const ObjectInfo &info : objects.values()) {
+    /* The limit is for broken files, with parents in a circle. */
+    int64_t limit = objects.size();
+    for (const void *parent = info.parent; parent && limit > 0; limit--) {
+      if (groups.contains(parent)) {
+        members.append(info.name);
+        break;
+      }
+      const ObjectInfo *parent_info = objects.lookup_ptr(parent);
+      parent = parent_info ? parent_info->parent : nullptr;
+    }
+  }
+  return members;
 }
 
 LinkNode *BLO_blendhandle_get_datablock_info(BlendHandle *bh,

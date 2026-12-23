@@ -5812,6 +5812,31 @@ static wmOperatorStatus object_add_named_exec(bContext *C, wmOperator *op)
     return OPERATOR_CANCELLED;
   }
 
+  /* BlenderViz group boxes: a group comes with its objects. */
+  if (group_box_is(ob)) {
+    Object *group_new = basen->object;
+    Vector<Object *> group_objects = {ob};
+    group_box_members_add(bmain, group_objects);
+    Vector<Object *> members_new;
+    for (Object *member : group_objects.as_span().drop_front(1)) {
+      Object *member_new = nullptr;
+      object_add_duplicate_internal(bmain,
+                                    member,
+                                    dupflag,
+                                    LIB_ID_DUPLICATE_IS_SUBPROCESS | LIB_ID_DUPLICATE_IS_ROOT_ID,
+                                    &member_new);
+      if (member_new) {
+        BKE_collection_object_add_from(bmain, scene, group_new, member_new);
+        members_new.append(member_new);
+      }
+    }
+    for (Object *member_new : members_new) {
+      BKE_libblock_relink_to_newid(bmain, &member_new->id, ID_REMAP_SKIP_USER_CLEAR);
+    }
+    BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+    basen = BKE_view_layer_base_find(view_layer, group_new);
+  }
+
   basen->object->visibility_flag &= ~OB_HIDE_VIEWPORT;
   /* Do immediately, as #copy_object_set_idnew() below operates on visible objects. */
   BKE_base_eval_flags(basen);

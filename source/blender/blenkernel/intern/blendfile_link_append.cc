@@ -363,6 +363,35 @@ void BKE_blendfile_link_append_context_item_foreach(
   }
 }
 
+void BKE_blendfile_link_append_context_group_box_members_add(
+    BlendfileLinkAppendContext *lapp_context, ReportList *reports)
+{
+  for (const int lib_idx : lapp_context->libraries.index_range()) {
+    Set<std::string> names;
+    for (const BlendfileLinkAppendContextItem &item : lapp_context->items) {
+      if (item.idcode == ID_OB && item.libraries[lib_idx]) {
+        names.add(item.name);
+      }
+    }
+    if (names.is_empty()) {
+      continue;
+    }
+    /* The handle stays open, for #BKE_blendfile_link. */
+    BlendHandle *handle = link_append_context_library_blohandle_ensure(
+        *lapp_context, lapp_context->libraries[lib_idx], reports);
+    if (handle == nullptr) {
+      continue;
+    }
+    for (const std::string &name : BLO_blendhandle_get_group_box_members(handle, names)) {
+      if (names.add(name)) {
+        BlendfileLinkAppendContextItem *item = BKE_blendfile_link_append_context_item_add(
+            lapp_context, name.c_str(), ID_OB, nullptr);
+        BKE_blendfile_link_append_context_item_library_index_enable(lapp_context, item, lib_idx);
+      }
+    }
+  }
+}
+
 void BKE_blendfile_link_append_context_init_done(BlendfileLinkAppendContext *lapp_context)
 {
   BLI_assert(lapp_context->process_stage == BlendfileLinkAppendContext::ProcessStage::Init);

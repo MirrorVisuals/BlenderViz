@@ -357,6 +357,7 @@ static wmOperatorStatus wm_link_append_exec(bContext *C, wmOperator *op)
     return OPERATOR_CANCELLED;
   }
 
+  BKE_blendfile_link_append_context_group_box_members_add(lapp_context, op->reports);
   BKE_blendfile_link_append_context_init_done(lapp_context);
 
   /* XXX We'd need re-entrant locking on Main for this to work... */
@@ -749,6 +750,7 @@ static ID *wm_file_link_append_datablock_ex(Main *bmain,
   BlendfileLinkAppendContextItem *item = BKE_blendfile_link_append_context_item_add(
       lapp_context, id_name, id_code, nullptr);
   BKE_blendfile_link_append_context_item_library_index_enable(lapp_context, item, 0);
+  BKE_blendfile_link_append_context_group_box_members_add(lapp_context, reports);
 
   BKE_blendfile_link_append_context_init_done(lapp_context);
 

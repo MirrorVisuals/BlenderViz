@@ -145,6 +145,21 @@ def selall():
     # box deselect after Select All drops the group and its objects
     op(bpy.ops.object.duplicate); check("select all and duplicate",len(bpy.data.objects)==6,len(bpy.data.objects))
     op(bpy.ops.object.select_all,action='SELECT'); op(bpy.ops.object.group_box_make); check("select all and group",len(bpy.context.view_layer.objects.active.children)==2)
+def append():
+    a,b=cube("a",(0,0,0)),cube("b",(3,0,0)); b.scale=(2,2,2); g=group(a,b); h=group(g,cube("c",(6,0,0))); h.location=(5,5,5); h.rotation_euler=(0,0,.5); upd(); k=cube("k",(9,0,0)); k.parent=b; cube("other",(20,0,0)); upd()
+    W={o.name:o.matrix_world.copy() for o in bpy.data.objects}; want=sorted(n for n in W if n!="other"); f=os.path.join(TMP,"g.blend"); names=(g.name,h.name)
+    bpy.data.libraries.write(f,{bpy.context.scene},fake_user=False); N=lambda:sorted(o.name for o in bpy.context.scene.objects)
+    def load(fn,name): clear(); [bpy.data.libraries.remove(l) for l in list(bpy.data.libraries)]; op(fn,filepath=f+"/Object/"+name,directory=f+"/Object/",filename=name); upd()
+    load(bpy.ops.wm.append,names[1]); check("append brings a group with everything in it",N()==want,N())
+    check("append: everything in place and visible",all(same(W[o.name],o.matrix_world) and o.visible_get() and not o.library for o in bpy.context.scene.objects))
+    m=Matrix.Translation((1,2,3)); op(bpy.ops.object.transform_to_mouse,name=names[1],matrix=m); upd(); D=bpy.data.objects
+    check("placing the appended group moves everything once",same(D[names[1]].matrix_world,m) and all(same(W[names[1]].inverted()@W[o.name],m.inverted()@o.matrix_world,1e-3) for o in D),[(o.name,o.matrix_world.translation[:]) for o in D])
+    load(bpy.ops.wm.append,names[0]); check("append of the inner group brings its objects",{"a","b","k",names[0]}<=set(N()) and "c" not in N() and "other" not in N(),N())
+    load(bpy.ops.wm.append,"other"); check("append of a single object brings nothing else",N()==["other"],N())
+    load(bpy.ops.wm.link,names[1]); check("link brings a group with everything in it",N()==want and all(o.library for o in bpy.context.scene.objects),N())
+    load(bpy.ops.wm.append,names[1]); m=Matrix.Translation((1,2,3)); op(bpy.ops.object.add_named,name=names[1],matrix=m); upd(); d=bpy.context.view_layer.objects.active
+    check("dropping a group of this file copies its objects",len(N())==2*len(want) and len(d.children_recursive)==len(want)-1 and same(d.matrix_world,m),N())
+    check("the dropped copy keeps its own layout",all(same(W[names[1]].inverted()@W[o.name.split(".0")[0]],m.inverted()@o.matrix_world,1e-3) for o in d.children_recursive if o.type=='MESH')); clear(); [bpy.data.libraries.remove(l) for l in list(bpy.data.libraries)]
 def more():
     # nothing left of the exploded group, in any scene; its place in the parent
     S=bpy.context.scene; a,b=cube("a",(0,0,0)),cube("b",(3,0,0)); g=group(a,b); s2=bpy.data.scenes.new("two"); s2.collection.objects.link(g); s2.collection.objects.link(a)
@@ -171,7 +186,7 @@ def nested_anim():
 def mirror_hide():
     a,b=cube("a",(0,0,0)),cube("b",(3,0,0)); g=group(a,b); sel(g); op(bpy.ops.object.hide_view_set); upd(); check("hide hides objects",not a.visible_get()); op(bpy.ops.object.hide_view_clear); upd(); check("show shows objects",a.visible_get() and g.visible_get()); 
     n=sorted(o.name for o in bpy.context.selected_objects); check("show selects only the group",n==["Group"],n)
-L=[constraint,animated,bone,scaled,hide_unselected,local_view,frame,pick,collection,exports,apply,instance,excluded,dup,undo,empty_group,selall,mirror_hide,more,armature,nested_anim]
+L=[constraint,animated,bone,scaled,hide_unselected,local_view,frame,pick,collection,exports,apply,instance,excluded,dup,undo,empty_group,selall,append,mirror_hide,more,armature,nested_anim]
 def run():
     only=os.environ.get("ONLY"); 
     for f in L:

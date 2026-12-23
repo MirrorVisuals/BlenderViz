@@ -3,14 +3,18 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
 
+#include <string>
+
 #include "DNA_ID_enums.h"
 #include "DNA_listBase.h"
 
 #include "BLI_compiler_attrs.hh"
 #include "BLI_enum_flags.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_set.hh"
 #include "BLI_sys_types.hh"
 #include "BLI_utility_mixins.hh"
+#include "BLI_vector.hh"
 struct BlendHandle;
 namespace blender {
 
@@ -341,6 +345,14 @@ PreviewImage *BLO_blendhandle_get_preview_for_id(BlendHandle *bh,
  * \return A BLI_linklist of strings. The string links should be freed with #MEM_delete().
  */
 LinkNode *BLO_blendhandle_get_linkable_groups(BlendHandle *bh);
+
+/**
+ * BlenderViz group boxes: names (without the ID code) of all objects inside the group boxes among
+ * `object_names`, on every level. A group doesn't point to its members, so reading the group alone
+ * doesn't find them.
+ */
+Vector<std::string> BLO_blendhandle_get_group_box_members(BlendHandle *bh,
+                                                          const Set<std::string> &object_names);
 
 /**
  * Close and free a blendhandle. The handle becomes invalid after this call.

@@ -283,6 +283,12 @@ void BKE_blendfile_link_append_context_item_library_index_enable(
     BlendfileLinkAppendContextItem *item,
     int library_index);
 /**
+ * BlenderViz: add the objects inside the group boxes among the items, from the same library. Call
+ * it after adding the items, before #BKE_blendfile_link_append_context_init_done.
+ */
+void BKE_blendfile_link_append_context_group_box_members_add(
+    BlendfileLinkAppendContext *lapp_context, ReportList *reports);
+/**
  * Check if given link/append context is empty (has no items to process) or not.
  */
 bool BKE_blendfile_link_append_context_is_empty(BlendfileLinkAppendContext *lapp_context);
