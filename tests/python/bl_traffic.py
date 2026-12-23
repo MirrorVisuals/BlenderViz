@@ -1013,6 +1013,51 @@ class StreetModelsTest(unittest.TestCase):
         sc.traffic_beams = True
         self.assertTrue([o for o in bpy.data.objects if o.type == 'LIGHT' and o.parent is not None])
 
+    def test_lamps_keep_apart(self):
+        """Close lamps on a street with stops: none twice in one place, none in a stop."""
+        for length, spacing, stops in ((150, 8, (131,)), (80, 10, (60, 69)), (20, 12, (17, 10)), (40, 80, (18, 1, 24)),
+                                       (220, 28, (110,)), (24, 28, ())):
+            curve = straight_road(length=length, crossing=None, flow=0.0, frames=3)
+            r = curve.traffic_road
+            TR._BUSY = True
+            r.lamps, r.lamp_spacing, r.bus, r.buses = True, spacing, True, 0.0
+            for s in stops:
+                r.bus_stops.add().s = s
+            TR._BUSY = False
+            TR.rebuild_all(bpy.context.scene)
+            lamps = [o.location for o in bpy.data.objects if o.type == 'LIGHT']
+            for sg in (1, -1):
+                xs = sorted(p.x for p in lamps if p.y * sg > 0)
+                self.assertTrue(all(b - a > 0.45 * spacing for a, b in zip(xs, xs[1:])), (length, spacing, stops, xs))
+                self.assertFalse([x for x in xs if any(abs(x - s) < 8.4 for s in stops)], (length, spacing, stops))
+            if length > 200:
+                self.assertGreaterEqual(len(lamps), 14)
+
+    def test_night_of_each_scene(self):
+        """Two scenes in one file: the lamps of each follow its own Night Lights."""
+        first = self.street('DETAILED')
+        other = first.copy()
+        first.traffic_night, other.traffic_night = 0.0, 1.0
+        for sc, night in ((first, 0.0), (other, 1.0), (first, 0.0)):
+            bpy.context.window.scene = sc
+            sc.frame_set(2)
+            dg = bpy.context.evaluated_depsgraph_get()
+            la = next(o for o in sc.collection.all_objects if o.type == 'LIGHT')
+            self.assertAlmostEqual(la.evaluated_get(dg).data.energy, night * la.data["watts"], delta=0.01)
+
+    def test_nothing_piles_up(self):
+        """Building again leaves no old keys, meshes or lamps in the file."""
+        sc = self.street('DETAILED')
+        sc.traffic_beams = True
+        TR.rebuild_all(sc)
+
+        def count():
+            return [len(getattr(bpy.data, k)) for k in ("objects", "meshes", "lights", "actions", "materials")]
+        before = count()
+        for _ in range(3):
+            TR.rebuild_all(sc)
+        self.assertEqual(count(), before)
+
     def test_simple_stays(self):
         cross_roads(frames=60)
         sc = bpy.context.scene

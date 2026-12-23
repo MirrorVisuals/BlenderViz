@@ -246,10 +246,10 @@ def detailed(scene):
     return scene.traffic_street_style == 'DETAILED'
 
 
-def night_light(scene, name, kind, watts, colour, **settings):
-    """A lamp shared by many objects, its power following the scene's Night Lights."""
+def night_light(name, kind, watts, colour, **settings):
+    """A lamp shared by many objects (of every scene), its power following the scene's Night Lights."""
     la = bpy.data.lights.get(name)
-    if la is not None and la.type == kind:
+    if la is not None:
         return la
     la = bpy.data.lights.new(name, kind)
     la.color = colour
@@ -258,12 +258,16 @@ def night_light(scene, name, kind, watts, colour, **settings):
     la["watts"] = float(watts)
     drv = la.driver_add("energy").driver
     drv.type = 'SCRIPTED'
-    for n, idt, block, path in (("n", 'SCENE', scene, "traffic_night"), ("w", 'LIGHT', la, '["watts"]')):
-        v = drv.variables.new()
-        v.name = n
-        v.targets[0].id_type = idt
-        v.targets[0].id = block
-        v.targets[0].data_path = path
+    v = drv.variables.new()
+    v.name = "n"
+    v.type = 'CONTEXT_PROP'                 # of the scene being drawn or rendered, whichever that is
+    v.targets[0].context_property = 'ACTIVE_SCENE'
+    v.targets[0].data_path = "traffic_night"
+    v = drv.variables.new()
+    v.name = "w"
+    v.targets[0].id_type = 'LIGHT'
+    v.targets[0].id = la
+    v.targets[0].data_path = '["watts"]'
     drv.expression = "n * w"
     return la
 
@@ -1213,15 +1217,22 @@ def build_street_lamps(scene, roads, cuts):
             if b < a:
                 continue
             n = max(1, int(round((b - a) / r.lamp_spacing)))
-            for i in range(n + 1):
-                for sg in (1, -1):
-                    s = a + (b - a) * (i + (0.5 if sg < 0 and n > 1 else 0.0)) / n
-                    if s > b + 0.01:
-                        continue
+            for sg in (1, -1):
+                at = [a + (b - a) * (i + (0.5 if sg < 0 and n > 1 else 0.0)) / n for i in range(n + 1)]
+                if b - a < 0.5 * r.lamp_spacing:
+                    at = [(a + b) / 2]                     # a short piece between two junctions: one
+
+                def free(s):
+                    return (a - 0.1 <= s <= b + 0.1 and not any(abs(s - q) < 8.5 for q in busy) and
+                            not any(abs(s - q) < 3.2 for q in zebras))
+                put = [s for s in at if free(s)]
+                # A lamp in the way of a stop moves to the stop's nearest end, where there is room for it.
+                for s in at:
                     if any(abs(s - q) < 8.5 for q in busy):
-                        s = min((q + e * 8.6 for q in busy for e in (1, -1)), key=lambda v: abs(v - s))
-                    if any(abs(s - q) < 3.2 for q in zebras) or not a - 0.1 <= s <= b + 0.1:
-                        continue
+                        ends = sorted((q + e * 8.6 for q in busy for e in (1, -1)), key=lambda v: abs(v - s))
+                        put += [v for v in ends if abs(v - s) < 17.2 and free(v) and
+                                all(abs(v - o) >= 0.5 * r.lamp_spacing for o in put)][:1]
+                for s in sorted(put):
                     p, t, nl = line.at(s)
                     out = nl * sg
                     q = p + out * (half + 0.55) + Z * (r.kerb if r.pavement > 0 else 0.0)
@@ -1233,7 +1244,7 @@ def build_street_lamps(scene, roads, cuts):
         _own_object(tag, "Street Lamps", street_mesh(tag + " Street Lamps", parts, lamp_materials()),
                     tag + " Street Lamps")
         keep.add((tag, "Street Lamps"))
-        la = night_light(scene, "Traffic Street Lamp", 'SPOT', 1400.0, (1.0, 0.78, 0.52), spot_size=2.45,
+        la = night_light("Traffic Street Lamp", 'SPOT', 1400.0, (1.0, 0.78, 0.52), spot_size=2.45,
                          spot_blend=0.7, shadow_soft_size=0.12)
         for i, q in enumerate(lights):
             ob = _own_object(tag, "Lamp %d" % i, la, "%s Lamp %d" % (tag, i))
@@ -2645,6 +2656,12 @@ def _own_object(tag, kind, data, name=None):
     return o
 
 
+def _drop_action(act):
+    """Remove the keys of something built that nothing uses any more."""
+    if act is not None and act.users == 0:
+        bpy.data.actions.remove(act)
+
+
 def _clear_owned(keep):
     """Remove generated objects whose (owner, kind) is not in keep."""
     for o in _built():
@@ -2652,7 +2669,9 @@ def _clear_owned(keep):
         if tag is None or kind == "Car" or (tag, kind) in keep:
             continue
         data = o.data
+        act = o.animation_data.action if o.animation_data else None
         bpy.data.objects.remove(o)
+        _drop_action(act)
         if isinstance(data, bpy.types.Mesh) and data.users == 0:
             bpy.data.meshes.remove(data)
 
@@ -3016,7 +3035,9 @@ def _signal_object(tag, kind, bm, state_fn, scene, parts=()):
             me.materials.append(mt)
     ob = _own_object(tag, kind, me)
     if ob.animation_data:
+        act = ob.animation_data.action
         ob.animation_data_clear()
+        _drop_action(act)
     fps = scene.render.fps / scene.render.fps_base
     keys = {k: [] for k in ("r", "a", "g", "pr", "pg", "ar")}
     prev = None
@@ -3917,17 +3938,24 @@ class WalkLine:
         self.road = None
 
 
+def _seg_boxes(line):
+    """The box of each piece of a centre line, in plan: (low x, low y, high x, high y)."""
+    import numpy as np
+    p = np.array([(v.x, v.y) for v in line.P])
+    return np.hstack((np.minimum(p[:-1], p[1:]), np.maximum(p[:-1], p[1:])))
+
+
 def _seg_hits(la, lb):
     """Where two centre lines cross: [(s on la, s on lb, sin of the angle)]."""
+    import numpy as np
     out = []
-    for i in range(len(la.P) - 1):
+    A, B = _seg_boxes(la), _seg_boxes(lb)
+    B_lo, B_hi = B[:, :2].min(axis=0), B[:, 2:].max(axis=0)
+    near = np.nonzero(((A[:, :2] <= B_hi) & (A[:, 2:] >= B_lo)).all(axis=1))[0]
+    for i in near.tolist():
         a0, a1 = la.P[i], la.P[i + 1]
-        lo_x, hi_x = min(a0.x, a1.x), max(a0.x, a1.x)
-        lo_y, hi_y = min(a0.y, a1.y), max(a0.y, a1.y)
-        for j in range(len(lb.P) - 1):
+        for j in np.nonzero(((B[:, :2] <= A[i, 2:]) & (B[:, 2:] >= A[i, :2])).all(axis=1))[0].tolist():
             b0, b1 = lb.P[j], lb.P[j + 1]
-            if max(b0.x, b1.x) < lo_x or min(b0.x, b1.x) > hi_x or max(b0.y, b1.y) < lo_y or min(b0.y, b1.y) > hi_y:
-                continue
             da, db = a1 - a0, b1 - b0
             den = da.x * db.y - da.y * db.x
             if abs(den) < 1e-9:
@@ -4181,7 +4209,7 @@ def build_peds(scene, peds, types):
 
 def _add_beams(scene, col, ob, front, width, vis):
     """The light of a vehicle's headlamps on the road: one spot in the middle of its front."""
-    la = night_light(scene, "Traffic Headlight Beam", 'SPOT', 900.0, (1.0, 0.93, 0.82), spot_size=1.05,
+    la = night_light("Traffic Headlight Beam", 'SPOT', 900.0, (1.0, 0.93, 0.82), spot_size=1.05,
                      spot_blend=0.85, shadow_soft_size=0.25, use_shadow=False)
     lo = bpy.data.objects.new(ob.name + " beam", la)
     col.objects.link(lo)
