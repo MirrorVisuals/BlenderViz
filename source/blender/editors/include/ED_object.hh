@@ -14,6 +14,7 @@
 #include "BLI_function_ref.hh"
 #include "BLI_map.hh"
 #include "BLI_math_matrix_types.hh"
+#include "BLI_set.hh"
 #include "BLI_string_ref.hh"
 #include "BLI_vector.hh"
 
@@ -241,6 +242,17 @@ bool group_box_is_open(const Object *ob);
 Object *group_box_pick_redirect(Object *ob);
 /** Append the objects inside the group boxes in `objects` (all levels) that are not in it yet. */
 void group_box_members_add(Main *bmain, Vector<Object *> &objects);
+/** Objects inside selected group boxes that are visible in `v3d`. */
+void group_box_selected_members(ViewLayer *view_layer,
+                                const View3D *v3d,
+                                Set<const Object *> &r_members);
+/** Objects inside selected group boxes, and group boxes around selected objects. */
+void group_box_selection_related(ViewLayer *view_layer, Set<const Object *> &r_objects);
+/**
+ * For area selection (box, lasso, circle): objects inside a closed group count for the group.
+ * `inside` holds the bases in the area.
+ */
+void group_box_area_redirect(ViewLayer *view_layer, const View3D *v3d, Set<Base *> &inside);
 
 /**
  * Simple API for object selection, rather than just using the flag

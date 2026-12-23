@@ -18,6 +18,7 @@
 
 #include "BKE_context.hh"
 #include "BKE_lib_id.hh"
+#include "BKE_object.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
 
@@ -120,7 +121,9 @@ filter_supported_objects(Depsgraph *depsgraph, const OBJExportParams &export_par
                             DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET | DEG_ITER_OBJECT_FLAG_VISIBLE |
                             DEG_ITER_OBJECT_FLAG_DUPLI;
   DEG_OBJECT_ITER_BEGIN (&deg_iter_settings, object) {
-    if (export_params.export_selected_objects && !(object->base_flag & BASE_SELECTED)) {
+    if (export_params.export_selected_objects &&
+        !BKE_object_is_selected_with_group(object, data_.dupli_parent))
+    {
       continue;
     }
     switch (object->type) {

@@ -986,6 +986,18 @@ static wmOperatorStatus apply_objects_internal(bContext *C,
             {fabsf(ob->scale[0]), fabsf(ob->scale[1]), fabsf(ob->scale[2])});
         ob->empty_drawsize *= max_scale;
       }
+      /* BlenderViz group boxes: the box stays around the objects. */
+      float3 box_min, box_max;
+      if (BKE_object_group_box_bounds(ob, box_min, box_max)) {
+        float3 new_min(FLT_MAX), new_max(-FLT_MAX);
+        for (int i = 0; i < 8; i++) {
+          const float3 corner((i & 1) ? box_max.x : box_min.x,
+                              (i & 2) ? box_max.y : box_min.y,
+                              (i & 4) ? box_max.z : box_min.z);
+          math::min_max(math::transform_point(float4x4(mat), corner), new_min, new_max);
+        }
+        BKE_object_group_box_bounds_set(ob, new_min, new_max);
+      }
     }
     else if (ob->type == OB_LAMP) {
       Light *la = id_cast<Light *>(ob->data);

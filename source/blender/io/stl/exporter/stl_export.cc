@@ -11,6 +11,7 @@
 #include "BKE_context.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_mesh_wrapper.hh"
+#include "BKE_object.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
 
@@ -78,7 +79,9 @@ void export_frame(Depsgraph *depsgraph,
       continue;
     }
 
-    if (export_params.export_selected_objects && !(object->base_flag & BASE_SELECTED)) {
+    if (export_params.export_selected_objects &&
+        !BKE_object_is_selected_with_group(object, data_.dupli_parent))
+    {
       continue;
     }
 

@@ -3848,6 +3848,17 @@ void BKE_object_minmax(Object *ob, float3 &r_min, float3 &r_max)
     return;
   }
 
+  float3 box_min, box_max;
+  if (BKE_object_group_box_bounds(ob, box_min, box_max)) {
+    for (int i = 0; i < 8; i++) {
+      const float3 corner((i & 1) ? box_max.x : box_min.x,
+                          (i & 2) ? box_max.y : box_min.y,
+                          (i & 4) ? box_max.z : box_min.z);
+      math::min_max(math::transform_point(object_to_world, corner), r_min, r_max);
+    }
+    return;
+  }
+
   float3 size = ob->scale;
   if (ob->type == OB_EMPTY) {
     size *= ob->empty_drawsize;
@@ -5816,6 +5827,22 @@ void BKE_object_group_box_bounds_set(Object *ob, const float3 &min, const float3
   IDP_AddToGroup(props,
                  bke::idprop::create("viz_group_box", Span<float>(values, 6)).release());
   DEG_id_tag_update(&ob->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_TRANSFORM);
+}
+
+bool BKE_object_is_selected_with_group(const Object *ob, const Object *dupli_parent)
+{
+  if (dupli_parent && (ob->base_flag & BASE_FROM_DUPLI)) {
+    ob = dupli_parent;
+  }
+  if (ob->base_flag & BASE_SELECTED) {
+    return true;
+  }
+  for (const Object *group = ob->parent; group; group = group->parent) {
+    if ((group->base_flag & BASE_SELECTED) && BKE_object_is_group_box(group)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace blender

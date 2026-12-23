@@ -365,6 +365,12 @@ static wmOperatorStatus object_hide_view_set_exec(bContext *C, wmOperator *op)
 
   /* Hide selected or unselected objects. */
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  /* BlenderViz group boxes: objects in a selected group stay, and so do groups around a selected
+   * object (hiding them would hide the object). */
+  Set<const Object *> keep;
+  if (unselected) {
+    group_box_selection_related(view_layer, keep);
+  }
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
     if (!BKE_base_is_visible(v3d, &base)) {
       continue;
@@ -379,7 +385,7 @@ static wmOperatorStatus object_hide_view_set_exec(bContext *C, wmOperator *op)
       }
     }
     else {
-      if (!(base.flag & BASE_SELECTED)) {
+      if (!(base.flag & BASE_SELECTED) && !keep.contains(base.object)) {
         base_select(&base, BA_DESELECT);
         base.flag |= BASE_HIDDEN;
         hide_count++;
@@ -2208,6 +2214,17 @@ static ListBaseT<LinkData> selected_objects_get(bContext *C)
       BLI_addtail(&objects, BLI_genericNodeN(ob));
     }
     CTX_DATA_END;
+  }
+
+  /* BlenderViz group boxes: a group goes with its objects. */
+  Vector<Object *> with_members;
+  for (LinkData &link : objects) {
+    with_members.append(static_cast<Object *>(link.data));
+  }
+  const int64_t selected_num = with_members.size();
+  group_box_members_add(CTX_data_main(C), with_members);
+  for (Object *ob : with_members.as_span().drop_front(selected_num)) {
+    BLI_addtail(&objects, BLI_genericNodeN(ob));
   }
 
   return objects;

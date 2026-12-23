@@ -112,6 +112,18 @@ static const EnumPropertyItem *collection_object_active_itemf(bContext *C,
   return item;
 }
 
+/** The selected objects, and the objects in selected group boxes. */
+static Vector<Object *> selected_with_group_members(bContext *C)
+{
+  Vector<Object *> objects;
+  CTX_DATA_BEGIN (C, Object *, ob, selected_objects) {
+    objects.append(ob);
+  }
+  CTX_DATA_END;
+  group_box_members_add(CTX_data_main(C), objects);
+  return objects;
+}
+
 /* get the collection back from the enum index, quite awkward and UI specific */
 static Collection *collection_object_active_find_index(Main *bmain,
                                                        Scene *scene,
@@ -155,20 +167,22 @@ static wmOperatorStatus objects_add_active_exec(bContext *C, wmOperator *op)
     }
 
     bool changed = false;
-    CTX_DATA_BEGIN (C, Base *, base, selected_editable_bases) {
-      if (BKE_collection_has_object(collection, base->object)) {
+    for (Object *ob_iter : selected_with_group_members(C)) {
+      if (!BKE_id_is_editable(bmain, &ob_iter->id)) {
+        continue;
+      }
+      if (BKE_collection_has_object(collection, ob_iter)) {
         continue;
       }
 
-      if (!BKE_collection_object_cyclic_check(bmain, base->object, collection)) {
-        BKE_collection_object_add(bmain, collection, base->object);
+      if (!BKE_collection_object_cyclic_check(bmain, ob_iter, collection)) {
+        BKE_collection_object_add(bmain, collection, ob_iter);
         changed = true;
       }
       else {
         is_cycle = true;
       }
     }
-    CTX_DATA_END;
 
     if (changed) {
       DEG_id_tag_update(&collection->id, ID_RECALC_SYNC_TO_EVAL);
@@ -249,11 +263,13 @@ static wmOperatorStatus objects_remove_active_exec(bContext *C, wmOperator *op)
     if (BKE_collection_has_object(collection, ob)) {
       /* Remove collections from selected objects */
       bool changed = false;
-      CTX_DATA_BEGIN (C, Base *, base, selected_editable_bases) {
-        BKE_collection_object_remove(bmain, collection, base->object, false);
+      for (Object *ob_iter : selected_with_group_members(C)) {
+        if (!BKE_id_is_editable(bmain, &ob_iter->id)) {
+          continue;
+        }
+        BKE_collection_object_remove(bmain, collection, ob_iter, false);
         changed = true;
       }
-      CTX_DATA_END;
 
       if (changed) {
         DEG_id_tag_update(&collection->id, ID_RECALC_SYNC_TO_EVAL);
@@ -307,10 +323,12 @@ static wmOperatorStatus collection_objects_remove_all_exec(bContext *C, wmOperat
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
 
-  CTX_DATA_BEGIN (C, Base *, base, selected_editable_bases) {
-    BKE_object_groups_clear(bmain, scene, base->object);
+  for (Object *ob_iter : selected_with_group_members(C)) {
+    if (!BKE_id_is_editable(bmain, &ob_iter->id)) {
+      continue;
+    }
+    BKE_object_groups_clear(bmain, scene, ob_iter);
   }
-  CTX_DATA_END;
 
   DEG_relations_tag_update(bmain);
   WM_event_add_notifier(C, NC_GROUP | NA_EDITED, nullptr);
@@ -357,11 +375,13 @@ static wmOperatorStatus collection_objects_remove_exec(bContext *C, wmOperator *
 
     /* now remove all selected objects from the collection */
     bool changed = false;
-    CTX_DATA_BEGIN (C, Base *, base, selected_editable_bases) {
-      BKE_collection_object_remove(bmain, collection, base->object, false);
+    for (Object *ob_iter : selected_with_group_members(C)) {
+      if (!BKE_id_is_editable(bmain, &ob_iter->id)) {
+        continue;
+      }
+      BKE_collection_object_remove(bmain, collection, ob_iter, false);
       changed = true;
     }
-    CTX_DATA_END;
 
     if (changed) {
       DEG_id_tag_update(&collection->id, ID_RECALC_SYNC_TO_EVAL);
@@ -420,11 +440,10 @@ static wmOperatorStatus collection_create_exec(bContext *C, wmOperator *op)
   Collection *collection = BKE_collection_add(bmain, nullptr, name);
   id_fake_user_set(&collection->id);
 
-  CTX_DATA_BEGIN (C, Base *, base, selected_bases) {
-    BKE_collection_object_add(bmain, collection, base->object);
+  for (Object *ob_iter : selected_with_group_members(C)) {
+    BKE_collection_object_add(bmain, collection, ob_iter);
     changed = true;
   }
-  CTX_DATA_END;
 
   if (changed) {
     DEG_id_tag_update(&collection->id, ID_RECALC_SYNC_TO_EVAL);

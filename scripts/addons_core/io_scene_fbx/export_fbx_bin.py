@@ -24,6 +24,7 @@ if "bpy" in locals():
 import bpy
 import bpy_extras
 from bpy_extras import node_shader_utils
+from bpy_extras.object_utils import object_selected_with_group
 from bpy.app.translations import pgettext_tip as tip_
 from mathutils import Vector, Matrix
 
@@ -3727,12 +3728,13 @@ def save(operator, context,
 
         if source_collection:
             if use_selection:
-                ctx_objects = tuple(obj for obj in source_collection.all_objects if obj.select_get())
+                ctx_objects = tuple(obj for obj in source_collection.all_objects if object_selected_with_group(obj))
             else:
                 ctx_objects = source_collection.all_objects
         else:
             if use_selection:
-                ctx_objects = context.selected_objects
+                # BlenderViz: a selected group box comes with its objects.
+                ctx_objects = tuple(obj for obj in context.view_layer.objects if object_selected_with_group(obj) and obj.visible_get())
             else:
                 ctx_objects = context.view_layer.objects
         if use_visible:

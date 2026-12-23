@@ -581,17 +581,26 @@ static bool do_lasso_select_objects(const ViewContext *vc,
     changed |= object_deselect_all_visible(*vc->bmain, vc->scene, vc->view_layer, vc->v3d);
   }
   BKE_view_layer_synced_ensure(*vc->bmain, vc->scene, vc->view_layer);
+  Set<Base *> bases_inside;
   for (Base &base : *BKE_view_layer_object_bases_get(vc->view_layer)) {
     if (BASE_SELECTABLE(v3d, &base)) { /* Use this to avoid unnecessary lasso look-ups. */
       float region_co[2];
+      if ((ED_view3d_project_base(vc->region, &base, region_co) == V3D_PROJ_RET_OK) &&
+          BLI_lasso_is_point_inside(mcoords,
+                                    int(region_co[0]),
+                                    int(region_co[1]),
+                                    /* Dummy value. */
+                                    INT_MAX))
+      {
+        bases_inside.add(&base);
+      }
+    }
+  }
+  ed::object::group_box_area_redirect(vc->view_layer, v3d, bases_inside);
+  for (Base &base : *BKE_view_layer_object_bases_get(vc->view_layer)) {
+    if (BASE_SELECTABLE(v3d, &base)) {
       const bool is_select = base.flag & BASE_SELECTED;
-      const bool is_inside = (ED_view3d_project_base(vc->region, &base, region_co) ==
-                              V3D_PROJ_RET_OK) &&
-                             BLI_lasso_is_point_inside(mcoords,
-                                                       int(region_co[0]),
-                                                       int(region_co[1]),
-                                                       /* Dummy value. */
-                                                       INT_MAX);
+      const bool is_inside = bases_inside.contains(&base);
       const int sel_op_result = ED_select_op_action_deselected(sel_op, is_select, is_inside);
       if (sel_op_result != -1) {
         ed::object::base_select(&base,
@@ -4395,6 +4404,7 @@ static bool do_object_box_select(bContext *C,
       bases_inside.add(base);
     }
   }
+  ed::object::group_box_area_redirect(vc->view_layer, v3d, bases_inside);
 
   for (Base *base = object_bases->first(); base && hits; base = base->next) {
     if (BASE_SELECTABLE(v3d, base)) {
@@ -5525,8 +5535,9 @@ static bool object_circle_select(const ViewContext *vc,
   const bool select = (sel_op != SEL_OP_SUB);
   const int select_flag = select ? BASE_SELECTED : 0;
   BKE_view_layer_synced_ensure(*vc->bmain, scene, view_layer);
+  Set<Base *> bases_inside;
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-    if (BASE_SELECTABLE(v3d, &base) && ((base.flag & BASE_SELECTED) != select_flag)) {
+    if (BASE_SELECTABLE(v3d, &base)) {
       float screen_co[2];
       if (ED_view3d_project_float_global(vc->region,
                                          base.object->object_to_world().location(),
@@ -5534,10 +5545,16 @@ static bool object_circle_select(const ViewContext *vc,
                                          V3D_PROJ_TEST_CLIP_DEFAULT) == V3D_PROJ_RET_OK)
       {
         if (len_squared_v2v2(mval_fl, screen_co) <= radius_squared) {
-          ed::object::base_select(&base, select ? ed::object::BA_SELECT : ed::object::BA_DESELECT);
-          changed = true;
+          bases_inside.add(&base);
         }
       }
+    }
+  }
+  ed::object::group_box_area_redirect(view_layer, v3d, bases_inside);
+  for (Base *base : bases_inside) {
+    if ((base->flag & BASE_SELECTED) != select_flag) {
+      ed::object::base_select(base, select ? ed::object::BA_SELECT : ed::object::BA_DESELECT);
+      changed = true;
     }
   }
 

@@ -572,6 +572,9 @@ bool BKE_object_is_group_box(const Object *ob);
 /** The group's box in its local space, false when it has none stored. */
 bool BKE_object_group_box_bounds(const Object *ob, float3 &r_min, float3 &r_max);
 void BKE_object_group_box_bounds_set(Object *ob, const float3 &min, const float3 &max);
+/** True for selected objects and for objects inside a selected group box. `dupli_parent` is used
+ * for objects from an instancer (#BASE_FROM_DUPLI). */
+bool BKE_object_is_selected_with_group(const Object *ob, const Object *dupli_parent = nullptr);
 
 /**
  * Most important if this is modified it should _always_ return true, in certain

@@ -2243,7 +2243,9 @@ bool bake_lightmap(Main *bmain,
     if (ob_eval->base_flag & BASE_FROM_DUPLI) {
       continue;
     }
-    if (params.export_selected_objects && !(ob_eval->base_flag & BASE_SELECTED)) {
+    if (params.export_selected_objects &&
+        !BKE_object_is_selected_with_group(ob_eval, data_.dupli_parent))
+    {
       continue;
     }
     Object *ob = DEG_get_original(ob_eval);

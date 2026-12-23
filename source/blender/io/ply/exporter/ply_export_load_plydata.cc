@@ -16,6 +16,7 @@
 #include "BKE_lib_id.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_wrapper.hh"
+#include "BKE_object.hh"
 #include "BLI_array_utils.hh"
 #include "BLI_color.hh"
 #include "BLI_hash.hh"
@@ -339,7 +340,9 @@ void load_plydata(PlyData &plyData, Depsgraph *depsgraph, const PLYExportParams 
       continue;
     }
 
-    if (export_params.export_selected_objects && !(object->base_flag & BASE_SELECTED)) {
+    if (export_params.export_selected_objects &&
+        !BKE_object_is_selected_with_group(object, data_.dupli_parent))
+    {
       continue;
     }
 

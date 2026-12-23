@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import bpy
+from bpy_extras.object_utils import object_selected_with_group
 import re
 import uuid
 import numpy as np
@@ -807,7 +808,7 @@ class VExportTree:
         # Objects inside a collection instance (for example from a linked library) always return False forselect_get() / visible_get().
         # For these objects, the values are inherited from the instancer.
         if self.export_settings['gltf_selected'] and in_instance is False \
-                and self.nodes[uuid].blender_object.select_get() is False:
+                and object_selected_with_group(self.nodes[uuid].blender_object) is False:
             return False
 
         if self.export_settings['gltf_visible']:

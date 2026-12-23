@@ -24,6 +24,8 @@
 
 #include "BLI_assert.hh"
 
+#include "BKE_object.hh"
+
 #include "DNA_layer_types.h"
 #include "DNA_object_types.h"
 
@@ -74,7 +76,7 @@ void ABCHierarchyIterator::update_bounding_box_recursive(Imath::Box3d &bounds,
 
 bool ABCHierarchyIterator::mark_as_weak_export(const Object *object) const
 {
-  if (params_.selected_only && (object->base_flag & BASE_SELECTED) == 0) {
+  if (params_.selected_only && !BKE_object_is_selected_with_group(object)) {
     return true;
   }
   /* TODO(Sybren): handle other flags too? */

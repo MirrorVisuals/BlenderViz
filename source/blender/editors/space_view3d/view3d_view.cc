@@ -946,8 +946,11 @@ static bool view3d_localview_init(const Depsgraph *depsgraph,
     }
     else {
       BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+      /* BlenderViz group boxes: a group comes with its objects. */
+      Set<const Object *> in_group;
+      ed::object::group_box_selected_members(view_layer, v3d, in_group);
       for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-        if (BASE_SELECTED(v3d, &base)) {
+        if (BASE_SELECTED(v3d, &base) || in_group.contains(base.object)) {
           Object *ob_eval = DEG_get_evaluated(depsgraph, base.object);
           BKE_object_minmax(ob_eval ? ob_eval : base.object, min, max);
           base.local_view_bits |= local_view_bit;
@@ -1233,8 +1236,10 @@ static wmOperatorStatus localview_remove_from_exec(bContext *C, wmOperator *op)
   ViewLayer *view_layer = CTX_data_view_layer(C);
   bool changed = false;
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  Set<const Object *> in_group;
+  ed::object::group_box_selected_members(view_layer, v3d, in_group);
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-    if (BASE_SELECTED(v3d, &base)) {
+    if (BASE_SELECTED(v3d, &base) || in_group.contains(base.object)) {
       base.local_view_bits &= ~v3d->local_view_uid;
       ed::object::base_select(&base, ed::object::BA_DESELECT);
 

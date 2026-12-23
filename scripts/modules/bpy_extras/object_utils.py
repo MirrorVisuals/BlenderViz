@@ -12,6 +12,7 @@ __all__ = (
     "object_add_grid_scale_apply_operator",
     "world_to_camera_view",
     "object_report_if_active_shape_key_is_locked",
+    "object_selected_with_group",
 )
 
 
@@ -293,6 +294,27 @@ def world_to_camera_view(scene, obj, coord):
     y = (co_local.y - min_y) / (max_y - min_y)
 
     return Vector((x, y, z))
+
+
+def object_selected_with_group(obj):
+    """
+    Checks if the object is selected, or inside a selected group box.
+
+    :param obj: Object to check.
+    :type obj: :class:`bpy.types.Object`
+    :return: True if the object or a group box around it is selected.
+    :rtype: bool
+    """
+    if obj.select_get():
+        return True
+    parent = obj.parent
+    while parent is not None:
+        if parent.type == 'EMPTY' and parent.select_get():
+            props = parent.bl_system_properties_get()
+            if props is not None and "viz_group" in props:
+                return True
+        parent = parent.parent
+    return False
 
 
 def object_report_if_active_shape_key_is_locked(obj, operator):

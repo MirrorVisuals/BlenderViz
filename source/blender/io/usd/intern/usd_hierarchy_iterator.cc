@@ -27,6 +27,7 @@
 
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
+#include "BKE_object.hh"
 #include "BKE_report.hh"
 
 #include "BLI_assert.hh"
@@ -48,7 +49,7 @@ USDHierarchyIterator::USDHierarchyIterator(Main *bmain,
 
 bool USDHierarchyIterator::mark_as_weak_export(const Object *object) const
 {
-  if (params_.selected_objects_only && (object->base_flag & BASE_SELECTED) == 0) {
+  if (params_.selected_objects_only && !BKE_object_is_selected_with_group(object)) {
     return true;
   }
 

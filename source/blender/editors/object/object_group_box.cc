@@ -12,16 +12,22 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_listbase_iterator.hh"
-#include "BLI_math_matrix_c.hh"
+#include "BLI_map.hh"
 #include "BLI_math_matrix.hh"
+#include "BLI_math_matrix_c.hh"
 #include "BLI_set.hh"
+#include "BLI_string.hh"
 #include "BLI_vector.hh"
 
 #include <algorithm>
 
+#include "BKE_collection.hh"
 #include "BKE_context.hh"
+#include "BKE_duplilist.hh"
 #include "BKE_idprop.hh"
 #include "BKE_layer.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_lib_override.hh"
 #include "BKE_main.hh"
 #include "BKE_object.hh"
 #include "BKE_object_types.hh"
@@ -31,6 +37,7 @@
 #include "DEG_depsgraph_build.hh"
 #include "DEG_depsgraph_query.hh"
 
+#include "DNA_collection_types.h"
 #include "DNA_layer_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
@@ -129,25 +136,102 @@ void group_box_members_add(Main *bmain, Vector<Object *> &objects)
   }
 }
 
+void group_box_selected_members(ViewLayer *view_layer,
+                                const View3D *v3d,
+                                Set<const Object *> &r_members)
+{
+  Set<const Object *> groups;
+  for (const Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if (BASE_SELECTED(v3d, &base) && group_box_is(base.object)) {
+      groups.add(base.object);
+    }
+  }
+  if (groups.is_empty()) {
+    return;
+  }
+  for (const Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    for (const Object *p = base.object->parent; p; p = p->parent) {
+      if (groups.contains(p)) {
+        r_members.add(base.object);
+        break;
+      }
+    }
+  }
+}
+
+void group_box_selection_related(ViewLayer *view_layer, Set<const Object *> &r_objects)
+{
+  group_box_selected_members(view_layer, nullptr, r_objects);
+  for (const Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if (base.flag & BASE_SELECTED) {
+      for (const Object *p = base.object->parent; p; p = p->parent) {
+        if (group_box_is(p)) {
+          r_objects.add(p);
+        }
+      }
+    }
+  }
+}
+
+void group_box_area_redirect(ViewLayer *view_layer, const View3D *v3d, Set<Base *> &inside)
+{
+  Set<Object *> groups;
+  inside.remove_if([&](Base *base) {
+    Object *group = group_box_pick_redirect(base->object);
+    if (group == base->object) {
+      if (group_box_is(group)) {
+        groups.add(group);
+      }
+      return false;
+    }
+    const Base *group_base = BKE_view_layer_base_find(view_layer, group);
+    if (group_base == nullptr || !BASE_SELECTABLE(v3d, group_base)) {
+      return false;
+    }
+    groups.add(group);
+    return true;
+  });
+  if (groups.is_empty()) {
+    return;
+  }
+  for (Object *group : groups) {
+    if (Base *base = BKE_view_layer_base_find(view_layer, group)) {
+      inside.add(base);
+    }
+  }
+  /* Members that are selected themselves (Select All) go with their group, e.g. to deselect it. */
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if ((base.flag & BASE_SELECTED) && BASE_SELECTABLE(v3d, &base) &&
+        groups.contains(group_box_pick_redirect(base.object)))
+    {
+      inside.add(&base);
+    }
+  }
+}
+
 /* -------------------------------------------------------------------- */
 /** \name Bounds
  * \{ */
 
-/** Box members: every descendant that is not a group box itself (nested boxes follow theirs). */
-static Vector<Object *> members_get(const Main &bmain,
-                                   const Scene *scene, ViewLayer *view_layer, Span<Object *> roots)
+/** Box members of every root: the descendants that are not group boxes themselves (nested boxes
+ * follow theirs), and the root when it isn't one. */
+static Map<Object *, Vector<Object *>> members_by_root(const Main &bmain,
+                                                       const Scene *scene,
+                                                       ViewLayer *view_layer,
+                                                       const Span<Object *> roots)
 {
-  Vector<Object *> result;
+  Map<Object *, Vector<Object *>> result;
+  for (Object *root : roots) {
+    result.add(root, {});
+  }
   BKE_view_layer_synced_ensure(bmain, scene, view_layer);
   for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-    Object *ob = base.object;
-    if (group_box_is(ob)) {
+    if (group_box_is(base.object)) {
       continue;
     }
-    for (Object *root : roots) {
-      if (ob == root || BKE_object_is_child_recursive(root, ob)) {
-        result.append(ob);
-        break;
+    for (Object *o = base.object; o; o = o->parent) {
+      if (Vector<Object *> *members = result.lookup_ptr(o)) {
+        members->append(base.object);
       }
     }
   }
@@ -168,20 +252,34 @@ static void local_bounds(Depsgraph *depsgraph,
     lo = math::min(lo, p);
     hi = math::max(hi, p);
   };
+  auto add_box = [&](const float4x4 &mat, const Bounds<float3> &bounds) {
+    for (int i = 0; i < 8; i++) {
+      const float3 c((i & 1) ? bounds.max.x : bounds.min.x,
+                     (i & 2) ? bounds.max.y : bounds.min.y,
+                     (i & 4) ? bounds.max.z : bounds.min.z);
+      add(math::transform_point(mat, c));
+    }
+  };
   for (Object *ob : members) {
     const float4x4 &mat = ob->object_to_world();
-    const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+    Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+    if (ob_eval && (ob_eval->transflag & OB_DUPLICOLLECTION)) {
+      DupliList duplis;
+      object_duplilist(depsgraph, ob_eval, nullptr, duplis);
+      for (const DupliObject &dupli : duplis) {
+        if (const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_get(dupli.ob)) {
+          add_box(float4x4(dupli.mat), *bounds);
+        }
+      }
+      add(mat.location());
+      continue;
+    }
     const std::optional<Bounds<float3>> bounds = BKE_object_boundbox_get(ob_eval ? ob_eval : ob);
     if (!bounds) {
       add(mat.location());
       continue;
     }
-    for (int i = 0; i < 8; i++) {
-      const float3 c((i & 1) ? bounds->max.x : bounds->min.x,
-                     (i & 2) ? bounds->max.y : bounds->min.y,
-                     (i & 4) ? bounds->max.z : bounds->min.z);
-      add(math::transform_point(mat, c));
-    }
+    add_box(mat, *bounds);
   }
   if (lo.x > hi.x) {
     lo = hi = float3(0.0f);
@@ -200,44 +298,51 @@ static void world_matrix_set(Object *ob, const float4x4 &world)
   DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
 }
 
-/** Parent `ob` to `parent` (or none), at the world transform `world`. */
-static void parent_keep_world(Object *ob, Object *parent, const float4x4 &world)
+/** The space the parent of `ob` gives it (a bone, vertices or the parent object), without the
+ * inverse parent matrix. */
+static float4x4 parent_space(Depsgraph *depsgraph, const Object *ob)
 {
+  if (ob->parent == nullptr) {
+    return float4x4::identity();
+  }
+  Object *parent_eval = DEG_get_evaluated(depsgraph, ob->parent);
+  const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+  float4x4 result;
+  BKE_object_get_parent_matrix(
+      ob_eval ? ob_eval : ob, parent_eval ? parent_eval : ob->parent, result.ptr());
+  return result;
+}
+
+/**
+ * Parent `ob` to `parent` (or none), without moving it. `space_old` and `space_new` are the spaces
+ * of the old and the new parent. Only the inverse parent matrix changes, so animation, drivers and
+ * constraints keep working. Without a new parent the object's own transform has to change.
+ */
+static void parent_replace(Object *ob,
+                           Object *parent,
+                           const float4x4 &space_old,
+                           const float4x4 &space_new)
+{
+  const float4x4 to_world = space_old *
+                            (ob->parent ? float4x4(ob->parentinv) : float4x4::identity());
   ob->parent = parent;
   ob->partype = PAROBJECT;
   ob->parsubstr[0] = '\0';
   if (parent) {
-    copy_m4_m4(ob->parentinv, math::invert(parent->object_to_world()).ptr());
+    copy_m4_m4(ob->parentinv, (math::invert(space_new) * to_world).ptr());
   }
   else {
+    float4x4 local;
+    BKE_object_to_mat4(ob, local.ptr());
     unit_m4(ob->parentinv);
+    BKE_object_apply_mat4(ob, (to_world * local).ptr(), false, false);
   }
-  BKE_object_apply_mat4(ob, world.ptr(), false, false);
   DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
 }
 
-/** World matrix of a child of `parent`. Children in excluded collections are not evaluated: theirs is
- * made from their transform channels. */
-static float4x4 child_world_matrix(ViewLayer *view_layer, Object *child, const Object *parent)
-{
-  if (BKE_view_layer_base_find(view_layer, child)) {
-    return child->object_to_world();
-  }
-  float4x4 local;
-  BKE_object_to_mat4(child, local.ptr());
-  return parent->object_to_world() * float4x4(child->parentinv) * local;
-}
-
 /** Fit the box to its members again. The origin and the members stay where they are. */
-static void group_box_refit(const Main &bmain,
-                            Depsgraph *depsgraph,
-                            const Scene *scene,
-                            ViewLayer *view_layer,
-                            Object *group)
+static void group_box_refit(Depsgraph *depsgraph, Object *group, const Span<Object *> members)
 {
-  const Vector<Object *> roots = {group};
-  Vector<Object *> members = members_get(bmain, scene, view_layer, roots);
-  members.remove_if([&](Object *ob) { return ob == group; });
   if (members.is_empty()) {
     return;
   }
@@ -246,21 +351,37 @@ static void group_box_refit(const Main &bmain,
   group_box_bounds_set(group, min, max);
 }
 
+/** Children of every group, also the ones in collections that are excluded from the view layer. */
+static Map<Object *, Vector<Object *>> children_by_group(Main &bmain, const Span<Object *> groups)
+{
+  Map<Object *, Vector<Object *>> result;
+  for (Object *group : groups) {
+    result.add(group, {});
+  }
+  for (Object &ob : bmain.objects) {
+    if (ob.parent) {
+      if (Vector<Object *> *children = result.lookup_ptr(ob.parent)) {
+        children->append(&ob);
+      }
+    }
+  }
+  return result;
+}
+
 /** Move the group's origin to `origin` (world space), keeping the box and the members. */
-static void group_box_origin_move(Main &bmain, Object *group, const float3 &origin)
+static void group_box_origin_move(Object *group,
+                                  const Span<Object *> children,
+                                  const float3 &origin)
 {
   const float4x4 old_world = group->object_to_world();
   float4x4 new_world = old_world;
   new_world.location() = origin;
   const float4x4 delta = math::invert(new_world) * old_world;
 
-  /* All children, also the ones in collections that are excluded from the view layer. */
-  for (Object &child : bmain.objects) {
-    if (child.parent == group) {
-      const float4x4 parentinv(child.parentinv);
-      copy_m4_m4(child.parentinv, (delta * parentinv).ptr());
-      DEG_id_tag_update(&child.id, ID_RECALC_TRANSFORM);
-    }
+  for (Object *child : children) {
+    const float4x4 parentinv(child->parentinv);
+    copy_m4_m4(child->parentinv, (delta * parentinv).ptr());
+    DEG_id_tag_update(&child->id, ID_RECALC_TRANSFORM);
   }
   float3 min, max;
   if (BKE_object_group_box_bounds(group, min, max)) {
@@ -300,24 +421,45 @@ static wmOperatorStatus group_box_make_exec(bContext *C, wmOperator *op)
   }
 
   /* Roots: selected objects without a selected ancestor. */
+  const Set<const Object *> selected_set(selected.as_span().cast<const Object *>());
   Vector<Object *> roots;
+  int deformed_num = 0;
   for (Object *ob : selected) {
     bool has_selected_ancestor = false;
     for (Object *p = ob->parent; p; p = p->parent) {
-      if (selected.contains(p)) {
+      if (selected_set.contains(p)) {
         has_selected_ancestor = true;
         break;
       }
     }
-    if (!has_selected_ancestor) {
-      roots.append(ob);
+    if (has_selected_ancestor) {
+      continue;
     }
+    if (ob->parent && (ob->partype & PARTYPE) == PARSKEL) {
+      /* The parent deforms it: with another parent it would lose its shape. */
+      deformed_num++;
+      continue;
+    }
+    roots.append(ob);
+  }
+  if (deformed_num > 0) {
+    BKE_reportf(op->reports,
+                RPT_WARNING,
+                "%d object(s) deformed by their parent left out: select the parent too",
+                deformed_num);
+  }
+  if (roots.is_empty()) {
+    return OPERATOR_CANCELLED;
   }
 
   /* Keep the group where the roots were when they share a parent (e.g. inside an open group). */
   Object *common_parent = roots[0]->parent;
-  for (Object *ob : roots) {
-    if (ob->parent != common_parent) {
+  const Object *first = roots[0];
+  for (const Object *ob : roots) {
+    if (ob->parent != common_parent || ob->partype != first->partype ||
+        !STREQ(ob->parsubstr, first->parsubstr) || ob->par1 != first->par1 ||
+        ob->par2 != first->par2 || ob->par3 != first->par3)
+    {
       common_parent = nullptr;
       break;
     }
@@ -327,9 +469,16 @@ static wmOperatorStatus group_box_make_exec(bContext *C, wmOperator *op)
   float4x4 frame = float4x4::identity();
   if (common_parent) {
     const float3x3 axes = math::normalize(float3x3(common_parent->object_to_world()));
-    frame = float4x4(axes);
+    if (std::abs(math::determinant(axes)) > 1e-6f) {
+      frame = float4x4(axes);
+    }
   }
-  const Vector<Object *> members = members_get(*bmain, scene, view_layer, roots);
+  const Map<Object *, Vector<Object *>> root_members = members_by_root(
+      *bmain, scene, view_layer, roots);
+  Vector<Object *> members;
+  for (Object *ob : roots) {
+    members.extend(root_members.lookup(ob));
+  }
   float3 min, max;
   local_bounds(depsgraph, members, frame, min, max);
   const float3 center = (min + max) * 0.5f;
@@ -339,9 +488,24 @@ static wmOperatorStatus group_box_make_exec(bContext *C, wmOperator *op)
   View3D *v3d = CTX_wm_view3d(C);
   const ushort local_view_bits = (v3d && v3d->localvd) ? v3d->local_view_uid : 0;
   const float zero[3] = {0.0f, 0.0f, 0.0f};
+  Object *active_old = CTX_data_active_object(C);
   Object *group = add_type(C, OB_EMPTY, "Group", zero, zero, false, local_view_bits);
   /* Without this build the group shows as a plain cube Empty. */
   group->empty_drawtype = OB_CUBE;
+  /* In the collections of the active object: hiding the active collection, where new objects go,
+   * would hide the group and everything in it. */
+  LayerCollection *layer_collection = BKE_layer_collection_get_active(view_layer);
+  Object *collections_from = roots.contains(active_old) ? active_old : roots[0];
+  if (!BKE_collection_has_object(layer_collection->collection, collections_from)) {
+    BKE_collection_object_add_from(bmain, scene, collections_from, group);
+    BKE_collection_object_remove(bmain, layer_collection->collection, group, false);
+    BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+    if (Base *base = BKE_view_layer_base_find(view_layer, group)) {
+      base->local_view_bits |= local_view_bits;
+      base_select(base, BA_SELECT);
+      base_activate(C, base);
+    }
+  }
   group->empty_drawsize = std::clamp(math::reduce_max(max - min) * 0.1f, 0.05f, 1.0f);
   group_box_set_open(group, false);
   group_box_bounds_set(group, min - center, max - center);
@@ -349,14 +513,19 @@ static wmOperatorStatus group_box_make_exec(bContext *C, wmOperator *op)
   group->runtime->object_to_world = float4x4::identity();
   if (common_parent) {
     group->parent = common_parent;
-    group->partype = PAROBJECT;
-    copy_m4_m4(group->parentinv, math::invert(common_parent->object_to_world()).ptr());
+    group->partype = first->partype;
+    STRNCPY(group->parsubstr, first->parsubstr);
+    group->par1 = first->par1;
+    group->par2 = first->par2;
+    group->par3 = first->par3;
+    group->transflag |= first->transflag & OB_PARENT_USE_FINAL_INDICES;
+    copy_m4_m4(group->parentinv, math::invert(parent_space(depsgraph, first)).ptr());
   }
   BKE_object_apply_mat4(group, world.ptr(), false, false);
   group->runtime->object_to_world = world;
 
   for (Object *ob : roots) {
-    parent_keep_world(ob, group, ob->object_to_world());
+    parent_replace(ob, group, parent_space(depsgraph, ob), world);
   }
 
   DEG_id_tag_update(&group->id, ID_RECALC_TRANSFORM);
@@ -469,7 +638,7 @@ static bool group_box_close_poll(bContext *C)
          group_box_any_open(*CTX_data_main(C), CTX_data_scene(C), CTX_data_view_layer(C));
 }
 
-static wmOperatorStatus group_box_close_exec(bContext *C, wmOperator * /*op*/)
+static wmOperatorStatus group_box_close_exec(bContext *C, wmOperator *op)
 {
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
@@ -510,15 +679,31 @@ static wmOperatorStatus group_box_close_exec(bContext *C, wmOperator * /*op*/)
   std::stable_sort(to_close.begin(), to_close.end(), [&](const Object *a, const Object *b) {
     return depth(a) > depth(b);
   });
-  for (Object *group : to_close) {
-    group_box_refit(*bmain, depsgraph, scene, view_layer, group);
-    group_box_set_open(group, false);
-  }
-
+  const Map<Object *, Vector<Object *>> members = members_by_root(
+      *bmain, scene, view_layer, to_close);
+  const Map<Object *, Vector<Object *>> children = children_by_group(*bmain, to_close);
   /* Select what was closed, like leaving a group in other apps. */
   Object *select = target ? target : to_close.last();
+  int removed_num = 0;
+  for (Object *group : to_close) {
+    group_box_refit(depsgraph, group, members.lookup(group));
+    group_box_set_open(group, false);
+    /* Nothing left in it: the box would stay behind, around nothing. */
+    if (children.lookup(group).is_empty() && BKE_id_is_editable(bmain, &group->id) &&
+        BKE_lib_override_library_id_is_user_deletable(bmain, &group->id))
+    {
+      select = (group == select) ? nullptr : select;
+      base_free_and_unlink(bmain, scene, group);
+      removed_num++;
+    }
+  }
+  if (removed_num > 0) {
+    BKE_reportf(op->reports, RPT_INFO, "Removed %d empty group(s)", removed_num);
+  }
+
   BKE_view_layer_base_deselect_all(*bmain, scene, view_layer);
-  if (Base *base = BKE_view_layer_base_find(view_layer, select)) {
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  if (Base *base = select ? BKE_view_layer_base_find(view_layer, select) : nullptr) {
     base_select(base, BA_SELECT);
     base_activate(C, base);
   }
@@ -567,11 +752,11 @@ static wmOperatorStatus group_box_explode_exec(bContext *C, wmOperator * /*op*/)
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
-  CTX_data_ensure_evaluated_depsgraph(C);
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
 
   Vector<Object *> groups;
   CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
-    if (group_box_is(ob)) {
+    if (group_box_is(ob) && BKE_lib_override_library_id_is_user_deletable(bmain, &ob->id)) {
       groups.append(ob);
     }
   }
@@ -580,31 +765,50 @@ static wmOperatorStatus group_box_explode_exec(bContext *C, wmOperator * /*op*/)
     return OPERATOR_CANCELLED;
   }
 
+  /* The first parent that stays, and the matrix from the space of the group to that parent's. */
+  const Set<Object *> groups_set(groups.as_span());
   Vector<Object *> freed_children;
-  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  const Map<Object *, Vector<Object *>> children = children_by_group(*bmain, groups);
   for (Object *group : groups) {
-    /* All children, also the ones in collections that are excluded from the view layer. */
-    for (Object &child : bmain->objects) {
-      if (child.parent == group) {
-        Object *new_parent = group->parent;
-        while (new_parent && groups.contains(new_parent)) {
-          new_parent = new_parent->parent;
-        }
-        parent_keep_world(&child, new_parent, child_world_matrix(view_layer, &child, group));
-        freed_children.append(&child);
+    Object *outer = group;
+    while (outer->parent && groups_set.contains(outer->parent)) {
+      outer = outer->parent;
+    }
+    Object *new_parent = outer->parent;
+    const float4x4 space_new = parent_space(depsgraph, outer);
+    for (Object *child : children.lookup(group)) {
+      if (groups_set.contains(child)) {
+        continue;
       }
+      parent_replace(child, new_parent, group->object_to_world(), space_new);
+      if (new_parent) {
+        /* It takes the place of the group, which may follow a bone or vertices. */
+        child->partype = outer->partype;
+        STRNCPY(child->parsubstr, outer->parsubstr);
+        child->par1 = outer->par1;
+        child->par2 = outer->par2;
+        child->par3 = outer->par3;
+        child->transflag |= outer->transflag & OB_PARENT_USE_FINAL_INDICES;
+      }
+      freed_children.append(child);
     }
   }
 
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
   BKE_view_layer_base_deselect_all(*bmain, scene, view_layer);
+  /* From all scenes: nothing is in the groups any more. */
+  BKE_main_id_tag_all(bmain, ID_TAG_DOIT, false);
   for (Object *group : groups) {
-    freed_children.remove_if([&](Object *ob) { return ob == group; });
-    base_free_and_unlink(bmain, scene, group);
+    group->id.tag |= ID_TAG_DOIT;
   }
+  BKE_id_multi_tagged_delete(bmain);
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
   for (Object *child : freed_children) {
     if (Base *base = BKE_view_layer_base_find(view_layer, child)) {
       base_select(base, BA_SELECT);
+      if (BKE_view_layer_active_base_get(view_layer) == nullptr) {
+        base_activate(C, base);
+      }
     }
   }
 
@@ -659,8 +863,11 @@ static wmOperatorStatus group_box_origin_set_exec(bContext *C, wmOperator *op)
     return OPERATOR_CANCELLED;
   }
 
+  const Map<Object *, Vector<Object *>> members = members_by_root(
+      *bmain, scene, view_layer, groups);
+  const Map<Object *, Vector<Object *>> children = children_by_group(*bmain, groups);
   for (Object *group : groups) {
-    group_box_refit(*bmain, depsgraph, scene, view_layer, group);
+    group_box_refit(depsgraph, group, members.lookup(group));
     float3 min, max;
     if (!BKE_object_group_box_bounds(group, min, max)) {
       continue;
@@ -673,7 +880,7 @@ static wmOperatorStatus group_box_origin_set_exec(bContext *C, wmOperator *op)
     if (type == GROUP_ORIGIN_CURSOR) {
       origin = float3(scene->cursor.location);
     }
-    group_box_origin_move(*bmain, group, origin);
+    group_box_origin_move(group, children.lookup(group), origin);
   }
 
   WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);

@@ -1465,6 +1465,7 @@ bool BKE_layer_collection_sync(const Main &bmain, const Scene *scene, ViewLayer 
   view_layer_objects_base_cache_validate(view_layer, nullptr);
 
   /* BlenderViz group boxes: a hidden group hides its members, whatever their collections. */
+  Map<const Object *, bool> group_in_scene;
   for (Base &base : view_layer->object_bases) {
     for (const Object *group = base.object ? base.object->parent : nullptr; group;
          group = group->parent)
@@ -1477,6 +1478,17 @@ bool BKE_layer_collection_sync(const Main &bmain, const Scene *scene, ViewLayer 
       const Base *group_base = view_layer->runtime->object_bases_hash->lookup_default(
           const_cast<Object *>(group), nullptr);
       if (group_base == nullptr) {
+        /* In an excluded collection. A group that isn't in the scene at all hides nothing: there
+         * would be no way to show its members. */
+        if (!group_in_scene.lookup_or_add_cb(group,
+                                             [&]() {
+                                               return BKE_collection_has_object_recursive(
+                                                   scene->master_collection,
+                                                   const_cast<Object *>(group));
+                                             }))
+        {
+          continue;
+        }
         base.flag_from_collection &= ~(viewport_visible | BASE_ENABLED_VIEWPORT |
                                        BASE_ENABLED_RENDER | BASE_SELECTABLE);
         continue;

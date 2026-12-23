@@ -936,7 +936,9 @@ class SceneExporter {
     }
 
     DEG_OBJECT_ITER_BEGIN (&settings, object) {
-      if (params_.export_selected_objects && !(object->base_flag & BASE_SELECTED)) {
+      if (params_.export_selected_objects &&
+          !BKE_object_is_selected_with_group(object, data_.dupli_parent))
+      {
         continue;
       }
       switch (object->type) {

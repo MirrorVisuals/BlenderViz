@@ -3127,6 +3127,9 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
   CTX_DATA_END;
   group_box_members_add(bmain, objects_to_delete);
 
+  /* Looking for indirect users goes over the whole file for every object. */
+  const bool has_libraries = !bmain->libraries.is_empty();
+
   for (Object *ob : objects_to_delete) {
     if (ob->id.tag & ID_TAG_INDIRECT) {
       /* Can this case ever happen? */
@@ -3145,7 +3148,7 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
       continue;
     }
 
-    if (ID_REAL_USERS(ob) <= 1 && ID_EXTRA_USERS(ob) == 0 &&
+    if (has_libraries && ID_REAL_USERS(ob) <= 1 && ID_EXTRA_USERS(ob) == 0 &&
         BKE_library_ID_is_indirectly_used(bmain, ob))
     {
       BKE_reportf(op->reports,
@@ -5601,12 +5604,17 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
   /* Duplicate the selected objects, remember data needed to process
    * after the sync. */
   struct DuplicateObjectLink {
+    /** Null for members of a group box in a collection that is excluded from the view layer. */
     Base *base_src = nullptr;
+    Object *object_src = nullptr;
     Object *object_new = nullptr;
     /** Duplicated because it is in a selected group box: stays unselected. */
     bool group_member = false;
 
-    DuplicateObjectLink(Base *base_src) : base_src(base_src) {}
+    DuplicateObjectLink(Base *base_src)
+        : base_src(base_src), object_src(base_src ? base_src->object : nullptr)
+    {
+    }
   };
 
   Vector<DuplicateObjectLink> object_base_links;
@@ -5624,26 +5632,29 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
   /* BlenderViz group boxes: a group is duplicated with its objects. */
   if (!group_boxes.is_empty()) {
     BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
-    for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
-      if (objects_to_duplicate.contains(base.object)) {
+    const int64_t selected_num = group_boxes.size();
+    group_box_members_add(bmain, group_boxes);
+    for (Object *member : group_boxes.as_span().drop_front(selected_num)) {
+      if (!objects_to_duplicate.add(member)) {
         continue;
       }
-      for (Object *group : group_boxes) {
-        if (BKE_object_is_child_recursive(group, base.object)) {
-          DuplicateObjectLink link(&base);
-          link.group_member = true;
-          object_base_links.append(link);
-          objects_to_duplicate.add(base.object);
-          break;
-        }
+      Base *base = BKE_view_layer_base_find(view_layer, member);
+      if (base == nullptr &&
+          !BKE_collection_has_object_recursive(scene->master_collection, member))
+      {
+        continue; /* Only in other scenes. */
       }
+      DuplicateObjectLink link(base);
+      link.object_src = member;
+      link.group_member = true;
+      object_base_links.append(link);
     }
   }
 
   bool new_objects_created = false;
   for (DuplicateObjectLink &link : object_base_links) {
     object_add_duplicate_internal(bmain,
-                                  link.base_src->object,
+                                  link.object_src,
                                   dupflag,
                                   LIB_ID_DUPLICATE_IS_SUBPROCESS | LIB_ID_DUPLICATE_IS_ROOT_ID,
                                   &link.object_new);
@@ -5660,10 +5671,18 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
   for (DuplicateObjectLink &link : object_base_links) {
     /* note that this is safe to do with this context iterator,
      * the list is made in advance */
-    base_select(link.base_src, BA_DESELECT);
+    if (link.base_src) {
+      base_select(link.base_src, BA_DESELECT);
+    }
     if (link.object_new) {
-      object_add_sync_base_collection(bmain, scene, view_layer, link.base_src, link.object_new);
-      object_add_sync_rigid_body(bmain, link.base_src->object, link.object_new);
+      if (link.group_member) {
+        /* Also when hidden: next to the original, not in the active collection. */
+        BKE_collection_object_add_from(bmain, scene, link.object_src, link.object_new);
+      }
+      else {
+        object_add_sync_base_collection(bmain, scene, view_layer, link.base_src, link.object_new);
+      }
+      object_add_sync_rigid_body(bmain, link.object_src, link.object_new);
     }
   }
 
@@ -5676,7 +5695,9 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
     }
 
     Base *base_new = BKE_view_layer_base_find(view_layer, link.object_new);
-    BLI_assert(base_new);
+    if (link.base_src == nullptr || base_new == nullptr) {
+      continue;
+    }
     if (!link.group_member) {
       base_select(base_new, BA_SELECT);
     }
