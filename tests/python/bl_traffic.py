@@ -325,6 +325,31 @@ class JunctionTest(unittest.TestCase):
         r = bpy.data.objects["A"].traffic_road
         self.assertAlmostEqual(TR.half_width(r), TR.car_half(r) + r.bike_width)
 
+    def test_red_bike_crossings(self):
+        for tee, ways in ((False, 4), (True, 1)):
+            j = cross_roads(signals=True, frames=60, tee=tee)
+            TR._BUSY = True
+            for n in ("A", "B"):
+                r = bpy.data.objects[n].traffic_road
+                r.bike, r.bikes = 'LANE', 4.0
+            TR._BUSY = False
+            TR.rebuild_all(bpy.context.scene)
+            name = j.name + " Bike Crossings"
+            self.assertIsNone(bpy.data.objects.get(name))        # off as it comes
+            j.traffic_junction.bike_cross = True
+            TR.rebuild_all(bpy.context.scene)
+            me = bpy.data.objects[name].data
+            straight = [t for t in TR.LAST["tracks"] if t.kind == "turn" and t.bike and t.turn == 'S']
+            self.assertGreaterEqual(len(straight), ways)
+            red = sum(p.area for p in me.polygons if me.materials[p.material_index].name == "Traffic Cycle Lane")
+            w = bpy.data.objects["A"].traffic_road.bike_width
+            self.assertAlmostEqual(red, sum(t.length for t in straight) * w, delta=0.03 * red)
+            self.assertGreater(sum(1 for p in me.polygons if p.material_index == 1), 8 * ways)
+            self.assertTrue(all(p.normal.z > 0.99 for p in me.polygons))
+            j.traffic_junction.bike_cross = False
+            TR.rebuild_all(bpy.context.scene)
+            self.assertIsNone(bpy.data.objects.get(name))        # and gone again when switched off
+
     def test_cycle_paths(self):
         self.bikes('PATH', False)
         self.bikes('PATH', False, tee=True)

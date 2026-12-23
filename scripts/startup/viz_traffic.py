@@ -776,6 +776,67 @@ def build_tram_rails(tracks):
     return keep
 
 
+def build_bike_crossings(juncs, tracks):
+    """Red bike crossings: the bikes' straight-on ways through a junction painted red, with white blocks
+    along both edges (none where two crossings lie over each other)."""
+    keep = set()
+    Z = Vector((0, 0, 1))
+    block, gap, wide = 0.5, 0.5, 0.3
+    for J in juncs:
+        if J.ring or not J.jp.bike_cross:
+            continue
+        ways = [(t, t.src.road.traffic_road.bike_width / 2, t.exit.road.traffic_road.bike_width / 2)
+                for t in tracks if t.kind == "turn" and t.bike and t.turn == 'S' and t.junction is J]
+        if not ways:
+            continue
+        bm = bmesh.new()
+
+        def ribbon(t, s0, s1, edge0, edge1, lift, mat):
+            """A strip of way t between two offsets from its middle (functions of s)."""
+            n = max(1, int(math.ceil((s1 - s0) / 0.5)))
+            prev = None
+            for i in range(n + 1):
+                s = s0 + (s1 - s0) * i / n
+                p, d = t.pos(s)
+                left = Z.cross(d).normalized()
+                p = Vector((p.x, p.y, J.at.z + lift))
+                row = (bm.verts.new(p + left * edge0(s)), bm.verts.new(p + left * edge1(s)))
+                if prev is not None:
+                    bm.faces.new((prev[0], row[0], row[1], prev[1])).material_index = mat
+                prev = row
+
+        def on_another(t, p):
+            for u, a, b in ways:
+                if u is not t and any((p - q).xy.length < max(a, b) + 0.15 for q in u_pts[id(u)]):
+                    return True
+            return False
+        u_pts = {id(t): [t.pos(t.length * i / 200.0)[0] for i in range(201)] for t, _, _ in ways}
+        for k, (t, a, b) in enumerate(ways):
+            def half(s, a=a, b=b, L=t.length):
+                return a + (b - a) * s / L
+            # (each a hair above the last, so two crossings never lie in one plane)
+            ribbon(t, 0.0, t.length, lambda s: -half(s), half, 0.0025 + 0.0002 * min(k, 7), 0)
+            m = max(1, int((t.length + gap) / (block + gap)))
+            s = (t.length - m * block - (m - 1) * gap) / 2
+            for _ in range(m):
+                mid, d = t.pos(s + block / 2)
+                left = Z.cross(d).normalized()
+                for sg in (1, -1):
+                    if not on_another(t, mid + left * sg * (half(s) - wide / 2)):
+                        ribbon(t, s, s + block, lambda x: sg * half(x) - (wide if sg > 0 else 0.0),
+                               lambda x: sg * half(x) + (0.0 if sg > 0 else wide), 0.0045, 1)
+                s += block + gap
+        me = bpy.data.meshes.new(J.ob.name + " Bike Crossings")
+        bm.to_mesh(me)
+        bm.free()
+        mats = road_materials()
+        me.materials.append(mats[4])
+        me.materials.append(mats[3])
+        _own_object(J.ob.name, "Bike Crossings", me, J.ob.name + " Bike Crossings")
+        keep.add((J.ob.name, "Bike Crossings"))
+    return keep
+
+
 WIRE_Z = 5.8          # the contact wire above the rails
 WIRE_SPAN = 30.0      # between the poles
 WIRE_ZIG = 0.2        # the wire zigzags this far either side, so it wears the pantograph evenly
@@ -1355,6 +1416,9 @@ class TrafficJunction(bpy.types.PropertyGroup):
         ('MIXED', "With the Cars", "Bikes ride round the ring in the cars' lane"),
         ('LANE', "Cycle Lane Round", "A red cycle lane round the outside of the ring, along the kerb, "
                                      "a dashed line inside it; cars coming in and going out give way to the bikes")))
+    bike_cross: BoolProperty(name="Red Bike Crossings", default=False, update=_upd,
+                             description="Paint the bikes' way straight across the junction red, with white "
+                                         "blocks along both edges, between the cycle lanes on either side")
     tram_lights: BoolProperty(name="Tram Warning Lights", default=True, update=_upd,
                               description="Two red lamps flashing in turn on the island, before each place the "
                                           "trams cross the ring, while a tram comes")
@@ -4070,6 +4134,7 @@ def rebuild_all(scene=None):
         keep |= build_bus_stops(scene, roads)
         tracks = make_tracks(roads, juncs, cuts)
         keep |= build_tram_rails(tracks)
+        keep |= build_bike_crossings(juncs, tracks)
         keep |= build_tram_wires(tracks)
         _clear_owned(keep)
         walk_stops(wcross, tracks)
@@ -4750,6 +4815,7 @@ class TRAFFIC_PT_road(bpy.types.Panel):
                 col.prop(j, "signals")
                 if j.signals:
                     col.prop(j, "green"); col.prop(j, "arrow"); col.prop(j, "walk"); col.prop(j, "offset")
+                lay.prop(j, "bike_cross")
             col = lay.column(align=True)
             col.label(text="Turning")
             col.prop(j, "left"); col.prop(j, "right")
