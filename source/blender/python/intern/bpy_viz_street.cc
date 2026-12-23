@@ -13,6 +13,7 @@
 #include <Python.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -1162,6 +1163,23 @@ struct Bus {
       const Col &a = cols[i], &b = cols[(i + 1) % n];
       if (a.zone != b.zone) {
         continue;
+      }
+      if (a.zone == 2 || a.zone == 6) {
+        /* Open round the wheels: in along the liner of the arch and out again. */
+        const double xw = std::abs(a.c - xf) < std::abs(a.c - xr) ? xf : xr, hx = AR + 0.06, d = a.c - xw;
+        if (std::abs(d) < hx - 1e-6) {
+          continue;
+        }
+        if (std::abs(d) < hx + 1e-6) {
+          const double x = xw + (d > 0 ? 1 : -1) * (AR - 0.03), y = a.zone == 2 ? 0.72 : -0.72;
+          const V3 edge = skin({a.zone, x}, zs[0], 0.01), in{x, y, edge.z}, foot = skin(a, zs[0], 0.01);
+          /* Against the order of the columns: zone 2 runs forward here, zone 6 backward. */
+          const bool entering = (a.zone == 2) == (d < 0);
+          for (const V3 &p : entering ? std::array<V3, 3>{foot, edge, in} : std::array<V3, 3>{in, edge, foot}) {
+            low.push_back(m.v(p));
+          }
+          continue;
+        }
       }
       low.push_back(m.v(skin(a, zs[0], 0.01)));
     }
