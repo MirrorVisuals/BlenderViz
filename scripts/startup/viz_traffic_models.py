@@ -238,6 +238,78 @@ def _patch_materials(coll, to_car):
             me.update()
 
 
+def _turn_lamp(name, prop):
+    """An amber lamp over a lamp of the car: nothing to see while it is off."""
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    em = nt.nodes.new("ShaderNodeEmission")
+    em.inputs["Color"].default_value = (*AMBER, 1.0)
+    em.inputs["Strength"].default_value = 12.0
+    nt.links.new(_attr(nt, prop).outputs["Fac"], mix.inputs[0])
+    nt.links.new(nt.nodes.new("ShaderNodeBsdfTransparent").outputs[0], mix.inputs[1])
+    nt.links.new(em.outputs[0], mix.inputs[2])
+    nt.links.new(mix.outputs[0], out.inputs["Surface"])
+    m["viz_role"] = "-"
+    return m
+
+
+def _add_indicators(coll, to_car):
+    """Turn signals for the corners of a car that has none: the outer part of its headlight or rear light
+    there again, a little proud of it, in amber."""
+    import numpy as np
+    have, lamps = set(), {}
+    for o in list(coll.all_objects):
+        if o.type != 'MESH' or not o.data.polygons or o.name.startswith("WGT"):
+            continue
+        me = o.data
+        role = [(m.get("viz_role") if m else None) for m in me.materials]
+        if not {"head", "tail", "indicator"} & set(role):
+            continue
+        mw = to_car @ o.matrix_world
+        for p in me.polygons:
+            k = role[p.material_index] if p.material_index < len(role) else None
+            if k not in {"head", "tail", "indicator"}:
+                continue
+            c = mw @ p.center
+            corner = (c.x > 0.0, c.y > 0.0)
+            if k == "indicator":
+                if abs(c.x) > 1.0:                     # on a mirror it is not enough
+                    have.add(corner)
+            elif (k == "head") == corner[0]:
+                lamps.setdefault(corner, []).append((o, p.index, abs(c.y), p.area))
+    made = 0
+    for corner, faces in lamps.items():
+        if corner in have:
+            continue
+        ys = np.array([f[2] for f in faces])
+        cut = ys.max() - max(0.10, 0.35 * (ys.max() - max(ys.min(), 0.35 * ys.max())))
+        co, fs = [], []
+        for o, i, y, _a in faces:
+            if y < cut:
+                continue
+            p, mw = o.data.polygons[i], o.matrix_world
+            n = (mw.to_3x3().inverted_safe().transposed() @ p.normal).normalized()
+            fs.append(range(len(co), len(co) + len(p.vertices)))
+            co += [mw @ o.data.vertices[v].co + n * 0.003 for v in p.vertices]
+        if not fs:
+            continue
+        side = "L" if corner[1] else "R"
+        me = bpy.data.meshes.new("Viz Indicator")
+        me.from_pydata(co, [], [tuple(f) for f in fs])
+        me.materials.append(_turn_lamp("Viz Turn Lamp " + side, "ind_l" if corner[1] else "ind_r"))
+        ob = bpy.data.objects.new("Viz Indicator %s %s" % ("Front" if corner[0] else "Rear", side), me)
+        coll.objects.link(ob)
+        made += 1
+    return made
+
+
 # ---------------------------------------------------------------- one car
 
 def _frame(coll):
@@ -486,7 +558,7 @@ def _group(name, coll, to_car):
     gi.location, join.location, isv.location, sw.location, go.location = (-400, 0), (1400, 0), (1400, 200), (1600, 0), (1800, 0)
     ng["spin"], ng["steer"] = spin.identifier, steer.identifier
     ng["roll"], ng["pitch"] = roll.identifier, pitch.identifier
-    ng["viz_version"] = 5
+    ng["viz_version"] = 6
     rs = [r for c, r in centres.values() if r > 0.05]
     ng["radius"] = sum(rs) / len(rs) if rs else 0.33
     ft = [c for (ax, sd), (c, r) in centres.items() if ax == "ft"]
@@ -522,7 +594,7 @@ def _exclude(scene, coll, state):
 def load(scene, entry):
     """Set up one car of the library in this scene (once)."""
     if entry.collection and entry.proxy and entry.group:
-        if entry.group.get("viz_version", 0) < 5:
+        if entry.group.get("viz_version", 0) < 6:
             # Set up by an older version (posed wheels, paint flakes kept, no body lean): set the car up again.
             unload(entry)
             return load(scene, entry)
@@ -564,6 +636,7 @@ def load(scene, entry):
         return False
     to_car, size = fr
     _patch_materials(coll, to_car)
+    _add_indicators(coll, to_car)
     proxy, total = _proxy(scene, coll, to_car, scene.viz_car_proxy_faces, "Viz Car Proxy " + entry.name)
     entry.collection, entry.proxy = coll, proxy
     entry.group = _group(entry.name, coll, to_car)

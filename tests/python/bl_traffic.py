@@ -8,6 +8,7 @@ import unittest
 
 import bpy
 import viz_traffic as TR
+from mathutils import Vector
 
 
 def straight_road(length=220.0, lanes=2, flow=14.0, crossing=110.0, frames=900, one_way=False):
@@ -920,6 +921,133 @@ class PresetTest(unittest.TestCase):
         print("TRAFFIC stops %d, out of step %d, together frames %s of %d" % (stops, off, tog, n))
         self.assertGreater(stops, 3)
         self.assertLessEqual(off, stops // 10)
+
+
+class StreetModelsTest(unittest.TestCase):
+    """The detailed traffic lights, stops, street lamps and bus (made by _viz_street)."""
+
+    def test_parts(self):
+        import _viz_street
+        import array
+        parts = [("signal", 0, 0, 1, 0), ("signal", 5, 1, 1, 0), ("signal", 4, -1, -1, 1), ("walk", 0, 0, 0, 0),
+                 ("shelter", 4.4, 1.5, 0, 1), ("shelter", 8, 0.7, 1, 0), ("stop", 0, 0, 0, 0), ("stop", 1, 0, 0, 0),
+                 ("bin", 0, 0, 0, 0), ("tactile", 12, 0, 0, 0), ("railing", 6, 0, 0, 0), ("tickets", 0, 0, 0, 0),
+                 ("lamp", 8, 2.5, 0, 0), ("bus", 0, 0, 0, 0), ("bus", 1, 0, 0, 0)]
+        slots = {"signal": 11, "walk": 11, "lamp": 3, "bus": 18}
+        for kind, *a in parts:
+            me = TR.street_mesh("t", [(kind, a, (3, 4, 0), (0, 1, 0))], [])
+            self.assertGreater(len(me.polygons), 40, kind)
+            self.assertFalse(me.validate(), "%s %s: faces twice or broken" % (kind, a))
+            mi = array.array('i', _viz_street.part(kind, *a)[3])
+            self.assertLess(max(mi), slots.get(kind, 12), kind)
+            self.assertGreater(min(v.co.z for v in me.vertices), -0.02, kind)
+        bus = TR.street_mesh("bus", [("bus", (0, 0, 0, 0), (0, 0, 0), (1, 0, 0))], [])
+        x, y = [v.co.x for v in bus.vertices], [v.co.y for v in bus.vertices]
+        self.assertAlmostEqual(max(x) - min(x), 12.15, delta=0.2)      # 12 m and its mirrors
+        self.assertLess(max(y), 1.6)
+        self.assertRaises(ValueError, _viz_street.part, "nothing")
+        self.assertRaises(TypeError, _viz_street.build, [("bus",)])
+
+    def street(self, style, drive='RIGHT'):
+        cross_roads(frames=600)
+        sc = bpy.context.scene
+        TR._BUSY = True
+        sc.traffic_street_style = style
+        for n in ("A", "B"):
+            r = bpy.data.objects[n].traffic_road
+            r.drive, r.overhead, r.lamps = drive, True, True
+        r = bpy.data.objects["A"].traffic_road
+        r.bus, r.buses = True, 40.0
+        r.bus_stops.add().s = 50.0
+        r = bpy.data.objects["B"].traffic_road
+        r.tram, r.trams = True, 40.0
+        r.tram_stops.add().s = 50.0
+        TR._BUSY = False
+        TR.rebuild_all(sc)
+        return sc
+
+    def test_signals(self):
+        for drive in ('RIGHT', 'LEFT'):
+            self.street('DETAILED', drive)
+            sig = [o for o in bpy.data.objects if o.get("traffic_kind") == "Signals"]
+            self.assertEqual(len(sig), 4)
+            for o in sig:
+                me = o.data
+                mats = [m.name for m in me.materials]
+                for name in ("Traffic Walk Red", "Traffic Walk Green", "Traffic Signal Arrow"):
+                    self.assertTrue(any(p.material_index == mats.index(name) for p in me.polygons), name)
+                # The red lamp over the road hangs above the lane the cars come in on, and looks at them.
+                red = [p for p in me.polygons if p.material_index == mats.index("Traffic Signal Red")]
+                top = [p for p in red if p.center.z > 5.0]
+                self.assertTrue(top)
+                c = sum((p.center for p in top), Vector()) / len(top)
+                n = sum((p.normal * p.area for p in top), Vector()).normalized()
+                along, across = (c.x, c.y) if abs(c.x) > abs(c.y) else (c.y, c.x)
+                road = "A" if abs(c.x) > abs(c.y) else "B"
+                r = bpy.data.objects[road].traffic_road
+                inner = TR.median_half(r)
+                self.assertTrue(inner < abs(across) < inner + r.lane_width, "%s %s" % (o.name, c))
+                self.assertGreater(n.dot(Vector((c.x, 0, 0) if road == "A" else (0, c.y, 0)).normalized()), 0.9)
+
+    def test_lamps_and_night(self):
+        sc = self.street('DETAILED')
+        lamps = [o for o in bpy.data.objects if o.type == 'LIGHT']
+        self.assertGreater(len(lamps), 8)
+        self.assertEqual(len({o.data for o in lamps}), 1)
+        for v in (0.0, 1.0):
+            sc.traffic_night = v
+            sc.update_tag()
+            sc.frame_set(2)
+            dg = bpy.context.evaluated_depsgraph_get()
+            e = lamps[0].data.evaluated_get(dg).energy
+            self.assertAlmostEqual(e, v * lamps[0].data["watts"], delta=0.01)
+        buses = [o for o in bpy.data.objects if o.name.startswith("bus ")]
+        self.assertTrue(buses and all(o.data.name.startswith("Traffic City Bus R") for o in buses))
+        self.assertEqual(sum(o.get("traffic_kind") == "Bus Stops" for o in bpy.data.objects), 2)
+        TR._BUSY = True
+        for n in ("A", "B"):
+            bpy.data.objects[n].traffic_road.lamps = False
+        TR._BUSY = False
+        TR.rebuild_all(sc)
+        self.assertFalse([o for o in bpy.data.objects if o.type == 'LIGHT'])      # taken away again
+        sc.traffic_beams = True
+        self.assertTrue([o for o in bpy.data.objects if o.type == 'LIGHT' and o.parent is not None])
+
+    def test_simple_stays(self):
+        cross_roads(frames=60)
+        sc = bpy.context.scene
+        self.assertEqual(sc.traffic_street_style, 'SIMPLE')
+        sig = next(o for o in bpy.data.objects if o.get("traffic_kind") == "Signals")
+        self.assertLess(len(sig.data.polygons), 100)
+
+    def test_turn_signals_added(self):
+        """A car model without indicators gets them, at all four corners."""
+        import viz_traffic_models as VM
+        from mathutils import Matrix
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        coll = bpy.data.collections.new("car")
+        bpy.context.scene.collection.children.link(coll)
+        for name, x in (("headlight", 2.2), ("taillight", -2.2)):
+            m = bpy.data.materials.new(name)
+            m.use_nodes = True
+            me = bpy.data.meshes.new(name)
+            v, f = [], []
+            for sg in (1, -1):
+                for i in range(6):
+                    y = sg * (0.4 + 0.08 * i)
+                    k = len(v)
+                    v += [(x, y, 0.6), (x, y + sg * 0.08, 0.6), (x, y + sg * 0.08, 0.75), (x, y, 0.75)]
+                    f.append((k, k + 1, k + 2, k + 3) if sg * x > 0 else (k + 3, k + 2, k + 1, k))
+            me.from_pydata(v, [], f)
+            me.materials.append(m)
+            coll.objects.link(bpy.data.objects.new(name, me))
+        bpy.context.view_layer.update()
+        VM._patch_materials(coll, Matrix())
+        self.assertEqual(VM._add_indicators(coll, Matrix()), 4)
+        for o in coll.objects:
+            if o.name.startswith("Viz Indicator"):
+                left = o.name.split()[3].startswith("L")
+                self.assertTrue(all((v.co.y > 0.55) if left else (v.co.y < -0.55) for v in o.data.vertices), o.name)
 
 
 if __name__ == "__main__":

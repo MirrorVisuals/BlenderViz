@@ -147,6 +147,127 @@ def signal_materials():
     ]
 
 
+def _night_glow(name, base, k, colour, rough=0.3):
+    """A lamp that burns with the scene's Night Lights (0..1)."""
+    m = bpy.data.materials.get(name)
+    if m is None:
+        m = _material(name, base, rough, [("traffic_night", k)], colour)
+        next(n for n in m.node_tree.nodes if n.type == 'ATTRIBUTE').attribute_type = 'VIEW_LAYER'
+    return m
+
+
+def _pane(name, base, alpha):
+    """Thin glass one sees through, with reflections."""
+    m = bpy.data.materials.get(name)
+    if m is None:
+        m = _material(name, base, 0.04)
+        b = m.node_tree.nodes.get("Principled BSDF")
+        b.inputs["Alpha"].default_value = alpha
+        m.surface_render_method = 'BLENDED'
+        m.diffuse_color = (*base, max(0.3, alpha))
+    return m
+
+
+def detailed_signal_materials():
+    """The materials of the signals of `_viz_street`: the simple signals' and three more."""
+    return signal_materials() + [
+        _material("Traffic Signal Board", (0.75, 0.75, 0.74), 0.5),
+        _material("Traffic Signal Button", (0.80, 0.45, 0.02), 0.45),
+        _material("Traffic Signal Dark Lens", (0.012, 0.012, 0.014), 0.15),
+    ]
+
+
+def stop_materials():
+    """The materials of the shelters and stop signs of `_viz_street`."""
+    return [
+        _material("Traffic Shelter Frame", (0.12, 0.13, 0.14), 0.4, metal=0.6),
+        _pane("Traffic Shelter Pane", (0.55, 0.65, 0.66), 0.16),
+        _material("Traffic Bus Stop Blue", (0.012, 0.11, 0.36), 0.4),
+        _material("Traffic Tram Stop Red", (0.38, 0.02, 0.03), 0.4),
+        _material("Traffic Bench Wood", (0.30, 0.15, 0.065), 0.55),
+        _night_glow("Traffic Poster", (0.75, 0.42, 0.22), 0.8, (0.75, 0.42, 0.22), 0.35),
+        _night_glow("Traffic Shelter Lamp", (0.85, 0.85, 0.82), 9.0, (1.0, 0.92, 0.80)),
+        _material("Traffic Stop White", (0.75, 0.75, 0.74), 0.5),
+        _material("Traffic Tactile Paving", (0.50, 0.47, 0.38), 0.8),
+        _material("Traffic Stop Screen", (0.012, 0.012, 0.014), 0.2),
+        _material("Traffic Stop Letters", (1.0, 0.42, 0.03), 0.5, [("letters", 2.5)], (1.0, 0.42, 0.03)),
+        _material("Traffic Bin", (0.045, 0.055, 0.05), 0.5),
+    ]
+
+
+def city_bus_materials():
+    """The materials of the city bus of `_viz_street`: a car's and those of a bus."""
+    return car_materials() + [
+        _pane("Traffic Bus Window", (0.02, 0.03, 0.03), 0.42),
+        _material("Traffic Bus Trim", (0.025, 0.025, 0.027), 0.5),
+        _material("Traffic Bus Inside", (0.32, 0.33, 0.35), 0.7),
+        _material("Traffic Bus Seat", (0.03, 0.10, 0.28), 0.85),
+        _material("Traffic Bus Rail", (0.75, 0.45, 0.03), 0.3),
+        _night_glow("Traffic Bus Lamp", (0.85, 0.85, 0.82), 5.0, (1.0, 0.95, 0.88)),
+        _material("Traffic Bus Display", (0.010, 0.010, 0.012), 0.12),
+        _material("Traffic Bus Letters", (1.0, 0.45, 0.04), 0.5, [("lights", 3.0)], (1.0, 0.45, 0.04)),
+        _material("Traffic Bus Rim", (0.50, 0.51, 0.53), 0.35, metal=0.9),
+        _material("Traffic Bus White", (0.75, 0.75, 0.74), 0.5),
+        _material("Traffic Bus Accent", (0.015, 0.13, 0.38), 0.3),
+    ]
+
+
+def lamp_materials():
+    return [
+        _material("Traffic Lamp Pole", (0.10, 0.11, 0.12), 0.4, metal=0.6),
+        _night_glow("Traffic Lamp Light", (0.8, 0.8, 0.76), 30.0, (1.0, 0.80, 0.55)),
+        _material("Traffic Lamp Dark", (0.03, 0.03, 0.032), 0.5),
+    ]
+
+
+def street_mesh(name, parts, materials):
+    """A mesh of parts made in C++ (`_viz_street`): [(kind, (a, b, c, d), origin, forward), ...]."""
+    import _viz_street
+    co, st, cv, mi, sm = _viz_street.build([(k, tuple(float(v) for v in a), tuple(o), tuple(f))
+                                            for k, a, o, f in parts])
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(co) // 12)
+    me.vertices.foreach_set("co", array.array('f', co))
+    me.loops.add(len(cv) // 4)
+    me.loops.foreach_set("vertex_index", array.array('i', cv))
+    me.polygons.add(len(st) // 4)
+    me.polygons.foreach_set("loop_start", array.array('i', st))
+    me.polygons.foreach_set("material_index", array.array('i', mi))
+    me.polygons.foreach_set("use_smooth", array.array('b', sm))
+    me.update(calc_edges=True)
+    me.set_sharp_from_angle(angle=math.radians(38.0))
+    for m in materials:
+        me.materials.append(m)
+    return me
+
+
+def detailed(scene):
+    """The street furniture is the detailed kind (else the simple boxes)."""
+    return scene.traffic_street_style == 'DETAILED'
+
+
+def night_light(scene, name, kind, watts, colour, **settings):
+    """A lamp shared by many objects, its power following the scene's Night Lights."""
+    la = bpy.data.lights.get(name)
+    if la is not None and la.type == kind:
+        return la
+    la = bpy.data.lights.new(name, kind)
+    la.color = colour
+    for k, v in settings.items():
+        setattr(la, k, v)
+    la["watts"] = float(watts)
+    drv = la.driver_add("energy").driver
+    drv.type = 'SCRIPTED'
+    for n, idt, block, path in (("n", 'SCENE', scene, "traffic_night"), ("w", 'LIGHT', la, '["watts"]')):
+        v = drv.variables.new()
+        v.name = n
+        v.targets[0].id_type = idt
+        v.targets[0].id = block
+        v.targets[0].data_path = path
+    drv.expression = "n * w"
+    return la
+
+
 def road_materials():
     return [
         _material("Traffic Asphalt", (0.045, 0.045, 0.05), 0.85),
@@ -353,7 +474,7 @@ def _user_model(path, flip, name, size):
 def bus_mesh(scene):
     """The bus: the scene's bus model, else a built-in one."""
     return (_user_model(scene.traffic_bus_model, scene.traffic_bus_flip, "Traffic Bus Model", (3.0, 25.0))
-            or _bus_standin())
+            or (_city_bus(scene) if detailed(scene) else _bus_standin()))
 
 
 def tram_mesh(scene):
@@ -477,6 +598,16 @@ def _load_bus_model(path, flip, name="Traffic Bus Model", fit=(3.0, 25.0), wide=
     me["L"], me["W"] = size.x * k, size.y * k
     if old is not None and old.users == 0:
         bpy.data.meshes.remove(old)
+    return me
+
+
+def _city_bus(scene):
+    """The detailed 12 m city bus, its doors on the side of the pavement."""
+    left = any(c.traffic_road.bus and c.traffic_road.drive == 'LEFT' for c in _roads(scene))
+    name = "Traffic City Bus " + ("L" if left else "R")
+    me = bpy.data.meshes.get(name)
+    if me is None:
+        me = street_mesh(name, [("bus", (1 if left else 0, 0, 0, 0), (0, 0, 0), (1, 0, 0))], city_bus_materials())
     return me
 
 
@@ -1009,9 +1140,120 @@ def build_tram_warnings(scene, tracks, juncs, cars):
             _signal_object(tag, "Tram Lights", bm, state, scene)
 
 
+def _stop_parts(curve, line):
+    """The parts of the detailed stops of a street: shelters, signs, paving, benches, bins, railings."""
+    r = curve.traffic_road
+    mid = tram_middle(r)
+    half, pw = half_width(r), r.pavement
+    Z = Vector((0, 0, 1))
+    side = 1.0 if r.drive == 'LEFT' else -1.0
+    parts = []
+
+    def put(kind, args, p, back):
+        """Stand a part at p with its back (+Y) towards `back`."""
+        parts.append((kind, args, p, back.cross(Z)))
+    stops = (([(st, 0) for st in r.bus_stops] if r.bus else []) +
+             ([(st, 1) for st in r.tram_stops] if r.tram and not mid else [])) if pw >= 1.2 else []
+    for st, tram in stops:
+        if not (0.0 < st.s < line.length):
+            continue
+        p, t, n = line.at(st.s)
+        for sg in (1, -1):
+            out = n * sg
+            up = Z * r.kerb
+            depth = max(0.6, min(1.5, pw - 1.0))
+            at = p + out * (half + pw - 0.12 - depth / 2) + up
+            put("shelter", (4.4, depth, tram, 1 if depth > 1.0 else 0), at, out)
+            d = 1 if sg < 0 else -1                        # towards the front of the bus
+            q = p + t * (6.0 * d)
+            put("stop", (tram, 0, 0, 0), q + out * (half + 0.45) + up, out)
+            put("bin", (0, 0, 0, 0), p + t * (3.1 * d) + out * (half + pw - 0.45) + up, out)
+            put("tactile", (12.0, 0, 0, 0), p + out * (half + 0.42) + up, out)
+    if mid:
+        w, L = r.tram_platform, tram_type(_scene())[1]
+        for st in r.tram_stops:
+            if not (0.0 < st.s < line.length):
+                continue
+            p, t, n = line.at(st.s)
+            for sg in (1, -1):
+                out = n * sg
+                d = sg * side                              # the way the trams on this side go
+                up = Z * 0.26
+                depth = max(0.6, min(1.5, w - 1.0))
+                back = TRAM_BED + w - 0.16
+                Ls = min(8.6, L * 0.4)
+                put("shelter", (Ls, depth, 1, 1 if depth > 1.0 else 0), p + out * (back - 0.06 - depth / 2) + up, out)
+                put("stop", (1, 0, 0, 0), p + t * (d * (L / 2 - 2.0)) + out * (TRAM_BED + 0.62) + up, out)
+                put("tactile", (L, 0, 0, 0), p + out * (TRAM_BED + 0.38) + up, out)
+                put("tickets", (0, 0, 0, 0), p + t * (d * (Ls / 2 + 0.75)) + out * (back - 0.24) + up, out)
+                put("bin", (0, 0, 0, 0), p - t * (d * (Ls / 2 + 0.6)) + out * (back - 0.28) + up, out)
+                a, b = Ls / 2 + 1.3, L / 2 - 0.5
+                if b - a > 1.0:
+                    for e in (1, -1):
+                        put("railing", (b - a, 0, 0, 0), p + t * (e * (a + b) / 2) + out * back + up, out)
+    return parts
+
+
+def build_street_lamps(scene, roads, cuts):
+    """Street lamps along the streets that want them, burning with the scene's Night Lights."""
+    keep = set()
+    Z = Vector((0, 0, 1))
+    for curve, line in roads:
+        r = curve.traffic_road
+        if not r.lamps:
+            continue
+        half = half_width(r)
+        reach = min(4.0, max(1.6, 0.35 * half + 0.5))
+        busy = [st.s for st in r.bus_stops] if r.bus else []
+        busy += [st.s for st in r.tram_stops] if r.tram else []
+        zebras = [cr.s for cr in road_crossings(r)]
+        parts, lights = [], []
+        for a, b, _ea, _eb in pieces_of(line, cuts[curve.name]):
+            a, b = a + 7.0, b - 7.0
+            if b < a:
+                continue
+            n = max(1, int(round((b - a) / r.lamp_spacing)))
+            for i in range(n + 1):
+                for sg in (1, -1):
+                    s = a + (b - a) * (i + (0.5 if sg < 0 and n > 1 else 0.0)) / n
+                    if s > b + 0.01:
+                        continue
+                    if any(abs(s - q) < 8.5 for q in busy):
+                        s = min((q + e * 8.6 for q in busy for e in (1, -1)), key=lambda v: abs(v - s))
+                    if any(abs(s - q) < 3.2 for q in zebras) or not a - 0.1 <= s <= b + 0.1:
+                        continue
+                    p, t, nl = line.at(s)
+                    out = nl * sg
+                    q = p + out * (half + 0.55) + Z * (r.kerb if r.pavement > 0 else 0.0)
+                    parts.append(("lamp", (r.lamp_height, reach, 0, 0), q, (-out).cross(Z)))
+                    lights.append(q - out * (reach + 0.3) + Z * (r.lamp_height - 0.05))
+        if not parts:
+            continue
+        tag = curve.name
+        _own_object(tag, "Street Lamps", street_mesh(tag + " Street Lamps", parts, lamp_materials()),
+                    tag + " Street Lamps")
+        keep.add((tag, "Street Lamps"))
+        la = night_light(scene, "Traffic Street Lamp", 'SPOT', 1400.0, (1.0, 0.78, 0.52), spot_size=2.45,
+                         spot_blend=0.7, shadow_soft_size=0.12)
+        for i, q in enumerate(lights):
+            ob = _own_object(tag, "Lamp %d" % i, la, "%s Lamp %d" % (tag, i))
+            ob.location = q
+            keep.add((tag, "Lamp %d" % i))
+    return keep
+
+
 def build_bus_stops(scene, roads):
     """A shelter and a stop sign on the pavement at each bus stop, on both sides of the road."""
     keep = set()
+    if detailed(scene):
+        for curve, line in roads:
+            parts = _stop_parts(curve, line)
+            if parts:
+                ob = _own_object(curve.name, "Bus Stops", street_mesh(curve.name + " Bus Stops", parts, stop_materials()),
+                                 curve.name + " Bus Stops")
+                ob["letters"] = 1.0
+                keep.add((curve.name, "Bus Stops"))
+        return keep
     Z = Vector((0, 0, 1))
     frame = _material("Traffic Shelter Frame", (0.12, 0.13, 0.14), 0.4, metal=0.6)
     glass = bpy.data.materials.get("Traffic Shelter Glass")
@@ -1343,6 +1585,15 @@ class TrafficRoad(bpy.types.PropertyGroup):
     flow: FloatProperty(name="Cars a Minute", default=8.0, min=0.0, max=40.0, update=_upd,
                         description="Cars entering each lane a minute at an open end (and how full the road starts)")
     lights: BoolProperty(name="Headlights", default=True, update=_upd)
+    overhead: BoolProperty(name="Overhead Signals", default=False, update=_upd,
+                           description="Traffic lights on an arm over the lanes, besides the ones at the kerb "
+                                       "(with detailed street furniture)")
+    lamps: BoolProperty(name="Street Lamps", default=False, update=_upd,
+                        description="Lamps along both sides; Night Lights turns them on")
+    lamp_spacing: FloatProperty(name="Spacing", default=28.0, min=8.0, max=80.0, unit='LENGTH', update=_upd,
+                                description="From one street lamp to the next on the same side")
+    lamp_height: FloatProperty(name="Height", default=8.0, min=3.5, max=14.0, unit='LENGTH', update=_upd,
+                               description="Height of the street lamps")
     surface: BoolProperty(name="Road Surface", default=True, update=_upd,
                           description="Build asphalt and markings along the line (off: only the cars, on your own street)")
     people: FloatProperty(name="People", default=4.0, min=0.0, soft_max=40.0, update=_upd,
@@ -2740,13 +2991,29 @@ def _signal_head(bm, base, face, across, with_walk=True, arrow=0):
             _quad(bm, ph + across * 0.082 + Z * (0.11 - 0.22 * i), across.cross(Z), Z, 0.18, 0.18, mat)
 
 
-def _signal_object(tag, kind, bm, state_fn, scene):
+def _put_signal(scene, bm, parts, r, base, face, across, with_walk=True, arrow=0):
+    """A signal at base for the cars coming along -face: a simple one into bm, or a detailed one to parts;
+    over the road on an arm where the street asks for it."""
+    if not detailed(scene):
+        _signal_head(bm, base, face, across, with_walk, arrow)
+        return
+    # The arm reaches to the middle of the lanes coming in (all of them on a wide street).
+    reach = 0.45 + bike_room(r) + r.lanes * r.lane_width / 2 if r.overhead else 0.0
+    parts.append(("signal", (reach, arrow, 1 if face.cross(Vector((0, 0, 1))).dot(across) > 0 else -1,
+                             0 if with_walk else 1), base, face))
+
+
+def _signal_object(tag, kind, bm, state_fn, scene, parts=()):
     """Mesh + light states keyed over the scene's frames; state_fn(t) -> (cars, walkers)."""
-    me = bpy.data.meshes.new("%s %s" % (tag, kind))
-    bm.to_mesh(me)
-    bm.free()
-    for mt in signal_materials():
-        me.materials.append(mt)
+    if parts:
+        bm.free()
+        me = street_mesh("%s %s" % (tag, kind), parts, detailed_signal_materials())
+    else:
+        me = bpy.data.meshes.new("%s %s" % (tag, kind))
+        bm.to_mesh(me)
+        bm.free()
+        for mt in signal_materials():
+            me.materials.append(mt)
     ob = _own_object(tag, kind, me)
     if ob.animation_data:
         ob.animation_data_clear()
@@ -2778,15 +3045,15 @@ def build_signals(scene, roads, juncs):
         for ci, cr in enumerate(road_crossings(r)):
             if not cr.signals:
                 continue
-            bm = bmesh.new()
+            bm, parts = bmesh.new(), []
             for d in ((1,) if r.one_way else (1, -1)):
                 sl = cr.s - ZEBRA / 2 - STOP_BACK - 0.4 if d > 0 else cr.s + ZEBRA / 2 + STOP_BACK + 0.4
                 p, t, n = line.at(sl)
                 fwd = t * d
                 right = -n * d if r.drive == 'RIGHT' else n * d
-                _signal_head(bm, p + right * (half + 0.45) + Z * r.kerb, -fwd, -right)
+                _put_signal(scene, bm, parts, r, p + right * (half + 0.45) + Z * r.kerb, -fwd, -right)
             tag = "%s crossing %d" % (curve.name, ci)
-            _signal_object(tag, "Signals", bm, lambda t, cr=cr: signal_state(cr, t), scene)
+            _signal_object(tag, "Signals", bm, lambda t, cr=cr: signal_state(cr, t), scene, parts)
             keep.add((tag, "Signals"))
     for J in juncs:
         if not J.signals:
@@ -2800,16 +3067,16 @@ def build_signals(scene, roads, juncs):
             right = Vector((inward.y, -inward.x, 0.0)) if r.drive == 'RIGHT' else Vector((-inward.y, inward.x, 0.0))
             p = a["p"] + u * (ZEBRA + STOP_BACK + 0.4)
             p.z = J.at.z
-            bm = bmesh.new()
+            bm, parts = bmesh.new(), []
             arrow = (1 if r.drive == 'RIGHT' else -1) if (J.jp.arrow > 0 and a.get("opposite") is not None) else 0
-            _signal_head(bm, p + right * (half_width(r) + 0.45) + Z * r.kerb, u, -right, arrow=arrow)
+            _put_signal(scene, bm, parts, r, p + right * (half_width(r) + 0.45) + Z * r.kerb, u, -right, arrow=arrow)
             tag = "%s arm %d" % (J.ob.name, a["index"])
             n, g = len(J.groups), J.group_of[a["index"]]
             def state(t, J=J, g=g, n=n):
                 car, walk = arm_state(J.jp, n, g, t)
                 far = arm_state(J.jp, n, g, t, True)[0]
                 return car, walk, far == "G" and car != "G"
-            _signal_object(tag, "Signals", bm, state, scene)
+            _signal_object(tag, "Signals", bm, state, scene, parts)
             keep.add((tag, "Signals"))
     return keep
 
@@ -3786,7 +4053,7 @@ def build_lights(scene, crossings):
         lp = lo.traffic_light
         if not lp.poles:
             continue
-        bm = bmesh.new()
+        bm, parts = bmesh.new(), []
         for cx in cxs:
             r = cx["road"].traffic_road
             line, s_r, zh = cx["line"], cx["s_road"], cx["zh"]
@@ -3796,21 +4063,24 @@ def build_lights(scene, crossings):
                 p, t, n = line.at(sl)
                 fwd = t * d
                 right = -n * d if r.drive == 'RIGHT' else n * d
-                _signal_head(bm, p + right * (half + 0.45) + Z * (r.kerb if r.pavement > 0 else 0.0), -fwd,
-                             -right, with_walk=False)
+                _put_signal(scene, bm, parts, r, p + right * (half + 0.45) + Z * (r.kerb if r.pavement > 0 else 0.0),
+                            -fwd, -right, with_walk=False)
             wl = cx["walk"]
             for d, s_at in ((1, cx["in"] - 0.4), (-1, cx["out"] + 0.4)):
                 p, t, n = wl.line.at(s_at)
                 across = t * d
                 side = Vector((across.y, -across.x, 0.0))          # the walker's right
                 base = p + side * (wl.width / 2 + 0.25)
+                if detailed(scene):
+                    parts.append(("walk", (0, 0, 0, 0), base, across))
+                    continue
                 _box(bm, base + Z * 1.3, (across, across.cross(Z), Z), (0.09, 0.09, 2.6), 0)
                 ph = base + Z * 2.3 + across * 0.12
                 _box(bm, ph, (across, across.cross(Z), Z), (0.16, 0.26, 0.5), 1)
                 for i, mat in enumerate((5, 6)):      # seen by the people waiting across the road
                     _quad(bm, ph + across * 0.082 + Z * (0.11 - 0.22 * i), across.cross(Z), Z, 0.18, 0.18, mat)
         tag = lo.name
-        _signal_object(tag, "Signals", bm, lambda tt, lp=lp: light_state(lp, tt), scene)
+        _signal_object(tag, "Signals", bm, lambda tt, lp=lp: light_state(lp, tt), scene, parts)
         keep.add((tag, "Signals"))
     return keep
 
@@ -3909,6 +4179,20 @@ def build_peds(scene, peds, types):
     return col
 
 
+def _add_beams(scene, col, ob, front, width, vis):
+    """The light of a vehicle's headlamps on the road: one spot in the middle of its front."""
+    la = night_light(scene, "Traffic Headlight Beam", 'SPOT', 900.0, (1.0, 0.93, 0.82), spot_size=1.05,
+                     spot_blend=0.85, shadow_soft_size=0.25, use_shadow=False)
+    lo = bpy.data.objects.new(ob.name + " beam", la)
+    col.objects.link(lo)
+    lo.parent = ob
+    lo.location = (front + 0.05, 0.0, 0.72)
+    lo.rotation_euler = (math.radians(84.0), 0.0, math.radians(-90.0))
+    lo.scale = (1.0, 0.45, 1.0)                      # wide and low
+    lo["traffic_kind"] = "Car"
+    _keys_flat(lo, [("hide_render", 0, vis, True), ("hide_viewport", 0, vis, True)])
+
+
 def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=()):
     col = _part("Traffic Cars")
     for o in list(col.objects):
@@ -3972,6 +4256,8 @@ def build_cars(scene, tracks, juncs, seed, lights, walks=None, ends=None, lines=
                         ("rotation_euler", 2, yaw, False), ('["brake"]', 0, brake, True),
                         ('["ind_l"]', 0, ind_l, True), ('["ind_r"]', 0, ind_r, True),
                         ("hide_render", 0, vis, True), ("hide_viewport", 0, vis, True)])
+        if lights and scene.traffic_beams and c.kind != "bike":
+            _add_beams(scene, col, ob, c.L / 2, c.W, vis)
         if c.kind.startswith("model:"):
             g = ob.modifiers["Car Model"].node_group
             spin, steer, roll, pitch = _native().wheel_keys(fr, g.get("radius", 0.33), g.get("wheelbase", 2.8),
@@ -4005,7 +4291,10 @@ def _build_tram(scene, col, c, lights, layout):
         x, y, z, yaw, brake, ind_l, ind_r, vis = _native_keys(fr, (5, 6, 7), scene)
         _keys_flat(ob, [("location", 0, x, False), ("location", 1, y, False), ("location", 2, z, False),
                         ("rotation_euler", 2, yaw, False), ('["brake"]', 0, brake, True),
+                        ('["ind_l"]', 0, ind_l, True), ('["ind_r"]', 0, ind_r, True),
                         ("hide_render", 0, vis, True), ("hide_viewport", 0, vis, True)])
+        if last and lights and scene.traffic_beams:
+            _add_beams(scene, col, ob, secs[i][1] / 2, c.W, vis)
 
 
 JUNCTION_GAP = 6.0              # junctions nearer than this are the same one
@@ -4132,6 +4421,7 @@ def rebuild_all(scene=None):
         keep |= build_signals(scene, roads, juncs)
         keep |= build_lights(scene, wcross)
         keep |= build_bus_stops(scene, roads)
+        keep |= build_street_lamps(scene, roads, cuts)
         tracks = make_tracks(roads, juncs, cuts)
         keep |= build_tram_rails(tracks)
         keep |= build_bike_crossings(juncs, tracks)
@@ -4624,6 +4914,8 @@ def add_preset(context, kind, at):
     made = []
     _BUSY = True
     try:
+        if not _roads(scene) and not scene.is_property_set("traffic_street_style"):
+            scene.traffic_street_style = 'DETAILED'        # the first street of a scene; older ones stay as they are
         if kind == 'STREET':
             car = _line_curve("Street", [(-100, 0), (100, 0)], at)
             car.traffic_road.enabled = True
@@ -4782,6 +5074,10 @@ class TRAFFIC_PT_road(bpy.types.Panel):
         row.operator("traffic.add_light", icon='LIGHT')
         row.operator("traffic.add_junction", text="Junction", icon='ADD')
         lay.prop(context.scene, "traffic_auto_junctions")
+        col = lay.column(align=True)
+        col.prop(context.scene, "traffic_street_style")
+        col.prop(context.scene, "traffic_night", slider=True)
+        col.prop(context.scene, "traffic_beams")
         lay.operator_menu_enum("traffic.add_preset", "kind", text="Add Preset", icon='PRESET')
         lay.operator("traffic.update", icon='FILE_REFRESH')
 
@@ -4866,6 +5162,11 @@ class TRAFFIC_PT_road(bpy.types.Panel):
                 col.prop(context.scene, "traffic_bike_flip")
         col = lay.column(align=True)
         col.prop(r, "speed"); col.prop(r, "flow"); col.prop(r, "lights"); col.prop(r, "seed")
+        col = lay.column(align=True)
+        col.prop(r, "overhead")
+        col.prop(r, "lamps")
+        if r.lamps:
+            col.prop(r, "lamp_spacing"); col.prop(r, "lamp_height")
         if r.pavement > 0:
             box = lay.box()
             box.label(text="People on the pavements")
@@ -4944,6 +5245,17 @@ def register():
     bpy.types.Scene.traffic_auto_junctions = BoolProperty(
         name="Junctions Where Lines Cross", default=True, update=_upd,
         description="Make a junction wherever car lines cross or one ends on another")
+    bpy.types.Scene.traffic_street_style = EnumProperty(
+        name="Street Models", default='SIMPLE', update=_upd, items=(
+            ('SIMPLE', "Simple", "Plain boxes for the traffic lights, the stops and the built-in bus"),
+            ('DETAILED', "Detailed", "Round lamps with hoods and a red and a green person, signals over the road, "
+                                     "glass shelters with benches and timetables, a city bus")))
+    bpy.types.Scene.traffic_night = FloatProperty(
+        name="Night Lights", default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+        description="Street lamps, shelter lamps, the inside of buses and the headlight beams (can be animated)")
+    bpy.types.Scene.traffic_beams = BoolProperty(
+        name="Headlight Beams", default=False, update=_upd,
+        description="The headlights light up the road ahead, with Night Lights")
     bpy.types.Scene.traffic_bus_model = StringProperty(
         name="Bus Model", subtype='FILE_PATH', default="", update=_upd,
         description="A bus model of yours (.blend, .obj or .fbx) for the buses; empty: a built-in bus")
@@ -4978,6 +5290,9 @@ def unregister():
     bpy.app.handlers.redo_post.remove(_after_redo)
     del bpy.types.Scene.traffic_stale
     del bpy.types.Scene.traffic_auto_junctions
+    del bpy.types.Scene.traffic_street_style
+    del bpy.types.Scene.traffic_night
+    del bpy.types.Scene.traffic_beams
     del bpy.types.Scene.traffic_bus_model
     del bpy.types.Scene.traffic_bus_flip
     del bpy.types.Scene.traffic_bus_colour
