@@ -467,11 +467,19 @@ bool lens_build(const LensParams &params, KernelLens &r_lens)
   /* Pupil table: bounds of the rays that get through, per film radius. */
   const int grid = 40;
   const float A = L.rear_radius;
-  const float cell = 2.0f * A / grid;
+  const float stop_radius = L.surf_geom[L.stop_index].z;
   const float3 rgb = make_float3(550.0f, 550.0f, 550.0f);
   for (int b = 0; b < LENS_PUPIL_BINS; b++) {
-    float2 lo = make_float2(FLT_MAX, FLT_MAX);
-    float2 hi = make_float2(-FLT_MAX, -FLT_MAX);
+    /* Second scan inside the bounds of the first one: with a small aperture the pupil is not
+     * much larger than a cell of the full grid, or even falls between the cells. The first scan
+     * opens the stop to at least a few cells for that reason. */
+    float4 box = make_float4(-A, -A, A, A);
+    float2 lo, hi, cell;
+    for (int scan = 0; scan < 2; scan++) {
+      cell = make_float2(box.z - box.x, box.w - box.y) / float(grid);
+      L.surf_geom[L.stop_index].z = (scan == 0) ? max(stop_radius, 0.15f * A) : stop_radius;
+      lo = make_float2(FLT_MAX, FLT_MAX);
+      hi = make_float2(-FLT_MAX, -FLT_MAX);
     /* A spherical lens is the same at every film angle. An anamorphic one is not: take the
      * union over angles, in the frame of the film point. */
     const int num_angles = anamorphic ? 9 : 1;
@@ -484,11 +492,15 @@ bool lens_build(const LensParams &params, KernelLens &r_lens)
           const float sy = mirror ? -1.0f : 1.0f;
           for (int gy = 0; gy < grid; gy++) {
             for (int gx = 0; gx < grid; gx++) {
-              const float px = -A + (gx + 0.5f) * cell;
-              const float py = -A + (gy + 0.5f) * cell;
-              if (px * px + py * py > A * A) {
+              /* In the frame where the film point is on +x, then to the lens. */
+              const float lx = box.x + (gx + 0.5f) * cell.x;
+              const float ly = box.y + (gy + 0.5f) * cell.y;
+              if (lx * lx + ly * ly > A * A) {
                 continue;
               }
+              const float c = ca, s = sy * sa;
+              const float px = c * lx - s * ly;
+              const float py = s * lx + c * ly;
               float3 P = make_float3(r * ca, sy * r * sa, 0.0f);
               float3 D = normalize(make_float3(px, py, L.rear_z) - P);
               float3 w = one_float3();
@@ -497,10 +509,6 @@ bool lens_build(const LensParams &params, KernelLens &r_lens)
               if (lens_trace(&L, &P, &D, 0, 1, 550.0f, rgb, 0, 1.0f, 1.0f, &rng, &w, &bounces) ==
                   LENS_TRACE_FRONT)
               {
-                /* Into the frame where the film point is on +x. */
-                const float c = ca, s = sy * sa;
-                const float lx = c * px + s * py;
-                const float ly = -s * px + c * py;
                 lo = min(lo, make_float2(lx, ly));
                 hi = max(hi, make_float2(lx, ly));
               }
@@ -509,11 +517,17 @@ bool lens_build(const LensParams &params, KernelLens &r_lens)
         }
       }
     }
+      if (lo.x > hi.x) {
+        break;
+      }
+      box = make_float4(max(lo.x - cell.x, -A),
+                        max(lo.y - cell.y, -A),
+                        min(hi.x + cell.x, A),
+                        min(hi.y + cell.y, A));
+    }
+    L.surf_geom[L.stop_index].z = stop_radius;
     if (lo.x <= hi.x) {
-      L.pupil[b] = make_float4(max(lo.x - cell, -A),
-                               max(lo.y - cell, -A),
-                               min(hi.x + cell, A),
-                               min(hi.y + cell, A));
+      L.pupil[b] = box;
     }
     else {
       L.pupil[b] = zero_float4();

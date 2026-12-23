@@ -350,14 +350,25 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
   {
     unique_ptr<BlenderOutputDriver> driver = make_unique<BlenderOutputDriver>(b_engine);
     Session *ses = session.get();
-    driver->combined_post = [ses](const OutputDriver::Tile &tile, float *pixels, int channels) {
-      Camera *cam = ses->scene->camera;
+    driver->combined_post = [ses](const OutputDriver::Tile &tile,
+                                  float *pixels,
+                                  int channels,
+                                  const float *guide) {
+      const Camera *cam = ses->scene->camera;
+      if (!cam->kernel_camera.lens.ghost_pass) {
+        return;
+      }
+      /* Position of a render region in the frame, as in BlenderSync::get_buffer_params. */
+      const int2 offset = make_int2(int(cam->get_border_left() * float(cam->get_full_width())),
+                                    int(cam->get_border_bottom() * float(cam->get_full_height())));
       lens_ghost_pass(cam->kernel_camera.lens,
                       cam->kernel_camera.rastertocamera,
+                      offset,
                       tile.size.x,
                       tile.size.y,
                       channels,
-                      pixels);
+                      pixels,
+                      guide);
     };
     session->set_output_driver(std::move(driver));
   }

@@ -23,8 +23,10 @@ class BlenderOutputDriver : public OutputDriver {
   bool update_render_tile(const Tile &tile) override;
   bool read_render_tile(const Tile &tile) override;
 
- /* Called on the full-frame Combined pass before it is written (lens ghost pass). */
-  std::function<void(const Tile &tile, float *pixels, int channels)> combined_post;
+  /* Called on the full-frame Combined pass, and on that of each light group, before it is
+   * written (lens ghost pass). The guide is the Combined pass as rendered (RGBA). */
+  std::function<void(const Tile &tile, float *pixels, int channels, const float *guide)>
+      combined_post;
 
  protected:
   blender::RenderEngine &b_engine_;

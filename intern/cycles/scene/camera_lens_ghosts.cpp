@@ -27,6 +27,7 @@
 #include "util/vector.h"
 
 #include <algorithm>
+#include <atomic>
 
 CCL_NAMESPACE_BEGIN
 
@@ -42,16 +43,82 @@ struct GhostSource {
   int grid;
 };
 
+/* Out of focus ghosts are made of cells hundreds of pixels wide. Those are drawn into smaller
+ * copies of the image, each half the size of the one before, that are added up at the end: the
+ * same soft light for a small part of the work. */
 struct GhostImage {
-  int width, height;
-  float *rgb; /* width * height * 3 */
+  static constexpr int MAX_LEVELS = 7;
+  int width = 0, height = 0;
+  struct Level {
+    int width, height;
+    vector<float> rgb; /* width * height * 3 */
+    std::atomic<bool> used = false;
+  };
+  Level levels[MAX_LEVELS];
+
+  void init(const int w, const int h)
+  {
+    width = w;
+    height = h;
+    for (int l = 0; l < MAX_LEVELS; l++) {
+      levels[l].width = (w + (1 << l) - 1) >> l;
+      levels[l].height = (h + (1 << l) - 1) >> l;
+      levels[l].rgb.resize(size_t(levels[l].width) * levels[l].height * 3, 0.0f);
+    }
+  }
+
+  void clear()
+  {
+    for (Level &level : levels) {
+      if (level.used) {
+        std::fill(level.rgb.begin(), level.rgb.end(), 0.0f);
+        level.used = false;
+      }
+    }
+  }
+
+  /* Add the smaller levels to the full size one. */
+  void flatten()
+  {
+    for (int l = MAX_LEVELS - 1; l > 0; l--) {
+      const Level &src = levels[l];
+      Level &dst = levels[l - 1];
+      if (!src.used) {
+        continue;
+      }
+      dst.used = true;
+      parallel_for(0, dst.height, [&](const int y) {
+        const float fy = (y + 0.5f) * 0.5f - 0.5f;
+        const int iy = int(floorf(fy));
+        const float ty = fy - iy;
+        const float *row0 = &src.rgb[size_t(clamp(iy, 0, src.height - 1)) * src.width * 3];
+        const float *row1 = &src.rgb[size_t(clamp(iy + 1, 0, src.height - 1)) * src.width * 3];
+        float *out = &dst.rgb[size_t(y) * dst.width * 3];
+        for (int x = 0; x < dst.width; x++) {
+          const float fx = (x + 0.5f) * 0.5f - 0.5f;
+          const int ix = int(floorf(fx));
+          const float tx = fx - ix;
+          const int x0 = clamp(ix, 0, src.width - 1) * 3;
+          const int x1 = clamp(ix + 1, 0, src.width - 1) * 3;
+          for (int c = 0; c < 3; c++) {
+            out[x * 3 + c] += mix(mix(row0[x0 + c], row0[x1 + c], tx),
+                                  mix(row1[x0 + c], row1[x1 + c], tx),
+                                  ty);
+          }
+        }
+      });
+    }
+  }
 };
 
 }  // namespace
 
 /* Trace a ray from the scene side through the lens. a < b are the reflecting surfaces, a = -1 for
  * the direct path. Geometry uses lambda_geom, the Fresnel weights lambda_fresnel. Returns false
- * when the ray is blocked. */
+ * when the ray is blocked.
+ *
+ * With r_stop the trace ends at the aperture stop, ignores all apertures and only returns the
+ * position there. */
 static bool ghost_trace(const KernelLens &L,
                         float3 p,
                         float3 d,
@@ -60,7 +127,8 @@ static bool ghost_trace(const KernelLens &L,
                         const int a,
                         const int b,
                         float2 *r_film,
-                        float *r_weight)
+                        float *r_weight,
+                        float2 *r_stop = nullptr)
 {
   const int num = L.num_surfaces;
   int idx = num - 1;
@@ -83,10 +151,14 @@ static bool ghost_trace(const KernelLens &L,
     }
 
     float3 hit, N;
-    if (!lens_intersect(&L, idx, p, d, &hit, &N, true)) {
+    if (!lens_intersect(&L, idx, p, d, &hit, &N, r_stop == nullptr)) {
       return false;
     }
     p = hit;
+    if (r_stop && idx == L.stop_index) {
+      *r_stop = make_float2(p.x, p.y);
+      return true;
+    }
 
     const float n_front = lens_medium_front(&L, idx, lambda_geom);
     const float n_rear = lens_medium_rear(&L, idx, lambda_geom);
@@ -158,7 +230,8 @@ static float2 ghost_raster_to_film(const KernelLens &L,
   return film;
 }
 
-static void ghost_add(GhostImage &img, const int x, const int y, const int c, const float v)
+static void ghost_add(
+    GhostImage::Level &img, const int x, const int y, const int c, const float v)
 {
   if (x < 0 || y < 0 || x >= img.width || y >= img.height) {
     return;
@@ -166,7 +239,7 @@ static void ghost_add(GhostImage &img, const int x, const int y, const int c, co
   atomic_add_and_fetch_float(&img.rgb[(size_t(y) * img.width + x) * 3 + c], v);
 }
 
-static void ghost_splat_point(GhostImage &img, const float2 r, const int c, const float energy)
+static void ghost_splat_point(GhostImage::Level &img, const float2 r, const int c, const float energy)
 {
   const float fx = r.x - 0.5f;
   const float fy = r.y - 0.5f;
@@ -185,21 +258,49 @@ static inline float ghost_edge(const float2 a, const float2 b, const float2 p)
   return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
 }
 
-static bool ghost_in_triangle(const float2 a, const float2 b, const float2 c, const float2 p)
+/* Add `density` to the pixels whose centre is in a triangle. */
+static void ghost_splat_triangle(GhostImage::Level &img,
+                                 const float2 a,
+                                 const float2 b,
+                                 const float2 c,
+                                 const int channel,
+                                 const float density)
 {
-  const float e0 = ghost_edge(a, b, p);
-  const float e1 = ghost_edge(b, c, p);
-  const float e2 = ghost_edge(c, a, p);
-  return (e0 >= 0.0f && e1 >= 0.0f && e2 >= 0.0f) || (e0 <= 0.0f && e1 <= 0.0f && e2 <= 0.0f);
+  const float2 v[3] = {a, b, c};
+  const float ymin = min(a.y, min(b.y, c.y));
+  const float ymax = max(a.y, max(b.y, c.y));
+  const int y0 = int(ceilf(clamp(ymin - 0.5f, 0.0f, float(img.height))));
+  const int y1 = int(ceilf(clamp(ymax - 0.5f, 0.0f, float(img.height))));
+  for (int y = y0; y < y1; y++) {
+    const float yc = y + 0.5f;
+    float xmin = FLT_MAX, xmax = -FLT_MAX;
+    for (int i = 0; i < 3; i++) {
+      const float2 p = v[i], q = v[(i + 1) % 3];
+      if ((p.y <= yc) != (q.y <= yc)) {
+        const float x = p.x + (q.x - p.x) * ((yc - p.y) / (q.y - p.y));
+        xmin = min(xmin, x);
+        xmax = max(xmax, x);
+      }
+    }
+    if (!(xmin < xmax)) {
+      continue;
+    }
+    const int x0 = int(ceilf(clamp(xmin - 0.5f, 0.0f, float(img.width))));
+    const int x1 = int(ceilf(clamp(xmax - 0.5f, 0.0f, float(img.width))));
+    float *row = &img.rgb[(size_t(y) * img.width) * 3 + channel];
+    for (int x = x0; x < x1; x++) {
+      atomic_add_and_fetch_float(row + size_t(x) * 3, density);
+    }
+  }
 }
 
 /* Spread the energy of a grid cell evenly over its quad on the image. */
 static void ghost_splat_quad(GhostImage &img, const float2 q[4], const int c, const float energy)
 {
-  const float area = 0.5f * fabsf((q[0].x * q[1].y - q[1].x * q[0].y) +
-                                  (q[1].x * q[2].y - q[2].x * q[1].y) +
-                                  (q[2].x * q[3].y - q[3].x * q[2].y) +
-                                  (q[3].x * q[0].y - q[0].x * q[3].y));
+  /* The two triangles that are drawn. Not the area of the quad: that is near zero for a folded
+   * cell, which would make it far too bright. */
+  const float area = 0.5f *
+                     (fabsf(ghost_edge(q[0], q[1], q[2])) + fabsf(ghost_edge(q[0], q[2], q[3])));
   float xmin = q[0].x, xmax = q[0].x, ymin = q[0].y, ymax = q[0].y;
   for (int i = 1; i < 4; i++) {
     xmin = min(xmin, q[i].x);
@@ -220,30 +321,26 @@ static void ghost_splat_quad(GhostImage &img, const float2 q[4], const int c, co
     }
     const float length = len(p1 - p0);
     const int steps = clamp(int(ceilf(length)), 1, 256);
+    GhostImage::Level &level = img.levels[0];
+    level.used = true;
     for (int i = 0; i < steps; i++) {
-      ghost_splat_point(img, p0 + (p1 - p0) * ((i + 0.5f) / steps), c, energy / steps);
+      ghost_splat_point(level, p0 + (p1 - p0) * ((i + 0.5f) / steps), c, energy / steps);
     }
     return;
   }
-  /* Very large cells are folds of the ghost mapping (caustics): their light is spread too thin
-   * to see. */
-  if ((xmax - xmin) * (ymax - ymin) > 0.25f * float(img.width) * float(img.height)) {
-    return;
+  /* The smallest level in which the cell is still a good number of pixels wide. */
+  const float thickness = area / max(xmax - xmin, ymax - ymin);
+  int l = 0;
+  while (l + 1 < GhostImage::MAX_LEVELS && thickness > float(12 << (l + 1))) {
+    l++;
   }
-
+  GhostImage::Level &level = img.levels[l];
+  level.used = true;
   const float density = energy / area;
-  const int x0 = max(int(floorf(xmin)), 0);
-  const int x1 = min(int(ceilf(xmax)), img.width - 1);
-  const int y0 = max(int(floorf(ymin)), 0);
-  const int y1 = min(int(ceilf(ymax)), img.height - 1);
-  for (int y = y0; y <= y1; y++) {
-    for (int x = x0; x <= x1; x++) {
-      const float2 p = make_float2(x + 0.5f, y + 0.5f);
-      if (ghost_in_triangle(q[0], q[1], q[2], p) || ghost_in_triangle(q[0], q[2], q[3], p)) {
-        ghost_add(img, x, y, c, density);
-      }
-    }
-  }
+  const float inv = 1.0f / float(1 << l);
+  /* In a folded cell the two overlap, and the light adds up. */
+  ghost_splat_triangle(level, q[0] * inv, q[1] * inv, q[2] * inv, c, density);
+  ghost_splat_triangle(level, q[0] * inv, q[2] * inv, q[3] * inv, c, density);
 }
 
 /* Scene direction (lens space, towards the scene) of the chief ray of a raster position. */
@@ -291,8 +388,58 @@ static float3 ghost_plane_center(const GhostPlane &g, const float3 dir_out)
   return make_float3(0.0f, 0.0f, g.z_front) + dir_out * ((g.z_plane - g.z_front) / dir_out.z);
 }
 
-/* Energy weighted raster centroid of one ghost on a coarse grid. Returns false if no ray makes
- * it through. */
+/* Part of the start plane to search for rays that make it through a path (a, b): min u, min v,
+ * max u, max v. With a small aperture that part is tiny and a grid over the whole front element
+ * can miss it, so aim at the centre of the stop and take the area around that ray. */
+static float4 ghost_search_box(
+    const KernelLens &L, const GhostPlane &g, const float3 dir_out, const int a, const int b)
+{
+  const float4 full = make_float4(-g.half, -g.half, g.half, g.half);
+  const float3 center = ghost_plane_center(g, dir_out);
+  auto at_stop = [&](const float2 p, float2 *r) {
+    float2 film;
+    float w;
+    return ghost_trace(
+        L, center + make_float3(p.x, p.y, 0.0f), -dir_out, 550.0f, 550.0f, a, b, &film, &w, r);
+  };
+
+  const float eps = 1e-3f * g.half;
+  float2 p = zero_float2();
+  for (int it = 0; it < 12; it++) {
+    float2 s, sx, sy;
+    if (!at_stop(p, &s) || !at_stop(p + make_float2(eps, 0.0f), &sx) ||
+        !at_stop(p + make_float2(0.0f, eps), &sy))
+    {
+      return full;
+    }
+    const float2 jx = (sx - s) / eps;
+    const float2 jy = (sy - s) / eps;
+    const float det = jx.x * jy.y - jy.x * jx.y;
+    if (fabsf(det) < 1e-8f) {
+      return full;
+    }
+    /* Rows of the inverse Jacobian: stop position to start position. */
+    const float2 iu = make_float2(jy.y, -jy.x) / det;
+    const float2 iv = make_float2(-jx.y, jx.x) / det;
+    if (len(s) < 0.05f * L.stop_radius) {
+      const float eu = 1.5f * L.stop_radius * len(iu);
+      const float ev = 1.5f * L.stop_radius * len(iv);
+      if (max(eu, ev) > 0.4f * g.half) {
+        /* Large enough for the full grid, which also covers strongly bent pupils. */
+        return full;
+      }
+      return make_float4(p.x - eu, p.y - ev, p.x + eu, p.y + ev);
+    }
+    p = p - make_float2(dot(iu, s), dot(iv, s));
+    if (!(fabsf(p.x) < 2.0f * g.half && fabsf(p.y) < 2.0f * g.half)) {
+      return full;
+    }
+  }
+  return full;
+}
+
+/* Energy weighted raster centroid of one ghost on a coarse grid, and the bounds on the start
+ * plane of the rays that make it through. Returns false if none does. */
 static bool ghost_centroid(const KernelLens &L,
                            const ProjectionTransform &cameratoraster,
                            const GhostPlane &g,
@@ -303,16 +450,18 @@ static bool ghost_centroid(const KernelLens &L,
                            float *r_sum,
                            float4 *r_bounds)
 {
+  const float4 box = ghost_search_box(L, g, dir_out, a, b);
   const int Nc = 24;
-  const float cc = 2.0f * g.half / Nc;
+  const float cu = (box.z - box.x) / Nc;
+  const float cv = (box.w - box.y) / Nc;
   const float3 center = ghost_plane_center(g, dir_out);
   float2 acc = zero_float2();
   float sum = 0.0f;
   float4 bounds = make_float4(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
   for (int j = 0; j < Nc; j++) {
     for (int i = 0; i < Nc; i++) {
-      const float u = -g.half + (i + 0.5f) * cc;
-      const float v = -g.half + (j + 0.5f) * cc;
+      const float u = box.x + (i + 0.5f) * cu;
+      const float v = box.y + (j + 0.5f) * cv;
       float2 f;
       float w;
       if (ghost_trace(L, center + make_float3(u, v, 0.0f), -dir_out, 550.0f, 550.0f, a, b, &f, &w)) {
@@ -326,12 +475,14 @@ static bool ghost_centroid(const KernelLens &L,
     return false;
   }
   *r_centroid = acc / sum;
-  *r_sum = sum * cc * cc;
-  *r_bounds = bounds;
+  *r_sum = sum * cu * cv;
+  /* One cell of margin: the edge lies between the grid points. */
+  *r_bounds = make_float4(bounds.x - cu, bounds.y - cv, bounds.z + cu, bounds.w + cv);
   return true;
 }
 
-/* Box blur along x and y (running sums), sizes in pixels. */
+/* Box blur along x and y (running sums), sizes in pixels. Not rounded to whole pixels: the ghosts
+ * of neighbouring blocks have to meet exactly, or a stripe shows between them. */
 static void ghost_box_blur(vector<float> &img, const int width, const int height, float bx, float by)
 {
   vector<float> tmp(img.size());
@@ -340,8 +491,11 @@ static void ghost_box_blur(vector<float> &img, const int width, const int height
     if (size < 1.0f) {
       continue;
     }
-    const int r = min(int(size * 0.5f + 0.5f), max(width, height));
-    const float inv = 1.0f / float(2 * r + 1);
+    const float half = min(0.5f * (size - 1.0f), float(max(width, height)));
+    const int r = int(half);
+    /* Share of the pixels at both ends. */
+    const float part = half - r;
+    const float inv = 1.0f / (2.0f * half + 1.0f);
     const int n_lines = (pass == 0) ? height : width;
     const int len = (pass == 0) ? width : height;
     parallel_for(0, n_lines, [&](const int line) {
@@ -354,7 +508,8 @@ static void ghost_box_blur(vector<float> &img, const int width, const int height
           acc += img[at(clamp(k, 0, len - 1)) + c];
         }
         for (int k = 0; k < len; k++) {
-          tmp[at(k) + c] = acc * inv;
+          const float ends = img[at(max(k - r - 1, 0)) + c] + img[at(min(k + r + 1, len - 1)) + c];
+          tmp[at(k) + c] = max(acc + part * ends, 0.0f) * inv;
           acc += img[at(min(k + r + 1, len - 1)) + c] - img[at(max(k - r, 0)) + c];
         }
       }
@@ -364,17 +519,25 @@ static void ghost_box_blur(vector<float> &img, const int width, const int height
 }
 
 void lens_ghost_pass(const KernelLens &L,
-                     const ProjectionTransform &rastertocamera,
+                     const ProjectionTransform &full_rastertocamera,
+                     const int2 offset,
                      const int width,
                      const int height,
                      const int channels,
-                     float *pixels)
+                     float *pixels,
+                     const float *guide)
 {
   if (!L.ghost_pass || L.num_surfaces == 0 || channels < 3 || width <= 0 || height <= 0) {
     return;
   }
   const double time_start = time_dt();
   const float threshold = L.ghost_threshold;
+
+  /* Raster positions below are relative to the image, which is a part of the frame when a
+   * render region is used. */
+  const ProjectionTransform rastertocamera = full_rastertocamera *
+                                             ProjectionTransform(transform_translate(
+                                                 make_float3(offset.x, offset.y, 0.0f)));
 
   /* Group the bright pixels into blocks: small blocks for the brightest parts (sharp ghosts of
    * the sun or a bulb), large blocks for the rest, so no light is dropped. The ghosts of each
@@ -397,7 +560,9 @@ void lens_ghost_pass(const KernelLens &L,
         }
         const float *px = pixels + (size_t(y) * width + x) * channels;
         const float lum = 0.2126f * px[0] + 0.7152f * px[1] + 0.0722f * px[2];
-        if (!(lum > threshold) || !isfinite_safe(lum)) {
+        const float *gx = guide ? guide + (size_t(y) * width + x) * 4 : px;
+        const float lum_guide = 0.2126f * gx[0] + 0.7152f * gx[1] + 0.0722f * gx[2];
+        if (!(lum_guide > threshold) || !(lum > 0.0f) || !isfinite_safe(lum)) {
           continue;
         }
         Block &bl = grid[size_t(y / B) * bw + x / B];
@@ -424,19 +589,28 @@ void lens_ghost_pass(const KernelLens &L,
   else {
     /* Keep the brightest fine blocks, put the other pixels into coarse blocks. */
     std::sort(fine.begin(), fine.end(), [](const Block &x, const Block &y) { return x.sw > y.sw; });
-    const int bw0 = (width + B0 - 1) / B0;
+    /* Only blocks that stand out: a few blocks cut out of an even disc would make its ghosts
+     * patchy. */
+    double rest_sum = 0.0;
+    for (size_t i = max_fine; i < fine.size(); i++) {
+      rest_sum += fine[i].sw;
+    }
+    const float stands_out = 3.0f * float(rest_sum / double(fine.size() - max_fine));
+    int num_fine = 0;
+    while (num_fine < max_fine && fine[num_fine].sw > stands_out) {
+      num_fine++;
+    }
     vector<uint8_t> rest(size_t(width) * height, 1);
-    for (int i = 0; i < max_fine; i++) {
+    for (int i = 0; i < num_fine; i++) {
       const int bx = int(fine[i].sx / fine[i].sw) / B0;
       const int by = int(fine[i].sy / fine[i].sw) / B0;
-      (void)bw0;
       for (int y = by * B0; y < min((by + 1) * B0, height); y++) {
         for (int x = bx * B0; x < min((bx + 1) * B0, width); x++) {
           rest[size_t(y) * width + x] = 0;
         }
       }
     }
-    fine.resize(max_fine);
+    fine.resize(num_fine);
     blocks = fine;
     vector<Block> coarse;
     for (B1 = B0 * 2;; B1 *= 2) {
@@ -457,7 +631,6 @@ void lens_ghost_pass(const KernelLens &L,
   plane.z_front = L.surf_geom[num - 1].x;
   plane.z_plane = plane.z_front + L.surf_geom[num - 1].z + 1.0f;
   plane.half = L.surf_geom[num - 1].z * 1.3f;
-  const float half = plane.half;
 
   const float lambda_rgb[3] = {610.0f, 550.0f, 465.0f};
   const bool dispersion = L.use_dispersion != 0;
@@ -485,8 +658,17 @@ void lens_ghost_pass(const KernelLens &L,
     s.grid = clamp(int(128.0f * sqrtf(b.sw / sw_max)), 24, 128);
 
     /* Direct transmission. */
+    float2 direct_centroid;
+    float direct_sum;
+    float4 db;
+    if (!ghost_centroid(
+            L, cameratoraster, plane, D, -1, -1, &direct_centroid, &direct_sum, &db))
+    {
+      continue;
+    }
     const int Nd = 64;
-    const float cell = 2.0f * half / Nd;
+    const float cell_u = (db.z - db.x) / Nd;
+    const float cell_v = (db.w - db.y) / Nd;
     s.direct = zero_float3();
     for (int c = 0; c < 3; c++) {
       const float lg = dispersion ? lambda_rgb[c] : 550.0f;
@@ -494,7 +676,7 @@ void lens_ghost_pass(const KernelLens &L,
       for (int j = 0; j < Nd; j++) {
         for (int i = 0; i < Nd; i++) {
           const float3 p0 = s.plane_center +
-                            make_float3(-half + (i + 0.5f) * cell, -half + (j + 0.5f) * cell, 0);
+                            make_float3(db.x + (i + 0.5f) * cell_u, db.y + (j + 0.5f) * cell_v, 0);
           float2 f;
           float w;
           if (ghost_trace(L, p0, s.dir_in, lg, lambda_rgb[c], -1, -1, &f, &w)) {
@@ -502,7 +684,7 @@ void lens_ghost_pass(const KernelLens &L,
           }
         }
       }
-      s.direct[c] = sum * cell * cell;
+      s.direct[c] = sum * cell_u * cell_v;
     }
     if (reduce_min(s.direct) <= 0.0f) {
       continue;
@@ -529,8 +711,11 @@ void lens_ghost_pass(const KernelLens &L,
   }
 
   vector<float> total(size_t(width) * height * 3, 0.0f);
-  vector<float> layer(total.size());
-  vector<float> layer_coarse(B1 > B0 ? total.size() : 0);
+  GhostImage img_fine, img_coarse;
+  img_fine.init(width, height);
+  if (B1 > B0) {
+    img_coarse.init(width, height);
+  }
   int num_drawn = 0, num_pairs = 0;
 
   for (int ia = 0; ia < int(refl.size()); ia++) {
@@ -557,10 +742,8 @@ void lens_ghost_pass(const KernelLens &L,
                             fabsf(cx.y - c0.y) + fabsf(cy.y - c0.y));
       }
 
-      std::fill(layer.begin(), layer.end(), 0.0f);
-      std::fill(layer_coarse.begin(), layer_coarse.end(), 0.0f);
-      GhostImage img_fine = {width, height, layer.data()};
-      GhostImage img_coarse = {width, height, layer_coarse.data()};
+      img_fine.clear();
+      img_coarse.clear();
       std::atomic<int> drawn = 0;
 
       parallel_for(0, int(sources.size()), [&](const int si) {
@@ -578,11 +761,10 @@ void lens_ghost_pass(const KernelLens &L,
         if (reduce_max(s.energy) * coarse / reduce_max(s.direct) < 0.02f) {
           return;
         }
-        const float cc = 2.0f * half / 24;
-        const float umin = max(bounds.x - cc, -half);
-        const float vmin = max(bounds.y - cc, -half);
-        const float umax = min(bounds.z + cc, half);
-        const float vmax = min(bounds.w + cc, half);
+        const float umin = bounds.x;
+        const float vmin = bounds.y;
+        const float umax = bounds.z;
+        const float vmax = bounds.w;
 
         const int N = s.grid;
         const float du = (umax - umin) / N;
@@ -616,7 +798,25 @@ void lens_ghost_pass(const KernelLens &L,
               }
             }
           }
-          const float scale = s.energy[c] * du * dv / s.direct[c];
+          /* Cells that are partly blocked are not drawn. Give their light to the others, or
+           * ghosts on a coarse grid lose a visible part of it. */
+          float sum_points = 0.0f, sum_cells = 0.0f;
+          for (int j = 0; j < NC; j++) {
+            for (int i = 0; i < NC; i++) {
+              const size_t k = size_t(j) * NC + i;
+              sum_points += max(wt[k], 0.0f);
+              if (i < N && j < N && wt[k] >= 0.0f && wt[k + 1] >= 0.0f && wt[k + NC] >= 0.0f &&
+                  wt[k + NC + 1] >= 0.0f)
+              {
+                sum_cells += 0.25f * (wt[k] + wt[k + 1] + wt[k + NC] + wt[k + NC + 1]);
+              }
+            }
+          }
+          if (sum_cells <= 0.0f) {
+            continue;
+          }
+          const float scale = s.energy[c] * du * dv / s.direct[c] *
+                              min(sum_points / sum_cells, 2.0f);
           for (int j = 0; j < N; j++) {
             for (int i = 0; i < N; i++) {
               const size_t k00 = size_t(j) * NC + i;
@@ -642,21 +842,31 @@ void lens_ghost_pass(const KernelLens &L,
         continue;
       }
       num_drawn += drawn.load();
-      if (sources.size() > 1) {
-        ghost_box_blur(layer, width, height, smear.x, smear.y);
-      }
-      parallel_for(size_t(0), total.size(), [&](const size_t i) { total[i] += layer[i]; });
-      if (!layer_coarse.empty()) {
-        const float k = float(B1) / float(B0);
-        ghost_box_blur(layer_coarse, width, height, smear.x * k, smear.y * k);
-        parallel_for(
-            size_t(0), total.size(), [&](const size_t i) { total[i] += layer_coarse[i]; });
-      }
+      auto add_to_total = [&](GhostImage &img, const float2 blur) {
+        img.flatten();
+        if (!img.levels[0].used) {
+          return;
+        }
+        vector<float> &layer = img.levels[0].rgb;
+        ghost_box_blur(layer, width, height, blur.x, blur.y);
+        if (&img == &img_coarse) {
+          /* Once more, so the large blocks blend instead of showing their edges. */
+          ghost_box_blur(layer, width, height, blur.x, blur.y);
+        }
+        parallel_for(0, height, [&](const int y) {
+          const size_t start = size_t(y) * width * 3;
+          for (size_t i = start; i < start + size_t(width) * 3; i++) {
+            total[i] += layer[i];
+          }
+        });
+      };
+      add_to_total(img_fine, (sources.size() > 1) ? smear : zero_float2());
+      add_to_total(img_coarse, smear * (float(B1) / float(B0)));
     }
   }
 
   /* Soften the stair steps of the grid edges a little. */
-  ghost_box_blur(total, width, height, 1.0f, 1.0f);
+  ghost_box_blur(total, width, height, 3.0f, 3.0f);
 
   for (size_t i = 0; i < size_t(width) * height; i++) {
     for (int c = 0; c < 3; c++) {

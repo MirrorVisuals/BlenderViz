@@ -46,13 +46,19 @@ bool lens_build(const LensParams &params, KernelLens &r_lens);
 /* Effective f-number of the built lens, for reporting. */
 float lens_widest_fstop(int design);
 
-/* Add the lens ghosts of the bright parts of a finished image (RGBA rows, raster y up).
- * Does nothing unless the lens was built with the ghost pass. */
+/* Add the lens ghosts of the bright parts of a finished image (rows, raster y up).
+ * Does nothing unless the lens was built with the ghost pass.
+ *
+ * offset: position of the image in the frame (render region).
+ * guide: optional RGBA image that decides which pixels are bright enough, for the light group
+ * passes: then the ghosts of all groups add up to those of the Combined pass. */
 void lens_ghost_pass(const KernelLens &lens,
                      const ProjectionTransform &rastertocamera,
+                     int2 offset,
                      int width,
                      int height,
                      int channels,
-                     float *pixels);
+                     float *pixels,
+                     const float *guide = nullptr);
 
 CCL_NAMESPACE_END
