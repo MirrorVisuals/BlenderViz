@@ -230,6 +230,9 @@ def sync_all():
 
 def sync_hotspots(tree):
     """A hotspot in A to B for every connection A -> B; with Return on, also one in B back to A."""
+    if not tree.kept:
+        # Only an editor showing it uses a tour: without this a closed one is lost with the next save.
+        tree.use_fake_user = tree.kept = True
     nodes = tour_nodes(tree)
     for n in nodes:
         fix_sockets(n)
@@ -239,11 +242,19 @@ def sync_hotspots(tree):
             n.uid = uuid.uuid4().hex[:10]
         seen.add(n.uid)
     neigh = {n.uid: set() for n in nodes}
-    for l in tree.links:
-        a, b = l.from_node, l.to_node
+    links = list(tree.links)
+    for l in links:
+        a, b, two_way = l.from_node, l.to_node, getattr(l.from_socket, "two_way", True)
+        for _ in range(100):  # through reroutes, back to the panorama
+            if a.bl_idname != "NodeReroute":
+                break
+            before = next((k for k in links if k.to_node == a), None)
+            if before is None:
+                break
+            a, two_way = before.from_node, getattr(before.from_socket, "two_way", True)
         if a.bl_idname == NODE and b.bl_idname == NODE and a != b:
             neigh[a.uid].add(b.uid)
-            if l.from_socket.two_way:
+            if two_way:
                 neigh[b.uid].add(a.uid)
     for n in nodes:
         want = neigh[n.uid]
@@ -305,6 +316,7 @@ class VizTourTree(NodeTree):
     publish_clash: BoolProperty()
     publish_status: StringProperty()
     tour_uid: StringProperty()
+    kept: BoolProperty()
     tour_uid_name: StringProperty()  # the tree's name when it got the uid: a duplicate has another one
     publish_url: StringProperty()
 
@@ -746,6 +758,7 @@ class VIZ_OT_tour_import(Operator):
         tree = space.edit_tree if space.type == 'NODE_EDITOR' else None
         if tree is None or tree.bl_idname != TREE:
             tree = bpy.data.node_groups.new("360 Tour", TREE)
+            tree.use_fake_user = tree.kept = True
             if space.type == 'NODE_EDITOR':
                 space.node_tree = tree
         names = [f.name for f in self.files if f.name]
@@ -780,6 +793,7 @@ class VIZ_OT_tour_new(Operator):
 
     def execute(self, context):
         tree = bpy.data.node_groups.new("360 Tour", TREE)
+        tree.use_fake_user = tree.kept = True
         if context.space_data.type == 'NODE_EDITOR':
             context.space_data.node_tree = tree
         return {'FINISHED'}
@@ -993,7 +1007,7 @@ def slug(s):
 
 
 def esc(s):
-    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
 def color_hex(c):
@@ -1029,7 +1043,8 @@ def write_jpeg(img_src, dst, max_w, quality, size=None):
     src = bpy.path.abspath(img_src.filepath) if img_src.filepath else ""
     w, h = img_src.size
     if size is None and src.lower().endswith((".jpg", ".jpeg")) and (not max_w or w <= max_w) and os.path.isfile(src):
-        shutil.copyfile(src, dst)
+        if not (os.path.isfile(dst) and os.path.samefile(src, dst)):
+            shutil.copyfile(src, dst)
         return w, h
     if src and os.path.isfile(src):
         img = bpy.data.images.load(src, check_existing=False)
@@ -1039,7 +1054,7 @@ def write_jpeg(img_src, dst, max_w, quality, size=None):
         tw, th = size or ((max_w, max_w * h // max(w, 1)) if max_w and w > max_w else (w, h))
         if (tw, th) != tuple(img.size):
             img.scale(tw, th)
-        if img.is_float:
+        if img.is_float and src.lower().endswith((".exr", ".hdr")):
             save_view_jpeg(img, dst, quality)
         else:
             img.file_format = 'JPEG'      # or it stays what the file was, whatever the name says
@@ -1054,6 +1069,17 @@ def export_tour(tree, outdir, report, uid=None):
     if not nodes:
         report({'ERROR'}, "No panoramas with images")
         return False
+    # Exporting empties these folders: never the originals.
+    pictures = [n.image for n in nodes] + ([tree.plan_image] if tree.plan_image else [])
+    for img in pictures:
+        path = bpy.path.abspath(img.filepath) if img.filepath else ""
+        if not img.has_data and not img.packed_file and not os.path.isfile(path) or not img.size[0]:
+            report({'ERROR'}, "The picture of %s is missing: %s" % (img.name, path))
+            return False
+        folder = os.path.normcase(os.path.realpath(os.path.dirname(path))) if path else ""
+        if folder in {os.path.normcase(os.path.realpath(os.path.join(outdir, sub))) for sub in ("panos", "thumbs")}:
+            report({'ERROR'}, "%s is inside the output folder: choose another output folder" % img.name)
+            return False
     for sub in ("panos", "thumbs"):
         d = os.path.join(outdir, sub)
         if os.path.isdir(d):
@@ -1110,7 +1136,9 @@ def export_tour(tree, outdir, report, uid=None):
     logo = bpy.path.abspath(tree.logo) if tree.logo else ""
     if logo and os.path.isfile(logo):
         name = "logo" + os.path.splitext(logo)[1].lower()
-        shutil.copyfile(logo, os.path.join(outdir, name))
+        dst = os.path.join(outdir, name)
+        if not (os.path.isfile(dst) and os.path.samefile(logo, dst)):
+            shutil.copyfile(logo, dst)
         tour["logo"] = name
     with open(os.path.join(outdir, "tour.json"), "w", encoding="utf-8") as f:
         json.dump(tour, f, indent=1)
@@ -1325,6 +1353,9 @@ def publish(root, repo_url, staging, name, tour_uid, message, remove=False, titl
             raise TourClash("A tour called '%s' is already online. If it is this tour (published before "
                             "from another file or before saving), press Replace Online Tour. Otherwise "
                             "choose another Web Name (Tour Settings)" % name)
+    elif os.path.isdir(dst) and os.listdir(dst):
+        raise RuntimeError("The website has a folder called '%s' that is not a tour. Choose another Web Name "
+                           "(Tour Settings)" % name)
     if os.path.isdir(dst):
         shutil.rmtree(dst)
     if not remove:

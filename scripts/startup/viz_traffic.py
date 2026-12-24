@@ -3392,6 +3392,17 @@ def make_tracks(roads, juncs, cuts):
             if J.ring or u.arm_in == T.arm_in:
                 u.bike_conf.append((T, hit[0], hit[1]))
             T.occ_conf.append((u, hit[1], hit[0]))
+        if J.ring and T.ring_in is None:
+            # Two tram lines crossing on the island: the later one gives way.
+            for u in tracks:
+                if (u.kind != "turn" or u.junction is not J or not u.tram or u.ring_in is not None
+                        or u.id <= T.id or u.arm_in == T.arm_in):
+                    continue
+                hit = _paths_cross(u, T, 2.9)
+                there = _paths_cross(T, u, 2.9)
+                if hit is not None and there is not None:
+                    u.bike_conf.append((T, hit[0], hit[1]))
+                    T.occ_conf.append((u, there[0], there[1]))
     return tracks
 
 

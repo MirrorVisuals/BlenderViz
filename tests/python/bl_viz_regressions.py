@@ -880,6 +880,63 @@ def test_dwg():
               found[0][1].data.materials[0].name.startswith("DWG FF0000"), found[0][1].data.materials[0].name)
 
 
+def test_tour_files():
+    import viz_tour as vt
+    reset()
+    out = os.path.join(TMP, "tour_files")
+    os.makedirs(os.path.join(out, "panos"))
+    img = bpy.data.images.new("p", 64, 32)
+    path = os.path.join(out, "panos", "p.jpg")
+    img.file_format = 'JPEG'
+    img.save(filepath=path)
+    tree = bpy.data.node_groups.new("Tour", vt.TREE)
+    a, b = tree.nodes.new(vt.NODE), tree.nodes.new(vt.NODE)
+    a.image = b.image = bpy.data.images.load(path)
+    way = tree.nodes.new("NodeReroute")
+    vt.sync_hotspots(tree)
+    tree.links.new(a.outputs[-1], way.inputs[0])
+    tree.links.new(way.outputs[0], b.inputs[-1])
+    vt.sync_hotspots(tree)
+    check("a connection through a reroute makes hotspots", len(a.hotspots) == len(b.hotspots) == 1)
+    said = []
+    vt.export_tour(tree, out, lambda kind, text: said.append(text))
+    check("exporting into the folder of the originals keeps them", os.path.isfile(path), said)
+    blend = os.path.join(TMP, "tour.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=blend)
+    bpy.ops.wm.open_mainfile(filepath=blend)
+    check("a tour no editor shows is saved", "Tour" in bpy.data.node_groups)
+
+
+def test_traffic_trams_cross_the_island():
+    import viz_traffic as TR
+    s = reset()
+    s.render.fps = 30
+    s.frame_start, s.frame_end = 1, 1500
+    TR._BUSY = True
+    for name, a, b, seed in (("A", (-110, 0), (110, 0), 30), ("B", (0, -110), (0, 110), 28)):
+        ob = poly_curve(name, [(*a, 0), (*b, 0)])
+        r = ob.traffic_road
+        r.enabled, r.flow, r.tram, r.trams, r.seed = True, 6, True, 60, seed
+    TR._BUSY = False
+    j = TR.add_junction(bpy.context, Vector((0, 0, 0)))
+    TR._BUSY = True
+    j.traffic_junction.radius = 14
+    TR._BUSY = False
+    j.traffic_junction.kind = 'ROUNDABOUT'
+    on = {}
+    for c in TR.LAST["cars"]:
+        if c.kind == "tram":
+            for f in c.frames:
+                # Is some of this straight tram over the middle of the island?
+                if abs(math.cos(f[4])) > 0.99 and abs(f[1]) < c.L / 2 - 2 and abs(f[2]) < 3:
+                    on.setdefault(f[0], set()).add("x")
+                elif abs(math.sin(f[4])) > 0.99 and abs(f[2]) < c.L / 2 - 2 and abs(f[1]) < 3:
+                    on.setdefault(f[0], set()).add("y")
+    ways = set().union(*on.values()) if on else set()
+    both = sum(len(v) == 2 for v in on.values())
+    check("trams of two lines take turns on the island", ways == {"x", "y"} and not both, (sorted(ways), both))
+
+
 for name, test in list(globals().items()):
     if name.startswith("test_"):
         try:

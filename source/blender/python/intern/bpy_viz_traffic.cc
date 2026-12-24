@@ -971,6 +971,32 @@ struct Sim {
         }
       }
     }
+    if (!tr.lane && tr.src >= 0) {
+      /* Someone from the same lane going another way, who waits with their rear still in our way. */
+      for (int g : tracks[tr.src].turns) {
+        if (g == track) {
+          continue;
+        }
+        for (int oi : on[g]) {
+          const Car &o = cars[oi];
+          const double d_ = o.s - s;
+          if (oi == ci || d_ <= 0.0 || d_ >= bd) {
+            continue;
+          }
+          const double rear = std::max(0.0, o.s - o.L / 2);
+          if (rear >= tr.length) {
+            continue;
+          }
+          V3 po, pm, f_;
+          pos(tracks[g], rear, po, f_);
+          pos(tr, rear, pm, f_);
+          if ((po - pm).length() < (c.W + o.W) / 2 + 0.2) {
+            best = oi;
+            bd = d_;
+          }
+        }
+      }
+    }
     if (!tr.lane) {
       const double mine = tr.length - s;
       for (int g : merging[tr.exit]) {
@@ -1282,8 +1308,13 @@ struct Sim {
         continue; /* Leaving. */
       }
       double xo;
+      /* A tram's nose is far ahead of its middle. */
+      const double nose = o.L > 8.0 ? o.L / 2 - 2.5 : 0.0;
       if (!ring_x(o, xo)) {
-        continue;
+        if (nose == 0.0 || o.s > to.ring_in || o.s + nose < to.ring_in - 7.0) {
+          continue;
+        }
+        xo = to.ring_x0 + (o.s - to.ring_in);
       }
       const double up = pymod(tn.ring_x0 - xo, C);   /* Still to go to where c joins. */
       const double down = pymod(xo - tn.ring_x0, C); /* Already past it. */
@@ -1294,7 +1325,7 @@ struct Sim {
       if (up > to.ring_out - o.s + 0.5) {
         continue; /* Leaves before it gets there. */
       }
-      if (up < 6.0 + o.v * (t_on + 1.2)) {
+      if (up < 6.0 + nose + o.v * (t_on + 1.2)) {
         return false;
       }
     }
