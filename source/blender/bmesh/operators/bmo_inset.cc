@@ -1028,11 +1028,13 @@ void bmo_inset_region_exec(BMesh *bm, BMOperator *op)
                  * doesn't matter because the direction will remain the same in this case.
                  */
 
-                BMEdge *e_other;
-                BMVert *v_other;
+                BMEdge *e_other = nullptr;
                 /* loop will always be either next of prev */
                 BMLoop *l = v_split->e->l;
-                if (l->prev->v == v_split) {
+                if (l == nullptr) {
+                  /* A wire edge, only on non-manifold meshes. */
+                }
+                else if (l->prev->v == v_split) {
                   l = l->prev;
                 }
                 else if (l->next->v == v_split) {
@@ -1047,23 +1049,28 @@ void bmo_inset_region_exec(BMesh *bm, BMOperator *op)
                 }
 
                 /* find the edge which is _not_ being split here */
-                if (!BM_elem_flag_test(l->e, BM_ELEM_TAG)) {
+                if (l == nullptr) {
+                  /* pass */
+                }
+                else if (!BM_elem_flag_test(l->e, BM_ELEM_TAG)) {
                   e_other = l->e;
                 }
                 else if (!BM_elem_flag_test(l->prev->e, BM_ELEM_TAG)) {
                   e_other = l->prev->e;
                 }
-                else {
-                  BLI_assert(0);
-                  e_other = nullptr;
+
+                if (e_other) {
+                  BMVert *v_other = BM_edge_other_vert(e_other, v_split);
+                  sub_v3_v3v3(tvec, v_other->co, v_split->co);
+                  normalize_v3(tvec);
+
+                  if (use_even_offset) {
+                    mul_v3_fl(tvec, shell_v3v3_normalized_to_dist(e_no_a, tvec));
+                  }
                 }
-
-                v_other = BM_edge_other_vert(e_other, v_split);
-                sub_v3_v3v3(tvec, v_other->co, v_split->co);
-                normalize_v3(tvec);
-
-                if (use_even_offset) {
-                  mul_v3_fl(tvec, shell_v3v3_normalized_to_dist(e_no_a, tvec));
+                else {
+                  /* Both edges are split: possible when more than two faces share an edge. */
+                  copy_v3_v3(tvec, e_no_a);
                 }
               }
               else {
@@ -1199,9 +1206,10 @@ void bmo_inset_region_exec(BMesh *bm, BMOperator *op)
       l_a = BM_FACE_FIRST_LOOP(f);
       l_b = l_a->next;
 
-      /* we know this side has a radial_next because of the order of created verts in the quad */
-      l_a_other = BM_edge_other_loop(l_a->e, l_a);
-      l_b_other = BM_edge_other_loop(l_a->e, l_b);
+      /* The loops of the inset face on this edge. Don't step to the next loop around the edge:
+       * with more than two faces on an edge that can be in another face. */
+      l_a_other = (es->l->v == l_a->v) ? es->l : es->l->next;
+      l_b_other = (l_a_other == es->l) ? es->l->next : es->l;
       BM_elem_attrs_copy(bm, l_a_other, l_a);
       BM_elem_attrs_copy(bm, l_b_other, l_b);
 

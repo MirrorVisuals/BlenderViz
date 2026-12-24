@@ -964,6 +964,9 @@ static void draw_edit_mode_panel(ui::Layout &layout,
       if (emd->attr_ints_num > 0) {
         parts.append(RPT_("element data"));
       }
+      if (emd->layer_ints_num > 0) {
+        parts.append(RPT_("attributes"));
+      }
       if (emd->sel_faces_num > 0 || emd->sel_verts_num > 0) {
         parts.append(RPT_("selection"));
       }

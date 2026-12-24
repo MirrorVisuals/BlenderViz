@@ -915,6 +915,7 @@ static const EnumPropertyItem grease_pencil_build_time_mode_items[] = {
 
 #  include "MOD_edit_mode.hh"
 #  include "MOD_edit_mode_attrs.hh"
+#  include "MOD_edit_mode_layers.hh"
 #  include "MOD_nodes.hh"
 #  include "MOD_unwrap.hh"
 
@@ -1480,6 +1481,15 @@ static void rna_EditModeModifier_session_check(EditModeModifierData *emd,
   }
 }
 
+/** Vertex groups made or removed in a session are also made or removed in the object. */
+static void edit_mode_groups_removed(const Mesh &input, const Mesh &mesh, Mesh *base)
+{
+  if (base) {
+    blender::edit_mode::layers_remove_groups_from_base(input, mesh, *base);
+    DEG_id_tag_update(&base->id, ID_RECALC_GEOMETRY);
+  }
+}
+
 static bool rna_EditModeModifier_session_commit(ID *id,
                                                 EditModeModifierData *emd,
                                                 ReportList *reports,
@@ -1488,12 +1498,16 @@ static bool rna_EditModeModifier_session_commit(ID *id,
                                                 const char *operations,
                                                 Mesh *base)
 {
+  if (base) {
+    blender::edit_mode::layers_add_groups_to_base(*input, *mesh, *base);
+  }
   const std::string error = blender::edit_mode::session_commit(
       *emd, *input, *mesh, operations ? operations : "", base);
   if (!error.empty()) {
     BKE_report(reports, RPT_ERROR, error.c_str());
     return false;
   }
+  edit_mode_groups_removed(*input, *mesh, base);
   DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
   WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
   return true;
@@ -1560,10 +1574,16 @@ static int rna_UnwrapModifier_session_commit(ID *id,
 static int rna_EditModeModifier_attribute_edits_num_get(PointerRNA *ptr)
 {
   const EditModeModifierData *emd = static_cast<const EditModeModifierData *>(ptr->data);
-  if (!emd->attr_ints) {
-    return 0;
+  int count = 0;
+  if (emd->attr_ints) {
+    count += blender::edit_mode::attrs_count(
+        blender::Span<int>(emd->attr_ints, emd->attr_ints_num));
   }
-  return blender::edit_mode::attrs_count(blender::Span<int>(emd->attr_ints, emd->attr_ints_num));
+  if (emd->layer_ints) {
+    count += blender::edit_mode::layers_count(
+        blender::Span<int>(emd->layer_ints, emd->layer_ints_num));
+  }
+  return count;
 }
 
 static void rna_UnwrapModifier_clear(ID *id, UnwrapModifierData *umd)
@@ -2636,12 +2656,16 @@ static bool rna_NodesModifier_edit_mode_session_commit(ID *id,
   /* Different for every node of the object, for the IDs of new elements. */
   item->data->modifier.persistent_uid = int(
       blender::get_default_hash(nmd->modifier.persistent_uid, node_id));
+  if (base) {
+    blender::edit_mode::layers_add_groups_to_base(*input, *mesh, *base);
+  }
   const std::string error = blender::edit_mode::session_commit(
       *item->data, *input, *mesh, operations ? operations : "", base);
   if (!error.empty()) {
     BKE_report(reports, RPT_ERROR, error.c_str());
     return false;
   }
+  edit_mode_groups_removed(*input, *mesh, base);
   DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
   WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
   return true;
@@ -8575,8 +8599,9 @@ static void rna_def_modifier_edit_mode(BlenderRNA *brna)
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop,
                            "Edited Data",
-                           "Edited bevel weights, creases, sharp edges, seams, material indices "
-                           "and flat shading stored in this level");
+                           "Edited bevel weights, creases, sharp edges, seams, material indices, "
+                           "flat shading, vertex groups, colors and other attributes stored in "
+                           "this level");
 
   prop = RNA_def_property(srna, "use_selection", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", MOD_EDITMODE_HAS_SELECTION);

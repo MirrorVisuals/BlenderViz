@@ -2235,6 +2235,8 @@ struct EditModeModifierData {
   /** Edited element data (bevel weights, creases...), see MOD_edit_mode_attrs.hh. */
   int *attr_ints = nullptr;
   float *attr_floats = nullptr;
+  /** Edited vertex groups and attributes, see MOD_edit_mode_layers.hh. */
+  int *layer_ints = nullptr;
   int moves_num = 0;
   int patch_ints_num = 0;
   int patch_floats_num = 0;
@@ -2257,6 +2259,8 @@ struct EditModeModifierData {
    * stable IDs (else zero): when it changes, the IDs made from its indices no longer match.
    */
   int base_verts_num = 0;
+  int layer_ints_num = 0;
+  char _pad[4] = {};
 };
 
 enum EditModeModifierFlag {

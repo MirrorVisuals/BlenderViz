@@ -35,6 +35,7 @@ set(SRC
   intern/MOD_edgesplit.cc
   intern/MOD_edit_mode.cc
   intern/MOD_edit_mode_attrs.cc
+  intern/MOD_edit_mode_layers.cc
   intern/MOD_edit_mode_ops.cc
   intern/MOD_edit_mode_patch.cc
   intern/MOD_explode.cc
@@ -128,6 +129,7 @@ set(SRC
   MOD_edit_mode.hh
   MOD_uvw_projection.hh
   MOD_edit_mode_attrs.hh
+  MOD_edit_mode_layers.hh
   MOD_unwrap.hh
   intern/MOD_edit_mode_ops.hh
   intern/MOD_edit_mode_patch.hh

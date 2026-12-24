@@ -669,6 +669,11 @@ add_blender_test_allow_error(
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_edit_mode_robustness.py
 )
 
+add_blender_test_allow_error(
+  edit_mode_layers
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_edit_mode_layers.py
+)
+
 add_blender_test(
   modifier_mirror_array_stable_ids
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_modifier_mirror_array_stable_ids.py

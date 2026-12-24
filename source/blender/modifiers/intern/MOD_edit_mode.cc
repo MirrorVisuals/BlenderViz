@@ -59,6 +59,7 @@
 
 #include "MOD_edit_mode.hh"
 #include "MOD_edit_mode_attrs.hh"
+#include "MOD_edit_mode_layers.hh"
 #include "MOD_edit_mode_ops.hh"
 #include "MOD_edit_mode_patch.hh"
 #include "MOD_modifiertypes.hh"
@@ -107,6 +108,8 @@ static void free_arrays(EditModeModifierData &emd)
   MEM_SAFE_DELETE(emd.attr_floats);
   emd.attr_ints_num = 0;
   emd.attr_floats_num = 0;
+  MEM_SAFE_DELETE(emd.layer_ints);
+  emd.layer_ints_num = 0;
   emd.moves_num = 0;
   emd.patch_ints_num = 0;
   emd.patch_floats_num = 0;
@@ -197,6 +200,11 @@ static void store_attrs(EditModeModifierData &emd, const Span<int> ints, const S
   emd.attr_floats = dup_array(floats.data(), floats.size());
   emd.attr_ints_num = emd.attr_ints ? int(ints.size()) : 0;
   emd.attr_floats_num = emd.attr_floats ? int(floats.size()) : 0;
+}
+
+static Span<int> layer_ints(const EditModeModifierData &emd)
+{
+  return emd.layer_ints ? Span<int>(emd.layer_ints, emd.layer_ints_num) : Span<int>();
 }
 
 static void store_patch(EditModeModifierData &emd, const edit_mode::Patch &patch)
@@ -348,6 +356,10 @@ static EditModeModifierData *data_without_id_clashes(const EditModeModifierData 
       MutableSpan<int>(result->attr_ints, result->attr_ints ? result->attr_ints_num : 0),
       verts,
       faces);
+  layers_rename_ids(
+      MutableSpan<int>(result->layer_ints, result->layer_ints ? result->layer_ints_num : 0),
+      verts,
+      faces);
   auto rename = [](int *ids, const int64_t num, const Map<uint64_t, StableID> &renamed) {
     for (int64_t i = 0; ids && i < num; i++) {
       if (const StableID *id = renamed.lookup_ptr(key_of(int2(ids[2 * i], ids[2 * i + 1])))) {
@@ -467,6 +479,28 @@ std::string session_commit(EditModeModifierData &emd,
                   ints,
                   floats);
     store_attrs(emd, ints, floats);
+  }
+
+  /* Vertex groups and attributes: what differs from the mesh with only the topology edits. */
+  {
+    std::string reason;
+    Mesh *baseline = patch.is_empty() ? nullptr : patch_apply(input, patch, reason);
+    Mesh *before = old_patch.is_empty() || emd.layer_ints_num == 0 ?
+                       nullptr :
+                       patch_apply(input, old_patch, reason);
+    const Vector<int> ints = layers_compute(baseline ? *baseline : input,
+                                            before ? *before : input,
+                                            mesh,
+                                            edited_vert_ids,
+                                            edited_face_ids,
+                                            base,
+                                            layer_ints(emd));
+    store_ints(emd.layer_ints, emd.layer_ints_num, ints, 1);
+    for (Mesh *temp : {baseline, before}) {
+      if (temp) {
+        BKE_id_free(nullptr, temp);
+      }
+    }
   }
 
   /* Face selection: passed up the stack by ID, as in other DCCs. */
@@ -617,6 +651,10 @@ static void copy_data(const ModifierData *md, ModifierData *target, const int fl
     temd->attr_ints_num = 0;
     temd->attr_floats_num = 0;
   }
+  temd->layer_ints = dup_array(emd->layer_ints, emd->layer_ints_num);
+  if (!temd->layer_ints) {
+    temd->layer_ints_num = 0;
+  }
   if (!temd->sel_face_ids) {
     temd->sel_faces_num = 0;
   }
@@ -642,7 +680,7 @@ static bool is_disabled(const Scene * /*scene*/, ModifierData *md, bool /*use_re
 {
   const EditModeModifierData *emd = reinterpret_cast<const EditModeModifierData *>(md);
   return emd->moves_num == 0 && emd->patch_ints_num == 0 && emd->attr_ints_num == 0 &&
-         (emd->flag & MOD_EDITMODE_HAS_SELECTION) == 0;
+         emd->layer_ints_num == 0 && (emd->flag & MOD_EDITMODE_HAS_SELECTION) == 0;
 }
 
 static uint64_t pair_hash(const uint64_t a, const uint64_t b)
@@ -812,7 +850,7 @@ Mesh *apply(const EditModeModifierData &emd_ref,
   /* IDs of the mesh being edited, read once for the steps below (without IDs from below, the
    * incoming mesh is the base mesh: root IDs). */
   const bool need_ids = (apply_moves && emd->moves_num > 0) || emd->attr_ints_num > 0 ||
-                        (emd->flag & MOD_EDITMODE_HAS_SELECTION);
+                        emd->layer_ints_num > 0 || (emd->flag & MOD_EDITMODE_HAS_SELECTION);
   const Array<StableID> vert_ids = need_ids ?
                                        read_or_make_root_ids(*result, bke::AttrDomain::Point) :
                                        Array<StableID>();
@@ -867,7 +905,21 @@ Mesh *apply(const EditModeModifierData &emd_ref,
     }
   }
 
-  /* 4. Face selection, for modifiers above that work on selected faces (e.g. UVW Projection). */
+  /* 4. Vertex groups and attributes (weights, colors...). */
+  if (emd->layer_ints_num > 0) {
+    const int paused = edit_mode::layers_apply(
+        layer_ints(*emd), *result, vert_ids, face_ids, base);
+    if (paused > 0) {
+      if (!warning.empty()) {
+        warning += "; ";
+      }
+      warning += std::to_string(paused) +
+                 " edited vertex group / attribute value(s) paused (their elements, group or "
+                 "attribute are not in the mesh below)";
+    }
+  }
+
+  /* 5. Face selection, for modifiers above that work on selected faces (e.g. UVW Projection). */
   if (emd->flag & MOD_EDITMODE_HAS_SELECTION) {
     write_selection(*emd, *result, vert_ids, face_ids);
     if (r_selection_written) {
@@ -950,6 +1002,9 @@ static void blend_write(BlendWriter *writer, const ID * /*id_owner*/, const Modi
   if (emd->attr_floats_num > 0 && emd->attr_floats) {
     writer->write_float_array(emd->attr_floats_num, emd->attr_floats);
   }
+  if (emd->layer_ints_num > 0 && emd->layer_ints) {
+    writer->write_int32_array(emd->layer_ints_num, emd->layer_ints);
+  }
 }
 
 static void blend_read(BlendDataReader *reader, ModifierData *md)
@@ -1000,6 +1055,10 @@ static void blend_read(BlendDataReader *reader, ModifierData *md)
     MEM_SAFE_DELETE(emd->attr_floats);
     emd->attr_ints_num = 0;
     emd->attr_floats_num = 0;
+  }
+  BLO_read_array_and_validate_size(reader, &emd->layer_ints, &emd->layer_ints_num);
+  if (!emd->layer_ints) {
+    emd->layer_ints_num = 0;
   }
 }
 

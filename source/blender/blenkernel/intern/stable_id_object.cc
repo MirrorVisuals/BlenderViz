@@ -118,7 +118,7 @@ bool make_ids_unique(Mesh &mesh)
 static bool level_has_edits(const EditModeModifierData &emd)
 {
   return emd.moves_num != 0 || emd.patch_ints_num != 0 || emd.attr_ints_num != 0 ||
-         (emd.flag & MOD_EDITMODE_HAS_SELECTION);
+         emd.layer_ints_num != 0 || (emd.flag & MOD_EDITMODE_HAS_SELECTION);
 }
 
 /** Call `fn` for every level of the object (modifier or node) that stores edits. */

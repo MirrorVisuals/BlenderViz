@@ -128,26 +128,30 @@ static BMEdge *connect_smallest_face(BMesh *bm, BMVert *v_a, BMVert *v_b, BMFace
   BMLoop *l_a, *l_b;
   BMFace *f;
 
+  if (v_a == nullptr || v_b == nullptr) {
+    /* An earlier cut of this face was not possible. */
+    return nullptr;
+  }
+
   /* this isn't the best thing in the world.  it doesn't handle cases where there's
    * multiple faces yet.  that might require a convexity test to figure out which
    * face is "best" and who knows what for non-manifold conditions.
    *
-   * NOTE: we allow adjacent here, since there's no chance this happens.
+   * NOTE: we allow adjacent here, this only happens when faces overlap (non-manifold meshes).
+   * There is nothing to split then.
    */
   f = BM_vert_pair_share_face_by_len(v_a, v_b, &l_a, &l_b, true);
 
-  if (f) {
+  if (f && !BM_loop_is_adjacent(l_a, l_b)) {
     BMFace *f_new;
-    BMLoop *l_new;
-
-    BLI_assert(!BM_loop_is_adjacent(l_a, l_b));
+    BMLoop *l_new = nullptr;
 
     f_new = BM_face_split(bm, f, l_a, l_b, &l_new, nullptr, false);
 
     if (r_f_new) {
       *r_f_new = f_new;
     }
-    return l_new ? l_new->e : nullptr;
+    return (f_new && l_new) ? l_new->e : nullptr;
   }
 
   return nullptr;
@@ -571,6 +575,9 @@ static void quad_2edge_split_innervert(BMesh *bm,
 
   for (i = numcuts - 1; i >= 0; i--) {
     e = connect_smallest_face(bm, verts[i], verts[numcuts + (numcuts - i)], &f_new);
+    if (!e) {
+      continue;
+    }
 
     e_tmp = *e;
     v = bm_subdivide_edge_addvert(bm, e, &e_tmp, params, 0.5f, 0.5f, e->v1, e->v2, &e_new);
@@ -856,14 +863,16 @@ static void tri_3edge_subdivide(BMesh *bm,
   for (i = 1; i <= numcuts; i++) {
     for (j = 0; j < i; j++) {
       e = connect_smallest_face(bm, lines[i][j], lines[i + 1][j + 1], &f_new);
-
-      BMO_edge_flag_enable(bm, e, ELE_INNER);
-      BMO_face_flag_enable(bm, f_new, ELE_INNER);
+      if (e) {
+        BMO_edge_flag_enable(bm, e, ELE_INNER);
+        BMO_face_flag_enable(bm, f_new, ELE_INNER);
+      }
 
       e = connect_smallest_face(bm, lines[i][j + 1], lines[i + 1][j + 1], &f_new);
-
-      BMO_edge_flag_enable(bm, e, ELE_INNER);
-      BMO_face_flag_enable(bm, f_new, ELE_INNER);
+      if (e) {
+        BMO_edge_flag_enable(bm, e, ELE_INNER);
+        BMO_face_flag_enable(bm, f_new, ELE_INNER);
+      }
     }
   }
 
@@ -905,6 +914,8 @@ struct SubDFaceData {
   const SubDPattern *pat;
   int totedgesel; /* only used if pat was nullptr, e.g. no pattern was found */
   BMFace *face;
+  /** Number of vertices once the edges are split. */
+  int len_split;
 };
 
 void bmo_subdivide_edges_exec(BMesh *bm, BMOperator *op)
@@ -1047,6 +1058,8 @@ void bmo_subdivide_edges_exec(BMesh *bm, BMOperator *op)
       }
     }
 
+    const int len_split = face->len + totesel * numcuts;
+
     /* make sure the two edges have a valid angle to each other */
     if (totesel == 2 && BM_edge_share_vert_check(e1, e2)) {
       sub_v3_v3v3(vec1, e1->v2->co, e1->v1->co);
@@ -1079,6 +1092,7 @@ void bmo_subdivide_edges_exec(BMesh *bm, BMOperator *op)
           fd->start = verts[i];
           fd->face = face;
           fd->totedgesel = totesel;
+          fd->len_split = len_split;
           BMO_face_flag_enable(bm, face, SUBD_SPLIT);
           break;
         }
@@ -1118,6 +1132,7 @@ void bmo_subdivide_edges_exec(BMesh *bm, BMOperator *op)
           fd->start = verts[a];
           fd->face = face;
           fd->totedgesel = totesel;
+          fd->len_split = len_split;
           break;
         }
       }
@@ -1133,6 +1148,7 @@ void bmo_subdivide_edges_exec(BMesh *bm, BMOperator *op)
       fd->start = nullptr;
       fd->pat = nullptr;
       fd->totedgesel = totesel;
+      fd->len_split = len_split;
       fd->face = face;
     }
   }
@@ -1159,6 +1175,11 @@ void bmo_subdivide_edges_exec(BMesh *bm, BMOperator *op)
     SubDFaceData *fd = static_cast<SubDFaceData *>(BLI_stack_peek(facedata));
 
     face = fd->face;
+
+    if (face->len != fd->len_split) {
+      /* Already cut together with a face that has the same vertices (non-manifold meshes). */
+      continue;
+    }
 
     /* figure out which pattern to use */
     pat = fd->pat;
