@@ -13,7 +13,7 @@ import math
 import os
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Color, Matrix, Vector
 from mathutils.geometry import tessellate_polygon
 
 INCH = 0.0254
@@ -53,10 +53,6 @@ def unit_scale(units, model_units, scene_length):
         scale = UNIT_METRES[units] / shown
     return scale / (scene_length if scene_length and scene_length > 0 else 1.0)
 UNTAGGED = {"Layer0", "Untagged", ""}
-
-
-def _srgb_to_linear(c):
-    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
 def _newell(pts):
@@ -167,6 +163,7 @@ class SkpImporter:
         self.mat_size = {}        # skp material id -> (W, H) of one texture tile, inches
         self.meshes = {}          # (definition id, inherited material) -> mesh
         self.tags = {}            # tag name -> collection
+        self.pictures = {}        # texture file name -> its data
         self.objects = []
         self.n_tris = 0
         self.warnings = []
@@ -185,7 +182,7 @@ class SkpImporter:
             return None
         mat = bpy.data.materials.new(sm.name or "Material")
         color = sm.color or (200, 200, 200, 255)
-        rgb = [_srgb_to_linear(c / 255.0) for c in color[:3]]
+        rgb = Color([c / 255.0 for c in color[:3]]).from_srgb_to_scene_linear()
         alpha = sm.transparency if sm.transparency is not None else 1.0
         alpha = max(0.0, min(1.0, float(alpha)))
         mat.diffuse_color = (*rgb, alpha)
@@ -226,6 +223,12 @@ class SkpImporter:
 
     def image(self, name, tex):
         fn = os.path.basename(tex.filename or "") or (name + ".png")
+        # Different pictures of the same name (SketchUp has many called "texture.jpg").
+        stem, ext = os.path.splitext(fn)
+        n = 1
+        while self.pictures.setdefault(fn.lower(), tex.data) != tex.data:
+            n += 1
+            fn = "%s-%d%s" % (stem, n, ext)
         folder = os.path.join(bpy.app.tempdir or os.path.dirname(self.path), "skp_textures")
         try:
             os.makedirs(folder, exist_ok=True)
@@ -318,13 +321,12 @@ class SkpImporter:
                     a, b = lp[i], lp[(i + 1) % len(lp)]
                     used_edges.add((a, b) if a < b else (b, a))
             mat = self.material(mid)
-            if mat is None:
-                slot = -1
-            else:
-                slot = slot_of.get(mat.name)
-                if slot is None:
-                    slot = slot_of[mat.name] = len(slots)
-                    slots.append(mat)
+            # Faces without a material get an empty slot, not the material of the others.
+            key = mat.name if mat is not None else None
+            slot = slot_of.get(key)
+            if slot is None:
+                slot = slot_of[key] = len(slots)
+                slots.append(mat)
             uv = None
             if mid in self.mat_size:
                 W, H = self.mat_size[mid]
@@ -353,7 +355,7 @@ class SkpImporter:
                     tris.append(tri)
             for tri in tris:
                 polys.append(tri)
-                poly_mats.append(max(slot, 0))
+                poly_mats.append(slot)
                 loop_uvs.extend(uv(coords[i]) if uv else (0.0, 0.0) for i in tri)
             self.n_tris += len(tris)
         loose = []
@@ -372,8 +374,9 @@ class SkpImporter:
         me.from_pydata([tuple(coords[i] * k) for i in used],
                        [(remap[a], remap[b]) for a, b in loose],
                        [[remap[i] for i in p] for p in polys])
-        for mat in slots:
-            me.materials.append(mat)
+        if slots != [None]:
+            for mat in slots:
+                me.materials.append(mat)
         if polys:
             me.polygons.foreach_set("material_index", poly_mats)
             if self.mat_size:

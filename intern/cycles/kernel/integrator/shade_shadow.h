@@ -246,20 +246,6 @@ ccl_device_inline TransparentShadowEvalResult integrate_transparent_surface_shad
   Ray ray ccl_optional_struct_init;
   integrator_state_read_shadow_ray(state, &ray);
 
-  /* Sections: light goes through what they cut away, when the cut is real for the light or the
-   * light is for a cap. */
-  if (kernel_data.integrator.num_sections > 0 &&
-      section_shadow_hit_clipped(
-          kg,
-          isect.object,
-          ray.P + ray.D * isect.t,
-          (INTEGRATOR_STATE(state, shadow_path, flag) & PATH_RAY_SECTION_FROM_CAP) != 0))
-  {
-    INTEGRATOR_STATE_WRITE(state, shadow_path, transparent_bounce) += 1;
-    INTEGRATOR_STATE_WRITE(state, shadow_path, rng_offset) += PRNG_BOUNCE_NUM;
-    return TRANSPARENT_SHADOW_EVAL_CONTINUE;
-  }
-
   shader_setup_from_ray(kg, shadow_sd, &ray, &isect);
 
   /* Evaluate shader. */

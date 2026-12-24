@@ -2080,17 +2080,12 @@ static wmOperatorStatus object_camera_add_from_view_exec(bContext *C, wmOperator
   cam->drawsize = ED_view3d_grid_scale(scene, v3d, nullptr);
 
   if (src_ob) {
-    const Camera *src = id_cast<const Camera *>(src_ob->data);
-    cam->type = src->type;
-    cam->lens = src->lens;
-    cam->ortho_scale = src->ortho_scale;
-    cam->sensor_x = src->sensor_x;
-    cam->sensor_y = src->sensor_y;
-    cam->sensor_fit = src->sensor_fit;
-    cam->shiftx = src->shiftx;
-    cam->shifty = src->shifty;
-    cam->clip_start = src->clip_start;
-    cam->clip_end = src->clip_end;
+    /* All of it: depth of field, tilt correction, lens settings of Cycles... */
+    Main *bmain = CTX_data_main(C);
+    Camera *copy = id_cast<Camera *>(BKE_id_copy(bmain, static_cast<ID *>(src_ob->data)));
+    ob->data = id_cast<ID *>(copy);
+    BKE_id_free_us(bmain, cam);
+    cam = copy;
     BKE_object_apply_mat4(ob, src_ob->object_to_world().ptr(), false, false);
   }
   else {
@@ -2210,7 +2205,17 @@ static wmOperatorStatus object_dome_light_add_exec(bContext *C, wmOperator *op)
    * so the World that was there is kept. */
   World *wo = scene->world;
   Object *dome = viz_world_dome_object(wo);
-  if (dome == nullptr) {
+  bool deleted_dome = false;
+  if (dome && !BKE_scene_has_object(*bmain, scene, dome)) {
+    /* The World keeps a deleted dome in the file: then it gets a new one. A dome in another scene
+     * stays the dome of its World. */
+    deleted_dome = true;
+    for (Scene &other : bmain->scenes) {
+      deleted_dome &= !BKE_scene_has_object(*bmain, &other, dome);
+    }
+    dome = nullptr;
+  }
+  if (dome == nullptr && !deleted_dome) {
     wo = BKE_world_add(bmain, CTX_DATA_(BLT_I18NCONTEXT_ID_WORLD, "Dome Light"));
     nodes::node_tree_shader_default(C, bmain, &wo->id);
     PointerRNA scene_ptr = RNA_id_pointer_create(&scene->id);
@@ -2275,7 +2280,19 @@ static wmOperatorStatus object_dome_light_add_exec(bContext *C, wmOperator *op)
       BKE_report(op->reports, RPT_WARNING, "The dome projection needs Cycles");
     }
   }
-  if (created_dome && RNA_boolean_get(op->ptr, "shadow_catcher") && projection == 2) {
+  bool has_ground = false;
+  if (deleted_dome) {
+    /* The ground of the deleted dome may still be there. */
+    const StringRef ground_name = CTX_DATA_(BLT_I18NCONTEXT_ID_ID, "Dome Ground");
+    FOREACH_SCENE_OBJECT_BEGIN (scene, ob) {
+      has_ground |= (ob->visibility_flag & OB_SHADOW_CATCHER) &&
+                    StringRef(ob->id.name + 2).startswith(ground_name);
+    }
+    FOREACH_SCENE_OBJECT_END;
+  }
+  if (created_dome && !has_ground && RNA_boolean_get(op->ptr, "shadow_catcher") &&
+      projection == 2)
+  {
     viz_dome_shadow_catcher_add(C, dome, scene->cursor.location[2]);
     /* Keep the dome active, as after any Add. */
     BKE_view_layer_synced_ensure(*bmain, scene, CTX_data_view_layer(C));

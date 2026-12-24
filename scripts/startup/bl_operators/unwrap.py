@@ -62,6 +62,8 @@ def _open_uv_editor(context):
 
 def start_session(context, ob, level, open_editor=True, select_all=False):
     from bl_operators.edit_mode import evaluated_copy, enter_edit_mode_only
+    # The stored UVs find their faces by ID, also after the object's own mesh is edited.
+    ob.stable_ids_ensure()
     mods = ob.modifiers[:]
     k = mods.index(level)
     visible = {mod.name: mod.show_viewport for mod in mods}
@@ -227,6 +229,12 @@ class OBJECT_OT_unwrap_quick(_UnwrapOperator, Operator):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
         start_session(context, ob, mod, open_editor=False, select_all=True)
+        if not ob.data.polygons:
+            if ob.mode == 'EDIT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            end_session(context, ob)
+            self.report({'WARNING'}, rpt_("The mesh has no faces to unwrap"))
+            return {'CANCELLED'}
         try:
             if self.method == 'SMART':
                 bpy.ops.uv.smart_project()

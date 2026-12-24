@@ -26,8 +26,9 @@
 
 CCL_NAMESPACE_BEGIN
 
-/* Clipped hits skipped by one ray at most (walls, floors, furniture... behind each other). */
-#define SECTION_MAX_SKIPPED_HITS 32
+/* Clipped hits skipped by one ray at most (the floors of a tower, the leaves of the trees that are
+ * cut away...). */
+#define SECTION_MAX_SKIPPED_HITS 1024
 /* Hits looked at behind the first one, for the back face of a cut object the ray is inside of
  * (objects touching or overlapping it). */
 #define SECTION_MAX_INSIDE_HITS 4

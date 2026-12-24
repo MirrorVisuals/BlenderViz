@@ -277,6 +277,9 @@ class BlenderSync {
   bool object_is_light(blender::Object &b_ob);
   /** BlenderViz: a mesh-like object with Mesh Light on (Object > Cycles). */
   static bool object_is_mesh_light(blender::Object &b_ob);
+  /** The area it emits from, placed at \a mat. */
+  static float object_surface_area(blender::Object &b_ob, const blender::float4x4 &mat);
+  static float mesh_light_scale_factor(blender::Object &b_real_ob, blender::Object &b_ob);
   bool object_is_camera(blender::Object &b_ob);
 
   blender::Object *get_camera_object(blender::View3D *b_v3d, blender::RegionView3D *b_rv3d);

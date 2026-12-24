@@ -239,6 +239,62 @@ static void world_bounds_extend(const Depsgraph *depsgraph,
   }
 }
 
+/**
+ * Location, rotation and scale in world space. A mirrored matrix can be split in several ways:
+ * take the axis the object itself is mirrored on, so its rotation is the one it shows and things
+ * placed on it do not come out turned over.
+ */
+static void object_world_loc_rot_scale(const Object *ob,
+                                       const float4x4 &world,
+                                       float3 &r_loc,
+                                       float3x3 &r_rot,
+                                       float3 &r_scale)
+{
+  math::Quaternion rot;
+  math::to_loc_rot_scale_safe<true>(world, r_loc, rot, r_scale);
+  r_rot = math::from_rotation<float3x3>(rot);
+  if (!math::is_negative(world)) {
+    return;
+  }
+  /* All three axes are negated here. */
+  int axis = 0;
+  int mirrored = 0;
+  for (int i = 0; i < 3; i++) {
+    if (ob->scale[i] * ob->dscale[i] < 0.0f) {
+      axis = i;
+      mirrored++;
+    }
+  }
+  if (mirrored == 3) {
+    return;
+  }
+  if (mirrored != 1) {
+    /* Mirrored by a parent. */
+    axis = 0;
+  }
+  for (int i = 0; i < 3; i++) {
+    if (i != axis) {
+      r_rot[i] = -r_rot[i];
+      r_scale[i] = -r_scale[i];
+    }
+  }
+}
+
+/** Objects that lose their parent stay where they are. */
+static void unparent_from_deleted(const Span<Object *> objects,
+                                  const Span<float4x4> worlds,
+                                  const Span<Object *> deleted)
+{
+  for (const int i : objects.index_range()) {
+    Object *ob = objects[i];
+    if (ob->parent && deleted.contains(ob->parent)) {
+      ob->parent = nullptr;
+      BKE_object_apply_mat4(ob, worlds[i].ptr(), false, false);
+      DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
+    }
+  }
+}
+
 static bool object_in_set(const Object *ob, const Set<Object *> &set)
 {
   return set.contains(const_cast<Object *>(ob));
@@ -366,8 +422,9 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
   }
 
   float3 ref_loc, ref_scale;
-  math::EulerXYZ ref_eul;
-  math::to_loc_rot_scale_safe<true>(ref_ob->object_to_world(), ref_loc, ref_eul, ref_scale);
+  float3x3 ref_rot;
+  object_world_loc_rot_scale(ref_ob, ref_ob->object_to_world(), ref_loc, ref_rot, ref_scale);
+  const math::EulerXYZ ref_eul = math::to_euler(ref_rot);
   const float4x4 source_frame = math::from_loc_rot<float4x4>(center, ref_eul);
   const float4x4 source_frame_inv = math::invert(source_frame);
 
@@ -390,12 +447,13 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
                                       eDupli_ID_Flags(U.dupflag);
 
   Vector<Object *> new_roots;
+  Vector<float4x4> new_worlds;
   for (Object *dest : destinations) {
     /* Destination frame. */
     float3 dest_loc, dest_scale;
-    math::EulerXYZ dest_eul;
-    math::to_loc_rot_scale_safe<true>(dest->object_to_world(), dest_loc, dest_eul, dest_scale);
-    const float3x3 dest_rot = math::from_rotation<float3x3>(dest_eul);
+    float3x3 dest_rot;
+    object_world_loc_rot_scale(dest, dest->object_to_world(), dest_loc, dest_rot, dest_scale);
+    const math::EulerXYZ dest_eul = math::to_euler(dest_rot);
     const float3 dest_point = (s.destination_point == CLONE_ALIGN_POINT_CENTER) ?
                                   object_world_center(depsgraph, dest) :
                                   dest_loc;
@@ -456,14 +514,16 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
       /* Match scale per axis. */
       if (s.match_scale[0] || s.match_scale[1] || s.match_scale[2]) {
         float3 loc, scale;
-        math::Quaternion rot;
-        math::to_loc_rot_scale_safe<true>(world, loc, rot, scale);
+        float3x3 rot;
+        object_world_loc_rot_scale(ob, world, loc, rot, scale);
         for (int i = 0; i < 3; i++) {
           if (s.match_scale[i]) {
             scale[i] = dest_scale[i];
           }
         }
-        world = math::from_loc_rot_scale<float4x4>(loc, rot, scale);
+        for (int i = 0; i < 3; i++) {
+          world[i] = float4(rot[i] * scale[i], 0.0f);
+        }
       }
 
       if (s.link_to_destination && s.destination_action != CLONE_ALIGN_DEST_DELETE) {
@@ -475,6 +535,7 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
       BKE_object_apply_mat4(ob_new, world.ptr(), false, true);
       DEG_id_tag_update(&ob_new->id, ID_RECALC_TRANSFORM);
       new_roots.append(ob_new);
+      new_worlds.append(world);
     }
   }
 
@@ -485,6 +546,13 @@ static wmOperatorStatus clone_align_exec(bContext *C, wmOperator *op)
 
   /* Destinations. */
   if (s.destination_action == CLONE_ALIGN_DEST_DELETE) {
+    /* A destination can be the parent of a source. */
+    unparent_from_deleted(new_roots, new_worlds, destinations_all);
+    Vector<float4x4> root_worlds;
+    for (const Object *ob : roots) {
+      root_worlds.append(ob->object_to_world());
+    }
+    unparent_from_deleted(roots, root_worlds, destinations_all);
     for (Object *dest : destinations_all) {
       base_free_and_unlink(bmain, scene, dest);
     }

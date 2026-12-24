@@ -21,6 +21,7 @@
 #pragma once
 
 #include "kernel/bvh/util.h"
+#include "kernel/geom/section.h"
 #include "kernel/globals.h"
 #include "kernel/integrator/state.h"
 #include "kernel/integrator/state_util.h"
@@ -155,6 +156,22 @@ ccl_device_forceinline bool bvh_shadow_all_anyhit_filter(
 
   if constexpr ((perform_intersection_tests & ISECT_TEST_SELF_SHADOW) != 0) {
     if (intersection_skip_self_shadow(ray_self, isect.object, isect.prim)) {
+      return true;
+    }
+  }
+
+  /* Sections: light goes through what they cut away, when the cut is real for the light or the
+   * light is for a cap. Such hits don't count as transparent bounces: there can be a whole
+   * building of them. */
+  if (kernel_data.integrator.num_sections > 0) {
+    const float3 P = INTEGRATOR_STATE(state, shadow_ray, P) +
+                     INTEGRATOR_STATE(state, shadow_ray, D) * isect.t;
+    if (section_shadow_hit_clipped(
+            kg,
+            isect.object,
+            P,
+            (INTEGRATOR_STATE(state, shadow_path, flag) & PATH_RAY_SECTION_FROM_CAP) != 0))
+    {
       return true;
     }
   }

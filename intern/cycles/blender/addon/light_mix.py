@@ -20,6 +20,7 @@ workflow around it:
 from __future__ import annotations
 
 import json
+import math
 import re
 
 import bpy
@@ -149,17 +150,32 @@ _SUFFIX_RE = re.compile(r"\.\d{3}$")
 
 
 def sanitize(name):
-    """Light group names as Blender stores them: it replaces dots, and pass names need plain text."""
-    name = re.sub(r"[^A-Za-z0-9_\-]", "_", name.strip())
+    """Light group names as Blender stores them: letters of any language, digits, dashes and underscores
+    (it replaces dots), and short enough for the names of their passes in a file."""
+    name = re.sub(r"[^\w\-]", "_", name.strip())
     name = re.sub(r"_{2,}", "_", name).strip("_")
-    return name or "Lightgroup"
+    return _shorten(name) or "Lightgroup"
 
 
-def emission_sockets(ntree):
-    """Yield ``(node, color_socket, strength_socket)`` for the emissive shaders of a node tree."""
+def _shorten(name, end="", size=54):
+    """``name`` with ``end``, cut so that it fits in ``size`` bytes."""
+    room = size - len(end.encode("utf-8"))
+    return name.encode("utf-8")[:room].decode("utf-8", "ignore") + end
+
+
+def emission_sockets(ntree, own_groups=False):
+    """Yield ``(node, color_socket, strength_socket)`` for the emissive shaders of a node tree and of the
+    node groups in it. With ``own_groups`` the tree gets its own copy of node groups that others use
+    too, to change them."""
     if ntree is None:
         return
     for node in ntree.nodes:
+        if node.bl_idname == "ShaderNodeGroup" and node.node_tree is not None:
+            if not any(True for _ in emission_sockets(node.node_tree)):
+                continue
+            if own_groups and (node.node_tree.users > 1 or node.node_tree.library is not None):
+                node.node_tree = node.node_tree.copy()
+            yield from emission_sockets(node.node_tree, own_groups)
         if node.bl_idname in {"ShaderNodeEmission", "ShaderNodeBackground"}:
             yield node, node.inputs.get("Color"), node.inputs.get("Strength")
         elif node.bl_idname == "ShaderNodeBsdfPrincipled":
@@ -210,16 +226,17 @@ def is_mesh_light(obj):
 
 
 def collect_emitters(scene, settings):
-    """``{object name: object}`` for everything that gets a light group."""
+    """``{object: object}`` for everything that gets a light group (a linked object can have the name of a
+    local one)."""
     found = {}
 
     def consider(obj):
-        if obj.name in found:
+        if obj in found:
             return
         if obj.type == 'LIGHT' or is_mesh_light(obj):
-            found[obj.name] = obj
+            found[obj] = obj
         elif settings.include_emissive and emissive_materials(obj):
-            found[obj.name] = obj
+            found[obj] = obj
 
     for obj in scene.objects:
         consider(obj)
@@ -262,6 +279,39 @@ def group_key(obj, settings):
     if settings.naming_mode != 'AUTO' and settings.strip_suffix:
         base = _SUFFIX_RE.sub("", base)
     return sanitize(settings.prefix + base)
+
+
+def group_owner(obj, settings):
+    """What a light group stands for in Automatic grouping: two of them never share a group because of their
+    names. None when objects are grouped by name."""
+    if obj.type != 'LIGHT' and not is_mesh_light(obj):
+        if settings.emissive_mode == 'SINGLE':
+            return None
+        if settings.emissive_mode == 'MATERIAL':
+            return emissive_materials(obj)[0]
+    if settings.naming_mode != 'AUTO':
+        return None
+    return obj.data if (obj.data is not None and is_instanced(obj)) else obj
+
+
+def light_buckets(emitters, settings):
+    """``{light group name: [objects]}``"""
+    buckets = {}
+    names = {}  # Owner: its light group.
+    for obj in emitters:
+        key = group_key(obj, settings)
+        owner = group_owner(obj, settings)
+        if owner is not None:
+            if owner in names:
+                key = names[owner]
+            else:
+                base, index = key, 2
+                while key in buckets:
+                    key = _shorten(base, "_{:d}".format(index))
+                    index += 1
+                names[owner] = key
+        buckets.setdefault(key, []).append(obj)
+    return buckets
 
 
 # ---------------------------------------------------------------------------
@@ -544,13 +594,14 @@ class CYCLES_OT_light_mix_scan(CyclesLightMixOperator, Operator):
         settings = scene.cycles_light_mix
 
         emitters = collect_emitters(scene, settings)
-        buckets = {}
-        for obj in emitters.values():
-            buckets.setdefault(group_key(obj, settings), []).append(obj)
+        buckets = light_buckets(emitters, settings)
 
         world_key = None
         if settings.include_world and scene.world is not None:
             world_key = sanitize(settings.prefix + "World")
+            if world_key in buckets:
+                # A lamp of that name.
+                world_key = _shorten(world_key, "_Background")
             buckets.setdefault(world_key, [])
 
         # Create the missing groups and use the name Blender stored. Existing groups keep their mix.
@@ -667,7 +718,7 @@ class CYCLES_OT_light_mix_bake(CyclesLightMixOperator, Operator):
 
         def bake_tree(ntree, gain, tint):
             nonlocal touched, skipped
-            for _node, color, strength in emission_sockets(ntree):
+            for _node, color, strength in emission_sockets(ntree, own_groups=True):
                 if strength is not None:
                     if strength.is_linked:
                         skipped += 1
@@ -681,12 +732,38 @@ class CYCLES_OT_light_mix_bake(CyclesLightMixOperator, Operator):
                         value = color.default_value
                         color.default_value = recolor(value, tint) + tuple(value[3:])
 
+        def shared_outside(objects, data):
+            """True when an object of another light group uses this light too."""
+            return any(obj.data == data and obj not in objects for obj in bpy.data.objects)
+
+        def material_outside(objects, material):
+            return any(slot.material == material and obj not in objects
+                       for obj in bpy.data.objects for slot in getattr(obj, "material_slots", ()))
+
         for lightgroup in view_layer.lightgroups:
             gain = gain_of(view_layer, lightgroup)
             tint = tint_of(view_layer, lightgroup)
             if gain == 1.0 and tint == (1.0, 1.0, 1.0):
                 continue
             objects, worlds = group_members(scene, lightgroup.name)
+            # Data that objects of other light groups use too: this group gets a copy to change.
+            for data in {obj.data for obj in objects if obj.type == 'LIGHT' and obj.data is not None}:
+                if shared_outside(objects, data):
+                    copy = data.copy()
+                    for obj in objects:
+                        if obj.data == data:
+                            obj.data = copy
+            emissive = [obj for obj in objects if obj.type != 'LIGHT' and not is_mesh_light(obj)]
+            for material in {material for obj in emissive for material in emissive_materials(obj)}:
+                if material_outside(emissive, material):
+                    copy = material.copy()
+                    for obj in emissive:
+                        for slot in obj.material_slots:
+                            if slot.material == material:
+                                if slot.link == 'DATA' and obj.data.users > 1:
+                                    # Only this object, not the others with its mesh.
+                                    slot.link = 'OBJECT'
+                                slot.material = copy
             for obj in objects:
                 if obj.type == 'LIGHT':
                     light = obj.data
@@ -832,18 +909,22 @@ class CYCLES_OT_light_mix_quick_render(Operator):
     def execute(self, context):
         scene = context.scene
         settings = scene.cycles_light_mix
-        _quick_state["data"] = {
+        # Not when one is running already: these are its settings then.
+        _quick_state.setdefault("data", {
             "scene": scene,
             "resolution": scene.render.resolution_percentage,
             "samples": scene.cycles.samples,
-        }
+        })
         for handlers in (bpy.app.handlers.render_complete, bpy.app.handlers.render_cancel):
             if _quick_render_restore not in handlers:
                 handlers.append(_quick_render_restore)
         scene.render.resolution_percentage = settings.quick_resolution
         scene.cycles.samples = settings.quick_samples
         try:
-            bpy.ops.render.render('INVOKE_DEFAULT')
+            result = bpy.ops.render.render('INVOKE_DEFAULT')
+            if 'CANCELLED' in result and not bpy.app.is_job_running('RENDER'):
+                _quick_render_restore()
+                return {'CANCELLED'}
         except RuntimeError as ex:
             _quick_render_restore()
             self.report({'ERROR'}, tip_("Could not start the render: {:s}").format(str(ex)))
@@ -887,8 +968,16 @@ def setup_parse(text):
     data = json.loads(text)
     if not isinstance(data, dict) or data.get("format") != SETUP_FORMAT:
         raise ValueError("not a Light Mix setup")
-    if not isinstance(data.get("groups", {}), dict):
+    groups = data.get("groups", {})
+    if not isinstance(groups, dict) or not all(isinstance(entry, dict) for entry in groups.values()):
         raise ValueError("invalid light groups")
+    if not isinstance(data.get("master", {}), dict):
+        raise ValueError("invalid master")
+    for entry in [data.get("master", {}), *groups.values()]:
+        for key, default in (("value", 1.0), ("exposure", 0.0)):
+            value = entry.get(key, default)
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError("invalid {:s}".format(key))
     return data
 
 

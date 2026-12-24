@@ -86,6 +86,11 @@ RESOLUTION_SHORT_EDGES = {
 }
 
 
+def _even(size):
+    """Videos can't have odd sizes."""
+    return 2 * round(size / 2)
+
+
 def _compute_resolution(aspect_key, preset_key):
     """Compute width x height from aspect ratio and resolution preset."""
     if aspect_key == 'CUSTOM' or preset_key == 'CUSTOM':
@@ -96,10 +101,10 @@ def _compute_resolution(aspect_key, preset_key):
     short_edge = RESOLUTION_SHORT_EDGES[preset_key]
     if w_ratio >= h_ratio:  # landscape or square
         height = short_edge
-        width = int(height * w_ratio / h_ratio)
+        width = _even(height * w_ratio / h_ratio)
     else:  # portrait
         width = short_edge
-        height = int(width * h_ratio / w_ratio)
+        height = _even(width * h_ratio / w_ratio)
     return (width, height)
 
 
@@ -115,8 +120,12 @@ def _get_default_output_path():
 
 
 def _file_part(name):
-    """A setup or camera name without the characters a file name can't have."""
-    return "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name)
+    """A setup or camera name without the characters a file name can't have, or that mean something else in
+    an output path of Blender (``#`` is the frame number, ``{}`` a variable)."""
+    name = "".join("_" if c in '<>:"/\\|?*#{}' or ord(c) < 32 else c for c in name)
+    # Windows drops dots and spaces at the end of a folder name.
+    kept = name.rstrip(". ")
+    return kept + "_" * (len(name) - len(kept))
 
 
 def _resolve_output_path(raw_path):
@@ -1277,8 +1286,10 @@ class BCR_OT_ToggleCollection(Operator):
             return {'CANCELLED'}
         if self.only:
             setup.hidden_collections.clear()
+            # With the collections it is in, and the ones in it.
+            shown = {collection, *collection.children_recursive, *_collection_parents(context.scene, collection)}
             for other, _depth in _scene_collections(context.scene):
-                if other != collection and other not in _collection_parents(context.scene, collection):
+                if other not in shown:
                     setup.hidden_collections.add().collection = other
         else:
             for i, item in enumerate(setup.hidden_collections):
@@ -1477,6 +1488,8 @@ class BCR_OT_BatchRender(Operator):
         self._ray_vis_backup = {}
         for exc_item in setup.exclude_objects:
             obj = exc_item.obj
+            if obj and obj.name in self._ray_vis_backup:
+                continue      # listed twice
             if obj and hasattr(obj, 'cycles_visibility'):
                 cv = obj.cycles_visibility
                 self._ray_vis_backup[obj.name] = {

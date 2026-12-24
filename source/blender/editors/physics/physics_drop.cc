@@ -196,6 +196,10 @@ struct DropBody {
   float3 scale = float3(1.0f);
   /** True for copies made by the spray, they are removed again on cancel. */
   bool spawned = false;
+  /** Fell past everything there is to land on. */
+  bool lost = false;
+  /** Radius around the shape center. */
+  float radius = 0.0f;
 
   /* Transform before the drop, restored on cancel. */
   float3 orig_loc;
@@ -217,6 +221,9 @@ struct PhysicsDrop {
   rbDynamicsWorld *world = nullptr;
   rbCollisionShape *ground_shape = nullptr;
   rbRigidBody *ground_body = nullptr;
+  /** Direction of the fall, and how far along it the ground goes. */
+  float3 down = float3(0.0f, 0.0f, -1.0f);
+  float ground_end = -FLT_MAX;
   Vector<DropBody> bodies;
 
   int shape_type = DROP_SHAPE_CONVEX_HULL;
@@ -272,6 +279,7 @@ static void drop_world_create(PhysicsDrop &pd, const Scene *scene)
   if (math::length_squared(gravity) < 1e-6f) {
     gravity = float3(0.0f, 0.0f, -9.81f);
   }
+  pd.down = math::normalize(gravity);
   pd.world = RB_dworld_new(gravity);
   RB_dworld_set_solver_iterations(pd.world, 10);
   RB_dworld_set_split_impulse(pd.world, true);
@@ -332,6 +340,10 @@ static void drop_ground_create(PhysicsDrop &pd,
 
   if (tris.is_empty()) {
     return;
+  }
+
+  for (const float3 &co : positions) {
+    pd.ground_end = std::max(pd.ground_end, math::dot(co, pd.down));
   }
 
   rbMeshData *mesh_data = RB_trimesh_data_new(int(tris.size()), int(positions.size()));
@@ -500,6 +512,7 @@ static bool drop_body_add(PhysicsDrop &pd,
   db.center = center;
   db.scale = size;
   db.spawned = spawned;
+  db.radius = math::length(extent) * 0.5f;
   db.orig_loc = float3(ob->loc);
   db.orig_rot = float3(ob->rot);
   db.orig_quat = float4(ob->quat);
@@ -558,7 +571,20 @@ static void drop_step(PhysicsDrop &pd, const float dt)
   pd.time += dt;
 
   bool settled = true;
-  for (const DropBody &db : pd.bodies) {
+  for (DropBody &db : pd.bodies) {
+    if (db.lost) {
+      continue;
+    }
+    float3 position;
+    RB_body_get_position(db.body, position);
+    if (math::dot(position, pd.down) - db.radius > pd.ground_end) {
+      /* Nothing below any more: it would fall forever. Copies are removed at the end. */
+      db.lost = true;
+      if (!db.spawned) {
+        drop_body_restore(db);
+      }
+      continue;
+    }
     float3 lin, ang;
     RB_body_get_linear_velocity(db.body, lin);
     RB_body_get_angular_velocity(db.body, ang);
@@ -626,30 +652,39 @@ static void drop_exit(bContext *C, wmOperator *op)
   op->customdata = nullptr;
 }
 
+/** Remove the copies made by the spray, all of them or only those that fell past everything. */
+static void drop_remove_spawned(bContext *C, PhysicsDrop &pd, const bool only_lost)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  Vector<Object *> objects;
+  for (const DropBody &db : pd.bodies) {
+    if (db.spawned && (db.lost || !only_lost)) {
+      objects.append(db.ob);
+    }
+  }
+  /* Free the bodies before the objects they point to. */
+  drop_world_free(pd);
+  if (objects.is_empty()) {
+    return;
+  }
+  for (Object *ob : objects) {
+    ed::object::base_free_and_unlink(bmain, scene, ob);
+  }
+  DEG_relations_tag_update(bmain);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_ACTIVE, scene);
+}
+
 static void drop_cancel(bContext *C, wmOperator *op)
 {
   PhysicsDrop *pd = static_cast<PhysicsDrop *>(op->customdata);
   if (pd) {
-    Main *bmain = CTX_data_main(C);
-    Scene *scene = CTX_data_scene(C);
-    Vector<Object *> spawned;
     for (const DropBody &db : pd->bodies) {
-      if (db.spawned) {
-        spawned.append(db.ob);
-      }
-      else {
+      if (!db.spawned) {
         drop_body_restore(db);
       }
     }
-    /* Free the bodies before the objects they point to. */
-    drop_world_free(*pd);
-    for (Object *ob : spawned) {
-      ed::object::base_free_and_unlink(bmain, scene, ob);
-    }
-    if (!spawned.is_empty()) {
-      DEG_relations_tag_update(bmain);
-    }
-    WM_event_add_notifier(C, NC_SCENE | ND_OB_ACTIVE, scene);
+    drop_remove_spawned(C, *pd, false);
   }
   WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
   drop_exit(C, op);
@@ -657,6 +692,19 @@ static void drop_cancel(bContext *C, wmOperator *op)
 
 static wmOperatorStatus drop_finish(bContext *C, wmOperator *op)
 {
+  if (PhysicsDrop *pd = static_cast<PhysicsDrop *>(op->customdata)) {
+    int left = 0;
+    for (const DropBody &db : pd->bodies) {
+      left += db.lost && !db.spawned;
+    }
+    if (left > 0) {
+      BKE_reportf(op->reports,
+                  RPT_WARNING,
+                  "%d object(s) with nothing below them stayed where they were",
+                  left);
+    }
+    drop_remove_spawned(C, *pd, true);
+  }
   drop_exit(C, op);
   WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
   return OPERATOR_FINISHED;
@@ -747,14 +795,14 @@ static PhysicsDrop *drop_selected_init(bContext *C, wmOperator *op)
     drop_body_add(*pd, objects[i], points[i], objects[i]->object_to_world(), false);
   }
 
-  if (pd->bodies.is_empty()) {
-    BKE_report(op->reports, RPT_WARNING, "No selected object with geometry to drop");
+  if (pd->bodies.is_empty() || pd->ground_body == nullptr) {
+    BKE_report(op->reports,
+               RPT_WARNING,
+               pd->bodies.is_empty() ? "No selected object with geometry to drop" :
+                                       "Nothing to land on");
     drop_world_free(*pd);
     MEM_delete(pd);
     return nullptr;
-  }
-  if (pd->ground_body == nullptr) {
-    BKE_report(op->reports, RPT_WARNING, "Nothing to land on, the objects fall freely");
   }
   return pd;
 }

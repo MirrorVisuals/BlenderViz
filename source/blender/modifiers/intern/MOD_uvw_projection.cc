@@ -174,48 +174,43 @@ static float wrap_u(const float3 &q)
   return std::atan2(q.y, q.x) / (2.0f * PI_F) + 0.5f;
 }
 
-/** Faces that cross the seam get the low side moved by one, so they do not span the texture. */
-static void fix_seam(MutableSpan<float2> uvs)
-{
-  float lo = 1.0f, hi = 0.0f;
-  for (const float2 &uv : uvs) {
-    lo = std::min(lo, uv.x);
-    hi = std::max(hi, uv.x);
-  }
-  if (hi - lo > 0.5f) {
-    for (float2 &uv : uvs) {
-      if (uv.x < 0.5f) {
-        uv.x += 1.0f;
-      }
-    }
-  }
-}
-
-/** A corner on the axis (a pole of a sphere, the tip of a cone) has no direction: it gets the
- * average U of the other corners of its face. After #fix_seam. */
-static void fix_axis_corners(const Span<float3> q, const Span<int> verts, MutableSpan<float2> uvs)
+/**
+ * Faces that cross the seam get the low side moved by one, so they do not span the texture. A
+ * corner on the axis (a pole of a sphere, the tip of a cone) has no direction of its own: it gets
+ * the average U of the other corners of its face.
+ */
+static void fix_seam_and_axis(const Span<float3> q, const Span<int> verts, MutableSpan<float2> uvs)
 {
   const auto on_axis = [&](const int i) {
     const float3 &p = q[verts[i]];
     return p.x * p.x + p.y * p.y < 1e-12f;
   };
+  float lo = 1.0f, hi = 0.0f;
   int on_axis_num = 0;
-  float sum = 0.0f;
   for (const int i : verts.index_range()) {
     if (on_axis(i)) {
       on_axis_num++;
+      continue;
     }
-    else {
-      sum += uvs[i].x;
-    }
+    lo = std::min(lo, uvs[i].x);
+    hi = std::max(hi, uvs[i].x);
   }
-  if (on_axis_num == 0 || on_axis_num == int(verts.size())) {
+  if (on_axis_num == int(verts.size())) {
     return;
   }
-  const float u = sum / float(int(verts.size()) - on_axis_num);
+  float sum = 0.0f;
   for (const int i : verts.index_range()) {
     if (on_axis(i)) {
-      uvs[i].x = u;
+      continue;
+    }
+    if (hi - lo > 0.5f && uvs[i].x < 0.5f) {
+      uvs[i].x += 1.0f;
+    }
+    sum += uvs[i].x;
+  }
+  for (const int i : verts.index_range()) {
+    if (on_axis(i)) {
+      uvs[i].x = sum / float(int(verts.size()) - on_axis_num);
     }
   }
 }
@@ -257,6 +252,7 @@ static float2 face_corner(const int k, const int n)
 static void compute(const UVWProjectionModifierData &umd,
                     const float4x4 &to_gizmo,
                     const Sizing &size,
+                    const bool flip_normals,
                     const Span<float3> positions,
                     const OffsetIndices<int> faces,
                     const Span<int> corner_verts,
@@ -289,7 +285,10 @@ static void compute(const UVWProjectionModifierData &umd,
         }
         break;
       case MOD_UVWPROJECTION_BOX: {
-        const float3 n = bke::mesh::face_normal_calc(q.as_span(), verts);
+        float3 n = bke::mesh::face_normal_calc(q.as_span(), verts);
+        if (flip_normals) {
+          n = -n;
+        }
         for (const int i : verts.index_range()) {
           uvs[i] = box(q[verts[i]], n);
         }
@@ -316,8 +315,7 @@ static void compute(const UVWProjectionModifierData &umd,
           const float3 &p = q[verts[i]];
           uvs[i] = float2(wrap_u(p), (p.z + 1.0f) * 0.5f);
         }
-        fix_seam(uvs);
-        fix_axis_corners(q, verts, uvs);
+        fix_seam_and_axis(q, verts, uvs);
         face_scale = tiles(around, L.z);
         break;
       }
@@ -328,8 +326,7 @@ static void compute(const UVWProjectionModifierData &umd,
           const float z = len > 1e-12f ? std::clamp(p.z / len, -1.0f, 1.0f) : 0.0f;
           uvs[i] = float2(wrap_u(p), std::asin(z) / PI_F + 0.5f);
         }
-        fix_seam(uvs);
-        fix_axis_corners(q, verts, uvs);
+        fix_seam_and_axis(q, verts, uvs);
         face_scale = tiles(around, PI_F * L.z * 0.5f);
         break;
       }
@@ -427,9 +424,13 @@ std::string apply(const UVWProjectionModifierData &umd,
 
   const float4x4 gizmo = gizmo_to_object(umd, ob);
   const Sizing size = sizing(umd, gizmo, ob);
+  /* With a gizmo object the map is placed in the world, where a mirrored object is inside out. */
+  const bool flip_normals = umd.gizmo_object != nullptr && ob != nullptr &&
+                            math::determinant(float3x3(ob->object_to_world())) < 0.0f;
   compute(umd,
           math::invert(gizmo),
           size,
+          flip_normals,
           mesh.vert_positions(),
           mesh.faces(),
           mesh.corner_verts(),
