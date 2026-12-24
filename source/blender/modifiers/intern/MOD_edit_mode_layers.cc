@@ -26,6 +26,7 @@
 #include "DNA_object_types.h"
 
 #include "BKE_attribute.hh"
+#include "BKE_customdata.hh"
 #include "BKE_deform.hh"
 #include "BKE_library.hh"
 #include "BKE_mesh.hh"
@@ -62,6 +63,9 @@ enum LayerFlag {
   /** An added vertex group that is in the list of the object: when it is removed there, the level
    * does not bring it back. */
   LAYER_IN_BASE = (1 << 2),
+  /** A UV map that was made the active one, or the one used for rendering, in the session. */
+  LAYER_UV_ACTIVE = (1 << 3),
+  LAYER_UV_DEFAULT = (1 << 4),
 };
 
 struct Layer {
@@ -248,7 +252,10 @@ int layers_count(const Span<int> ints)
     if (!range) {
       break;
     }
-    count += ints[start + 6] + ((ints[start + 1] & (LAYER_ADDED | LAYER_REMOVED)) ? 1 : 0);
+    count += ints[start + 6] + ((ints[start + 1] & (LAYER_ADDED | LAYER_REMOVED | LAYER_UV_ACTIVE |
+                                                    LAYER_UV_DEFAULT)) ?
+                                    1 :
+                                    0);
     start = range->end;
   }
   return count;
@@ -404,17 +411,22 @@ static int find_wanted(const Span<ElementKey> elements,
 /** \name Layers of a mesh
  * \{ */
 
-/** Whether edits of an attribute are not stored here: internal data, data that the level stores in
- * another way, and UV maps. */
+/** Which vertices of a UV map are pinned: internal data, but made by the user. */
+static bool is_uv_pin(const StringRef name)
+{
+  return name.startswith("." UV_PINNED_NAME ".");
+}
+
+/** Whether edits of an attribute are not stored here: internal data and data that the level stores
+ * in another way. */
 static bool is_skipped(const bke::AttributeIter &iter)
 {
   const StringRef name = iter.name;
   if (!iter.storage_type) {
     return true; /* Vertex groups are stored by themselves. */
   }
-  return name.startswith(".") || iter.data_type == AttrType::String ||
+  return (name.startswith(".") && !is_uv_pin(name)) || iter.data_type == AttrType::String ||
          !is_mesh_domain(int(iter.domain)) ||
-         bke::mesh::is_uv_map(bke::AttributeMetaData{iter.domain, iter.data_type}) ||
          ELEM(name,
               "position",
               "bevel_weight_vert",
@@ -634,7 +646,18 @@ Vector<int> layers_compute(const Mesh &baseline,
       layer.values.append_n_times(0, layer.value_size);
       memcpy(layer.values.data() + start, values[i], size_t(type.size));
     }
-    if (added || layer.items_num > 0) {
+    if (bke::mesh::is_uv_map({iter.domain, iter.data_type})) {
+      auto became = [&](const StringRef name, const StringRef baseline_name) {
+        return name == iter.name && name != baseline_name && (added || !baseline_name.is_empty());
+      };
+      if (became(edited.active_uv_map_name(), baseline.active_uv_map_name())) {
+        layer.flag |= LAYER_UV_ACTIVE;
+      }
+      if (became(edited.default_uv_map_name(), baseline.default_uv_map_name())) {
+        layer.flag |= LAYER_UV_DEFAULT;
+      }
+    }
+    if (layer.flag != 0 || layer.items_num > 0) {
       layers.append(std::move(layer));
     }
   });
@@ -819,6 +842,17 @@ static int apply_attribute(const Layer &layer, Mesh &mesh, MeshKeys &keys)
   if (layer.flag & LAYER_REMOVED) {
     if (meta) {
       attributes.remove(layer.name);
+      if (bke::mesh::is_uv_map(*meta)) {
+        /* Another UV map takes its place. */
+        if (mesh.active_uv_map_name() == layer.name) {
+          mesh.uv_maps_active_set("");
+          bke::mesh_ensure_active_uv_map(mesh);
+        }
+        if (mesh.default_uv_map_name() == layer.name) {
+          mesh.uv_maps_default_set("");
+          bke::mesh_ensure_default_uv_map(mesh);
+        }
+      }
     }
     return 0;
   }
@@ -857,6 +891,15 @@ static int apply_attribute(const Layer &layer, Mesh &mesh, MeshKeys &keys)
     });
   }
   writer.finish();
+
+  if (bke::mesh::is_uv_map(bke::AttributeMetaData{layer.domain, layer.type})) {
+    if ((layer.flag & LAYER_UV_ACTIVE) || mesh.active_uv_map_name().is_empty()) {
+      mesh.uv_maps_active_set(layer.name);
+    }
+    if ((layer.flag & LAYER_UV_DEFAULT) || mesh.default_uv_map_name().is_empty()) {
+      mesh.uv_maps_default_set(layer.name);
+    }
+  }
 
   /* The first color attribute is the one that is shown and rendered. */
   if (added && ELEM(layer.type, AttrType::ColorByte, AttrType::ColorFloat) &&

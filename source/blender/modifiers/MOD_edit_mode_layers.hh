@@ -5,13 +5,13 @@
 /** \file
  * \ingroup modifiers
  *
- * Edit Mode: vertex groups and attributes (weights, colors, any other attribute) edited in a
- * session, stored by stable ID and written on the mesh that arrives.
+ * Edit Mode: vertex groups and attributes (weights, colors, UV maps, any other attribute) edited
+ * in a session, stored by stable ID and written on the mesh that arrives.
  *
  * Only what differs from the mesh with just the topology edits applied is stored. Vertices and
  * faces are found by their stable ID, edges by the IDs of their two vertices, face corners by the
  * IDs of their face and vertex. The data that has a meaning of its own (creases, sharp edges...)
- * is in MOD_edit_mode_attrs.hh; UV maps are not stored, the Unwrap modifier does that.
+ * is in MOD_edit_mode_attrs.hh.
  */
 
 #pragma once

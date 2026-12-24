@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Edit Mode levels (modifier and node): weights, vertex groups, colors and other attributes changed
+# Edit Mode levels (modifier and node): weights, vertex groups, colors, UV maps and other attributes changed
 # in a level are kept. Also: Inset and Subdivide on non-manifold meshes (they crashed).
 # ./blender.bin --background --factory-startup --python tests/python/bl_edit_mode_layers.py
 import os
@@ -346,8 +346,6 @@ def test_attributes(kind):
                                for k in (1, -1))}
     for data_type, (first, second) in types.items():
         for domain in ('POINT', 'EDGE', 'FACE', 'CORNER'):
-            if data_type == 'FLOAT2' and domain == 'CORNER':
-                continue  # A UV map: the Unwrap modifier is for those.
             reset()
 
             def write(mesh, name, value, step=1):
@@ -377,6 +375,162 @@ def values_raw(me, name):
     if a is None:
         return None
     return [plain(getattr(item, "vector" if hasattr(item, "vector") else "value")) for item in a.data]
+
+
+def uv_maps(me):
+    """Every UV map, which one is active and which one is rendered."""
+    return ({uv.name: values(me, uv.name) for uv in me.uv_layers},
+            me.uv_layers.active.name if me.uv_layers.active else None,
+            [uv.name for uv in me.uv_layers if uv.active_render])
+
+
+def move_uvs(ob, offset, name="UVMap", only_selected=True):
+    def fn(bm):
+        layer = bm.loops.layers.uv[name]
+        for f in bm.faces:
+            if f.select or not only_selected:
+                for i, x in enumerate(f.loops):
+                    x[layer].uv.x += offset * (1 + i)
+    edit(ob, fn)
+
+
+def pins(me, name="UVMap"):
+    a = me.attributes.get(".pn." + name)
+    return sum(item.value for item in a.data) if a else 0
+
+
+def test_uv_maps(kind):
+    ob = cube()
+    own = uv_maps(ob.data)
+    level = add_level(ob, kind)
+    tab()
+    select_top(ob)
+    move_uvs(ob, 0.1)
+    leave(ob, "moved UVs are kept", uv_maps)
+    check(uv_maps(evaluated(ob)) != own and uv_maps(ob.data) == own, "in the level, not in the object's own mesh")
+    if kind == "modifier":
+        check(level.attribute_edits_num == 4, "only the changed corners are stored", level.attribute_edits_num)
+    tab()
+    select_top(ob)
+    bpy.ops.mesh.inset(thickness=0.2)
+    extrude()
+    move_uvs(ob, 0.05)
+    leave(ob, "UVs of new faces", uv_maps)
+    tab()
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.uv.smart_project()
+    leave(ob, "unwrapped in the level", uv_maps)
+    reopen_unchanged(ob, "UVs", uv_maps)
+
+    tab()
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.mesh.uv_texture_add()
+    new = ob.data.uv_layers.active.name
+    move_uvs(ob, 0.3, new)
+    ob.data.uv_layers[new].active_render = True
+    leave(ob, "a new UV map, active and rendered", uv_maps)
+    check(uv_maps(evaluated(ob))[1:] == (new, [new]), "it is the one used", uv_maps(evaluated(ob))[1:])
+    reopen_unchanged(ob, "two UV maps", uv_maps)
+    tab()
+    ob.data.uv_layers["UVMap"].active_render = True
+    ob.data.uv_layers.active = ob.data.uv_layers["UVMap"]
+    leave(ob, "the first one is used again", uv_maps)
+    tab()
+    ob.data.uv_layers[new].name = "Light"
+    leave(ob, "a renamed UV map", uv_maps)
+    tab()
+    ob.data.uv_layers.active = ob.data.uv_layers["UVMap"]
+    bpy.ops.mesh.uv_texture_remove()
+    leave(ob, "a removed UV map", uv_maps)
+    check(list(uv_maps(evaluated(ob))[0]) == ["Light"], "only the other one is left")
+    check(uv_maps(evaluated(ob))[1:] == ("Light", ["Light"]), "which is used now", uv_maps(evaluated(ob))[1:])
+    check(uv_maps(ob.data) == own, "the object keeps its own")
+
+
+def test_first_uv_map(kind):
+    ob = cube()
+    while ob.data.uv_layers:
+        ob.data.uv_layers.remove(ob.data.uv_layers[0])
+    add_level(ob, kind)
+    tab()
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.uv.smart_project()
+    leave(ob, "unwrapped without a UV map before", uv_maps)
+    maps, active, rendered = uv_maps(evaluated(ob))
+    check(len(maps) == 1 and active in maps and rendered == [active], "the first UV map is used", (active, rendered))
+
+
+def test_uv_pins(kind):
+    ob = cube()
+    add_level(ob, kind)
+    tab()
+    select_top(ob)
+
+    def pin(bm):
+        layer = bm.loops.layers.uv.verify()
+        for f in bm.faces:
+            if f.select:
+                for x in f.loops:
+                    x[layer].pin_uv = True
+    edit(ob, pin)
+    tab()
+    tab()
+    check(pins(shown(ob)) == 4, "pinned UVs are still pinned when opened again", pins(shown(ob)))
+    tab()
+
+
+def test_uvs_and_the_mesh_below(kind):
+    ob = cube()
+    sub = ob.modifiers.new("Subsurf", 'SUBSURF')
+    sub.subdivision_type = 'SIMPLE'
+    sub.levels = 2
+    add_level(ob, kind)
+    tab()
+    select_top(ob)
+    move_uvs(ob, 0.1)
+    leave(ob, "edited above Subdivision", uv_maps)
+    want = values(evaluated(ob), "UVMap")
+    sub.levels = 1
+    evaluated(ob)
+    sub.levels = 2
+    check(values(evaluated(ob), "UVMap") == want, "the same after lowering and raising it")
+    # The other UVs still come from below.
+    for item in ob.data.uv_layers["UVMap"].uv:
+        item.vector.y += 2.0
+    ob.data.update()
+    got = values(evaluated(ob), "UVMap")
+    top = max(v.co.z for v in evaluated(ob).vertices)
+    is_top = {k: all(abs(p[2] - top) < 1e-3 for p in k[0]) for k in want}
+    check(all(got[k] == want[k] for k in want if is_top[k]), "edited UVs stay when the ones below change")
+    check(all(abs(got[k][0][1] - want[k][0][1] - 2.0) < 0.002 for k in want if not is_top[k]),
+          "the others follow the mesh below")
+
+
+def test_uvs_in_stack_and_files(kind):
+    ob = cube()
+    add_level(ob, kind)
+    tab()
+    select_top(ob)
+    extrude()
+    move_uvs(ob, 0.1)
+    leave(ob, "first level", uv_maps)
+    second = add_level(ob, kind)
+    second.name = "Second"
+    tab()
+    select_top(ob)
+    bpy.ops.mesh.uv_texture_add()
+    move_uvs(ob, 0.2, ob.data.uv_layers.active.name, False)
+    leave(ob, "second level", uv_maps)
+    want = uv_maps(evaluated(ob))
+    path = os.path.join(TMP, kind + "_uv.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    ob = bpy.data.objects["Cube"]
+    activate(ob)
+    check(uv_maps(evaluated(ob)) == want, "saved and reopened")
+    for name in ("Level", "Second"):
+        bpy.ops.object.modifier_apply(modifier=name)
+    check(uv_maps(ob.data)[0] == want[0], "applied")
 
 
 def test_custom_normals(kind):
@@ -420,6 +574,7 @@ def test_custom_normals_after_edits(kind):
         rnd = random.Random(1)
         bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12)
         ob = bpy.context.object
+        ob.data.uv_layers.remove(ob.data.uv_layers[0])  # Only normals are counted below.
         ob.data.shade_smooth()
         ob.data.normals_split_custom_set_from_vertices(
             [(v.normal + Vector([rnd.uniform(-0.5, 0.5) for _ in range(3)])).normalized() for v in ob.data.vertices])

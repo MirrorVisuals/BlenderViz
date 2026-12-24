@@ -47,7 +47,8 @@ below possible.
 - **Several levels.** You can stack several Edit Mode levels and edit any of them. Click a level
   (or hover its panel) and press Tab.
 - **Element data.** Bevel weights, creases, sharp edges, seams, sharp faces and material
-  indices set in a level are stored in it by stable ID, like the moves.
+  indices set in a level are stored in it by stable ID, like the moves. So are vertex weights,
+  colors, UV maps and other attributes.
 - **Selection passing.** The vertices, edges and faces selected when you leave a level are
   passed up the stack, as in other DCCs (see UVW Projection: Selected Faces Only and Bevel:
   Selection). They are also in a vertex group, "Edit Mode Selection", so any modifier with a vertex group field (Solidify, Displace, Smooth...) can work on the selection.

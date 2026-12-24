@@ -545,34 +545,10 @@ def _keep_material_slots(ob):
             polygon.material_index = index + len(added)
 
 
-def _uvs_changed(ob):
-    """UVs edited in the session, when that can be told: with the topology of the input."""
-    session, before = ob.data, ob[KEY_INPUT]
-    if before is None or len(session.loops) != len(before.loops) or not session.loops:
-        return False
-    import numpy as np
-
-    def read(items, attribute, size, dtype):
-        values = np.empty(len(items) * size, dtype=dtype)
-        items.foreach_get(attribute, values)
-        return values
-
-    if not np.array_equal(read(session.loops, "vertex_index", 1, np.int32),
-                          read(before.loops, "vertex_index", 1, np.int32)):
-        return False
-    if [uv.name for uv in session.uv_layers] != [uv.name for uv in before.uv_layers]:
-        return True
-    return any(
-        not np.allclose(read(a.uv, "vector", 2, np.float32), read(b.uv, "vector", 2, np.float32), atol=1e-5)
-        for a, b in zip(session.uv_layers, before.uv_layers))
-
-
-def commit_session(context, ob, report=None):
+def commit_session(context, ob):
     """Record the session as moves. Returns an error message, or None."""
     if ob.mode == 'EDIT':
         bpy.ops.object.mode_set(mode='OBJECT')
-    if report is not None and _uvs_changed(ob):
-        report({'WARNING'}, rpt_("UV changes in an Edit Mode level are not kept: use an Unwrap modifier above it"))
     _keep_material_slots(ob)
     level = session_modifier(ob)
     if KEY_NODE in ob:
@@ -685,7 +661,7 @@ class OBJECT_OT_edit_mode_tab(Operator):
             switch_to = None
             if active is not None and active.type == 'EDIT_MODE' and active != session_modifier(ob):
                 switch_to = active.name
-            error = commit_session(context, ob, self.report)
+            error = commit_session(context, ob)
             if error:
                 self.report({'ERROR'}, error)
                 if ob.mode != 'EDIT':
@@ -768,7 +744,7 @@ class OBJECT_OT_edit_mode_level_edit(Operator):
         if in_session(ob):
             if session_modifier(ob) == mod:
                 return {'CANCELLED'}  # Already editing this level.
-            error = commit_session(context, ob, self.report)
+            error = commit_session(context, ob)
             if error:
                 self.report({'ERROR'}, error)
                 if ob.mode != 'EDIT':
@@ -803,7 +779,7 @@ class OBJECT_OT_edit_mode_node_edit(Operator):
         if in_session(ob):
             if ob.get(KEY_NODE) == self.node_id and session_modifier(ob) == mod:
                 return {'CANCELLED'}  # Already editing this node.
-            error = commit_session(context, ob, self.report)
+            error = commit_session(context, ob)
             if error:
                 self.report({'ERROR'}, error)
                 if ob.mode != 'EDIT':
