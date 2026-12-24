@@ -25,6 +25,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "BLI_bounds.hh"
+#include "BLI_index_mask.hh"
 #include "BLI_kdopbvh.hh"
 #include "BLI_kdtree.hh"
 #include "BLI_listbase_iterator.hh"
@@ -393,6 +394,10 @@ struct Area2D {
   const BVHTree *tree = nullptr;
   bke::BVHTreeFromMesh tree_data;
   float4x4 local_from_scatter;
+  /** The edges of the mesh seen from above, for the distance to its footprint. Only when that
+   * distance is used. */
+  std::unique_ptr<Array<float3>> flat_positions;
+  bke::BVHTreeFromMesh flat_edges;
   float margin = 0.0f;
   Bounds<float2> bounds = {float2(FLT_MAX), float2(-FLT_MAX)};
   /** Painted areas: x, y, radius, erase. Looked up in a grid of #paint_cell. */
@@ -492,17 +497,26 @@ static float line_distance(const Span<float2> line, const float2 &p)
 static float line_signed_distance(const Span<float2> line, const float2 &p)
 {
   float best = FLT_MAX;
-  float sign = 1.0f;
+  float best_side = 0.0f;
   for (int i = 1; i < line.size(); i++) {
+    const float2 dir = line[i] - line[i - 1];
+    const float length = math::length(dir);
+    if (length < 1e-12f) {
+      continue;
+    }
     const float d = dist_to_segment(p, line[i - 1], line[i]);
-    if (d < best) {
-      best = d;
-      const float2 dir = line[i] - line[i - 1];
-      const float2 rel = p - line[i - 1];
-      sign = (dir.x * rel.y - dir.y * rel.x) >= 0.0f ? 1.0f : -1.0f;
+    const float2 rel = p - line[i - 1];
+    /* Distance to the endless line through the segment. */
+    const float side = (dir.x * rel.y - dir.y * rel.x) / length;
+    const float same = best < FLT_MAX ? best * 1e-5f : 0.0f;
+    /* Outside of a corner both segments are as near: the one the point is most beside knows the
+     * side, the other one can be wrong at sharp corners. */
+    if (d < best - same || (d <= best + same && std::abs(side) > std::abs(best_side))) {
+      best = std::min(best, d);
+      best_side = side;
     }
   }
-  return best * sign;
+  return best_side >= 0.0f ? best : -best;
 }
 
 static bool footprint_hit(const Area2D &area, const float2 &p)
@@ -527,9 +541,24 @@ static bool footprint_hit(const Area2D &area, const float2 &p)
   return hit.index != -1;
 }
 
+/** Distance to the footprint of a mesh area, for points outside of it. */
+static float footprint_distance(const Area2D &area, const float2 &p)
+{
+  const float3 co(p, 0.0f);
+  BVHTreeNearest nearest;
+  nearest.index = -1;
+  nearest.dist_sq = FLT_MAX;
+  BLI_bvhtree_find_nearest(area.flat_edges.tree,
+                           co,
+                           &nearest,
+                           area.flat_edges.nearest_callback,
+                           const_cast<bke::BVHTreeFromMesh *>(&area.flat_edges));
+  return nearest.index == -1 ? 1.0e6f : std::sqrt(nearest.dist_sq);
+}
+
 /**
  * How far inside the area the point is: > 0 inside (the distance to its edge), <= 0 outside.
- * Areas from objects only say in (a large value) or out.
+ * Inside of mesh objects the distance is not known: a large value.
  */
 static float area_depth(const Area2D &area, const float2 &p)
 {
@@ -540,16 +569,7 @@ static float area_depth(const Area2D &area, const float2 &p)
     if (footprint_hit(area, p)) {
       return 1.0e6f;
     }
-    if (area.margin > 0.0f) {
-      for (int k = 0; k < 8; k++) {
-        const float angle = float(k) * float(M_PI) / 4.0f;
-        if (footprint_hit(area, p + area.margin * float2(std::cos(angle), std::sin(angle)))) {
-          return 1.0e6f;
-        }
-      }
-    }
-    /* Outside: no distance to the edge is known, so no falloff around mesh areas. */
-    return -1.0e6f;
+    return area.flat_edges.tree ? area.margin - footprint_distance(area, p) : -1.0e6f;
   }
   float depth = -FLT_MAX;
   if (!area.rings.is_empty()) {
@@ -617,10 +637,12 @@ static void add_polylines(Area2D &area,
  * 0 paints the area's own mode, 1 erases, 2 paints the other mode). The latest stroke wins, so it
  * makes two areas: where include paint is on top, and where exclude paint is on top.
  * \param exclude_layer: which of the two to build.
+ * \param exclude_distance: the distance to exclude areas is used (size check, falloff).
  */
 static std::optional<Area2D> build_area(const ScatterArea &src,
                                        const float4x4 &scatter_from_world,
                                        const float reach,
+                                       const bool exclude_distance,
                                        const bool exclude_layer = false)
 {
   Object *ob = src.object;
@@ -696,6 +718,20 @@ static std::optional<Area2D> build_area(const ScatterArea &src,
       return std::nullopt;
     }
     area.local_from_scatter = math::invert(scatter_from_local);
+    if (area.margin > 0.0f || (area.exclude && exclude_distance)) {
+      const Span<float3> positions = mesh->vert_positions();
+      area.flat_positions = std::make_unique<Array<float3>>(positions.size());
+      MutableSpan<float3> flat = *area.flat_positions;
+      threading::parallel_for(positions.index_range(), 4096, [&](const IndexRange range) {
+        for (const int i : range) {
+          flat[i] = math::transform_point(scatter_from_local, positions[i]);
+          flat[i].z = 0.0f;
+        }
+      });
+      LinearAllocator<> memory;
+      const IndexMask edges = mesh->loose_edges().complement(IndexMask(mesh->edges_num), memory);
+      area.flat_edges = bke::bvhtree_from_mesh_edges_ex(flat, mesh->edges(), edges);
+    }
     if (const std::optional<Bounds<float3>> b = mesh->bounds_min_max()) {
       for (const int k : IndexRange(8)) {
         const float3 corner((k & 1) ? b->max.x : b->min.x,
@@ -1762,6 +1798,8 @@ static Vector<Candidate> uv_candidates(const ScatterModifierData &smd,
       continue;
     }
     const float4x4 m = scatter_from_world * ob->object_to_world();
+    /* Mirrored objects: the corners run the other way round, the outside stays the outside. */
+    const float outwards = math::determinant(float3x3(m)) < 0.0f ? -1.0f : 1.0f;
     const Span<float3> positions = mesh->vert_positions();
     const Span<int> corner_verts = mesh->corner_verts();
     const Span<int3> tris = mesh->corner_tris();
@@ -1799,7 +1837,7 @@ static Vector<Candidate> uv_candidates(const ScatterModifierData &smd,
       const float3 pa = math::transform_point(m, positions[corner_verts[tri[0]]]);
       const float3 pb = math::transform_point(m, positions[corner_verts[tri[1]]]);
       const float3 pc = math::transform_point(m, positions[corner_verts[tri[2]]]);
-      const float3 face_normal = math::normalize(math::cross(pb - pa, pc - pa));
+      const float3 face_normal = math::normalize(math::cross(pb - pa, pc - pa)) * outwards;
       for (int ix = ix0; ix <= ix1; ix++) {
         for (int iy = iy0; iy <= iy1; iy++) {
           const CellRandom rnd{uint32_t(ix), uint32_t(iy), seed ^ (uint32_t(si) * 2654435761u)};
@@ -1914,17 +1952,25 @@ static void modify_geometry_set(ModifierData *md,
                            ((smd->flag & (MOD_SCATTER_FALLOFF_DENSITY | MOD_SCATTER_FALLOFF_SCALE)) ?
                                 std::max(smd->falloff_include, smd->falloff_exclude) :
                                 0.0f);
+  const bool exclude_distance =
+      smd->boundary == MOD_SCATTER_BOUNDARY_SIZE ||
+      ((smd->flag & (MOD_SCATTER_FALLOFF_DENSITY | MOD_SCATTER_FALLOFF_SCALE)) &&
+       smd->falloff_exclude > 0.0f);
   Vector<Area2D> includes, excludes;
   for (const ScatterArea &src : Span(smd->areas, smd->areas_num)) {
     if (src.object == self) {
       continue;
     }
-    if (std::optional<Area2D> area = build_area(src, scatter_from_world, area_reach)) {
+    if (std::optional<Area2D> area = build_area(
+            src, scatter_from_world, area_reach, exclude_distance))
+    {
       (area->exclude ? excludes : includes).append(std::move(*area));
     }
     if (src.object == nullptr) {
       /* The paint layer's other half. */
-      if (std::optional<Area2D> area = build_area(src, scatter_from_world, area_reach, true)) {
+      if (std::optional<Area2D> area = build_area(
+              src, scatter_from_world, area_reach, exclude_distance, true))
+      {
         excludes.append(std::move(*area));
       }
     }

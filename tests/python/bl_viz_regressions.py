@@ -172,6 +172,269 @@ def test_floor_far_away():
 
 # Scatter, physics, ivy.
 
+def test_unwrap_base_edits():
+    """Stored UVs stay on their faces when the mesh below is edited."""
+    for tool in ("delete", "extrude", "inset"):
+        reset()
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=6, y_subdivisions=6)
+        ob = C.object
+        ob.modifiers.new("Unwrap", 'UNWRAP')
+        bpy.ops.object.unwrap_quick(modifier="Unwrap", method='SMART')
+
+        def face_uvs():
+            me = evaluated(ob)
+            uv = me.uv_layers[0].uv
+            return {(tuple(round(x, 3) for x in p.center), round(p.area, 4)):
+                    sorted(tuple(round(x, 3) for x in uv[i].vector) for i in p.loop_indices) for p in me.polygons}
+        before = face_uvs()
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bm = bmesh.from_edit_mesh(ob.data)
+        bm.faces.ensure_lookup_table()
+        for i in (14, 15, 16):
+            bm.faces[i].select_set(True)
+        bmesh.update_edit_mesh(ob.data)
+        if tool == "delete":
+            bpy.ops.mesh.delete(type='FACE')
+        elif tool == "extrude":
+            bpy.ops.mesh.extrude_region_move(TRANSFORM_OT_translate={"value": (0, 0, 1)})
+        else:
+            bpy.ops.mesh.inset(thickness=0.05)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        after = face_uvs()
+        kept = [k for k in before if k in after]
+        moved = [k for k in kept if before[k] != after[k]]
+        check("Unwrap keeps UVs after " + tool, len(kept) >= 33 and not moved, (len(kept), len(moved)))
+
+
+def test_unwrap_all_new():
+    """Closed surfaces without stored UVs are not squeezed into a point."""
+    reset()
+    bpy.ops.mesh.primitive_torus_add()
+    ob = C.object
+    ob.modifiers.new("Unwrap", 'UNWRAP')
+    bpy.ops.object.unwrap_quick(modifier="Unwrap", method='SMART')
+    ob.modifiers.new("Remesh", 'REMESH')
+    ob.modifiers.move(1, 0)
+    me = evaluated(ob)
+    uv = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers[0].uv.foreach_get("vector", uv)
+    uv = uv.reshape(-1, 2)
+    flat = sum(np.ptp(uv[list(p.loop_indices)], axis=0).max() < 1e-6 for p in me.polygons)
+    check("Unwrap new closed surface", flat < len(me.polygons) * 0.01, (flat, len(me.polygons)))
+
+
+def test_uvw_projection():
+    reset()
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12)
+    ob = C.object
+    mod = ob.modifiers.new("Map", 'UVW_PROJECTION')
+    mod.map_type = 'SPHERICAL'
+    for axis in 'XYZ':
+        mod.axis = axis
+        me = evaluated(ob)
+        uv = me.uv_layers[0].uv
+        width = max(max(u) - min(u) for u in ([uv[i].vector.x for i in p.loop_indices] for p in me.polygons))
+        check("no face across the seam " + axis, width < 0.5, round(width, 3))
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    ob = C.object
+    ob.scale = (-1.0, 1.0, 1.0)
+    gizmo = bpy.data.objects.new("Gizmo", None)
+    C.scene.collection.objects.link(gizmo)
+    mod = ob.modifiers.new("Map", 'UVW_PROJECTION')
+    mod.map_type = 'BOX'
+    mod.gizmo_object = gizmo
+    me = evaluated(ob)
+    uv = me.uv_layers[0].uv
+    # A mirrored object is seen from the back of its faces: clockwise UVs read the right way.
+    signs = [(uv[p.loop_start + 1].vector - uv[p.loop_start].vector).cross(
+        uv[p.loop_start + 2].vector - uv[p.loop_start].vector) for p in me.polygons]
+    check("box on a mirrored object", max(signs) < 0.0, [round(x, 2) for x in signs])
+    # Fit with a gizmo object on a rotated, stretched object.
+    ob.scale = (3.0, 0.5, 1.0)
+    ob.rotation_euler = (0.4, 0.0, 1.0)
+    gizmo.rotation_euler = (0.0, 1.0, 2.0)
+    mod.map_type = 'PLANAR'
+    C.view_layer.update()
+    select(ob)
+    bpy.ops.object.uvw_projection_fit(modifier="Map")
+    me = evaluated(ob)
+    values = [x for d in me.uv_layers[0].uv for x in d.vector]
+    check("fit with a gizmo object", min(values) > -1e-3 and max(values) < 1.001, (min(values), max(values)))
+
+
+def test_slice_planes_and_neighbors():
+    """Every piece is closed: several planes, hollow shapes, boxes side by side."""
+    for name in ("hollow", "torus", "boxes"):
+        reset()
+        bm = bmesh.new()
+        if name == "torus":
+            bpy.ops.mesh.primitive_torus_add()
+            bm.from_mesh(C.object.data)
+            bpy.data.objects.remove(C.object)
+        elif name == "hollow":
+            bmesh.ops.create_cube(bm, size=2.0)
+            inner = bmesh.ops.create_cube(bm, size=1.0)["verts"]
+            bmesh.ops.reverse_faces(bm, faces=list({f for v in inner for f in v.link_faces}))
+        else:
+            for x in range(3):
+                verts = bmesh.ops.create_cube(bm, size=1.0)["verts"]
+                bmesh.ops.translate(bm, verts=verts, vec=(x - 1.0, 0.0, 0.0))
+        volume = bm.calc_volume(signed=True)
+        me = bpy.data.meshes.new(name)
+        bm.to_mesh(me)
+        bm.free()
+        ob = bpy.data.objects.new(name, me)
+        C.scene.collection.objects.link(ob)
+        for rotation in ((0, 0, 0), (math.pi / 2, 0, 0), (0, math.pi / 2, 0)):
+            plane = bpy.data.objects.new("Plane", None)
+            plane.empty_display_type = 'PLANE'
+            plane.rotation_euler = rotation
+            C.scene.collection.objects.link(plane)
+        C.view_layer.update()
+        select(ob)
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='SELECT')
+        bpy.ops.mesh.slice_plane(mode='SPLIT', use_fill=True)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        open_edges = sum(not e.is_manifold for e in bm.edges)
+        check("slice in 8, " + name, open_edges == 0 and near(bm.calc_volume(signed=True), volume), open_edges)
+        bm.free()
+
+
+def test_line_tools_with_shape_keys():
+    """Crashed when leaving Edit Mode; untouched points keep their shape."""
+    for tool in ("fillet", "outline"):
+        reset()
+        cu = bpy.data.curves.new("Line", 'CURVE')
+        cu.dimensions = '3D'
+        sp = cu.splines.new('BEZIER')
+        sp.bezier_points.add(3)
+        for q, co in zip(sp.bezier_points, ((0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0))):
+            q.co = co
+            q.handle_left_type = q.handle_right_type = 'VECTOR'
+        sp.use_cyclic_u = True
+        ob = bpy.data.objects.new("Line", cu)
+        C.scene.collection.objects.link(ob)
+        select(ob)
+        ob.shape_key_add(name="Basis")
+        for point in ob.shape_key_add(name="Up").data:
+            point.co.z = 1.0
+        bpy.ops.object.mode_set(mode='EDIT')
+        if tool == "fillet":
+            bpy.ops.curve.select_all(action='DESELECT')
+            cu.splines[0].bezier_points[0].select_control_point = True
+            bpy.ops.curve.bezier_line_fillet(amount=0.25, interactive=False)
+        else:
+            bpy.ops.curve.select_all(action='SELECT')
+            bpy.ops.curve.bezier_line_outline(distance=0.25, interactive=False)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        up = [round(p.co.z, 3) for p in cu.shape_keys.key_blocks["Up"].data]
+        check("shape keys after " + tool, sum(z == 1.0 for z in up) >= 3, up)
+
+
+def test_floor_too_many_boards():
+    import time
+    reset()
+    bpy.ops.mesh.primitive_plane_add(size=200.0)
+    mod = C.object.modifiers.new("Floor", 'FLOOR_GENERATOR')
+    mod.length = mod.width = 0.001
+    start = time.time()
+    evaluated(C.object)
+    check("too many boards stop at once", time.time() - start < 15.0, round(time.time() - start, 1))
+
+
+def scatter_on_plane(density=10.0):
+    bpy.ops.mesh.primitive_plane_add(size=20.0)
+    ground = C.object
+    bpy.ops.mesh.primitive_cube_add(size=0.1, location=(0, 0, -50))
+    item = C.object
+    ground.select_set(True)
+    C.view_layer.objects.active = ground
+    bpy.ops.object.scatter_new()
+    ob = C.object
+    mod = ob.modifiers["Scatter"]
+    mod.density = density
+    return ob, mod, item
+
+
+def scatter_matrices(ob):
+    C.view_layer.update()
+    dg = C.evaluated_depsgraph_get()
+    return [i.matrix_world.copy() for i in dg.object_instances
+            if i.is_instance and i.parent and i.parent.original == ob]
+
+
+def test_scatter_areas():
+    reset()
+    ob, mod, _item = scatter_on_plane()
+    bpy.ops.mesh.primitive_cube_add(size=1.0)
+    wall = C.object
+    wall.scale = (12.0, 0.1, 3.0)
+    mod.area_add(object=wall, mode='EXCLUDE')
+
+    def nearest():
+        return min(math.hypot(max(abs(m.translation.x) - 6.0, 0.0), max(abs(m.translation.y) - 0.05, 0.0))
+                   for m in scatter_matrices(ob))
+    mod.scatter_areas[0].margin = 1.0
+    check("scatter margin around a thin wall", nearest() > 0.999, nearest())
+    mod.scatter_areas[0].margin = 0.0
+    mod.boundary = 'SIZE'
+    mod.scale_min = mod.scale_max = (8.0, 8.0, 8.0)
+    check("scatter size boundary around a mesh", nearest() > 0.399, nearest())
+
+
+def test_scatter_uv_mirrored():
+    reset()
+    ob, mod, _item = scatter_on_plane()
+    bpy.ops.mesh.primitive_uv_sphere_add()
+    ball = C.object
+    ball.scale = (-1.0, 1.0, 1.0)
+    mod.scatter_surfaces[0].object = ball
+    mod.surface_mode = 'UV'
+    out = [m.to_3x3().col[2].dot(m.translation) for m in scatter_matrices(ob)]
+    check("scatter UV mode faces out on mirrored objects", out and min(out) > 0.0, len(out))
+
+
+def test_clone_align_mirrored():
+    reset()
+    for name, x, scale in (("A", 0, (1, 1, 1)), ("B", 5, (-1, 1, 1)), ("C", 9, (1, 1, 1))):
+        bpy.ops.mesh.primitive_cube_add(location=(x, 0, 0))
+        C.object.name = name
+        C.object.scale = scale
+    for source, dest in (("A", "B"), ("B", "C")):
+        select(bpy.data.objects[source])
+        bpy.ops.object.clone_align(sources=source, destinations=dest)
+        up = C.object.matrix_world.to_3x3().col[2]
+        check("clone %s on %s stays upright" % (source, dest), up.z > 0.99, tuple(up))
+    parent = bpy.data.objects["C"]
+    child = bpy.data.objects["A"]
+    child.parent = parent
+    C.view_layer.update()
+    place = child.matrix_world.translation.copy()
+    select(child)
+    bpy.ops.object.clone_align(sources="A", destinations="C", destination_action='DELETE')
+    C.view_layer.update()
+    check("replace the parent of the source", near(C.object.matrix_world.translation.x, 9.0) and
+          (child.matrix_world.translation - place).length < 1e-4, tuple(C.object.matrix_world.translation))
+
+
+def test_physics_drop_nothing_below():
+    reset()
+    bpy.ops.mesh.primitive_plane_add(size=4.0)
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(9.0, 0.0, 2.0))
+    away = C.object
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 2.0))
+    ob = C.object
+    away.select_set(True)
+    bpy.ops.object.physics_drop()
+    check("beside the ground it stays, the other one lands", near(away.location.z, 2.0, 1e-5) and
+          near(ob.location.z, 0.5, 0.01), (away.location.z, ob.location.z))
+
+
 def test_scatter_make_real():
     reset()
     bpy.ops.mesh.primitive_plane_add(size=10)
