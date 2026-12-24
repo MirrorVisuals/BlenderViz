@@ -10,7 +10,8 @@
  * Levels find their elements by ID. A base mesh without IDs gets them from its indices, which
  * change as soon as something is deleted from it, so the IDs are stored in the base mesh before a
  * level is edited. Tools copy the IDs of the elements they duplicate (extrude, join...) and add
- * elements without one (primitives); those get IDs of their own, the first element keeps its ID.
+ * elements without one (primitives); those get IDs of their own. The original
+ * element keeps its ID.
  */
 
 #include "DNA_mesh_types.h"
@@ -74,20 +75,100 @@ bool ids_need_repair(const Mesh &mesh)
   return false;
 }
 
+/**
+ * Of the elements with the same ID, the one with the highest score is the original (or the first
+ * one of those). True for the originals; false for copies and elements without an ID.
+ */
+static Array<bool> find_originals(const Span<StableID> ids, const Span<int> score)
+{
+  Map<uint64_t, int64_t> original;
+  original.reserve(ids.size());
+  for (const int64_t i : ids.index_range()) {
+    if (!ids[i].is_valid()) {
+      continue;
+    }
+    int64_t &best = original.lookup_or_add(ids[i].as_u64(), i);
+    if (score[i] > score[best]) {
+      best = i;
+    }
+  }
+  Array<bool> is_original(ids.size(), false);
+  for (const int64_t i : original.values()) {
+    is_original[i] = true;
+  }
+  return is_original;
+}
+
+/**
+ * Tools that add geometry give the new elements the IDs of the ones they are made from, in any
+ * order: the walls of an extrusion have the ID of the face next to them, the inner corners of an
+ * inset that of the outer ones. The original face is the one with the most vertices that nothing
+ * was made from; the original vertex or edge the one with the most original faces around it.
+ */
+static Array<bool> find_original_faces(const Mesh &mesh)
+{
+  const Array<StableID> vert_ids = read_or_make_root_ids(mesh, AttrDomain::Point);
+  Map<uint64_t, int> uses;
+  uses.reserve(vert_ids.size());
+  for (const StableID &id : vert_ids) {
+    uses.lookup_or_add(id.as_u64(), 0)++;
+  }
+  const OffsetIndices<int> faces = mesh.faces();
+  const Span<int> corner_verts = mesh.corner_verts();
+  Array<int> score(faces.size(), 0);
+  threading::parallel_for(faces.index_range(), 4096, [&](const IndexRange range) {
+    for (const int f : range) {
+      for (const int v : corner_verts.slice(faces[f])) {
+        score[f] += uses.lookup(vert_ids[v].as_u64()) == 1;
+      }
+    }
+  });
+  return find_originals(read_or_make_root_ids(mesh, AttrDomain::Face), score);
+}
+
+static Array<bool> find_original_elements(const Mesh &mesh,
+                                          const AttrDomain domain,
+                                          const Span<StableID> ids,
+                                          const Span<bool> original_faces)
+{
+  Array<int> score(ids.size(), 0);
+  const Span<int> corner_elems = domain == AttrDomain::Point ? mesh.corner_verts() :
+                                                               mesh.corner_edges();
+  const OffsetIndices<int> faces = mesh.faces();
+  for (const int f : faces.index_range()) {
+    if (original_faces[f]) {
+      for (const int elem : corner_elems.slice(faces[f])) {
+        score[elem]++;
+      }
+    }
+  }
+  return find_originals(ids, score);
+}
+
 bool make_ids_unique(Mesh &mesh)
 {
+  if (!ids_need_repair(mesh)) {
+    return false;
+  }
   bool changed = false;
+  const Array<bool> original_faces = find_original_faces(mesh);
   for (const AttrDomain domain : ID_DOMAINS) {
     if (!domain_ids_need_repair(mesh, domain)) {
       continue;
     }
     Array<StableID> ids = read_or_make_root_ids(mesh, domain);
+    const Array<bool> is_original = domain == AttrDomain::Face ?
+                                        original_faces :
+                                        find_original_elements(mesh, domain, ids, original_faces);
     /* The IDs in use come first, so a new ID never takes one that an element has already. */
     Set<uint64_t> used;
     used.reserve(ids.size());
     Vector<int64_t> repair;
     for (const int64_t i : ids.index_range()) {
-      if (!ids[i].is_valid() || !used.add(ids[i].as_u64())) {
+      if (is_original[i]) {
+        used.add(ids[i].as_u64());
+      }
+      else {
         repair.append(i);
       }
     }
@@ -332,7 +413,7 @@ void main_upgrade_levels_after_read(Main &bmain)
     if (is_session_mesh(mesh)) {
       continue;
     }
-    if (any_level && !ID_IS_LINKED(&object.id) && !has_all_ids(mesh)) {
+    if (!ID_IS_LINKED(&object.id) && !has_all_ids(mesh)) {
       prepare_base_ids(bmain, object);
     }
     /* While the IDs of the base mesh are unique, both ways to treat repeated ones agree. */

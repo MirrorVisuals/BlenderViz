@@ -28,6 +28,7 @@
 #include "BLI_map.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_ordered_edge.hh"
 #include "BLI_set.hh"
 #include "BLI_string.hh"
 #include "BLI_task.hh"
@@ -352,6 +353,9 @@ struct MeshIDs {
   Span<int2> face_parents;
   Span<int2> vert_parents;
   Span<float3> subd_layout;
+  /** The vertices came with IDs (not made from their indices, which say nothing about where a vertex
+   * came from). */
+  bool has_vert_ids = false;
 };
 
 /** UVs for face `f` from the stored data, or false if the face is new. */
@@ -377,6 +381,25 @@ static bool resolve_face(const Stored &stored,
     }
     if (all) {
       return true;
+    }
+    /* The same face with some corners on new vertices (cut loose from a neighbor): those are found
+     * by their place between the others. */
+    if (n == sf.n && m.has_vert_ids) {
+      for (int shift = 0; shift < n; shift++) {
+        int known = 0;
+        bool fits = true;
+        for (int c = 0; c < n && fits; c++) {
+          const int k = stored.find_vert(sf, vert_id(c));
+          known += k != -1;
+          fits = k == -1 || k == (c + shift) % n;
+        }
+        if (fits && known > 1) {
+          for (int c = 0; c < n; c++) {
+            r_uvs[c] = stored.uv(sf, (c + shift) % n);
+          }
+          return true;
+        }
+      }
     }
   }
 
@@ -516,6 +539,56 @@ static bool resolve_face(const Stored &stored,
   return false;
 }
 
+/**
+ * Faces cut out of a stored face without new vertices (triangulated, split): all their vertices are
+ * vertices of that face. Returns the faces that got UVs.
+ */
+static void resolve_parts_of_faces(const Stored &stored,
+                                   const MeshIDs &m,
+                                   MutableSpan<float2> uvs,
+                                   MutableSpan<bool> resolved)
+{
+  if (!resolved.contains(false)) {
+    return;
+  }
+  Map<uint64_t, Vector<int>> faces_of_vert;
+  for (const int i : stored.faces.index_range()) {
+    for (const int k : IndexRange(stored.faces[i].n)) {
+      faces_of_vert.lookup_or_add_default(stored.vert(stored.faces[i], k).as_u64()).append(i);
+    }
+  }
+  threading::parallel_for(m.faces.index_range(), 512, [&](const IndexRange range) {
+    Array<float2, 16> face_uvs;
+    for (const int f : range) {
+      if (resolved[f]) {
+        continue;
+      }
+      const IndexRange face = m.faces[f];
+      const Vector<int> *candidates = faces_of_vert.lookup_ptr(
+          m.vert_ids[m.corner_verts[face[0]]].as_u64());
+      if (candidates == nullptr) {
+        continue;
+      }
+      face_uvs.reinitialize(face.size());
+      for (const int i : *candidates) {
+        bool all = true;
+        for (int c = 0; c < face.size() && all; c++) {
+          const int k = stored.find_vert(stored.faces[i], m.vert_ids[m.corner_verts[face[c]]]);
+          all = k != -1;
+          if (all) {
+            face_uvs[c] = stored.uv(stored.faces[i], k);
+          }
+        }
+        if (all) {
+          uvs.slice(face).copy_from(face_uvs);
+          resolved[f] = true;
+          break;
+        }
+      }
+    }
+  });
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -533,10 +606,164 @@ static float uv_area(const Span<float2> uvs)
   return std::abs(a) * 0.5f;
 }
 
+/** Longest UV edge of a face for its length in 3D, or -1 if the UVs are not usable. */
+static float uv_stretch(const Span<float3> positions,
+                        const Span<int> verts,
+                        const Span<float2> uvs)
+{
+  float stretch = 0.0f;
+  for (const int i : verts.index_range()) {
+    const int j = (i + 1) % int(verts.size());
+    if (!std::isfinite(uvs[i].x) || !std::isfinite(uvs[i].y)) {
+      return -1.0f;
+    }
+    const float length = math::distance(positions[verts[i]], positions[verts[j]]);
+    if (length > 1e-6f) {
+      stretch = std::max(stretch, math::distance(uvs[i], uvs[j]) / length);
+    }
+  }
+  return stretch;
+}
+
+/**
+ * True when unwrapping an island as one piece failed: closed surfaces without seams collapse to a
+ * point, and faces between UVs that are far apart are pulled across the whole map.
+ */
+static bool island_is_distorted(const Span<float3> positions,
+                                const OffsetIndices<int> faces,
+                                const Span<int> corner_verts,
+                                const Span<int> island,
+                                const Span<float2> uvs,
+                                const float density,
+                                const bool attached)
+{
+  double area = 0.0, collapsed = 0.0;
+  for (const int f : island) {
+    const Span<int> verts = corner_verts.slice(faces[f]);
+    const Span<float2> face_uvs = uvs.slice(faces[f]);
+    const float stretch = uv_stretch(positions, verts, face_uvs);
+    if (stretch < 0.0f || (attached && stretch > 8.0f * density)) {
+      return true;
+    }
+    const float face_area = bke::mesh::face_area_calc(positions, verts);
+    area += face_area;
+    if (uv_area(face_uvs) < face_area * density * density * 0.01f) {
+      collapsed += face_area;
+    }
+  }
+  return collapsed > area * 0.25;
+}
+
+/** Side of a box a face looks at (0..5). */
+static int box_side(const float3 &normal)
+{
+  const float3 a = math::abs(normal);
+  const int axis = a.z >= a.x && a.z >= a.y ? 2 : (a.y >= a.x ? 1 : 0);
+  return axis * 2 + (normal[axis] < 0.0f ? 1 : 0);
+}
+
+/**
+ * Project the faces from the sides of a box. Connected faces of a side stay together as a chart;
+ * the charts are packed in rows from `cursor` on.
+ */
+static void project_faces(const Span<float3> positions,
+                          const OffsetIndices<int> faces,
+                          const Span<int> corner_verts,
+                          const Span<int> list,
+                          const float density,
+                          const float cursor,
+                          MutableSpan<float2> uvs)
+{
+  Array<int> side(list.size());
+  Array<int> root(list.size());
+  for (const int i : list.index_range()) {
+    side[i] = box_side(bke::mesh::face_normal_calc(positions, corner_verts.slice(faces[list[i]])));
+    root[i] = i;
+  }
+  auto find = [&](int i) {
+    while (root[i] != i) {
+      root[i] = root[root[i]];
+      i = root[i];
+    }
+    return i;
+  };
+  Map<std::pair<OrderedEdge, int>, int> face_of_edge;
+  for (const int i : list.index_range()) {
+    const Span<int> verts = corner_verts.slice(faces[list[i]]);
+    for (const int k : verts.index_range()) {
+      const OrderedEdge edge(verts[k], verts[(k + 1) % verts.size()]);
+      const int other = face_of_edge.lookup_or_add({edge, side[i]}, i);
+      root[find(i)] = find(other);
+    }
+  }
+
+  struct Chart {
+    Vector<int> faces;
+    float2 lo = float2(FLT_MAX);
+    float2 hi = float2(-FLT_MAX);
+  };
+  Map<int, int> chart_of_root;
+  Vector<Chart> charts;
+  double area = 0.0;
+  for (const int i : list.index_range()) {
+    const int index = chart_of_root.lookup_or_add_cb(find(i), [&]() {
+      charts.append({});
+      return int(charts.size()) - 1;
+    });
+    Chart &chart = charts[index];
+    chart.faces.append(list[i]);
+    const float flip = side[i] % 2 ? -1.0f : 1.0f;
+    for (const int corner : faces[list[i]]) {
+      const float3 &p = positions[corner_verts[corner]];
+      float2 uv;
+      switch (side[i] / 2) {
+        case 0:
+          uv = float2(p.y * flip, p.z);
+          break;
+        case 1:
+          uv = float2(-p.x * flip, p.z);
+          break;
+        default:
+          uv = float2(p.x * flip, p.y);
+          break;
+      }
+      uvs[corner] = uv * density;
+      chart.lo = math::min(chart.lo, uvs[corner]);
+      chart.hi = math::max(chart.hi, uvs[corner]);
+    }
+  }
+  for (const Chart &chart : charts) {
+    const float2 size = chart.hi - chart.lo;
+    area += double(size.x) * double(size.y);
+  }
+  std::stable_sort(charts.begin(), charts.end(), [](const Chart &a, const Chart &b) {
+    return a.hi.y - a.lo.y > b.hi.y - b.lo.y;
+  });
+  const float margin = 0.01f * float(std::sqrt(area));
+  const float row_width = std::max(1.0f, 1.2f * float(std::sqrt(area)));
+  float2 at(0.0f);
+  float row_height = 0.0f;
+  for (const Chart &chart : charts) {
+    const float2 size = chart.hi - chart.lo;
+    if (at.x > 0.0f && at.x + size.x > row_width) {
+      at = float2(0.0f, at.y + row_height + margin);
+      row_height = 0.0f;
+    }
+    for (const int f : chart.faces) {
+      for (const int corner : faces[f]) {
+        uvs[corner] += at + float2(cursor, 0.0f) - chart.lo;
+      }
+    }
+    at.x += size.x + margin;
+    row_height = std::max(row_height, size.y);
+  }
+}
+
 /**
  * Unwrap the new faces. Their corners on vertices of faces with UVs are pinned to those UVs,
  * so the new faces attach to them. Islands with fewer than two such corners are scaled to the
- * density of the stored UVs and laid out to the right of the 0..1 tile.
+ * density of the stored UVs and laid out to the right of the 0..1 tile. Islands that can't be
+ * unwrapped in one piece are projected from the sides of a box instead.
  */
 static void fill_new_faces(const Span<float3> positions,
                            const OffsetIndices<int> faces,
@@ -639,6 +866,7 @@ static void fill_new_faces(const Span<float3> positions,
                              std::sqrt(known_uv / known_3d) :
                              (new_3d_total > 1e-12 ? 1.0 / std::sqrt(new_3d_total) : 1.0);
 
+  Vector<int> to_project;
   float cursor = 1.05f;
   for (const Vector<int> &island : islands.values()) {
     Set<int> pins;
@@ -656,15 +884,30 @@ static void fill_new_faces(const Span<float3> positions,
       auv += uv_area(uvs.slice(faces[f]));
     }
     if (pins.size() >= 2) {
-      continue; /* Attached to existing UVs. */
+      /* Attached to existing UVs. */
+      if (island_is_distorted(
+              positions, faces, corner_verts, island, uvs, float(density), true))
+      {
+        to_project.extend(island);
+      }
+      continue;
     }
     const float scale = auv > 1e-12 ? float(density * std::sqrt(a3 / auv)) : 1.0f;
+    if (island_is_distorted(
+            positions, faces, corner_verts, island, uvs, float(density) / scale, false))
+    {
+      to_project.extend(island);
+      continue;
+    }
     for (const int f : island) {
       for (const int corner : faces[f]) {
         uvs[corner] = (uvs[corner] - lo) * scale + float2(cursor, 0.0f);
       }
     }
     cursor += (hi.x - lo.x) * scale + 0.05f;
+  }
+  if (!to_project.is_empty()) {
+    project_faces(positions, faces, corner_verts, to_project, float(density), cursor, uvs);
   }
 }
 
@@ -713,6 +956,7 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   if (umd->faces_num == 0 || (umd->flag & MOD_UNWRAP_DROP_REPEATED_IDS)) {
     edit_mode::remove_repeated_ids(*mesh);
   }
+  const bool has_vert_ids = has_ids(*mesh, bke::AttrDomain::Point);
   ensure_root_ids(*mesh);
   bke::MutableAttributeAccessor attributes = mesh->attributes_for_write();
   attributes.remove(unwrap::ATTR_NEW_FACE);
@@ -755,6 +999,7 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   m.face_parents = face_parents;
   m.vert_parents = vert_parents;
   m.subd_layout = subd_layout;
+  m.has_vert_ids = has_vert_ids;
 
   Array<bool> resolved(mesh->faces_num, false);
   threading::parallel_for(m.faces.index_range(), 512, [&](const IndexRange range) {
@@ -767,6 +1012,10 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
       }
     }
   });
+
+  if (has_vert_ids) {
+    unwrap::resolve_parts_of_faces(stored, m, uv.span, resolved);
+  }
 
   IndexMaskMemory memory;
   const IndexMask new_faces = IndexMask::from_predicate(

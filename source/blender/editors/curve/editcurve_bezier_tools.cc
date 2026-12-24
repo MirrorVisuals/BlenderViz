@@ -297,6 +297,38 @@ void tessellate_knots(const Span<Knot> knots,
   }
 }
 
+/**
+ * Shape keys find their points by address. Points that stay where they were keep their place in the
+ * other shape keys, the others are new to them.
+ */
+static void move_shape_key_points(Curve *cu, const Nurb *nu, const Span<BezTriple> new_points)
+{
+  if (cu->editnurb == nullptr || cu->editnurb->keyindex == nullptr) {
+    return;
+  }
+  CVKeyIndexMap &map = *cu->editnurb->keyindex;
+  int next = 0;
+  for (const int i : IndexRange(nu->pntsu)) {
+    const BezTriple &old_point = nu->bezt[i];
+    if (!map.contains(&old_point)) {
+      continue;
+    }
+    int found = next;
+    while (found < new_points.size() &&
+           !compare_v3v3(new_points[found].vec[1], old_point.vec[1], 1e-6f))
+    {
+      found++;
+    }
+    if (found < new_points.size()) {
+      map.add_overwrite(&new_points[found], map.pop(&old_point));
+      next = found + 1;
+    }
+    else {
+      BKE_curve_editNurb_keyIndex_delCV(&map, &old_point);
+    }
+  }
+}
+
 /** Replace the points of a bezier spline in place (Edit Mode data). */
 static void write_nurb(Curve *cu, Nurb *nu, const SplineKnots &spline)
 {
@@ -317,10 +349,7 @@ static void write_nurb(Curve *cu, Nurb *nu, const SplineKnots &spline)
     b.f1 = b.f2 = b.f3 = flag;
     b.hide = k.hide;
   }
-  if (cu->editnurb && cu->editnurb->keyindex) {
-    /* The points are new: their shape key mapping no longer holds. */
-    BKE_curve_editNurb_keyIndex_free(&cu->editnurb->keyindex);
-  }
+  move_shape_key_points(cu, nu, Span<BezTriple>(bezt, n));
   MEM_delete(nu->bezt);
   nu->bezt = bezt;
   nu->pntsu = n;
@@ -1713,6 +1742,7 @@ static wmOperatorStatus outline_exec(bContext *C, wmOperator *op)
           cu->actnu--;
         }
         BLI_remlink(nurbs, nu);
+        move_shape_key_points(cu, nu, {});
         BKE_nurb_free(nu);
       }
       else {
@@ -1726,9 +1756,6 @@ static wmOperatorStatus outline_exec(bContext *C, wmOperator *op)
       changed = true;
     }
     if (changed) {
-      if (cu->editnurb && cu->editnurb->keyindex) {
-        BKE_curve_editNurb_keyIndex_free(&cu->editnurb->keyindex);
-      }
       BKE_curve_nurb_vert_active_validate(cu);
       DEG_id_tag_update(&cu->id, 0);
       WM_event_add_notifier(C, NC_GEOM | ND_DATA, cu);

@@ -240,8 +240,10 @@ static uint32_t key2(const int a, const int b, const uint32_t salt)
   return noise::hash(uint32_t(a), uint32_t(b), salt);
 }
 
-/** Positions of consecutive random sizes from 0, covering lo..hi (both directions). */
-static void walk_sizes(const double lo,
+/** Positions of consecutive random sizes from 0, covering lo..hi (both directions). Ends early once
+ * there are too many boards. */
+static void walk_sizes(const bool &overflow,
+                       const double lo,
                        const double hi,
                        const double start,
                        FunctionRef<double(int)> size_of,
@@ -250,7 +252,7 @@ static void walk_sizes(const double lo,
   const int max_steps = 4000000;
   /* Forwards from start. */
   double x = start;
-  for (int i = 0, steps = 0; x < hi && steps < max_steps; i++, steps++) {
+  for (int i = 0, steps = 0; x < hi && steps < max_steps && !overflow; i++, steps++) {
     const double s = size_of(i);
     if (x + s > lo) {
       fn(i, x, x + s);
@@ -259,7 +261,7 @@ static void walk_sizes(const double lo,
   }
   /* Backwards. */
   x = start;
-  for (int i = -1, steps = 0; x > lo && steps < max_steps; i--, steps++) {
+  for (int i = -1, steps = 0; x > lo && steps < max_steps && !overflow; i--, steps++) {
     const double s = size_of(i);
     if (x - s < hi) {
       fn(i, x - s, x);
@@ -277,7 +279,7 @@ static void pattern_rows(PatternContext &ctx, const bool stacked)
     return std::max(min_size, random_in_range(p.width, ctx.rand(uint32_t(row), 0x51u, 1)) * scale);
   };
   walk_sizes(
-      ctx.lo.y, ctx.hi.y, 0.0, width_of, [&](const int row, const double y0, const double y1) {
+      ctx.overflow, ctx.lo.y, ctx.hi.y, 0.0, width_of, [&](const int row, const double y0, const double y1) {
         const double length_max = std::max(min_size, p.length.max * scale);
         const double start = stacked ?
                                 0.0 :
@@ -288,7 +290,8 @@ static void pattern_rows(PatternContext &ctx, const bool stacked)
           return std::max(min_size,
                           random_in_range(p.length, ctx.rand(r, uint32_t(col), 2)) * scale);
         };
-        walk_sizes(ctx.lo.x,
+        walk_sizes(ctx.overflow,
+                   ctx.lo.x,
                    ctx.hi.x,
                    start,
                    length_of,

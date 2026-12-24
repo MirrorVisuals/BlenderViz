@@ -134,12 +134,13 @@ def _node_input_mesh(context, mod, node_id):
 def input_points(context, ob, mod, owner=None, node_id=-1):
     """Object space positions of the vertices the modifier maps. For a UVW Projection node, `mod` is its
     settings and `owner` its Geometry Nodes modifier."""
+    material = mod.material_index if mod.use_material else None
     if node_id >= 0:
         mesh = _node_input_mesh(context, owner, node_id)
         if mesh is None:
             return []
         # Nodes have a Selection input instead of Selected Faces Only.
-        return _mapped_points(mesh, False)
+        return _mapped_points(mesh, False, material)
     mods = ob.modifiers[:]
     k = mods.index(mod)
     visible = [m.show_viewport for m in mods]
@@ -153,15 +154,18 @@ def input_points(context, ob, mod, owner=None, node_id=-1):
     finally:
         for m, v in zip(mods, visible):
             m.show_viewport = v
-    return _mapped_points(mesh, mod.use_selection)
+    return _mapped_points(mesh, mod.use_selection, material)
 
 
-def _mapped_points(mesh, use_selection):
-    """Positions of the vertices of the (selected) faces of `mesh`, which is removed afterwards."""
+def _mapped_points(mesh, use_selection, material=None):
+    """Positions of the vertices of the (selected) faces of `mesh`, only those with the material index
+    `material` if given. The mesh is removed afterwards."""
     try:
         faces = mesh.polygons
         if use_selection:
             faces = [f for f in faces if f.select]
+        if material is not None:
+            faces = [f for f in faces if f.material_index == material]
         verts = {v for f in faces for v in f.vertices}
         if not verts:
             verts = range(len(mesh.vertices))
@@ -174,7 +178,15 @@ def fit(context, ob, mod, keep_size, owner=None, node_id=-1):
     points = input_points(context, ob, mod, owner, node_id)
     if not points:
         return False
-    _location, rotation, size = current_gizmo(ob, mod)
+    gizmo = mod.gizmo_object
+    if gizmo is not None:
+        # In the world: in the space of a rotated and stretched object the gizmo would be skewed.
+        points = [ob.matrix_world @ p for p in points]
+        display = max(gizmo.empty_display_size, 1e-6) if gizmo.type == 'EMPTY' else 1.0
+        _location, rotation, scale = gizmo.matrix_world.decompose()
+        size = scale * display * 2.0
+    else:
+        _location, rotation, size = current_gizmo(ob, mod)
     to_local = rotation.to_matrix().transposed()
     local = [to_local @ p for p in points]
     lo = Vector([min(p[i] for p in local) for i in range(3)])
@@ -182,6 +194,9 @@ def fit(context, ob, mod, keep_size, owner=None, node_id=-1):
     center = rotation.to_matrix() @ ((lo + hi) * 0.5)
     if not keep_size:
         size = Vector([max(hi[i] - lo[i], 1e-4) for i in range(3)])
+    if gizmo is not None:
+        gizmo.matrix_world = Matrix.LocRotScale(center, rotation, size * (0.5 / display))
+        return True
     set_gizmo(ob, mod, center, rotation, size)
     return True
 
