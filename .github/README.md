@@ -122,13 +122,15 @@ On a closed mesh, Extrude Manifold now works on the volume:
 
 - **Pushing faces in** cuts away the volume they pass through. Side walls that end up against
   existing faces disappear, at any depth, and pushing through the mesh opens a hole.
-- **Pulling faces out** adds the volume, merging with any part of the mesh it runs into.
+- **Pulling faces out** adds the volume, merging with any closed part of the mesh it runs into.
+- **Hollow meshes** open up when a face is pushed into the empty space inside. Pushing never cuts
+  other, separate parts of the mesh.
+- **Only faces that change are replaced:** materials, UVs, weights, shape keys and marks stay.
 - **Open meshes,** or the **Solid** option turned off (in the operator panel), work exactly as
   Blender's Extrude Manifold always did.
 
-It uses the fast Manifold Boolean solver (with the exact solver as a fallback) on the
-connected part being edited only. With 50,000 faces it takes about 0.15 s; other parts of the
-mesh add almost nothing.
+It uses the fast Manifold Boolean solver on the part being edited only. With 50,000 faces it
+takes about 0.2 s; other parts of the mesh add little.
 
 ### Add Plane tool
 
