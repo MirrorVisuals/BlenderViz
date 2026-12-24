@@ -797,6 +797,11 @@ add_blender_test(
 )
 
 add_blender_test(
+  viz_3ds
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_viz_3ds.py
+)
+
+add_blender_test(
   viz_roundtrip
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_viz_roundtrip.py
 )

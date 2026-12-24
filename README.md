@@ -682,6 +682,26 @@ neither SketchUp nor its SDK is needed.
 - Everything goes in a collection named after the file, under an empty that moves it all.
   The import options are remembered between sessions.
 
+### Import and Export: 3D Studio (.3ds)
+
+File > Import and File > Export > **3D Studio (.3ds)**, or drag a file into the 3D Viewport.
+Built in (`scripts/startup/viz_3ds`), without other libraries.
+
+- **Import** reads meshes with their materials, textures, UVs and smoothing groups, the hierarchy
+  with pivots, dummies (as empties) and instances (sharing one mesh), cameras and lights.
+  Vertices split along UV seams are joined again (Merge Vertices). Textures are looked for next to
+  the file and in its subfolders. Animation is not read: objects take their first pose.
+- **Export** writes what the viewport shows, modifiers and instances included, for all objects or
+  the selected ones. Textures are copied next to the file, never over another file. Sun lights
+  have no place in the format.
+- **Limits of the format:** 65535 triangles per object (larger ones are split), and names of 10
+  characters for objects and 16 for materials. Short Names turns the name limits off.
+  Greek and Cyrillic names are spelled in Latin letters. A file holds at most 4 GB (about 150
+  million triangles); instances are written out in full, so export scattered plants separately.
+- **Units:** the format does not store them, so File Units says what one unit means. Some programs
+  take every file to be in inches: export in Inches for those, or turn off their unit conversion.
+- Test: `tests/python/bl_viz_3ds.py`.
+
 ### Outliner: Sort Collections
 
 With **Sort Alphabetically** on, the collections are sorted by name too, at every level, with
