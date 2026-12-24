@@ -121,3 +121,6 @@ scripts/presets/cycles/night_sky/*.jpg -filter -diff -merge -text
 scripts/presets/cycles/cumulus/*.bin -filter -diff -merge -text
 scripts/startup/viz_scatter_setups/*.png -filter -diff -merge -text
 scripts/startup/viz_dwg_import/_vendor/ezdxf/resources/*.png -filter -diff -merge -text
+
+# Changed by BlenderViz (Curve to Tube profile origin), so it cannot go to Blender's LFS server.
+assets/nodes/geometry_nodes_essentials.blend -filter -diff -merge -text
