@@ -47,9 +47,12 @@ void session_prepare(Mesh &input, Mesh &mesh);
 /**
  * Check that the modifier's topology edits apply to `input` (the mesh as it arrives at the
  * modifier). Editing a level whose edits are paused would replace them, so sessions are refused
- * then. Returns the reason, or an empty string when editing is fine.
+ * then. Returns the reason, or an empty string when editing is fine. `base` is the object's own
+ * mesh, null if it is not known.
  */
-std::string session_check(const EditModeModifierData &emd, const Mesh &input);
+std::string session_check(const EditModeModifierData &emd,
+                          const Mesh &input,
+                          const Mesh *base = nullptr);
 
 /**
  * Record the edits of a session mesh in `emd`. Moves of input vertices replace earlier moves of
@@ -59,23 +62,27 @@ std::string session_check(const EditModeModifierData &emd, const Mesh &input);
  * `operations` is the log of tools used in the session, in the text format of
  * MOD_edit_mode_ops.hh. It is appended to the modifier's operation log, which is kept only if
  * replaying it on `input` gives the topology of `mesh`. Returns an error message, or empty.
+ *
+ * `base` is the object's own mesh, null if it is not known.
  */
 std::string session_commit(EditModeModifierData &emd,
                            const Mesh &input,
                            const Mesh &mesh,
-                           const std::string &operations);
+                           const std::string &operations,
+                           const Mesh *base = nullptr);
 
 /**
  * Apply the edits stored in `emd` to `mesh` (the mesh as it arrives at the level): topology patch
  * (or re-run operations when it is paused), moves, element data and selection. Returns `mesh` or
  * a new mesh; `r_warning` gets a message about paused edits, if any. `r_selection_written` is set
  * when the level's stored selection was written to the mesh (`.select_vert`, `.select_edge`,
- * `.select_poly`).
+ * `.select_poly`). `base` is the object's own mesh, null if it is not known.
  */
 Mesh *apply(const EditModeModifierData &emd,
             Mesh *mesh,
             std::string &r_warning,
-            bool *r_selection_written = nullptr);
+            bool *r_selection_written = nullptr,
+            const Mesh *base = nullptr);
 
 /**
  * Remove stable IDs that are not unique (in any domain), e.g. after a node that copied elements

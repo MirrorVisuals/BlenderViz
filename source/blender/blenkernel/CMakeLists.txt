@@ -276,6 +276,7 @@ set(SRC
   intern/sound_reader_cache.cc
   intern/speaker.cc
   intern/stable_id_mesh.cc
+  intern/stable_id_object.cc
   intern/studiolight.cc
   intern/subdiv.cc
   intern/subdiv_ccg.cc

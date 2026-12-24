@@ -24,6 +24,7 @@
 #include "BLI_map.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_memory_utils.hh"
 #include "BLI_set.hh"
 #include "BLI_sort.hh"
 #include "BLI_string.hh"
@@ -34,6 +35,7 @@
 
 #include "DNA_mesh_types.h"
 #include "DNA_modifier_types.h"
+#include "DNA_object_types.h"
 #include "DNA_screen_types.h"
 
 #include "BKE_attribute.hh"
@@ -41,6 +43,7 @@
 #include "BKE_lib_id.hh"
 #include "BKE_mesh.hh"
 #include "BKE_modifier.hh"
+#include "BKE_object.hh"
 #include "BKE_screen.hh"
 #include "BKE_stable_id_mesh.hh"
 
@@ -294,9 +297,19 @@ void session_prepare(Mesh &input, Mesh &mesh)
  * Edit Mode node made more points): otherwise the edits would land on other elements, so they
  * pause. Returns the reason, or empty.
  */
-static std::string index_ids_changed(const EditModeModifierData &emd, const Mesh &mesh)
+static std::string index_ids_changed(const EditModeModifierData &emd,
+                                     const Mesh &mesh,
+                                     const Mesh *base)
 {
   using namespace bke::stable_id;
+  /* Modifiers such as Subdivision make their IDs from the ones of the object's own mesh: without
+   * any there, they come from its indices as well. */
+  if (base && emd.base_verts_num > 0 && base->verts_num != emd.base_verts_num &&
+      !has_ids(*base, bke::AttrDomain::Point))
+  {
+    return "the object's mesh has " + std::to_string(base->verts_num) + " points instead of " +
+           std::to_string(emd.base_verts_num) + " and no stable IDs to find the edited ones";
+  }
   if (emd.input_verts_num > 0 && mesh.verts_num != emd.input_verts_num &&
       !has_ids(mesh, bke::AttrDomain::Point))
   {
@@ -312,9 +325,51 @@ static std::string index_ids_changed(const EditModeModifierData &emd, const Mesh
   return "";
 }
 
-std::string session_check(const EditModeModifierData &emd, const Mesh &input)
+/**
+ * The edits with other IDs for the new elements whose ID an element of `mesh` has already, or null
+ * if there are none (see #patch_rename_clashes).
+ */
+static EditModeModifierData *data_without_id_clashes(const EditModeModifierData &emd,
+                                                     const Mesh &mesh)
 {
-  if (const std::string reason = index_ids_changed(emd, input); !reason.empty()) {
+  Patch patch;
+  if (emd.patch_ints_num == 0 || !patch_decode(patch_ints(emd), patch_floats(emd), patch)) {
+    return nullptr;
+  }
+  Map<uint64_t, StableID> verts;
+  Map<uint64_t, StableID> faces;
+  if (!patch_rename_clashes(mesh, patch, verts, faces)) {
+    return nullptr;
+  }
+  EditModeModifierData *result = data_copy(emd);
+  result->modifier.persistent_uid = emd.modifier.persistent_uid;
+  store_patch(*result, patch);
+  attrs_rename_ids(
+      MutableSpan<int>(result->attr_ints, result->attr_ints ? result->attr_ints_num : 0),
+      verts,
+      faces);
+  auto rename = [](int *ids, const int64_t num, const Map<uint64_t, StableID> &renamed) {
+    for (int64_t i = 0; ids && i < num; i++) {
+      if (const StableID *id = renamed.lookup_ptr(key_of(int2(ids[2 * i], ids[2 * i + 1])))) {
+        ids[2 * i] = int(id->lo);
+        ids[2 * i + 1] = int(id->hi);
+      }
+    }
+  };
+  rename(result->sel_face_ids, result->sel_faces_num, faces);
+  rename(result->sel_vert_ids, result->sel_verts_num, verts);
+  rename(result->sel_edge_ids, int64_t(result->sel_edges_num) * 2, verts);
+  return result;
+}
+
+std::string session_check(const EditModeModifierData &emd, const Mesh &arriving, const Mesh *base)
+{
+  /* The same mesh that the edits are applied to: without repeated IDs. */
+  Mesh *copy = BKE_mesh_copy_for_eval(arriving);
+  BLI_SCOPED_DEFER([&]() { BKE_id_free(nullptr, copy); });
+  remove_repeated_ids(*copy);
+  const Mesh &input = *copy;
+  if (const std::string reason = index_ids_changed(emd, input, base); !reason.empty()) {
     return "This level's edits are paused (" + reason +
            "). Restore what changed below, or reset the edits, to edit it";
   }
@@ -329,7 +384,15 @@ std::string session_check(const EditModeModifierData &emd, const Mesh &input)
     return "";
   }
   std::string reason;
-  Mesh *result = patch_apply(input, patch, reason);
+  bool id_clash = false;
+  Mesh *result = patch_apply(input, patch, reason, &id_clash);
+  if (result == nullptr && id_clash) {
+    if (EditModeModifierData *renamed = data_without_id_clashes(emd, input)) {
+      const std::string message = session_check(*renamed, input, base);
+      data_free(renamed);
+      return message;
+    }
+  }
   if (result == nullptr) {
     return "This level's topology edits are paused (" + reason +
            "). Restore the modifiers below (e.g. the Subdivision level) to edit this level";
@@ -341,8 +404,20 @@ std::string session_check(const EditModeModifierData &emd, const Mesh &input)
 std::string session_commit(EditModeModifierData &emd,
                            const Mesh &input,
                            const Mesh &mesh,
-                           const std::string &operations)
+                           const std::string &operations,
+                           const Mesh *base)
 {
+  if (EditModeModifierData *renamed = data_without_id_clashes(emd, input)) {
+    /* The session was made with these IDs. */
+    std::string error = session_commit(*renamed, input, mesh, operations, base);
+    if (error.empty()) {
+      std::swap(emd, *renamed);
+      std::swap(emd.modifier, renamed->modifier);
+    }
+    data_free(renamed);
+    return error;
+  }
+
   Patch old_patch;
   patch_decode(patch_ints(emd), patch_floats(emd), old_patch);
 
@@ -351,22 +426,42 @@ std::string session_commit(EditModeModifierData &emd,
   Vector<StableID> input_vert_ids;
   Array<StableID> edited_face_ids;
   Array<StableID> edited_vert_ids;
-  const std::string error = patch_compute(
-      input, mesh, old_patch, patch, kept_moves, input_vert_ids, edited_face_ids, edited_vert_ids);
+  const std::string error = patch_compute(input,
+                                          mesh,
+                                          old_patch,
+                                          uint32_t(emd.modifier.persistent_uid),
+                                          patch,
+                                          kept_moves,
+                                          input_vert_ids,
+                                          edited_face_ids,
+                                          edited_vert_ids);
   if (!error.empty()) {
     return error;
   }
   emd.input_verts_num = input.verts_num;
   emd.input_faces_num = input.faces_num;
+  if (base) {
+    bke::stable_id::level_store_base(emd, *base);
+  }
 
   /* Element data (bevel weights, creases, sharp edges, seams, materials, flat shading). */
   {
     Vector<int> ints;
     Vector<float> floats;
+    Map<uint64_t, StableID> vert_sources;
+    for (const int i : patch.new_vert_ids.index_range()) {
+      vert_sources.add(patch.new_vert_ids[i].as_u64(), patch.new_vert_anchors[i]);
+    }
+    Map<uint64_t, StableID> face_sources;
+    for (const int i : patch.new_face_ids.index_range()) {
+      face_sources.add(patch.new_face_ids[i].as_u64(), patch.new_face_sources[i]);
+    }
     attrs_compute(input,
                   mesh,
                   edited_vert_ids,
                   edited_face_ids,
+                  vert_sources,
+                  face_sources,
                   attr_ints(emd),
                   attr_floats(emd),
                   ints,
@@ -650,7 +745,8 @@ namespace edit_mode {
 Mesh *apply(const EditModeModifierData &emd_ref,
             Mesh *mesh,
             std::string &warning,
-            bool *r_selection_written)
+            bool *r_selection_written,
+            const Mesh *base)
 {
   using namespace bke::stable_id;
   const EditModeModifierData *emd = &emd_ref;
@@ -662,7 +758,7 @@ Mesh *apply(const EditModeModifierData &emd_ref,
    * apart, so they are dropped and elements are found by index. */
   remove_repeated_ids(*mesh);
 
-  if (const std::string reason = index_ids_changed(*emd, *mesh); !reason.empty()) {
+  if (const std::string reason = index_ids_changed(*emd, *mesh, base); !reason.empty()) {
     warning = "Edits paused: " + reason;
     return mesh;
   }
@@ -679,8 +775,16 @@ Mesh *apply(const EditModeModifierData &emd_ref,
     }
     else if (!patch.is_empty()) {
       std::string reason;
-      if (Mesh *patched = edit_mode::patch_apply(*mesh, patch, reason)) {
+      bool id_clash = false;
+      if (Mesh *patched = edit_mode::patch_apply(*mesh, patch, reason, &id_clash)) {
         result = patched;
+      }
+      else if (EditModeModifierData *renamed = id_clash ? data_without_id_clashes(*emd, *mesh) :
+                                                          nullptr)
+      {
+        Mesh *renamed_result = apply(*renamed, mesh, warning, r_selection_written, base);
+        data_free(renamed);
+        return renamed_result;
       }
       else {
         /* The mesh below changed: re-run the logged operations on what covers their elements. */
@@ -780,7 +884,9 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
 {
   const EditModeModifierData *emd = reinterpret_cast<const EditModeModifierData *>(md);
   std::string warning;
-  Mesh *result = edit_mode::apply(*emd, mesh, warning);
+  const Mesh *base = ctx->object->type == OB_MESH ? BKE_object_get_pre_modified_mesh(ctx->object) :
+                                                    nullptr;
+  Mesh *result = edit_mode::apply(*emd, mesh, warning, nullptr, base);
   if (!warning.empty()) {
     BKE_modifier_set_warning(ctx->object, md, "%s", warning.c_str());
   }

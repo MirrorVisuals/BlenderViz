@@ -73,6 +73,7 @@
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
 #include "BKE_softbody.h"
+#include "BKE_stable_id_mesh.hh"
 #include "BKE_volume.hh"
 
 #include "BLT_translation.hh"
@@ -799,6 +800,8 @@ static Mesh *create_applied_mesh_for_modifier(Depsgraph *depsgraph,
 
   Mesh *mesh_temp = reinterpret_cast<Mesh *>(
       BKE_id_copy_ex(nullptr, &mesh->id, nullptr, LIB_ID_COPY_LOCALIZE));
+  /* The same IDs as when the object is evaluated. */
+  bke::stable_id::make_base_ids_unique_for_levels(*ob_eval, *mesh_temp);
   MutableSpan<float3> deformedVerts = mesh_temp->vert_positions_for_write();
 
   if (use_virtual_modifiers) {
@@ -1099,7 +1102,9 @@ static bool modifier_apply_obdata(ReportList *reports,
 
       Main *bmain = DEG_get_bmain(depsgraph);
       BKE_object_material_from_eval_data(bmain, ob, &mesh_applied->id);
+      const int old_verts_num = mesh->verts_num;
       BKE_mesh_nomain_to_mesh(mesh_applied, mesh, ob);
+      bke::stable_id::object_base_replaced(*ob, old_verts_num);
 
       /* Anonymous attributes shouldn't be available on the applied geometry. */
       mesh->attributes_for_write().remove_anonymous();

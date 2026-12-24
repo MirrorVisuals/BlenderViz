@@ -40,6 +40,7 @@
 #include "DNA_screen_types.h"
 
 #include "BKE_attribute.hh"
+#include "BKE_lib_id.hh"
 #include "BKE_mesh.hh"
 #include "BKE_modifier.hh"
 #include "BKE_stable_id_mesh.hh"
@@ -56,6 +57,7 @@
 
 #include "MEM_guardedalloc.h"
 
+#include "MOD_edit_mode.hh"
 #include "MOD_modifiertypes.hh"
 #include "MOD_ui_common.hh"
 #include "MOD_unwrap.hh"
@@ -177,7 +179,7 @@ static std::string uv_map_name(const UnwrapModifierData &umd, const Mesh &mesh)
   return mesh.active_or_default_uv_map_name();
 }
 
-int session_commit(UnwrapModifierData &umd, const Mesh &mesh)
+int session_commit(UnwrapModifierData &umd, const Mesh &mesh, const Mesh *base)
 {
   using namespace bke::stable_id;
   const std::string name = uv_map_name(umd, mesh);
@@ -225,6 +227,10 @@ int session_commit(UnwrapModifierData &umd, const Mesh &mesh)
     }
     count++;
   }
+  /* UVs stored with repeated IDs by an earlier version: the session had them as well. */
+  const bool drop_repeated = umd.faces_num == 0 || (umd.flag & MOD_UNWRAP_DROP_REPEATED_IDS);
+  umd.flag = (drop_repeated ? MOD_UNWRAP_DROP_REPEATED_IDS : 0) |
+             (base && !ids_need_repair(*base) ? MOD_UNWRAP_BASE_IDS_UNIQUE : 0);
   clear(umd);
   umd.face_ints = dup_array(ints.data(), ints.size());
   umd.face_floats = dup_array(floats.data(), floats.size());
@@ -704,6 +710,9 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   UnwrapModifierData *umd = reinterpret_cast<UnwrapModifierData *>(md);
 
   /* IDs on the result, so a UV session can store by them. */
+  if (umd->faces_num == 0 || (umd->flag & MOD_UNWRAP_DROP_REPEATED_IDS)) {
+    edit_mode::remove_repeated_ids(*mesh);
+  }
   ensure_root_ids(*mesh);
   bke::MutableAttributeAccessor attributes = mesh->attributes_for_write();
   attributes.remove(unwrap::ATTR_NEW_FACE);

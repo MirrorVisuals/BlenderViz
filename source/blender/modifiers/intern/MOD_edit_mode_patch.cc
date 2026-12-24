@@ -263,8 +263,81 @@ static Map<uint64_t, int> find_indices(const Span<StableID> ids, const Span<Span
   return found;
 }
 
-Mesh *patch_apply(const Mesh &input, const Patch &patch, std::string &r_reason)
+/** Find other IDs for the `new_ids` that are in `in_ids`. The ones in `removed` are not taken (a
+ * new face has the ID of the face it replaces). */
+static void rename_clashes(const Span<StableID> in_ids,
+                           const Span<StableID> removed,
+                           const Span<StableID> new_ids,
+                           Map<uint64_t, StableID> &r_renamed)
 {
+  Set<uint64_t> free;
+  for (const StableID id : removed) {
+    free.add(key_of(id));
+  }
+  Set<uint64_t> used;
+  Vector<StableID> clashing;
+  const Map<uint64_t, int> found = find_indices(in_ids, {new_ids});
+  for (const StableID id : new_ids) {
+    used.add(key_of(id));
+    if (found.lookup_default(key_of(id), -1) != -1 && !free.contains(key_of(id))) {
+      clashing.append(id);
+    }
+  }
+  for (uint32_t attempt = 1; !clashing.is_empty() && attempt < 1000; attempt++) {
+    Vector<StableID> candidates;
+    for (const StableID id : clashing) {
+      candidates.append(derive(Derivation::Generated, id, 0xC1A5, attempt));
+    }
+    const Map<uint64_t, int> taken = find_indices(in_ids, {candidates.as_span()});
+    Vector<StableID> remaining;
+    for (const int i : clashing.index_range()) {
+      if (taken.lookup_default(key_of(candidates[i]), -1) == -1 && used.add(key_of(candidates[i])))
+      {
+        r_renamed.add(key_of(clashing[i]), candidates[i]);
+      }
+      else {
+        remaining.append(clashing[i]);
+      }
+    }
+    clashing = std::move(remaining);
+  }
+}
+
+bool patch_rename_clashes(const Mesh &input,
+                          Patch &patch,
+                          Map<uint64_t, StableID> &r_verts,
+                          Map<uint64_t, StableID> &r_faces)
+{
+  if (patch.new_vert_ids.is_empty() && patch.new_face_ids.is_empty()) {
+    return false;
+  }
+  rename_clashes(
+      read_or_make_root_ids(input, bke::AttrDomain::Point), {}, patch.new_vert_ids, r_verts);
+  rename_clashes(read_or_make_root_ids(input, bke::AttrDomain::Face),
+                 patch.removed_faces,
+                 patch.new_face_ids,
+                 r_faces);
+  if (r_verts.is_empty() && r_faces.is_empty()) {
+    return false;
+  }
+  auto rename = [](MutableSpan<StableID> ids, const Map<uint64_t, StableID> &renamed) {
+    for (StableID &id : ids) {
+      id = renamed.lookup_default(key_of(id), id);
+    }
+  };
+  /* Anchors, sources and removed elements are elements of the input: they keep their IDs. */
+  rename(patch.new_vert_ids, r_verts);
+  rename(patch.new_face_corner_verts, r_verts);
+  rename(patch.new_edges, r_verts);
+  rename(patch.new_face_ids, r_faces);
+  return true;
+}
+
+Mesh *patch_apply(const Mesh &input, const Patch &patch, std::string &r_reason, bool *r_id_clash)
+{
+  if (r_id_clash) {
+    *r_id_clash = false;
+  }
   const Array<StableID> in_vert_ids = read_or_make_root_ids(input, bke::AttrDomain::Point);
   const Array<StableID> in_edge_ids = read_or_make_root_ids(input, bke::AttrDomain::Edge);
   const Array<StableID> in_face_ids = read_or_make_root_ids(input, bke::AttrDomain::Face);
@@ -333,6 +406,9 @@ Mesh *patch_apply(const Mesh &input, const Patch &patch, std::string &r_reason)
     }
     const uint64_t key = key_of(in_vert_ids[i]);
     if (!new_vert_keys.is_empty() && new_vert_keys.contains(key)) {
+      if (r_id_clash) {
+        *r_id_clash = true;
+      }
       r_reason = "the patch has a vertex ID that is already used";
       return nullptr;
     }
@@ -347,8 +423,12 @@ Mesh *patch_apply(const Mesh &input, const Patch &patch, std::string &r_reason)
   }
   const int kept_verts_num = int(vert_src.size());
   for (const int i : patch.new_vert_ids.index_range()) {
-    const int anchor = in_vert_of.lookup_default(key_of(patch.new_vert_anchors[i]), -1);
-    if (anchor == -1) {
+    /* Without an anchor (the mesh below was empty) the offset is the position. */
+    const bool anchored = patch.new_vert_anchors[i].is_valid();
+    const int anchor = anchored ?
+                           in_vert_of.lookup_default(key_of(patch.new_vert_anchors[i]), -1) :
+                           -1;
+    if (anchored && anchor == -1) {
       return missing("anchor vertices");
     }
     if (int *index = result_vert_of.lookup_ptr(key_of(patch.new_vert_ids[i]))) {
@@ -357,7 +437,8 @@ Mesh *patch_apply(const Mesh &input, const Patch &patch, std::string &r_reason)
     vert_src.append(anchor);
     vert_ids.append(patch.new_vert_ids[i]);
     vert_parents.append(patch.new_vert_anchors[i]);
-    positions.append(in_positions[anchor] + patch.new_vert_offsets[i]);
+    positions.append(anchored ? in_positions[anchor] + patch.new_vert_offsets[i] :
+                                patch.new_vert_offsets[i]);
   }
 
   /* Result faces: kept input faces in order, then new faces. */
@@ -396,6 +477,9 @@ Mesh *patch_apply(const Mesh &input, const Patch &patch, std::string &r_reason)
   if (!used_face_ids.is_empty()) {
     for (const StableID id : face_ids) {
       if (used_face_ids.contains(key_of(id))) {
+        if (r_id_clash) {
+          *r_id_clash = true;
+        }
         r_reason = "the patch has a face ID that is already used";
         return nullptr;
       }
@@ -576,6 +660,7 @@ class HintedIndex {
 std::string patch_compute(const Mesh &input,
                           const Mesh &edited,
                           const Patch &old_patch,
+                          const uint32_t id_salt,
                           Patch &r_patch,
                           Vector<KeptMove> &r_moves,
                           Vector<StableID> &r_input_vert_ids,
@@ -652,7 +737,7 @@ std::string patch_compute(const Mesh &input,
       continue;
     }
     if (const StableID *old_anchor = old_anchor_of.lookup_ptr(key)) {
-      if (in_vert_of.find(*old_anchor, -1) != -1) {
+      if (!old_anchor->is_valid() || in_vert_of.find(*old_anchor, -1) != -1) {
         anchors[i] = *old_anchor;
         if (used_new.add(key)) {
           kind[i] = Kind::New;
@@ -667,13 +752,16 @@ std::string patch_compute(const Mesh &input,
     if (in != -1) {
       anchors[i] = id;
     }
+    else if (input.verts_num == 0) {
+      anchors[i] = StableID{};
+    }
     else {
       const int nearest = nearest_input_vert(positions[i]);
       if (nearest == -1) {
         if (tree) {
           kdtree_free(tree);
         }
-        return "Could not anchor new vertices: the mesh below has no vertices";
+        return "Some new vertices have no valid position (not a number)";
       }
       anchors[i] = in_vert_ids[nearest];
     }
@@ -682,13 +770,14 @@ std::string patch_compute(const Mesh &input,
     kdtree_free(tree);
   }
   uint32_t counter = 0;
+  const uint64_t salt = uint64_t(id_salt) << 32;
   for (const int i : IndexRange(verts_num)) {
     if (kind[i] != Kind::NewNeedsId) {
       continue;
     }
     StableID id;
     do {
-      id = derive(Derivation::Generated, anchors[i], 0xED17, ++counter);
+      id = derive(Derivation::Generated, anchors[i], salt | 0xED17, ++counter);
     } while (in_vert_of.find(id, -1) != -1 || !used_new.add(key_of(id)));
     result_ids[i] = id;
     kind[i] = Kind::New;
@@ -701,10 +790,11 @@ std::string patch_compute(const Mesh &input,
       r_moves.append({result_ids[i], positions[i] - in_positions[input_of[i]]});
     }
     else {
-      const int anchor = in_vert_of.find(anchors[i], -1);
+      const int anchor = anchors[i].is_valid() ? in_vert_of.find(anchors[i], -1) : -1;
       r_patch.new_vert_ids.append(result_ids[i]);
       r_patch.new_vert_anchors.append(anchors[i]);
-      r_patch.new_vert_offsets.append(positions[i] - in_positions[anchor]);
+      r_patch.new_vert_offsets.append(anchor == -1 ? positions[i] :
+                                                     positions[i] - in_positions[anchor]);
     }
   }
   for (const int j : in_vert_ids.index_range()) {
@@ -803,7 +893,7 @@ std::string patch_compute(const Mesh &input,
       do {
         const StableID base = source.is_valid() ? source :
                                                   result_ids[corner_verts[faces[f].first()]];
-        id = derive(Derivation::Generated, base, 0xFACE, ++counter);
+        id = derive(Derivation::Generated, base, salt | 0xFACE, ++counter);
       } while (in_face_of.find(id, -1) != -1 || !taken_new.add(key_of(id)));
     }
     r_patch.new_face_sizes.append(int(faces[f].size()));

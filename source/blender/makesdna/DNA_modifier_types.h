@@ -2252,7 +2252,11 @@ struct EditModeModifierData {
    */
   int input_verts_num = 0;
   int input_faces_num = 0;
-  char _pad[4] = {};
+  /**
+   * Number of points of the object's own mesh when the level was last edited, if that mesh had no
+   * stable IDs (else zero): when it changes, the IDs made from its indices no longer match.
+   */
+  int base_verts_num = 0;
 };
 
 enum EditModeModifierFlag {
@@ -2260,6 +2264,9 @@ enum EditModeModifierFlag {
   MOD_EDITMODE_HAS_SELECTION = (1 << 0),
   /** The stored selection includes vertices and edges (not only faces). */
   MOD_EDITMODE_SELECTION_ELEMENTS = (1 << 1),
+  /** The object's own mesh had no repeated IDs when the level was edited: elements copied in it
+   * later get IDs of their own. Without it (older edits) repeated IDs are dropped. */
+  MOD_EDITMODE_BASE_IDS_UNIQUE = (1 << 2),
 };
 
 /** UVW Projection modifier: projections as in other DCCs. */
@@ -2347,7 +2354,17 @@ struct UnwrapModifierData {
   /** #UnwrapModifierNewFaces. */
   int new_faces = 0;
   char uvmap_name[/*MAX_CUSTOMDATA_LAYER_NAME*/ 68] = "";
-  char _pad[4] = {};
+  /** #UnwrapModifierFlag. */
+  int flag = 0;
+};
+
+/** How the faces of the stored UVs are found. Not set for UVs stored by earlier versions, which
+ * keep the behavior they were made with. */
+enum UnwrapModifierFlag {
+  /** The object's own mesh had no repeated IDs: as #MOD_EDITMODE_BASE_IDS_UNIQUE. */
+  MOD_UNWRAP_BASE_IDS_UNIQUE = (1 << 0),
+  /** Repeated IDs of the arriving mesh (e.g. from Bevel) are dropped: found by index then. */
+  MOD_UNWRAP_DROP_REPEATED_IDS = (1 << 1),
 };
 
 /** Floor Generator modifier: boards or tiles in a pattern. */

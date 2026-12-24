@@ -48,6 +48,9 @@ KEY_MESH = "_edit_mode_mesh"
 KEY_INPUT = "_edit_mode_input"
 KEY_MODIFIER = "_edit_mode_modifier"
 KEY_HIDDEN = "_edit_mode_hidden"
+# The same modifiers by their persistent UID: names can change while editing.
+KEY_MODIFIER_UID = "_edit_mode_modifier_uid"
+KEY_HIDDEN_UIDS = "_edit_mode_hidden_uids"
 # Nested node ID of the Edit Mode node being edited (sessions on a node, see below).
 KEY_NODE = "_edit_mode_node"
 # Number of material slots of the session mesh when the session started.
@@ -198,7 +201,7 @@ def _edit_mode_depsgraph_update(_scene, depsgraph):
         return
     if KEY_NODE in ob:
         _node_session_selection_update(ob, depsgraph)
-    cap = _capture.get(ob.name)
+    cap = _capture.get(ob.session_uid)
     if cap is None or not cap["enabled"]:
         return
     for op in bpy.context.window_manager.operators:
@@ -237,12 +240,12 @@ def _node_session_selection_update(ob, depsgraph):
 def _start_capture(ob):
     cap = {"seen": {op.as_pointer() for op in bpy.context.window_manager.operators},
            "by_ptr": {}, "entries": [], "faces": [], "edges": [], "enabled": True}
-    _capture[ob.name] = cap
+    _capture[ob.session_uid] = cap
     _snapshot(ob, cap)
 
 
 def _capture_text(ob):
-    cap = _capture.pop(ob.name, None)
+    cap = _capture.pop(ob.session_uid, None)
     if not cap or not cap["enabled"]:
         return ""
     lines = []
@@ -283,6 +286,38 @@ def in_session(ob):
     return ob is not None and KEY_MESH in ob
 
 
+def modifier_from_uid(ob, uid):
+    return next((mod for mod in ob.modifiers if mod.persistent_uid == uid), None)
+
+
+def session_modifier(ob, key_uid=KEY_MODIFIER_UID, key_name=KEY_MODIFIER):
+    """The modifier being edited, or None if it was removed."""
+    if key_uid in ob:
+        return modifier_from_uid(ob, ob[key_uid])
+    return ob.modifiers.get(ob[key_name])  # Saved by an earlier version while editing.
+
+
+def show_hidden_modifiers(ob, key_uids=KEY_HIDDEN_UIDS, key_names=KEY_HIDDEN):
+    """Show the modifiers again that the session has hidden."""
+    if key_uids in ob:
+        mods = [modifier_from_uid(ob, uid) for uid in ob[key_uids]]
+    else:
+        mods = [ob.modifiers.get(name) for name in ob[key_names]]
+    for mod in mods:
+        if mod is not None:
+            mod.show_viewport = True
+
+
+def locked_reason(ob, mod):
+    """Why the edits stored in `mod` cannot be changed here (they would be lost), or None."""
+    if ob.library is not None:
+        return rpt_("This object is linked from another file: make it local to edit it")
+    if ob.override_library is not None and mod.is_override_data:
+        return rpt_("The edits of this level come from the linked file and cannot be changed in a library "
+                    "override: make the object local, or add a new modifier for your own edits")
+    return None
+
+
 def pick_level(ob):
     mods = ob.modifiers
     active = mods.active
@@ -313,13 +348,19 @@ def enter_edit_mode_only(context, ob):
         o.select_set(False)
     ob.select_set(True)
     context.view_layer.objects.active = ob
-    bpy.ops.object.mode_set(mode='EDIT')
-    for o in others:
-        o.select_set(True)
+    try:
+        bpy.ops.object.mode_set(mode='EDIT')
+    finally:
+        for o in others:
+            o.select_set(True)
 
 
 def start_session(context, ob, level):
     """Returns an error message if the level cannot be edited, else None."""
+    if reason := locked_reason(ob, level):
+        return reason
+    # The level finds its elements by ID: also after the mesh of the object is edited.
+    ob.stable_ids_ensure()
     mods = ob.modifiers[:]
     k = mods.index(level)
     visible = {mod.name: mod.show_viewport for mod in mods}
@@ -329,7 +370,7 @@ def start_session(context, ob, level):
         mod.show_viewport = False
     input_mesh = evaluated_copy(context, ob)
     try:
-        level.session_check(input=input_mesh)
+        level.session_check(input=input_mesh, base=ob.data)
     except RuntimeError as ex:
         bpy.data.meshes.remove(input_mesh)
         for mod in mods:
@@ -353,12 +394,18 @@ def start_session(context, ob, level):
     ob[KEY_MESH] = original
     ob[KEY_INPUT] = input_mesh
     ob[KEY_MODIFIER] = level.name
+    ob[KEY_MODIFIER_UID] = level.persistent_uid
     ob[KEY_HIDDEN] = [mod.name for mod in mods[:k + 1] if visible[mod.name]]
+    ob[KEY_HIDDEN_UIDS] = [mod.persistent_uid for mod in mods[:k + 1] if visible[mod.name]]
     ob[KEY_SLOTS] = len(session_mesh.materials)
     ob.data = session_mesh
     ob.modifiers.active = level
 
-    enter_edit_mode_only(context, ob)
+    try:
+        enter_edit_mode_only(context, ob)
+    except RuntimeError as ex:
+        end_session(ob)
+        return str(ex).strip()
     _start_capture(ob)
     return None
 
@@ -387,6 +434,9 @@ def node_tab_target(ob):
 
 def start_node_session(context, ob, mod, node_id):
     """Edit the result of an Edit Mode node. Returns an error message, or None."""
+    if reason := locked_reason(ob, mod):
+        return reason
+    ob.stable_ids_ensure()
     mods = ob.modifiers[:]
     k = mods.index(mod)
 
@@ -399,7 +449,7 @@ def start_node_session(context, ob, mod, node_id):
     except RuntimeError as ex:
         return str(ex).strip()
     try:
-        mod.edit_mode_session_check(id=node_id, input=input_mesh)
+        mod.edit_mode_session_check(id=node_id, input=input_mesh, base=ob.data)
     except RuntimeError as ex:
         bpy.data.meshes.remove(input_mesh)
         bpy.data.meshes.remove(session_mesh)
@@ -415,21 +465,27 @@ def start_node_session(context, ob, mod, node_id):
 
     # The modifiers below are in the node's input already. The Geometry Nodes modifier stays: the
     # node outputs the edited mesh, so the nodes after it run on it.
-    hidden = [m.name for m in mods[:k] if m.show_viewport]
+    hidden = [m for m in mods[:k] if m.show_viewport]
     for m in mods[:k]:
         m.show_viewport = False
 
     ob[KEY_MESH] = original
     ob[KEY_INPUT] = input_mesh
     ob[KEY_MODIFIER] = mod.name
-    ob[KEY_HIDDEN] = hidden
+    ob[KEY_MODIFIER_UID] = mod.persistent_uid
+    ob[KEY_HIDDEN] = [m.name for m in hidden]
+    ob[KEY_HIDDEN_UIDS] = [m.persistent_uid for m in hidden]
     ob[KEY_SLOTS] = len(session_mesh.materials)
     ob[KEY_NODE] = node_id
     ob.data = session_mesh
     mod.edit_mode_session_set(id=node_id)
     ob.modifiers.active = mod
 
-    enter_edit_mode_only(context, ob)
+    try:
+        enter_edit_mode_only(context, ob)
+    except RuntimeError as ex:
+        end_session(ob)
+        return str(ex).strip()
     _start_capture(ob)
     return None
 
@@ -439,16 +495,14 @@ def end_session(ob):
     session_mesh = ob.data
     input_mesh = ob.get(KEY_INPUT)
     if KEY_NODE in ob:
-        mod = ob.modifiers.get(ob[KEY_MODIFIER])
+        mod = session_modifier(ob)
         if mod is not None and mod.type == 'NODES':
             mod.edit_mode_session_set(id=-1)
     ob.data = ob[KEY_MESH]
-    for name in ob[KEY_HIDDEN]:
-        mod = ob.modifiers.get(name)
-        if mod is not None:
-            mod.show_viewport = True
-    _capture.pop(ob.name, None)
-    for key in (KEY_MESH, KEY_INPUT, KEY_MODIFIER, KEY_HIDDEN, KEY_NODE, KEY_SLOTS):
+    show_hidden_modifiers(ob)
+    _capture.pop(ob.session_uid, None)
+    for key in (KEY_MESH, KEY_INPUT, KEY_MODIFIER, KEY_MODIFIER_UID, KEY_HIDDEN, KEY_HIDDEN_UIDS, KEY_NODE,
+                KEY_SLOTS):
         if key in ob:
             del ob[key]
     for mesh in (session_mesh, input_mesh):
@@ -520,14 +574,15 @@ def commit_session(context, ob, report=None):
     if report is not None and _uvs_changed(ob):
         report({'WARNING'}, rpt_("UV changes in an Edit Mode level are not kept: use an Unwrap modifier above it"))
     _keep_material_slots(ob)
-    level = ob.modifiers.get(ob[KEY_MODIFIER])
+    level = session_modifier(ob)
     if KEY_NODE in ob:
         if level is None or level.type != 'NODES':
             end_session(ob)
             return None  # The modifier was removed while editing: nothing to record into.
         try:
             level.edit_mode_session_commit(
-                id=ob[KEY_NODE], input=ob[KEY_INPUT], mesh=ob.data, operations=_capture_text(ob))
+                id=ob[KEY_NODE], input=ob[KEY_INPUT], mesh=ob.data, operations=_capture_text(ob),
+                base=ob[KEY_MESH])
         except RuntimeError as ex:
             return str(ex).strip()
         end_session(ob)
@@ -536,7 +591,8 @@ def commit_session(context, ob, report=None):
         end_session(ob)
         return None  # The level was removed while editing: nothing to record into.
     try:
-        level.session_commit(input=ob[KEY_INPUT], mesh=ob.data, operations=_capture_text(ob))
+        level.session_commit(
+            input=ob[KEY_INPUT], mesh=ob.data, operations=_capture_text(ob), base=ob[KEY_MESH])
     except RuntimeError as ex:
         return str(ex).strip()
     end_session(ob)
@@ -617,6 +673,9 @@ class OBJECT_OT_edit_mode_tab(Operator):
         # Tab on an Unwrap edits its UVs.
         if (active is not None and active.type == 'UNWRAP' and not in_session(ob) and
                 context.mode == 'OBJECT' and ob.type == 'MESH'):
+            if reason := locked_reason(ob, active):
+                self.report({'ERROR'}, reason)
+                return {'CANCELLED'}
             unwrap.start_session(context, ob, active)
             return {'FINISHED'}
 
@@ -624,7 +683,7 @@ class OBJECT_OT_edit_mode_tab(Operator):
             # Clicking another Edit Mode in the stack while editing, then Tab, switches levels.
             active = ob.modifiers.active
             switch_to = None
-            if active is not None and active.type == 'EDIT_MODE' and active.name != ob[KEY_MODIFIER]:
+            if active is not None and active.type == 'EDIT_MODE' and active != session_modifier(ob):
                 switch_to = active.name
             error = commit_session(context, ob, self.report)
             if error:
@@ -640,7 +699,7 @@ class OBJECT_OT_edit_mode_tab(Operator):
 
         # Everything that is not a mesh in Object Mode behaves as before. Outside the 3D Viewport
         # Tab had no meaning, so leave it alone there.
-        if ob is None or ob.type != 'MESH' or context.mode != 'OBJECT' or ob.data.library:
+        if ob is None or ob.type != 'MESH' or context.mode != 'OBJECT':
             if not in_viewport:
                 return {'PASS_THROUGH'}
             return classic_toggle()
@@ -661,7 +720,9 @@ class OBJECT_OT_edit_mode_tab(Operator):
 
         level = pick_level(ob)
         if level is None:
-            if not AUTO_ADD:
+            if not AUTO_ADD or ob.library or ob.data.library:
+                if ob.data.library and not in_viewport:
+                    return {'PASS_THROUGH'}
                 return classic_toggle()
             level = ob.modifiers.new("Edit Mode", 'EDIT_MODE')
         error = start_session(context, ob, level)
@@ -705,7 +766,7 @@ class OBJECT_OT_edit_mode_level_edit(Operator):
         if mod is None or mod.type != 'EDIT_MODE':
             return {'CANCELLED'}
         if in_session(ob):
-            if ob[KEY_MODIFIER] == mod.name:
+            if session_modifier(ob) == mod:
                 return {'CANCELLED'}  # Already editing this level.
             error = commit_session(context, ob, self.report)
             if error:
@@ -740,7 +801,7 @@ class OBJECT_OT_edit_mode_node_edit(Operator):
         if mod is None or mod.type != 'NODES':
             return {'CANCELLED'}
         if in_session(ob):
-            if ob.get(KEY_NODE) == self.node_id and ob[KEY_MODIFIER] == mod.name:
+            if ob.get(KEY_NODE) == self.node_id and session_modifier(ob) == mod:
                 return {'CANCELLED'}  # Already editing this node.
             error = commit_session(context, ob, self.report)
             if error:
@@ -772,8 +833,11 @@ class OBJECT_OT_edit_mode_node_reset(Operator):
         mod = ob.modifiers.get(self.modifier) if ob is not None else None
         if mod is None or mod.type != 'NODES':
             return {'CANCELLED'}
-        if in_session(ob) and ob.get(KEY_NODE) == self.node_id and ob[KEY_MODIFIER] == mod.name:
+        if in_session(ob) and ob.get(KEY_NODE) == self.node_id and session_modifier(ob) == mod:
             self.report({'ERROR'}, rpt_("Leave the Edit Mode session (Tab) before resetting this node"))
+            return {'CANCELLED'}
+        if reason := locked_reason(ob, mod):
+            self.report({'ERROR'}, reason)
             return {'CANCELLED'}
         mod.edit_mode_reset(id=self.node_id)
         return {'FINISHED'}
@@ -814,6 +878,10 @@ class OBJECT_OT_edit_mode_collapse_to(Operator):
             self.report({'ERROR'}, rpt_("Modifier not found"))
             return {'CANCELLED'}
         k = mods.index(level)
+        for m in mods[:k + 1]:
+            if reason := locked_reason(ob, m):
+                self.report({'ERROR'}, reason)
+                return {'CANCELLED'}
         disabled = [m.name for m in mods[:k + 1] if not m.show_viewport]
 
         # Evaluate up to and including the modifier, as shown in the viewport.
@@ -834,6 +902,7 @@ class OBJECT_OT_edit_mode_collapse_to(Operator):
         ob.data = collapsed
         for m in mods[:k + 1]:
             ob.modifiers.remove(m)
+        ob.stable_ids_mesh_replaced(len(original.vertices))
         name = original.name
         if original.users == 0:
             bpy.data.meshes.remove(original)

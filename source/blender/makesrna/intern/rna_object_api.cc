@@ -68,6 +68,7 @@ static const EnumPropertyItem space_items[] = {
 #  include "BKE_object.hh"
 #  include "BKE_object_types.hh"
 #  include "BKE_report.hh"
+#  include "BKE_stable_id_mesh.hh"
 #  include "BKE_vfont.hh"
 
 #  include "ED_object.hh"
@@ -755,6 +756,16 @@ static bool rna_Object_is_modified(Object *ob, Scene *scene, int settings)
   return BKE_object_is_modified(scene, ob) & settings;
 }
 
+static bool rna_Object_stable_ids_ensure(Object *ob, Main *bmain)
+{
+  return bke::stable_id::object_prepare_base_ids(*bmain, *ob);
+}
+
+static void rna_Object_stable_ids_mesh_replaced(Object *ob, const int old_vertices_num)
+{
+  bke::stable_id::object_base_replaced(*ob, old_vertices_num);
+}
+
 static bool rna_Object_is_deform_modified(Object *ob, Scene *scene, int settings)
 {
   return BKE_object_is_deform_modified(scene, ob) & settings;
@@ -1320,6 +1331,31 @@ void RNA_api_object(StructRNA *srna)
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
   parm = RNA_def_boolean(func, "result", false, "", "Whether the object is modified");
   RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "stable_ids_ensure", "rna_Object_stable_ids_ensure");
+  RNA_def_function_flag(func, FUNC_USE_MAIN);
+  RNA_def_function_ui_description(
+      func,
+      "Store unique stable IDs in the object's mesh, so Edit Mode levels keep finding their "
+      "elements after it is edited. Not done if it would change the result of existing edits");
+  parm = RNA_def_boolean(func, "changed", false, "", "Whether the mesh changed");
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(
+      srna, "stable_ids_mesh_replaced", "rna_Object_stable_ids_mesh_replaced");
+  RNA_def_function_ui_description(func,
+                                  "Keep Edit Mode levels working after the object's mesh was "
+                                  "replaced by the result of its lower modifiers");
+  parm = RNA_def_int(func,
+                     "old_vertices_num",
+                     0,
+                     0,
+                     INT_MAX,
+                     "",
+                     "Number of vertices of the mesh before",
+                     0,
+                     INT_MAX);
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
 
   func = RNA_def_function(srna, "is_deform_modified", "rna_Object_is_deform_modified");
   RNA_def_function_ui_description(

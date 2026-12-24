@@ -182,8 +182,9 @@ check(plain_ob.mode == 'OBJECT', "Tab leaves that level")
 print("Removing the node")
 bpy.context.view_layer.objects.active = ob
 tab()
-check(ob.mode == 'OBJECT',
-      "the second node was edited with 12 points arriving, now 8 (first node reset): Tab refuses")
+check(ob.mode == 'EDIT',
+      "the second node was edited with 12 points arriving, now 8 (first node reset): found by ID, Tab edits it")
+tab()
 bpy.ops.object.edit_mode_node_reset(modifier=mod.name, node_id=second_id)
 tab()
 check(ob.mode == 'EDIT', "after resetting it, the second node can be edited again")

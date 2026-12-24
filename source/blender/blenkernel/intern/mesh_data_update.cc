@@ -42,6 +42,7 @@
 #include "BKE_paint.hh"
 
 #include "BKE_shrinkwrap.hh"
+#include "BKE_stable_id_mesh.hh"
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
 
@@ -135,6 +136,8 @@ static Mesh *create_orco_mesh(const Object &ob, const Mesh &mesh, BMesh *bm, eCu
   else {
     orco_mesh = BKE_mesh_copy_for_eval(mesh);
   }
+  /* The same IDs as the mesh itself gets, so levels do the same on both. */
+  bke::stable_id::make_base_ids_unique_for_levels(ob, *orco_mesh);
 
   Array<float3> storage;
   const Span<float3> orco = get_orco_coords(ob, bm, layer, storage);
@@ -453,6 +456,9 @@ static GeometrySet mesh_calc_modifiers(Depsgraph &depsgraph,
       bool check_for_needs_mapping = false;
       if (have_non_onlydeform_modifiers_applied == false) {
         check_for_needs_mapping = true;
+        if (Mesh *mesh = geometry_set.get_mesh_for_write()) {
+          bke::stable_id::make_base_ids_unique_for_levels(ob, *mesh);
+        }
       }
       have_non_onlydeform_modifiers_applied = true;
 
@@ -814,6 +820,11 @@ static GeometrySet editbmesh_calc_modifiers(Depsgraph &depsgraph,
       }
     }
     else {
+      if (!non_deform_modifier_applied) {
+        if (Mesh *mesh = geometry_set.get_mesh_for_write()) {
+          bke::stable_id::make_base_ids_unique_for_levels(ob, *mesh);
+        }
+      }
       non_deform_modifier_applied = true;
 
       /* create an orco derivedmesh in parallel */

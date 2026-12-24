@@ -1828,7 +1828,9 @@ class NodesModifierEditModeParams : public nodes::GeoNodesEditModeParams {
     Mesh *result = mesh;
     const NodesModifierEditMode *item = nmd_.find_edit_mode(id);
     if (item && item->data) {
-      result = edit_mode::apply(*item->data, mesh, r_warning, &r_has_selection);
+      const Mesh *base = object_.type == OB_MESH ? BKE_object_get_pre_modified_mesh(&object_) :
+                                                   nullptr;
+      result = edit_mode::apply(*item->data, mesh, r_warning, &r_has_selection, base);
       if (result != mesh) {
         geometry.replace_mesh(result);
       }

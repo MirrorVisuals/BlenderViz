@@ -23,6 +23,8 @@ from bpy.props import StringProperty
 KEY_MESH = "_unwrap_mesh"
 KEY_MODIFIER = "_unwrap_modifier"
 KEY_HIDDEN = "_unwrap_hidden"
+KEY_MODIFIER_UID = "_unwrap_modifier_uid"
+KEY_HIDDEN_UIDS = "_unwrap_hidden_uids"
 KEY_SYNC = "_unwrap_uv_sync"
 KEY_FACES = "_unwrap_faces"
 
@@ -31,6 +33,11 @@ ATTR_NEW = ".unwrap_new"
 
 def in_session(ob):
     return ob is not None and KEY_MESH in ob
+
+
+def session_modifier(ob):
+    from bl_operators import edit_mode
+    return edit_mode.session_modifier(ob, KEY_MODIFIER_UID, KEY_MODIFIER)
 
 
 def _uv_editor_visible(context):
@@ -78,13 +85,19 @@ def start_session(context, ob, level, open_editor=True, select_all=False):
     tool_settings = context.scene.tool_settings
     ob[KEY_MESH] = original
     ob[KEY_MODIFIER] = level.name
+    ob[KEY_MODIFIER_UID] = level.persistent_uid
     ob[KEY_HIDDEN] = [mod.name for mod in mods[:k + 1] if visible[mod.name]]
+    ob[KEY_HIDDEN_UIDS] = [mod.persistent_uid for mod in mods[:k + 1] if visible[mod.name]]
     ob[KEY_SYNC] = tool_settings.use_uv_select_sync
     ob[KEY_FACES] = len(session_mesh.polygons)
     ob.data = session_mesh
     ob.modifiers.active = level
 
-    enter_edit_mode_only(context, ob)
+    try:
+        enter_edit_mode_only(context, ob)
+    except RuntimeError:
+        end_session(context, ob)
+        raise
     bm = bmesh.from_edit_mesh(ob.data)
     bm.faces.ensure_lookup_table()
     new = set() if select_all else set(new_faces)
@@ -101,14 +114,12 @@ def start_session(context, ob, level, open_editor=True, select_all=False):
 
 
 def end_session(context, ob):
+    from bl_operators.edit_mode import show_hidden_modifiers
     session_mesh = ob.data
     ob.data = ob[KEY_MESH]
-    for name in ob[KEY_HIDDEN]:
-        mod = ob.modifiers.get(name)
-        if mod is not None:
-            mod.show_viewport = True
+    show_hidden_modifiers(ob, KEY_HIDDEN_UIDS, KEY_HIDDEN)
     context.scene.tool_settings.use_uv_select_sync = bool(ob.get(KEY_SYNC, False))
-    for key in (KEY_MESH, KEY_MODIFIER, KEY_HIDDEN, KEY_SYNC, KEY_FACES):
+    for key in (KEY_MESH, KEY_MODIFIER, KEY_MODIFIER_UID, KEY_HIDDEN, KEY_HIDDEN_UIDS, KEY_SYNC, KEY_FACES):
         if key in ob:
             del ob[key]
     if session_mesh is not None and session_mesh.users == 0:
@@ -122,9 +133,9 @@ def commit_session(context, ob):
     warning = None
     if len(ob.data.polygons) != ob.get(KEY_FACES, len(ob.data.polygons)):
         warning = rpt_("Topology changes in an Unwrap level are not kept (only UVs are)")
-    level = ob.modifiers.get(ob[KEY_MODIFIER])
+    level = session_modifier(ob)
     if level is not None and level.type == 'UNWRAP':
-        level.session_commit(mesh=ob.data)
+        level.session_commit(mesh=ob.data, base=ob[KEY_MESH])
     end_session(context, ob)
     return warning
 
@@ -141,6 +152,10 @@ class _UnwrapOperator:
         mod = ob.modifiers.get(self.modifier) if self.modifier else ob.modifiers.active
         if mod is None or mod.type != 'UNWRAP':
             return None, None
+        from bl_operators.edit_mode import locked_reason
+        if reason := locked_reason(ob, mod):
+            self.report({'ERROR'}, reason)
+            return None, None
         return ob, mod
 
 
@@ -155,7 +170,7 @@ class OBJECT_OT_unwrap_level_edit(_UnwrapOperator, Operator):
         if mod is None:
             return {'CANCELLED'}
         if in_session(ob):
-            if ob[KEY_MODIFIER] == mod.name:
+            if session_modifier(ob) == mod:
                 return {'CANCELLED'}
             warning = commit_session(context, ob)
             if warning:

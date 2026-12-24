@@ -882,6 +882,7 @@ static const EnumPropertyItem grease_pencil_build_time_mode_items[] = {
 #  include "DNA_object_force_types.h"
 #  include "DNA_particle_types.h"
 
+#  include "BLI_hash.hh"
 #  include "BLI_listbase.hh"
 #  include "BLI_string.hh"
 #  include "BLI_string_utf8.hh"
@@ -1470,9 +1471,10 @@ static void rna_EditModeModifier_session_prepare(EditModeModifierData * /*emd*/,
 
 static void rna_EditModeModifier_session_check(EditModeModifierData *emd,
                                                ReportList *reports,
-                                               Mesh *input)
+                                               Mesh *input,
+                                               Mesh *base)
 {
-  const std::string reason = blender::edit_mode::session_check(*emd, *input);
+  const std::string reason = blender::edit_mode::session_check(*emd, *input, base);
   if (!reason.empty()) {
     BKE_report(reports, RPT_ERROR, reason.c_str());
   }
@@ -1483,10 +1485,11 @@ static bool rna_EditModeModifier_session_commit(ID *id,
                                                 ReportList *reports,
                                                 Mesh *input,
                                                 Mesh *mesh,
-                                                const char *operations)
+                                                const char *operations,
+                                                Mesh *base)
 {
   const std::string error = blender::edit_mode::session_commit(
-      *emd, *input, *mesh, operations ? operations : "");
+      *emd, *input, *mesh, operations ? operations : "", base);
   if (!error.empty()) {
     BKE_report(reports, RPT_ERROR, error.c_str());
     return false;
@@ -1543,9 +1546,12 @@ static int rna_EditModeModifier_patch_removed_faces_get(PointerRNA *ptr)
   return rna_EditModeModifier_patch_header(ptr, 2);
 }
 
-static int rna_UnwrapModifier_session_commit(ID *id, UnwrapModifierData *umd, Mesh *mesh)
+static int rna_UnwrapModifier_session_commit(ID *id,
+                                             UnwrapModifierData *umd,
+                                             Mesh *mesh,
+                                             Mesh *base)
 {
-  const int count = blender::unwrap::session_commit(*umd, *mesh);
+  const int count = blender::unwrap::session_commit(*umd, *mesh, base);
   DEG_id_tag_update(id, ID_RECALC_GEOMETRY);
   WM_main_add_notifier(NC_OBJECT | ND_MODIFIER, id);
   return count;
@@ -2591,13 +2597,14 @@ static void rna_NodesModifier_edit_mode_session_prepare(NodesModifierData * /*nm
 static void rna_NodesModifier_edit_mode_session_check(NodesModifierData *nmd,
                                                       ReportList *reports,
                                                       const int node_id,
-                                                      Mesh *input)
+                                                      Mesh *input,
+                                                      Mesh *base)
 {
   const NodesModifierEditMode *item = nmd->find_edit_mode(node_id);
   if (item == nullptr || item->data == nullptr) {
     return;
   }
-  const std::string reason = blender::edit_mode::session_check(*item->data, *input);
+  const std::string reason = blender::edit_mode::session_check(*item->data, *input, base);
   if (!reason.empty()) {
     BKE_report(reports, RPT_ERROR, reason.c_str());
   }
@@ -2609,7 +2616,8 @@ static bool rna_NodesModifier_edit_mode_session_commit(ID *id,
                                                        const int node_id,
                                                        Mesh *input,
                                                        Mesh *mesh,
-                                                       const char *operations)
+                                                       const char *operations,
+                                                       Mesh *base)
 {
   NodesModifierEditMode *item = nmd->find_edit_mode(node_id);
   if (item == nullptr) {
@@ -2625,8 +2633,11 @@ static bool rna_NodesModifier_edit_mode_session_commit(ID *id,
   if (item->data == nullptr) {
     item->data = blender::edit_mode::data_new();
   }
+  /* Different for every node of the object, for the IDs of new elements. */
+  item->data->modifier.persistent_uid = int(
+      blender::get_default_hash(nmd->modifier.persistent_uid, node_id));
   const std::string error = blender::edit_mode::session_commit(
-      *item->data, *input, *mesh, operations ? operations : "");
+      *item->data, *input, *mesh, operations ? operations : "", base);
   if (!error.empty()) {
     BKE_report(reports, RPT_ERROR, error.c_str());
     return false;
@@ -8529,6 +8540,7 @@ static void rna_def_modifier_edit_mode(BlenderRNA *brna)
       func, "Raise an error if this level cannot be edited (its topology edits are paused)");
   parm = RNA_def_pointer(func, "input", "Mesh", "", "Mesh as it arrives at this modifier");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
+  parm = RNA_def_pointer(func, "base", "Mesh", "", "The object's own mesh");
 
   func = RNA_def_function(srna, "session_commit", "rna_EditModeModifier_session_commit");
   RNA_def_function_flag(func, FUNC_USE_SELF_ID | FUNC_USE_REPORTS);
@@ -8544,6 +8556,7 @@ static void rna_def_modifier_edit_mode(BlenderRNA *brna)
                         0,
                         "Operations",
                         "Log of extrude / inset / bevel used in the session (text format)");
+  parm = RNA_def_pointer(func, "base", "Mesh", "", "The object's own mesh");
   parm = RNA_def_boolean(func, "ok", false, "", "False if nothing was recorded (see report)");
   RNA_def_function_return(func, parm);
 
@@ -10295,6 +10308,7 @@ static void rna_def_modifier_unwrap(BlenderRNA *brna)
       func, "Store the UVs of a mesh edited in a UV session (a copy of this modifier's result)");
   parm = RNA_def_pointer(func, "mesh", "Mesh", "", "Edited session mesh");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
+  parm = RNA_def_pointer(func, "base", "Mesh", "", "The object's own mesh");
   parm = RNA_def_int(func, "count", 0, 0, INT_MAX, "", "Number of faces stored", 0, INT_MAX);
   RNA_def_function_return(func, parm);
 
@@ -11462,6 +11476,7 @@ static void rna_def_modifier_nodes(BlenderRNA *brna)
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
   parm = RNA_def_pointer(func, "input", "Mesh", "", "Mesh arriving at the node");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED);
+  parm = RNA_def_pointer(func, "base", "Mesh", "", "The object's own mesh");
 
   func = RNA_def_function(
       srna, "edit_mode_session_commit", "rna_NodesModifier_edit_mode_session_commit");
@@ -11480,6 +11495,7 @@ static void rna_def_modifier_nodes(BlenderRNA *brna)
                         0,
                         "Operations",
                         "Log of extrude / inset / bevel used in the session (text format)");
+  parm = RNA_def_pointer(func, "base", "Mesh", "", "The object's own mesh");
   parm = RNA_def_boolean(func, "ok", false, "", "False if nothing was recorded (see report)");
   RNA_def_function_return(func, parm);
 

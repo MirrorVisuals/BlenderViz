@@ -24,6 +24,7 @@
 #include <string>
 
 #include "BLI_array.hh"
+#include "BLI_map.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 #include "BLI_vector.hh"
@@ -75,9 +76,23 @@ int patch_encoded_removed_faces_num(Span<int> ints);
 
 /**
  * Apply a patch to the mesh arriving at the modifier. Returns a new mesh with stable IDs written
- * for all domains, or null if the patch is paused; `r_reason` then says why.
+ * for all domains, or null if the patch is paused; `r_reason` then says why, and `r_id_clash` is
+ * set when #patch_rename_clashes can help.
  */
-Mesh *patch_apply(const Mesh &input, const Patch &patch, std::string &r_reason);
+Mesh *patch_apply(const Mesh &input,
+                  const Patch &patch,
+                  std::string &r_reason,
+                  bool *r_id_clash = nullptr);
+
+/**
+ * Give new elements of the patch other IDs when elements of `input` have theirs already (the level
+ * was duplicated, or the level below made the same elements later). Fills the new ID for each one
+ * that changed. Returns true if any did.
+ */
+bool patch_rename_clashes(const Mesh &input,
+                          Patch &patch,
+                          Map<uint64_t, StableID> &r_verts,
+                          Map<uint64_t, StableID> &r_faces);
 
 /** A vertex move of an input vertex, found while computing a patch. */
 struct KeptMove {
@@ -97,10 +112,14 @@ bool read_session_ids(const Mesh &mesh, bke::AttrDomain domain, Array<StableID> 
  *
  * Fills the new patch, the moves of input vertices that were kept (`r_moves`, offset may be zero)
  * and the IDs of every input vertex (`r_input_vert_ids`). Returns an error message or empty.
+ *
+ * `id_salt` is different for every level of an object, so two levels never give the same ID to
+ * new elements.
  */
 std::string patch_compute(const Mesh &input,
                           const Mesh &edited,
                           const Patch &old_patch,
+                          uint32_t id_salt,
                           Patch &r_patch,
                           Vector<KeptMove> &r_moves,
                           Vector<StableID> &r_input_vert_ids,

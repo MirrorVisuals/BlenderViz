@@ -152,6 +152,34 @@ int attrs_count(const Span<int> ints)
   return count;
 }
 
+void attrs_rename_ids(MutableSpan<int> ints,
+                      const Map<uint64_t, StableID> &verts,
+                      const Map<uint64_t, StableID> &faces)
+{
+  if (ints.size() < 2 || ints[0] != FORMAT_VERSION) {
+    return;
+  }
+  int64_t p = 2;
+  for (int r = 0; r < ints[1] && p + 2 <= ints.size(); r++) {
+    const int code = ints[p];
+    const int count = ints[p + 1];
+    p += 2;
+    if (code < 0 || code >= ATTRS_NUM || count < 0) {
+      return;
+    }
+    const AttrDomain domain = ATTRS[code].domain;
+    const Map<uint64_t, StableID> &renamed = domain == AttrDomain::Face ? faces : verts;
+    const int64_t ids_num = int64_t(count) * (domain == AttrDomain::Edge ? 2 : 1);
+    for (int64_t i = 0; i < ids_num && p + 2 <= ints.size(); i++, p += 2) {
+      const StableID id = id_from(ints[p], ints[p + 1]);
+      if (const StableID *other = renamed.lookup_ptr(id.as_u64())) {
+        ints[p] = int(other->lo);
+        ints[p + 1] = int(other->hi);
+      }
+    }
+  }
+}
+
 static Map<uint64_t, int> index_of(const Span<StableID> ids)
 {
   Map<uint64_t, int> map;
@@ -204,6 +232,8 @@ void attrs_compute(const Mesh &input,
                    const Mesh &edited,
                    const Span<StableID> edited_vert_ids,
                    const Span<StableID> edited_face_ids,
+                   const Map<uint64_t, StableID> &vert_sources,
+                   const Map<uint64_t, StableID> &face_sources,
                    const Span<int> old_ints,
                    const Span<float> old_floats,
                    Vector<int> &r_ints,
@@ -240,6 +270,18 @@ void attrs_compute(const Mesh &input,
     }
     return *vert_input;
   };
+  /* Input element whose data a session element starts with: itself, or for new elements the one
+   * their data is copied from. -1: none, it starts with the default. */
+  auto source_of = [](HintedIndex &index_of_id,
+                      const Map<uint64_t, StableID> &sources,
+                      const StableID id,
+                      const int found) {
+    if (found != -1) {
+      return found;
+    }
+    const StableID source = sources.lookup_default(id.as_u64(), StableID{});
+    return source.is_valid() ? index_of_id.find(source, -1) : -1;
+  };
   /* Input edges around each input vertex, to find the input edge of a session edge. */
   Array<int> vert_edge_offsets;
   Array<int> vert_edge_indices;
@@ -269,7 +311,9 @@ void attrs_compute(const Mesh &input,
           const Array<int> &vin = input_of_verts();
           for (const int v : edited_vert_ids.index_range()) {
             if (edited_vert_ids[v].is_valid()) {
-              add_if_changed(cur[v], vin[v], Item{edited_vert_ids[v], {}});
+              const StableID id = edited_vert_ids[v];
+              add_if_changed(
+                  cur[v], source_of(in_vert_of, vert_sources, id, vin[v]), Item{id, {}});
             }
           }
           break;
@@ -278,7 +322,9 @@ void attrs_compute(const Mesh &input,
           for (const int f : edited_face_ids.index_range()) {
             const StableID id = edited_face_ids[f];
             if (id.is_valid()) {
-              add_if_changed(cur[f], in_face_of.find(id, f), Item{id, {}});
+              add_if_changed(cur[f],
+                             source_of(in_face_of, face_sources, id, in_face_of.find(id, f)),
+                             Item{id, {}});
             }
           }
           break;

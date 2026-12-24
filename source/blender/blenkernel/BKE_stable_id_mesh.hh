@@ -16,7 +16,10 @@
 #include "BKE_attribute_enums.hh"
 #include "BKE_stable_id.hh"
 
+struct EditModeModifierData;
+struct Main;
 struct Mesh;
+struct Object;
 
 namespace blender::bke::stable_id {
 
@@ -69,5 +72,38 @@ struct IDPart {
  * outside every part get IDs from their index; duplicates are resolved (the first keeps its ID).
  */
 void write_part_ids(Mesh &result, Span<IDPart> parts);
+
+/** True if elements share an ID or have none, in a domain that stores IDs. */
+bool ids_need_repair(const Mesh &mesh);
+
+/**
+ * Give elements that repeat an ID, or have none, an ID of their own (the first element with an ID
+ * keeps it). Domains that store no IDs are left alone. Returns true if any ID changed.
+ */
+bool make_ids_unique(Mesh &mesh);
+
+/**
+ * Store unique IDs in the object's own mesh, before an Edit Mode level (modifier or node) is
+ * edited, so that the level finds its elements after the mesh is edited. Does nothing when that
+ * is not possible (linked mesh) or when it would change the result of levels with edits. Returns
+ * true if the mesh changed.
+ */
+bool object_prepare_base_ids(Main &bmain, Object &object);
+
+/**
+ * After the object's own mesh was replaced by the result of modifiers (Apply, Collapse): keep its
+ * levels working as they did before. `old_verts_num` is the size of the mesh before.
+ */
+void object_base_replaced(Object &object, int old_verts_num);
+
+/** Remember the state of the IDs of the object's own mesh in a level that was just edited. */
+void level_store_base(EditModeModifierData &emd, const Mesh &base);
+
+/** Evaluation: #make_ids_unique on the mesh that enters the modifier stack, if levels need it. */
+void make_base_ids_unique_for_levels(const Object &object, Mesh &mesh);
+
+/** After reading a file: bring levels stored by earlier versions up to date, where that is known
+ * not to change their result. */
+void main_upgrade_levels_after_read(Main &bmain);
 
 }  // namespace blender::bke::stable_id

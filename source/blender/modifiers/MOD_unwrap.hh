@@ -21,8 +21,9 @@ constexpr const char *ATTR_NEW_FACE = ".unwrap_new";
 /**
  * Store the UVs of `mesh` (a copy of the modifier's result, edited in a UV session): every face
  * by its stable ID. Replaces what was stored. Returns the number of faces stored.
+ * `base` is the object's own mesh, null if it is not known.
  */
-int session_commit(UnwrapModifierData &umd, const Mesh &mesh);
+int session_commit(UnwrapModifierData &umd, const Mesh &mesh, const Mesh *base = nullptr);
 
 /** Remove all stored UVs. */
 void clear(UnwrapModifierData &umd);
