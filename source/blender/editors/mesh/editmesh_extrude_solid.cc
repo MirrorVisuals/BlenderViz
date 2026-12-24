@@ -860,6 +860,64 @@ float3 PolySoup::normal(const Poly &poly) const
 }
 
 /**
+ * Rarely, a solid stays separate from the one it lies against: then both have a triangle in the
+ * same place, facing opposite ways. Take those away and join the solids there.
+ */
+static void join_touching_tris(geometry::SolidTris &solid)
+{
+  Map<float3, int> vert_by_position;
+  vert_by_position.reserve(solid.positions.size());
+  Array<int> same_vert(solid.positions.size());
+  for (const int i : solid.positions.index_range()) {
+    same_vert[i] = vert_by_position.lookup_or_add(solid.positions[i], i);
+  }
+  if (vert_by_position.size() == solid.positions.size()) {
+    return;
+  }
+  /* Triangles with the lowest vertex first. */
+  auto key_of = [&](const int3 &tri) {
+    const int3 key(same_vert[tri.x], same_vert[tri.y], same_vert[tri.z]);
+    if (key.x < key.y && key.x < key.z) {
+      return key;
+    }
+    return key.y < key.z ? int3(key.y, key.z, key.x) : int3(key.z, key.x, key.y);
+  };
+  Map<int3, Vector<int, 1>> tris_by_verts;
+  Array<bool> remove(solid.tris.size(), false);
+  bool any_removed = false;
+  for (const int i : solid.tris.index_range()) {
+    const int3 key = key_of(solid.tris[i]);
+    if (key.x == key.y || key.y == key.z || key.z == key.x) {
+      /* Only a line once the vertices are joined. */
+      remove[i] = true;
+      continue;
+    }
+    Vector<int, 1> *others = tris_by_verts.lookup_ptr(int3(key.x, key.z, key.y));
+    if (others && !others->is_empty()) {
+      remove[others->pop_last()] = true;
+      remove[i] = true;
+      any_removed = true;
+      continue;
+    }
+    tris_by_verts.lookup_or_add_default(key).append(i);
+  }
+  if (!any_removed) {
+    return;
+  }
+  Vector<int3> tris;
+  Vector<int> tri_ids;
+  for (const int i : solid.tris.index_range()) {
+    if (!remove[i]) {
+      const int3 &tri = solid.tris[i];
+      tris.append(int3(same_vert[tri.x], same_vert[tri.y], same_vert[tri.z]));
+      tri_ids.append(solid.tri_ids[i]);
+    }
+  }
+  solid.tris = std::move(tris);
+  solid.tri_ids = std::move(tri_ids);
+}
+
+/**
  * Where two parts of the volume only touch along an edge, that edge has four faces. Give each
  * part its own vertices there, so every edge has two.
  */
@@ -1136,30 +1194,51 @@ void PolySoup::remove_repeated()
 /** Two faces back to back enclose nothing. */
 void PolySoup::remove_back_to_back()
 {
-  Map<int2, int> first_edge;
-  for (const int i : polys.index_range()) {
-    const Span<PolyCorner> corners = polys[i].corners;
+  /* By the lowest vertex, the one after it and the size. More than one polygon can have the same
+   * edge, where parts touch. */
+  auto lowest_corner = [](const Span<PolyCorner> corners) {
+    int lowest = 0;
     for (const int c : corners.index_range()) {
-      first_edge.add(int2(corners[c].vert, corners[(c + 1) % corners.size()].vert), i);
+      if (corners[c].vert < corners[lowest].vert) {
+        lowest = c;
+      }
     }
-  }
+    return lowest;
+  };
+  Map<int3, Vector<int, 1>> polys_by_start;
   for (const int i : polys.index_range()) {
     const Span<PolyCorner> corners = polys[i].corners;
     if (corners.is_empty()) {
       continue;
     }
-    const int other = first_edge.lookup_default(int2(corners[1].vert, corners[0].vert), -1);
-    if (other == -1 || other == i || polys[other].corners.size() != corners.size()) {
-      continue;
+    const int size = corners.size();
+    const int start = lowest_corner(corners);
+    const int vert = corners[start].vert;
+
+    /* A polygon with the same vertices the other way around. */
+    Vector<int, 1> *others = polys_by_start.lookup_ptr(
+        int3(vert, corners[(start + size - 1) % size].vert, size));
+    bool found = false;
+    if (others) {
+      for (const int k : others->index_range()) {
+        const Span<PolyCorner> other = polys[(*others)[k]].corners;
+        const int other_start = lowest_corner(other);
+        bool same = true;
+        for (const int c : corners.index_range()) {
+          same &= corners[(start + size - c) % size].vert == other[(other_start + c) % size].vert;
+        }
+        if (same) {
+          polys[(*others)[k]].corners.clear();
+          polys[i].corners.clear();
+          others->remove_and_reorder(k);
+          found = true;
+          break;
+        }
+      }
     }
-    bool same = true;
-    for (const int c : corners.index_range()) {
-      same &= first_edge.lookup_default(
-                  int2(corners[(c + 1) % corners.size()].vert, corners[c].vert), -1) == other;
-    }
-    if (same) {
-      polys[i].corners.clear();
-      polys[other].corners.clear();
+    if (!found) {
+      polys_by_start.lookup_or_add_default(int3(vert, corners[(start + 1) % size].vert, size))
+          .append(i);
     }
   }
 }
@@ -2376,6 +2455,7 @@ void SolidExtrude::calculate(StageTimer &timer)
       continue;
     }
     timer.mark("boolean");
+    join_touching_tris(tris);
     split_touching_edges(tris);
     result->soup = std::make_unique<PolySoup>(
         PolySoup{{}, {}, {}, result->sources, top, tolerance, {}});
