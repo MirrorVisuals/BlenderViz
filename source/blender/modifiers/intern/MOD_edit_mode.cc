@@ -583,6 +583,20 @@ std::string session_commit(EditModeModifierData &emd,
   store_moves(emd, ids, offsets);
   store_patch(emd, patch);
 
+  /* Needs everything above: the normals depend on the final shape and order. */
+  if (!patch.is_empty() && mesh.attributes().contains("custom_normal")) {
+    std::string warning;
+    Mesh *copy = BKE_mesh_copy_for_eval(input);
+    Mesh *result = apply(emd, copy, warning, nullptr, base);
+    const Vector<int> corrected = layers_correct_custom_normals(
+        layer_ints(emd), *result, mesh, edited_vert_ids, edited_face_ids);
+    store_ints(emd.layer_ints, emd.layer_ints_num, corrected, 1);
+    if (result != copy) {
+      BKE_id_free(nullptr, result);
+    }
+    BKE_id_free(nullptr, copy);
+  }
+
   /* Operation log: earlier log plus this session's operations, kept only if replaying it on the
    * input explains the edited topology. */
   Vector<OpRecord> ops;

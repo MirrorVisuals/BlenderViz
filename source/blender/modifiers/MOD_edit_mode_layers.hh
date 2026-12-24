@@ -56,6 +56,18 @@ int layers_apply(Span<int> ints,
                  Span<StableID> face_ids,
                  const Mesh *base);
 
+/**
+ * Custom normals are stored relative to the fan of faces around a vertex, and that depends on the
+ * order of the elements, which is not the same in a session and in the result of the level. Stores
+ * the values that give the normals of the session.
+ * \param result: what the level gives for the input of the session with `ints`.
+ */
+Vector<int> layers_correct_custom_normals(Span<int> ints,
+                                          const Mesh &result,
+                                          const Mesh &edited,
+                                          Span<StableID> edited_vert_ids,
+                                          Span<StableID> edited_face_ids);
+
 /** Replace the IDs of vertices and faces in stored data. */
 void layers_rename_ids(MutableSpan<int> ints,
                        const Map<uint64_t, StableID> &verts,

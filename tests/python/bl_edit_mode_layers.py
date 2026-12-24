@@ -12,6 +12,7 @@ import tempfile
 
 import bmesh
 import bpy
+from mathutils import Vector
 
 failures = []
 last_error = ""
@@ -389,6 +390,61 @@ def test_custom_normals(kind):
     normals = {plain(tuple(n.vector)) for n in evaluated(ob).corner_normals}
     ok = all(abs(a - b) < 0.01 for n in normals for a, b in zip(n, (0, 0.6, 0.8)))
     check(ok, "custom normals are kept", normals)
+
+
+def corner_normals(me):
+    """Normals by the position of the face and the corner."""
+    pos = [co(v) for v in me.vertices]
+    result = {}
+    for p in me.polygons:
+        face = tuple(sorted(pos[i] for i in p.vertices))
+        for i in p.loop_indices:
+            result.setdefault((face, pos[me.loops[i].vertex_index]), []).append(me.corner_normals[i].vector.copy())
+    return result
+
+
+def test_custom_normals_after_edits(kind):
+    """Custom normals are stored relative to the faces around: they look the same after leaving."""
+    tools = {
+        "inset": lambda: bpy.ops.mesh.inset(thickness=0.03),
+        "extrude": lambda: extrude(0.3),
+        "delete": lambda: bpy.ops.mesh.delete(type='FACE'),
+        "bevel": lambda: bpy.ops.mesh.bevel(offset=0.02),
+        "poke": lambda: bpy.ops.mesh.poke(),
+        "split": lambda: bpy.ops.mesh.split(),
+        "triangulate": lambda: bpy.ops.mesh.quads_convert_to_tris(),
+        "dissolve": lambda: bpy.ops.mesh.dissolve_faces(),
+    }
+    for tool, fn in tools.items():
+        reset()
+        rnd = random.Random(1)
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12)
+        ob = bpy.context.object
+        ob.data.shade_smooth()
+        ob.data.normals_split_custom_set_from_vertices(
+            [(v.normal + Vector([rnd.uniform(-0.5, 0.5) for _ in range(3)])).normalized() for v in ob.data.vertices])
+        level = add_level(ob, kind)
+        for session in range(2):
+            tab()
+            bpy.context.tool_settings.mesh_select_mode = (False, False, True)
+            faces = {rnd.randrange(24, 200) for _ in range(6)}
+            faces |= {i + 1 for i in faces}
+
+            def select(bm):
+                for i, f in enumerate(bm.faces):
+                    f.select_set(i in faces)
+            edit(ob, select)
+            fn()
+            want = corner_normals(shown(ob))
+            tab()
+            got = corner_normals(evaluated(ob))
+            wrong = [k for k in want if k not in got or len(got[k]) != len(want[k]) or
+                     (len(want[k]) == 1 and (got[k][0] - want[k][0]).length > 0.01)]
+            check(len(got) == len(want) and not wrong, "custom normals after {}, session {}".format(tool, session + 1),
+                  "{} of {}".format(len(wrong), len(want)))
+        if kind == "modifier" and tool != "bevel":  # Bevel makes many new corners.
+            check(level.attribute_edits_num < 400, "only edited normals are stored ({})".format(tool),
+                  level.attribute_edits_num)
 
 
 def test_paint_modes(kind):

@@ -16,6 +16,7 @@
 
 #include "BLI_array.hh"
 #include "BLI_listbase.hh"
+#include "BLI_math_vector.hh"
 #include "BLI_set.hh"
 #include "BLI_string.hh"
 #include "BLI_task.hh"
@@ -478,6 +479,18 @@ static void append_group_changes(Layer &layer,
   }
 }
 
+/**
+ * Edit Mode computes the custom normals of the whole mesh again when its topology changes, which
+ * rounds them differently (by much less than 0.1 degrees). Those are not edits.
+ */
+static bool custom_normals_almost_equal(const void *a, const void *b)
+{
+  const short2 &value_a = *static_cast<const short2 *>(a);
+  const short2 &value_b = *static_cast<const short2 *>(b);
+  return std::abs(int(value_a.x) - int(value_b.x)) <= 16 &&
+         std::abs(int(value_a.y) - int(value_b.y)) <= 16;
+}
+
 Vector<int> layers_compute(const Mesh &baseline,
                            const Mesh &before,
                            const Mesh &edited,
@@ -601,6 +614,8 @@ Vector<int> layers_compute(const Mesh &baseline,
       baseline_values = GVArraySpan(*baseline_attr);
       elements = get_baseline_of(iter.domain);
     }
+    const bool is_custom_normal = !added && iter.name == "custom_normal" &&
+                                  iter.data_type == AttrType::Int16_2D;
     const Span<ElementKey> keys = edited_keys.get(iter.domain);
     for (const int64_t i : keys.index_range()) {
       const void *compare = layer.fill.data();
@@ -609,6 +624,9 @@ Vector<int> layers_compute(const Mesh &baseline,
         compare = b == -1 ? type.default_value() : baseline_values[b];
       }
       if (memcmp(values[i], compare, size_t(type.size)) == 0) {
+        continue;
+      }
+      if (is_custom_normal && custom_normals_almost_equal(values[i], compare)) {
         continue;
       }
       append_key(layer, keys[i]);
@@ -867,6 +885,118 @@ int layers_apply(const Span<int> ints,
                                                      apply_attribute(layer, mesh, keys);
   }
   return paused;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Custom normals
+ * \{ */
+
+Vector<int> layers_correct_custom_normals(const Span<int> ints,
+                                          const Mesh &result,
+                                          const Mesh &edited,
+                                          const Span<StableID> edited_vert_ids,
+                                          const Span<StableID> edited_face_ids)
+{
+  using namespace bke::stable_id;
+  const StringRef name = "custom_normal";
+  const bke::AttributeMetaData fan_normals{AttrDomain::Corner, AttrType::Int16_2D};
+  if (edited.attributes().lookup_meta_data(name) != fan_normals ||
+      result.attributes().lookup_meta_data(name) != fan_normals ||
+      edited_vert_ids.size() != edited.verts_num || edited_face_ids.size() != edited.faces_num)
+  {
+    return Vector<int>(ints);
+  }
+  const Array<ElementKey> edited_keys = calc_keys(
+      edited, AttrDomain::Corner, edited_vert_ids, edited_face_ids);
+  const Array<ElementKey> keys = calc_keys(result,
+                                           AttrDomain::Corner,
+                                           read_or_make_root_ids(result, AttrDomain::Point),
+                                           read_or_make_root_ids(result, AttrDomain::Face));
+  Array<int> edited_of;
+  find_wanted(keys, edited_keys.size(), [&](const int i) { return edited_keys[i]; }, edited_of);
+
+  const Span<float3> normals = result.corner_normals();
+  const Span<float3> wanted = edited.corner_normals();
+  auto differs = [&](const int corner) {
+    return edited_of[corner] != -1 &&
+           math::distance_squared(normals[corner], wanted[edited_of[corner]]) > 1e-6f;
+  };
+  Vector<int> corners;
+  for (const int corner : keys.index_range()) {
+    if (differs(corner)) {
+      corners.append(corner);
+    }
+  }
+  if (corners.is_empty()) {
+    return Vector<int>(ints);
+  }
+
+  const bke::AttributeAccessor attributes = result.attributes();
+  const VArraySpan sharp_edges = *attributes.lookup<bool>("sharp_edge", AttrDomain::Edge);
+  const VArraySpan sharp_faces = *attributes.lookup<bool>("sharp_face", AttrDomain::Face);
+  const VArraySpan values = *attributes.lookup<short2>(name, AttrDomain::Corner);
+  bke::mesh::CornerNormalSpaceArray spaces;
+  Array<float3> unused_normals(result.corners_num);
+  bke::mesh::normals_calc_corners(result.vert_positions(),
+                                  result.faces(),
+                                  result.corner_verts(),
+                                  result.corner_edges(),
+                                  result.vert_to_face_map(),
+                                  result.face_normals_true(),
+                                  sharp_edges,
+                                  sharp_faces,
+                                  values,
+                                  &spaces,
+                                  unused_normals);
+
+  /* All corners of a fan have the same normal, and the same value. */
+  Map<int, short2> value_of_space;
+  for (const int corner : corners) {
+    const int space = spaces.corner_space_indices[corner];
+    if (space != -1) {
+      value_of_space.add(space,
+                         bke::mesh::corner_space_custom_normal_to_data(spaces.spaces[space],
+                                                                       wanted[edited_of[corner]]));
+    }
+  }
+
+  Vector<Layer> layers = decode(ints);
+  Layer *layer = nullptr;
+  for (Layer &other : layers) {
+    if (other.kind == LayerKind::Attribute && other.name == name) {
+      layer = &other;
+    }
+  }
+  if (layer == nullptr) {
+    Layer added;
+    added.name = name;
+    added.domain = AttrDomain::Corner;
+    added.type = AttrType::Int16_2D;
+    layers.append(std::move(added));
+    layer = &layers.last();
+  }
+  Map<ElementKey, int> item_of;
+  for (const int i : IndexRange(layer->items_num)) {
+    item_of.add(item_key(*layer, i), i);
+  }
+  for (const int corner : keys.index_range()) {
+    const short2 *value = value_of_space.lookup_ptr(spaces.corner_space_indices[corner]);
+    if (value == nullptr) {
+      continue;
+    }
+    int packed;
+    memcpy(&packed, value, sizeof(int));
+    if (const int *item = item_of.lookup_ptr(keys[corner])) {
+      layer->values[*item] = packed;
+    }
+    else {
+      append_key(*layer, keys[corner]);
+      layer->values.append(packed);
+    }
+  }
+  return encode(layers);
 }
 
 /** \} */
