@@ -56,13 +56,19 @@ def _library_roots(scene):
 
 
 def find_files(scene):
-    """Car .blend files under the library folders (Vehicles/Cars, as iMeshh lays them out)."""
+    """Car .blend files under the library folders (Vehicles/Cars, as iMeshh lays them out).
+    A library with a folder for its vehicles keeps other things (people, street furniture) in the
+    folders beside it: only the vehicles are taken."""
     files = []
     for root in _library_roots(scene):
+        ours = [d for d in (os.listdir(root) if os.path.isdir(root) else ())
+                if d.lower() in {"vehicle", "vehicles", "car", "cars"} and os.path.isdir(os.path.join(root, d))]
         for pat in ("Vehicles/Cars/*/*.blend", "*/Vehicles/Cars/*/*.blend", "Cars/*/*.blend", "*.blend",
                     "*/*.blend"):
             for f in glob.glob(os.path.join(root, pat)):
                 f = os.path.normpath(f)
+                if pat == "*/*.blend" and ours and os.path.basename(os.path.dirname(f)) not in ours:
+                    continue
                 if f not in files and not f.endswith(".blend1"):
                     files.append(f)
     return sorted(files)
@@ -591,6 +597,11 @@ def _exclude(scene, coll, state):
             lc.exclude = state
 
 
+def _car_sized(size):
+    """Is this as big as a car, a van or a lorry? Not a bicycle, a person, a lamp post or a city bus."""
+    return 2.0 <= size.x <= 10.0 and 1.1 <= size.y <= 3.5 and 0.8 <= size.z <= 4.5 and size.x > size.y
+
+
 def load(scene, entry):
     """Set up one car of the library in this scene (once)."""
     if entry.collection and entry.proxy and entry.group:
@@ -618,7 +629,8 @@ def load(scene, entry):
         names = [c for c in src.collections if c == stem] or list(src.collections[:1])
         dst.collections = names
     coll = dst.collections[0] if dst.collections else None
-    if coll is None:
+    if coll is None:                             # no car in it (cars are collections)
+        entry.use = False
         return False
     lib = _library(scene)
     _exclude(scene, lib, False)
@@ -629,9 +641,10 @@ def load(scene, entry):
             o.data.pose_position = 'REST'
     bpy.context.view_layer.update()
     fr = _frame(coll)
-    if fr is None:                               # nothing to see in it: leave nothing behind
+    if fr is None or not _car_sized(fr[1]):      # nothing to see in it, or no car: leave nothing behind
         entry.collection = coll
         unload(entry)
+        entry.use = False                        # (else every build would read the file again)
         _exclude(scene, lib, True)
         return False
     to_car, size = fr
@@ -743,10 +756,16 @@ class TRAFFIC_OT_load_car_models(bpy.types.Operator):
         import time
         t0 = time.time()
         n = 0
+        left_out = []
         for e in context.scene.viz_car_models:
             if e.use and not e.proxy:
-                n += load(context.scene, e)
+                if load(context.scene, e):
+                    n += 1
+                elif not e.use:
+                    left_out.append(e.name)
         self.report({'INFO'}, "%d cars loaded in %.1f s" % (n, time.time() - t0))
+        if left_out:
+            self.report({'WARNING'}, "Not a car, switched off: " + ", ".join(left_out))
         return {'FINISHED'}
 
 

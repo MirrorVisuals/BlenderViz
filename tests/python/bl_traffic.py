@@ -3,6 +3,7 @@
   blender -b --factory-startup --python tests/python/bl_traffic.py
 """
 import math
+import os
 import sys
 import unittest
 
@@ -1093,6 +1094,36 @@ class StreetModelsTest(unittest.TestCase):
             if o.name.startswith("Viz Indicator"):
                 left = o.name.split()[3].startswith("L")
                 self.assertTrue(all((v.co.y > 0.55) if left else (v.co.y < -0.55) for v in o.data.vertices), o.name)
+
+    def test_only_cars_as_cars(self):
+        """A library folder with more than cars in it: only the cars drive."""
+        import tempfile
+        import viz_traffic_models as VM
+        things = {"vehicles/saloon": (1.9, 4.6, 1.45), "vehicles/old_bicycle": (0.45, 1.85, 1.0),
+                  "vehicles/city_bus": (2.55, 12.0, 3.1), "people/man": (0.6, 0.4, 1.8),
+                  "street/shelter": (1.6, 4.2, 2.5)}
+        with tempfile.TemporaryDirectory() as root:
+            for path, (x, y, z) in things.items():
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                name = os.path.basename(path)
+                me = bpy.data.meshes.new(name)
+                me.from_pydata([(a * x / 2, b * y / 2, c * z) for a in (-1, 1) for b in (-1, 1) for c in (0, 1)], [],
+                               [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)])
+                coll = bpy.data.collections.new(name)
+                coll.objects.link(bpy.data.objects.new(name, me))
+                os.makedirs(os.path.join(root, os.path.dirname(path)), exist_ok=True)
+                bpy.data.libraries.write(os.path.join(root, path + ".blend"), {coll})
+            # (a file with an object in it and no collection)
+            bpy.data.libraries.write(os.path.join(root, "vehicles", "tram.blend"), {bpy.data.objects["shelter"]})
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            sc = bpy.context.scene
+            sc.viz_car_models_path = root
+            bpy.ops.traffic.find_car_models()
+            self.assertEqual({e.name for e in sc.viz_car_models}, {"saloon", "old bicycle", "city bus", "tram"})
+            bpy.ops.traffic.load_car_models()
+            self.assertEqual([e.name for e in sc.viz_car_models if e.use], ["saloon"])
+            self.assertEqual([t[0] for t in VM.model_types(sc)], [VM.PREFIX + "saloon"])
+            self.assertFalse([o.name for o in bpy.data.objects if "bicycle" in o.name or "bus" in o.name])
 
 
 if __name__ == "__main__":
