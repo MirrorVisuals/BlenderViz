@@ -26,16 +26,43 @@ KINDS = (("ALL", "All", ""), ("posed", "Posed", ""), ("rigged", "Rigged", ""), (
 
 # ---------------------------------------------------------------- scanning and previews
 
+OWN = "This File"     # source name of people that are in the file and bring their own motions
+
+
+def _own_rig(col):
+    """The rig of a person that brings its own walk (an NLA track named Walk), as the people of the
+    BlenderViz online library do."""
+    arm = next((o for o in col.objects if o.type == 'ARMATURE'), None)
+    if arm is None or arm.get("people_real") or any(o != arm and o.parent != arm for o in col.objects):
+        return None                 # a collection that merely has a person in it
+    if arm.animation_data and any(t.name == "Walk" and t.strips for t in arm.animation_data.nla_tracks):
+        return arm
+    return None
+
+
+def own_people():
+    """People already in this file that bring their own motions: ready to walk, stand and sit
+    without a people folder."""
+    key = (bpy.data.filepath, len(bpy.data.collections), len(bpy.data.armatures))
+    names = _state.get("own", ())
+    if _state.get("own_key") != key or any(n not in bpy.data.collections for n in names):
+        names = tuple(sorted(c.name for c in bpy.data.collections if _own_rig(c))) if len(bpy.data.armatures) else ()
+        _state["own"], _state["own_key"] = names, key
+    return [{"id": "own_" + L._slug(n), "key": n, "name": n, "format": "own", "kind": "rigged", "files": {},
+             "folder": "", "root": "", "source": OWN} for n in names]
+
+
 def people(rescan=False):
     if rescan or not _state["scanned"]:
         folders = L.load_settings().get("folders", [])
         found, clips, skipped = L.scan(folders) if folders else ([], [], [])
         _state["people"] = found
-        _state["by_id"] = {e["id"]: e for e in found}
         _state["clips"] = clips
         _state["scanned"] = time.time()
         _state["items_key"] = None
-    return _state["people"]
+    out = own_people() + _state["people"]
+    _state["by_id"] = {e["id"]: e for e in out}
+    return out
 
 
 def _pcoll():
@@ -46,6 +73,9 @@ def _pcoll():
 
 
 def _icon(entry):
+    if entry["format"] == "own":
+        col = bpy.data.collections.get(entry["key"])
+        return col.preview.icon_id if col is not None and col.preview else 'USER'
     pc = _pcoll()
     key = entry["id"]
     if key not in pc:
@@ -57,6 +87,8 @@ def _icon(entry):
 
 
 def cached_blend(entry):
+    if entry["format"] == "own":
+        return None
     path = os.path.join(L.library_dir(), entry["id"] + ".blend")
     if os.path.exists(path) and os.path.getmtime(path) >= os.path.getmtime(entry["files"]["render"]):
         return path
@@ -88,7 +120,7 @@ def _source_items(self, context):
 
 def _pick_items(self, context):
     wm = context.window_manager
-    key = (wm.people_filter, wm.people_source, wm.people_kind, _state["scanned"], len(_jobs))
+    key = (wm.people_filter, wm.people_source, wm.people_kind, _state["scanned"], len(_jobs), tuple(e["id"] for e in own_people()))
     if _state["items_key"] != key:
         items = []
         for i, e in enumerate(_filtered(wm)):
@@ -120,6 +152,9 @@ def _append_collection(path):
 
 
 def _loaded(entry):
+    if entry["format"] == "own":
+        col = bpy.data.collections.get(entry["key"])
+        return col if col is not None and _own_rig(col) else None
     for c in bpy.data.collections:
         if c.get("people_id") == entry["id"] and c.library is None:
             return c
@@ -160,6 +195,8 @@ def get_person(context, entry):
     col = _loaded(entry)
     if col:
         return col
+    if entry["format"] == "own":
+        raise ValueError("%s is no longer in this file" % entry["key"])
     path = cached_blend(entry)
     if path:
         col = _append_collection(path)
@@ -356,8 +393,9 @@ class VIEW3D_PT_people(bpy.types.Panel):
         layout = self.layout
         wm = context.window_manager
         s = L.load_settings()
-        if not s.get("folders"):
-            layout.label(text="Add a folder with people to start", icon='INFO')
+        if not s.get("folders") and not own_people():
+            layout.label(text="Add people from the Asset Browser,", icon='INFO')
+            layout.label(text="or a folder with people", icon='BLANK1')
             layout.operator(L.PEOPLE_OT_add_folder.bl_idname, icon='ADD')
             return
         row = layout.row(align=True)
@@ -399,7 +437,7 @@ class VIEW3D_PT_people(bpy.types.Panel):
             pass
         if _jobs:
             layout.label(text="Converting %d .max %s" % (len(_jobs), "person" if len(_jobs) == 1 else "people"), icon='TIME')
-        layout.label(text="%d people" % len(_state["people"]), icon='COMMUNITY')
+        layout.label(text="%d people" % len(people()), icon='COMMUNITY')
 
 
 class VIEW3D_PT_people_folders(bpy.types.Panel):

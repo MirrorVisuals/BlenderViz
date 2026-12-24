@@ -350,7 +350,96 @@ def import_clip(path, arm_ob, bind_skel=None):
 # thousand walkers cost no more than a thousand scatter items. Each mesh carries a "velocity"
 # attribute so render engines can blur the limbs.
 
+class Body:
+    """A person made of several meshes (skin, clothes, hair), baked as one mesh per frame.
+
+    The meshes are joined once; every later frame is a copy with other positions, so all frames share
+    their faces and UVs. Hair strands are thinned: walkers are seen from some way off, and strands
+    are most of a person's faces."""
+    STRAND_KEEP = 3          # one strand in three is kept
+
+    def __init__(self, obs):
+        self.obs = list(obs)
+        self.base = None
+        self.parts = []      # (object, which of its points are kept or None), in the joined order
+
+    @staticmethod
+    def _strands(me):
+        """The points to keep of a mesh of many small loose strips, or None when it is not one."""
+        nv, nl = len(me.vertices), len(me.loops)
+        if len(me.polygons) < 8000:
+            return None
+        cv = np.empty(nl, np.int32); me.loops.foreach_get("vertex_index", cv)
+        st = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get("loop_start", st)
+        lo, hi = np.minimum.reduceat(cv, st), np.maximum.reduceat(cv, st)
+        # a strip ends at a point that no face reaches across
+        span = np.zeros(nv + 1, np.int32)
+        np.add.at(span, lo, 1); np.add.at(span, hi, -1)
+        strip = np.concatenate(([0], np.cumsum(np.cumsum(span)[:nv - 1] == 0)))
+        if strip[-1] + 1 < 300:
+            return None
+        return strip % Body.STRAND_KEEP == 0
+
+    def _join(self, dg):
+        """One mesh of all parts as they are now. Points know their part, so the order is certain."""
+        sc = bpy.context.scene
+        tmp, keeps = [], []
+        for k, o in enumerate(self.obs):
+            me = bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+            me.transform(o.matrix_world)
+            keep = self._strands(me)
+            if keep is not None:
+                bm = bmesh.new(); bm.from_mesh(me); bm.verts.ensure_lookup_table()
+                bmesh.ops.delete(bm, geom=[bm.verts[i] for i in np.flatnonzero(~keep)], context='VERTS')
+                bm.to_mesh(me); bm.free()
+            a = me.attributes.new("_part", 'INT', 'POINT')
+            a.data.foreach_set("value", np.full(len(me.vertices), k, np.int32))
+            t = bpy.data.objects.new("_body_part", me); sc.collection.objects.link(t)
+            tmp.append(t); keeps.append(keep)
+        used = [t.data for t in tmp]
+        with bpy.context.temp_override(active_object=tmp[0], object=tmp[0], selected_objects=tmp,
+                                       selected_editable_objects=tmp):
+            bpy.ops.object.join()
+        me = tmp[0].data
+        for m in used:                      # joining leaves the meshes of the parts behind
+            if m != me and m.users == 0:
+                bpy.data.meshes.remove(m)
+        part = np.empty(len(me.vertices), np.int32); me.attributes["_part"].data.foreach_get("value", part)
+        me.attributes.remove(me.attributes["_part"])
+        order = part[np.concatenate(([True], part[1:] != part[:-1]))]
+        if len(order) != len(set(order.tolist())):
+            raise ValueError("the parts of the person got mixed")
+        self.parts = [(self.obs[k], keeps[k]) for k in order]
+        bpy.data.objects.remove(tmp[0])
+        self.base = me
+
+    def frame(self, dg):
+        """The whole person at the current frame: (mesh, points), world space."""
+        if self.base is None:
+            self._join(dg)
+        co = []
+        for o, keep in self.parts:
+            e = o.evaluated_get(dg)
+            me = e.data
+            p = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get("co", p)
+            p = p.reshape(-1, 3)
+            if keep is not None:
+                p = p[keep]
+            m = np.array(o.matrix_world, np.float32)
+            co.append(p @ m[:3, :3].T + m[:3, 3])
+        co = np.concatenate(co)
+        me = self.base.copy()
+        me.vertices.foreach_set("co", co.ravel()); me.update()
+        return me, co
+
+    def free(self):
+        if self.base is not None:
+            bpy.data.meshes.remove(self.base); self.base = None
+
+
 def _world_points(mesh_ob, dg):
+    if isinstance(mesh_ob, Body):
+        return mesh_ob.frame(dg)
     me = bpy.data.meshes.new_from_object(mesh_ob.evaluated_get(dg), depsgraph=dg)
     me.transform(mesh_ob.matrix_world)
     p = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get("co", p)

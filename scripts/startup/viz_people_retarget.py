@@ -374,6 +374,35 @@ ANIMA_CLIP_DIRS = (r"C:\Program Files\AXYZ design\anima\data\libraries\clips",)
 _motions = {"list": [], "by_id": {}, "items": []}
 
 
+OWN_MOTIONS = ("Walk", "Stand", "Sit", "Ride")
+
+
+def own_motion(name):
+    """The motion a person brings along itself (an NLA track of that name on its rig)."""
+    return {"id": "own:" + name, "name": "Own " + name, "kind": "own", "path": "", "group": "Own"}
+
+
+def motion_by_id(mid):
+    if mid.startswith("own:"):
+        return own_motion(mid[4:])
+    return _motions["by_id"].get(mid)
+
+
+def use_own_motion(arm, motion):
+    """Play one of the rig's own motions. Returns its action."""
+    name = motion["name"][4:]
+    ad = arm.animation_data
+    strip = next((t.strips[0] for t in ad.nla_tracks if t.name == name and t.strips), None) if ad else None
+    if strip is None or strip.action is None:
+        raise ValueError("%s has no own %s motion" % (arm.name, name.lower()))
+    for t in ad.nla_tracks:
+        t.mute = True
+    ad.action = strip.action
+    if strip.action_slot is not None:
+        ad.action_slot = strip.action_slot
+    return strip.action
+
+
 def find_motions(rescan=False):
     """Every motion BlenderViz can put on a person: Anima clips (in the people folders and in an
     Anima installation), the motion of animated people, and FBX/BVH files in motion folders."""
@@ -485,6 +514,21 @@ def person_armature(context, ob):
     return None
 
 
+def _pose_keys(me):
+    """Whether the mesh has shape keys driven by something (the pose)."""
+    keys = getattr(me, "shape_keys", None)
+    return bool(keys and keys.animation_data and len(keys.animation_data.drivers))
+
+
+def remove_person(objs):
+    """Remove the objects make_person_real made, with the data that was copied for them."""
+    for o in objs:
+        data = o.data if o.type in {'ARMATURE', 'MESH'} else None
+        bpy.data.objects.remove(o)
+        if data is not None and data.users == 0:
+            (bpy.data.armatures if isinstance(data, bpy.types.Armature) else bpy.data.meshes).remove(data)
+
+
 def make_person_real(context, inst):
     """Replace a placed person (a collection instance) by its own copy of the objects, rig included,
     so it can have its own motion. Returns (objects, armature)."""
@@ -496,7 +540,15 @@ def make_person_real(context, inst):
         n = o.copy()
         if o.type == 'ARMATURE':
             n.data = o.data.copy()      # its own bones, so poses do not leak between people
-        n.animation_data_clear()
+        elif o.type == 'MESH' and _pose_keys(o.data):
+            n.data = o.data.copy()      # shapes that follow the rig (folds in the clothes): its own rig
+        if o.type == 'ARMATURE' and n.animation_data and any(t.name in OWN_MOTIONS for t in n.animation_data.nla_tracks):
+            for t in n.animation_data.nla_tracks:       # its own motions stay at hand, switched off
+                t.mute = True
+            n.animation_data.action = None
+            n["people_real"] = True
+        else:
+            n.animation_data_clear()
         target.objects.link(n)
         copies[o] = n
     for o, n in copies.items():
@@ -508,6 +560,12 @@ def make_person_real(context, inst):
         for m in n.modifiers:
             if getattr(m, "object", None) in copies:
                 m.object = copies[m.object]
+        if n.data is not o.data and _pose_keys(n.data):
+            for fc in n.data.shape_keys.animation_data.drivers:
+                for v in fc.driver.variables:
+                    for t in v.targets:
+                        if t.id in copies:
+                            t.id = copies[t.id]
     arm = next((n for n in copies.values() if n.type == 'ARMATURE'), None)
     name = inst.name
     bpy.data.objects.remove(inst)
@@ -537,8 +595,14 @@ def action_fcurves(act):
 
 
 def apply_motion(context, arm, motion, loop=True):
-    src = motion_source(motion)
-    act = retarget(src, arm, name="%s (%s)" % (motion["name"], arm.name))
+    if motion["kind"] == "own":
+        act = use_own_motion(arm, motion)
+        if not loop:
+            return act
+        act = arm.animation_data.action = act.copy()     # the loop is for this person only
+    else:
+        src = motion_source(motion)
+        act = retarget(src, arm, name="%s (%s)" % (motion["name"], arm.name))
     if loop:
         for fc in action_fcurves(act):
             if not any(m.type == 'CYCLES' for m in fc.modifiers):
@@ -547,10 +611,16 @@ def apply_motion(context, arm, motion, loop=True):
 
 
 def _motion_items(self, context):
-    if not _motions["items"]:
+    import viz_people_browser as B
+    own = bool(B.own_people())
+    if not _motions["items"] or _motions.get("own") != own:
+        _motions["own"] = own
         ms = find_motions()
         _motions["items"] = [(m["id"], m["name"], "%s motion from %s" % (m["kind"].upper() if m["kind"] in ("fbx", "bvh") else m["kind"].capitalize(), m["group"]))
-                             for m in ms] or [("NONE", "No motions found", "Add Anima clips or a motion folder")]
+                             for m in ms]
+        if own:          # after the others, so that a motion chosen before stays chosen
+            _motions["items"] += [("own:" + n, "Own " + n, "The motion the person brings along itself") for n in OWN_MOTIONS]
+        _motions["items"] = _motions["items"] or [("NONE", "No motions found", "Add Anima clips or a motion folder")]
     return _motions["items"]
 
 
@@ -570,9 +640,9 @@ class PEOPLE_OT_apply_motion(bpy.types.Operator):
 
     def execute(self, context):
         import time
-        m = _motions["by_id"].get(context.window_manager.people_motion)
+        m = motion_by_id(context.window_manager.people_motion)
         if m is None:
-            find_motions(); m = _motions["by_id"].get(context.window_manager.people_motion)
+            find_motions(); m = motion_by_id(context.window_manager.people_motion)
         arm = person_armature(context, context.active_object)
         if arm is None:
             self.report({'WARNING'}, "Select a rigged person"); return {'CANCELLED'}

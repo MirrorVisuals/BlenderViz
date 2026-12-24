@@ -138,6 +138,136 @@ class RetargetTest(unittest.TestCase):
                 self.assertAlmostEqual(ang, 30.0, delta=2.0, msg="frame %d %s: %.1f" % (f, side, ang))
 
 
+def own_person(name="Test Person"):
+    """A small person as in the online library: skin and clothes as separate meshes, a fold in the
+    clothes driven by the pose, and its own Walk, Stand and Sit as NLA tracks. Faces -Y."""
+    import math
+    col = bpy.data.collections.new(name)
+    ad = bpy.data.armatures.new(name + " Rig"); rig = bpy.data.objects.new(name + " Rig", ad)
+    bpy.context.scene.collection.objects.link(rig); bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode='EDIT')
+    for b, h, t, p in (("Hips", (0, 0, 1), (0, 0, 1.2), None), ("Spine", (0, 0, 1.2), (0, 0, 1.5), "Hips"),
+                       ("Head", (0, 0, 1.5), (0, 0, 1.75), "Spine"),
+                       ("LeftUpLeg", (.1, 0, 1), (.1, 0, .5), "Hips"), ("LeftLeg", (.1, 0, .5), (.1, 0, .08), "LeftUpLeg"),
+                       ("LeftFoot", (.1, 0, .08), (.1, -.15, .02), "LeftLeg"),
+                       ("RightUpLeg", (-.1, 0, 1), (-.1, 0, .5), "Hips"), ("RightLeg", (-.1, 0, .5), (-.1, 0, .08), "RightUpLeg"),
+                       ("RightFoot", (-.1, 0, .08), (-.1, -.15, .02), "RightLeg")):
+        e = ad.edit_bones.new(b); e.head, e.tail = h, t
+        e.parent = ad.edit_bones[p] if p else None
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+    def boxes(nm, spec, mat):
+        me = bpy.data.meshes.new(nm); vs, fs, gr = [], [], []
+        for bone, lo, hi in spec:
+            n = len(vs)
+            vs += [(x, y, z) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+            fs += [tuple(n + i for i in f) for f in ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))]
+            gr.append((bone, range(n, n + 8)))
+        me.from_pydata(vs, [], fs); me.uv_layers.new(name="UVMap"); me.materials.append(bpy.data.materials.new(mat))
+        o = bpy.data.objects.new(nm, me); bpy.context.scene.collection.objects.link(o)
+        for bone, ix in gr:
+            (o.vertex_groups.get(bone) or o.vertex_groups.new(name=bone)).add(list(ix), 1.0, 'REPLACE')
+        o.parent = rig; m = o.modifiers.new("Armature", 'ARMATURE'); m.object = rig
+        return o
+    body = boxes(name + " Body", [("Head", (-.1, -.1, 1.5), (.1, .1, 1.75)), ("LeftFoot", (.05, -.2, 0), (.15, .08, .08)),
+                                  ("RightFoot", (-.15, -.2, 0), (-.05, .08, .08))], "Skin")
+    clothes = boxes(name + " Clothes", [("Spine", (-.2, -.12, .95), (.2, .12, 1.5)), ("LeftUpLeg", (.02, -.08, .5), (.18, .08, 1)),
+                                        ("LeftLeg", (.03, -.07, .08), (.17, .07, .5)), ("RightUpLeg", (-.18, -.08, .5), (-.02, .08, 1)),
+                                        ("RightLeg", (-.17, -.07, .08), (-.03, .07, .5))], "Cloth")
+    clothes.shape_key_add(name="Basis"); k = clothes.shape_key_add(name="Fold"); k.slider_min = -2
+    for i in range(8):
+        k.data[i].co.y += .1
+    d = k.driver_add("value").driver; d.type = 'SCRIPTED'; d.expression = "a"
+    v = d.variables.new(); v.name = "a"; v.type = 'TRANSFORMS'
+    v.targets[0].id = rig; v.targets[0].bone_target = "LeftUpLeg"; v.targets[0].transform_type = 'ROT_X'
+    v.targets[0].transform_space = 'LOCAL_SPACE'
+    rig.animation_data_create()
+    for pb in rig.pose.bones:
+        pb.rotation_mode = 'XYZ'
+    for nm, end, amp in (("Walk", 25, .4), ("Stand", 61, .0), ("Sit", 61, None)):
+        act = bpy.data.actions.new(name + " " + nm); rig.animation_data.action = act
+        for f in range(1, end + 1, 4):
+            a = math.sin((f - 1) / (end - 1) * 2 * math.pi)
+            for side, s in (("Left", 1), ("Right", -1)):
+                th = rig.pose.bones[side + "UpLeg"]; sh = rig.pose.bones[side + "Leg"]
+                th.rotation_euler.x = 1.5 if amp is None else amp * a * s
+                sh.rotation_euler.x = -1.5 if amp is None else -.1
+                th.keyframe_insert("rotation_euler", frame=f); sh.keyframe_insert("rotation_euler", frame=f)
+        rig.animation_data.action = None
+        t = rig.animation_data.nla_tracks.new(); t.name = nm; t.strips.new(nm, 1, act); t.mute = nm != "Stand"
+    for o in (rig, body, clothes):
+        bpy.context.scene.collection.objects.unlink(o); col.objects.link(o)
+    return col
+
+
+class OwnPeopleTest(unittest.TestCase):
+    """People that are in the file and bring their own motions (the online library): no people folder needed."""
+
+    def setUp(self):
+        import viz_people_library as L
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.render.fps = 24
+        self.load, L.load_settings = L.load_settings, lambda: {}
+        self.col = own_person()
+
+    def tearDown(self):
+        import viz_people_library as L
+        L.load_settings = self.load
+
+    def test_listed(self):
+        import viz_people_browser as B
+        import viz_people_retarget as RT
+        self.assertEqual([e["key"] for e in B.own_people()], ["Test Person"])
+        self.assertIn("own_test_person", B._state["by_id"] if B.people() else {})
+        self.assertIn("own:Walk", [m[0] for m in RT._motion_items(None, bpy.context)])
+        bpy.data.collections.remove(self.col)
+        self.assertEqual(B.own_people(), [])
+
+    def test_real_person_has_its_own_folds(self):
+        import viz_people_browser as B
+        import viz_people_retarget as RT
+        made = {}
+        for k in ("Stand", "Sit"):
+            arm = RT.person_armature(bpy.context, B.place(bpy.context, self.col, 'SCENE'))
+            RT.apply_motion(bpy.context, arm, RT.own_motion(k))
+            made[k] = arm
+        inst = bpy.data.collections.new("Street"); bpy.context.scene.collection.children.link(inst)
+        for o in (made["Sit"], *made["Sit"].children):
+            inst.objects.link(o)
+        self.assertEqual([e["key"] for e in B.own_people()], ["Test Person"])           # not the collection it stands in
+        bpy.context.scene.frame_set(9)
+        fold = {k: next(o for o in a.children if "Clothes" in o.name).data.shape_keys.key_blocks["Fold"].value for k, a in made.items()}
+        self.assertAlmostEqual(fold["Stand"], 0.0, places=3)
+        self.assertGreater(abs(fold["Sit"]), 1.0 - 1e-4)
+
+    def test_walkers_and_actors(self):
+        import viz_people_browser as B
+        import viz_people_paths as PP
+        import viz_people_places as PL
+        meshes = len(bpy.data.meshes)
+        cd = bpy.data.curves.new("p", 'CURVE'); cd.dimensions = '3D'
+        sp = cd.splines.new('POLY'); sp.points.add(1); sp.points[0].co = (-10, 0, 0, 1); sp.points[1].co = (10, 0, 0, 1)
+        curve = bpy.data.objects.new("p", cd); bpy.context.scene.collection.objects.link(curve)
+        msgs = []
+        ob = PP.new_path(bpy.context, curve, None, report=msgs.append)
+        self.assertEqual(msgs, [])
+        self.assertGreater(ob["people_count"], 0)
+        w = PP.walker_types()[0]
+        self.assertEqual(w["people_frames"], 24)
+        me = w.objects[0].data
+        self.assertEqual(len(me.polygons), 8 * 6)                                       # skin and clothes
+        self.assertEqual({m.name for m in me.materials}, {"Skin", "Cloth"})
+        self.assertAlmostEqual(max(v.co.z for v in me.vertices), 1.75, delta=0.05)
+        acts = PL.auto_actors(bpy.context, report=msgs.append)
+        self.assertEqual(msgs, [])
+        self.assertEqual({a["people_role"] for a in acts}, {"STAND", "TALK", "SIT"})
+        stand, talk, sit = (next(a for a in acts if a["people_role"] == r) for r in ("STAND", "TALK", "SIT"))
+        self.assertEqual(set(stand.objects), set(talk.objects))                         # shared, not baked twice
+        # nothing is left behind but the frames and the walker's tables
+        self.assertLessEqual(len(bpy.data.meshes) - meshes, 24 + len(stand.objects) + len(sit.objects) + 3)
+        self.assertEqual(len([a for a in bpy.data.armatures]), 1)
+
+
 class PathTest(unittest.TestCase):
     @unittest.skipUnless(HAVE, "Anima files not installed")
     def test_path(self):

@@ -61,6 +61,8 @@ def _cache_path(key):
 
 def cache_load(key, tag):
     """A baked walker, actor or stair walk made before (in any file), appended from the bake cache."""
+    if key.startswith("own_"):       # a person in this file: may be changed here, and quick to bake
+        return None
     path = _cache_path(key)
     if not os.path.exists(path):
         return None
@@ -92,6 +94,8 @@ def cache_load(key, tag):
 
 def cache_save(key, col):
     """Keep a baked walker, actor or stair walk for every later file."""
+    if key.startswith("own_"):
+        return
     extras = []
     for prop in _CACHE_PROPS:
         o = bpy.data.objects.get(col.get(prop, ""))
@@ -147,6 +151,15 @@ def bake_scene(context):
         walkers_root()
 
 
+def body_of(entry, skinned):
+    """What to bake of a person: all parts of the ones that bring their own motions (their clothes
+    and hair are separate meshes), else the largest mesh."""
+    import viz_people
+    if entry["format"] == "own" and len(skinned) > 1:
+        return viz_people.Body(skinned)
+    return max(skinned, key=lambda o: len(o.data.vertices))
+
+
 @contextmanager
 def posed_person(context, entry, motion):
     """The person made real in the scene with the motion on its rig: (objects, armature, action,
@@ -160,6 +173,7 @@ def posed_person(context, entry, motion):
     inst.instance_type = 'COLLECTION'; inst.instance_collection = person
     sc.collection.objects.link(inst)
     objs, arm = RT.make_person_real(context, inst)
+    body = None
     try:
         if arm is None:
             raise ValueError("%s has no rig" % entry["key"])
@@ -167,14 +181,12 @@ def posed_person(context, entry, motion):
         skinned = [o for o in objs if o.type == 'MESH' and any(m.type == 'ARMATURE' for m in o.modifiers)]
         if not skinned:
             raise ValueError("%s has no skinned body" % entry["key"])
-        body = max(skinned, key=lambda o: len(o.data.vertices))
+        body = body_of(entry, skinned)
         yield objs, arm, act, body
     finally:
-        for o in objs:
-            data = o.data if o.type == 'ARMATURE' else None
-            bpy.data.objects.remove(o)
-            if data is not None and data.users == 0:
-                bpy.data.armatures.remove(data)
+        if hasattr(body, "free"):
+            body.free()
+        RT.remove_person(objs)
         sc.frame_set(keep_frame)
 
 
@@ -212,6 +224,9 @@ def _bake_walker(context, entry, motion, key):
 def default_walk(entry, motions):
     """A walking motion for the person: its own when it is a walking person, else a walk suited
     to a woman or a man from the motions found."""
+    if entry["format"] == "own":
+        import viz_people_retarget as RT
+        return RT.own_motion("Walk")
     by_name = {m["name"].lower(): m for m in motions}
     if entry["kind"] == "animated" and "walk" in entry["key"].lower():
         own = next((m for m in motions if m["id"] == "person:" + entry["id"]), None)
@@ -913,7 +928,8 @@ def auto_walker_types(context, limit=8, report=None):
     import viz_people_browser as B
     import viz_people_retarget as RT
     motions = RT.find_motions()
-    people = [e for e in B.people() if e["kind"] in ("rigged", "animated") and e["format"] != "max"]
+    # people already in the file were put there to be used; without any, the people folders
+    people = B.own_people() or [e for e in B.people() if e["kind"] in ("rigged", "animated") and e["format"] != "max"]
     people = [e for e in people if e["kind"] == "rigged" or "walk" in e["key"].lower()]
     rnd = random.Random(7)
     rnd.shuffle(people)
@@ -994,7 +1010,12 @@ class PEOPLE_OT_path_add_walker(bpy.types.Operator):
         e = B.selected(context)
         if e is None or e["kind"] not in ("rigged", "animated"):
             self.report({'WARNING'}, "Pick a rigged person in the browser"); return {'CANCELLED'}
-        m = RT._motions["by_id"].get(context.window_manager.people_motion) or default_walk(e, RT.find_motions())
+        m = RT.motion_by_id(context.window_manager.people_motion)
+        if m is None or (m["kind"] == "own" or e["format"] == "own") and "walk" not in m["name"].lower() or \
+                (m["kind"] == "own" and e["format"] != "own"):
+            m = default_walk(e, RT.find_motions())
+        if m is None:
+            self.report({'WARNING'}, "No walking motion found"); return {'CANCELLED'}
         try:
             col = make_walker(context, e, m)
         except Exception as ex:

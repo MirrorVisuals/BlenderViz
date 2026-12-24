@@ -42,6 +42,14 @@ def motions_for(role, motions, woman):
     return out
 
 
+def motions_of(entry, role, motions, woman):
+    """The motions for a role: a person's own when it brings them, else fitting ones of those found."""
+    if entry["format"] == "own":
+        import viz_people_retarget as RT
+        return [RT.own_motion("Sit" if role == "SIT" else "Stand")]
+    return motions_for(role, motions, woman)
+
+
 # ---------------------------------------------------------------- actors (baked person + idle motion)
 
 def make_actor(context, entry, motion, role, frames=120, step=2):
@@ -56,6 +64,18 @@ def make_actor(context, entry, motion, role, frames=120, step=2):
     col = PP.cache_load(key, "people_actor")
     if col is not None:
         return col
+    if motion["kind"] == "own":
+        step = max(step, 3)             # slow, small movements: fewer frames do
+        same = next((c for c in actor_types() if c["people_actor"].startswith("%s|%s|" % (entry["id"], motion["id"]))), None)
+        if same is not None:            # talking uses the standing frames: share them
+            col = bpy.data.collections.new(same.name + " " + role.capitalize())
+            for o in same.objects:
+                col.objects.link(o)
+            for k in same.keys():
+                col[k] = same[k]
+            col["people_actor"], col["people_role"] = key, role
+            PP.walkers_root().children.link(col)
+            return col
     with PP.bake_scene(context) as ctx:
         return _bake_actor(ctx, entry, motion, role, frames, step, key)
 
@@ -72,18 +92,22 @@ def _bake_actor(context, entry, motion, role, frames, step, key):
     inst.instance_type = 'COLLECTION'; inst.instance_collection = person
     sc.collection.objects.link(inst)
     objs, arm = RT.make_person_real(context, inst)
+    body = None
     try:
         if arm is None:
             raise ValueError("%s has no rig" % entry["key"])
-        src = RT.motion_source(motion)
-        a = src.animation_data.action
-        s = int(a.frame_range[0])
-        e = min(int(a.frame_range[1]), s + (frames - 1) * step)
-        act = RT.retarget(src, arm, frames=(s, e), name="%s (%s)" % (motion["name"], entry["key"]))
+        if motion["kind"] == "own":
+            act = RT.use_own_motion(arm, motion)
+        else:
+            src = RT.motion_source(motion)
+            a = src.animation_data.action
+            s = int(a.frame_range[0])
+            e = min(int(a.frame_range[1]), s + (frames - 1) * step)
+            act = RT.retarget(src, arm, frames=(s, e), name="%s (%s)" % (motion["name"], entry["key"]))
         skinned = [o for o in objs if o.type == 'MESH' and any(m.type == 'ARMATURE' for m in o.modifiers)]
         if not skinned:
             raise ValueError("%s has no skinned body" % entry["key"])
-        body = max(skinned, key=lambda o: len(o.data.vertices))
+        body = PP.body_of(entry, skinned)
         col = viz_people.bake_actor(body, arm, act, "%s %s" % (entry["key"][:22], motion["name"][:18]),
                                     frames=frames, step=step, frames_parent=PP.walkers_root(),
                                     facing=RT._facing(arm))
@@ -94,11 +118,9 @@ def _bake_actor(context, entry, motion, role, frames, step, key):
         PP.cache_save(key, col)
         return col
     finally:
-        for o in objs:
-            data = o.data if o.type == 'ARMATURE' else None
-            bpy.data.objects.remove(o)
-            if data is not None and data.users == 0:
-                bpy.data.armatures.remove(data)
+        if hasattr(body, "free"):
+            body.free()
+        RT.remove_person(objs)
         sc.frame_set(keep)
 
 
@@ -116,14 +138,14 @@ def auto_actors(context, people_count=6, sitting=True, report=None):
     import viz_people_paths as PP
     import viz_people_retarget as RT
     motions = RT.find_motions()
-    people = [e for e in B.people() if e["kind"] == "rigged" and e["format"] != "max"]
+    people = B.own_people() or [e for e in B.people() if e["kind"] == "rigged" and e["format"] != "max"]
     rnd = random.Random(11)
     rnd.shuffle(people)
     out = []
     for i, e in enumerate(people[:people_count]):
         woman = PP.is_woman(e["key"])
         for role in ("STAND", "TALK") + (("SIT",) if sitting and i < 2 else ()):
-            cands = motions_for(role, motions, woman)
+            cands = motions_of(e, role, motions, woman)
             if not cands:
                 continue
             m = cands[rnd.randrange(len(cands))]
@@ -506,12 +528,16 @@ class PEOPLE_OT_area_add_actor(bpy.types.Operator):
 
     def execute(self, context):
         import viz_people_browser as B
+        import viz_people_paths as PP
         import viz_people_retarget as RT
         ob = area_of(context)
         e = B.selected(context)
         if e is None or e["kind"] not in ("rigged", "animated"):
             self.report({'WARNING'}, "Pick a rigged person in the browser"); return {'CANCELLED'}
-        m = RT._motions["by_id"].get(context.window_manager.people_motion)
+        m = RT.motion_by_id(context.window_manager.people_motion)
+        if e["format"] == "own" and (m is None or not motions_for(self.role, [m], PP.is_woman(e["key"]))) or \
+                m is not None and m["kind"] == "own" and e["format"] != "own":
+            m = next(iter(motions_of(e, self.role, RT.find_motions(), PP.is_woman(e["key"]))), None)
         if m is None:
             self.report({'WARNING'}, "Choose a motion"); return {'CANCELLED'}
         try:

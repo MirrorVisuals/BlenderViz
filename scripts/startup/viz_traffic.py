@@ -4768,7 +4768,8 @@ def add_people(context, count=6, report=None):
     import viz_people_retarget as RT
     motions = RT.find_motions()
     have = {w.get("people_person") for w in PP.walker_types()}
-    people = [e for e in B.people() if e["kind"] == "rigged" and e["format"] != "max" and e["key"] not in have]
+    people = [e for e in B.own_people() or B.people()
+              if e["kind"] == "rigged" and e["format"] != "max" and e["key"] not in have]
     rnd = random.Random(len(have) + 7)
     rnd.shuffle(people)
     made = 0
@@ -4785,7 +4786,7 @@ def add_people(context, count=6, report=None):
             if report:
                 report("%s: %s" % (e["key"], ex))
             continue
-        waits = PL.motions_for("STAND", motions, woman)
+        waits = PL.motions_of(e, "STAND", motions, woman)
         waits.sort(key=lambda m: ("wait" not in m["name"].lower(), m["name"]))
         if waits:
             try:
@@ -4810,7 +4811,7 @@ class TRAFFIC_OT_add_people(bpy.types.Operator):
         for m in msgs[:5]:
             self.report({'WARNING'}, m)
         if n == 0 and not ped_types():
-            self.report({'ERROR'}, "No rigged people found in the people folders")
+            self.report({'ERROR'}, "No rigged people found in this file or the people folders")
             return {'CANCELLED'}
         rebuild_all(context.scene)
         self.report({'INFO'}, "%d people added" % n)
