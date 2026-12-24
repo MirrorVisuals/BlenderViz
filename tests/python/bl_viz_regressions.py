@@ -692,6 +692,194 @@ def test_tour():
           tree.tour_uid == first and copy.tour_uid != first)
 
 
+def cycles_scene(samples=16, size=12):
+    reset()
+    s = bpy.context.scene
+    s.render.engine = 'CYCLES'
+    s.cycles.device = 'CPU'
+    s.cycles.samples = samples
+    s.cycles.use_denoising = s.cycles.use_adaptive_sampling = False
+    s.render.resolution_x = s.render.resolution_y = size
+    s.render.resolution_percentage = 100
+    s.render.image_settings.file_format = 'OPEN_EXR'
+    s.render.image_settings.color_depth = '32'
+    s.world = bpy.data.worlds.new("W")
+    s.world.node_tree.nodes["Background"].inputs[0].default_value = (0, 0, 0, 1)
+    data = bpy.data.cameras.new("Cam")
+    data.type = 'ORTHO'
+    data.ortho_scale = 2.0
+    s.camera = bpy.data.objects.new("Cam", data)
+    s.camera.location = (0, 0, 20)
+    s.collection.objects.link(s.camera)
+    return s
+
+
+def cycles_render():
+    s = bpy.context.scene
+    cycles_render.count = getattr(cycles_render, "count", 0) + 1
+    s.render.filepath = os.path.join(TMP, "cycles_%d.exr" % cycles_render.count)
+    bpy.ops.render.render(write_still=True)
+    img = bpy.data.images.load(s.render.filepath)
+    pixels = list(img.pixels)
+    bpy.data.images.remove(img)
+    n = len(pixels) // 4
+    return [sum(pixels[c::4]) / n for c in range(3)]
+
+
+def emission(name, color, strength=1.0):
+    mat = bpy.data.materials.new(name)
+    tree = mat.node_tree
+    tree.nodes.remove(tree.nodes["Principled BSDF"])
+    node = tree.nodes.new("ShaderNodeEmission")
+    node.inputs[0].default_value = (*color, 1)
+    node.inputs[1].default_value = strength
+    tree.links.new(node.outputs[0], tree.nodes["Material Output"].inputs[0])
+    return mat
+
+
+def test_light_mix_names():
+    s = cycles_scene()
+    lamps = []
+    for name in ("\u041b\u0430\u043c\u043f\u0430", "\u706f", "a.b", "a b"):
+        lamps.append(bpy.data.objects.new(name, bpy.data.lights.new(name, 'POINT')))
+        s.collection.objects.link(lamps[-1])
+    bpy.ops.cycles.light_mix_scan()
+    groups = [ob.lightgroup for ob in lamps]
+    check("every lamp has a light group of its own, in any language", len(set(groups)) == 4 and all(groups), groups)
+    bpy.ops.cycles.light_mix_scan()
+    check("scanning again keeps them", groups == [ob.lightgroup for ob in lamps])
+
+
+def test_light_mix_bake_shared():
+    s = cycles_scene()
+    a = bpy.data.objects.new("A", bpy.data.lights.new("L", 'POINT'))
+    b = bpy.data.objects.new("B", a.data)
+    vl = bpy.context.view_layer
+    for ob in (a, b):
+        s.collection.objects.link(ob)
+        vl.lightgroups.add(name="G" + ob.name)
+        ob.lightgroup = "G" + ob.name
+    a.data.energy = 100
+    vl.use_light_mix = True
+    vl.lightgroups["GA"].mix_value = 0.25
+    bpy.ops.cycles.light_mix_bake('EXEC_DEFAULT')
+    check("bake lamps that share data in two groups", abs(a.data.energy - 25) < 1e-3 and abs(b.data.energy - 100) < 1e-3,
+          (a.data.energy, b.data.energy))
+
+
+def test_sections_many_floors():
+    s = cycles_scene()
+    bpy.ops.mesh.primitive_plane_add(size=6)
+    bpy.context.object.data.materials.append(emission("Ground", (0, 1, 0)))
+    bpy.ops.mesh.primitive_cube_add(size=4)
+    slab = bpy.context.object
+    slab.scale.z = 0.005
+    slab.location.z = 1
+    slab.data.materials.append(emission("Slab", (0, 0, 1)))
+    for i in range(40):
+        ob = slab.copy()
+        ob.location.z = 1.1 + 0.1 * i
+        s.collection.objects.link(ob)
+    s.cursor.location = (0, 0, 0.5)
+    bpy.ops.cycles.section_add()
+    color = cycles_render()
+    check("a section through a tower shows the ground", color[1] > 0.95, color)
+    bpy.context.object.cycles.section_affect_lighting = False
+    bpy.data.materials["Ground"].node_tree.nodes["Material Output"].inputs[0].links[0].from_node.inputs[1].default_value = 0
+    white = bpy.data.materials.new("White")
+    bpy.data.objects["Plane"].data.materials[0] = white
+    sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", 'SUN'))
+    sun.location.z = 9
+    s.collection.objects.link(sun)
+    color = cycles_render()
+    check("and lets the light through without Keep Lighting", color[1] > 0.1, color)
+
+
+def test_mesh_light_instance_power():
+    s = cycles_scene(64)
+    bpy.ops.mesh.primitive_plane_add(size=20)
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.05)
+    bulb = bpy.context.object
+    bulb.cycles.is_mesh_light = True
+    bulb.cycles.mesh_light_power = 50
+    coll = bpy.data.collections.new("Lamp")
+    coll.objects.link(bulb)
+    s.collection.objects.unlink(bulb)
+    ob = bpy.data.objects.new("I", None)
+    ob.instance_type = 'COLLECTION'
+    ob.instance_collection = coll
+    ob.location.z = 3
+    s.collection.objects.link(ob)
+    one = cycles_render()[0]
+    ob.scale = (3, 3, 3)
+    three = cycles_render()[0]
+    check("a scaled instance of a Mesh Light keeps its power", one > 0 and abs(three / one - 1) < 0.1, (one, three))
+
+
+def test_dome_light_deleted():
+    s = cycles_scene()
+    path = os.path.join(TMP, "dome.exr")
+    img = bpy.data.images.new("H", 16, 8, float_buffer=True)
+    img.filepath_raw = path
+    img.file_format = 'OPEN_EXR'
+    img.save()
+    bpy.ops.object.dome_light_add(filepath=path)
+    bpy.ops.object.select_all(action='DESELECT')
+    dome = s.world.cycles.dome_object
+    dome.select_set(True)
+    bpy.ops.object.delete()
+    bpy.ops.object.dome_light_add(filepath=path)
+    dome = s.world.cycles.dome_object
+    check("a new Dome Light after deleting it", dome is not None and dome.name in s.objects)
+
+
+def test_batch_names():
+    s = cycles_scene(1, 8)
+    p = s.bcr
+    p.output_path = os.path.join(TMP, "names") + os.sep
+    p.use_date_folder = False
+    for name in ("{Kitchen}", "Cam #1", "Cam #2"):
+        s.camera.name = name
+        s.camera = s.camera.copy()
+        s.collection.objects.link(s.camera)
+        s.camera.name = name
+        bpy.ops.bcr.add_setup()
+    bpy.ops.bcr.batch_render()
+    files = glob.glob(p.output_path + "*.exr")
+    check("cameras with # and {} in their names render", len(files) == 3 and all(t.status == "Done" for t in p.setups),
+          (files, [t.status for t in p.setups]))
+
+
+def test_dwg():
+    import viz_dwg_import  # noqa: F401 (its libraries)
+    import ezdxf
+    from viz_dwg_import import importer
+    reset()
+    doc = ezdxf.new("R2010", setup=True)
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    x, y = 4.5e8, 5.6e9
+    doc.layers.add("Doors", color=1)
+    block = doc.blocks.new("Door")
+    block.add_line((x, y), (x + 900, y))
+    msp.add_line((x, y), (x + 5000, y))
+    msp.add_blockref("Door", (1234, 100), dxfattribs={'layer': "Doors"})
+    path = os.path.join(TMP, "far.dxf")
+    doc.saveas(path)
+    imp = importer.DXFImporter(ezdxf.readfile(path), importer.Settings(), "Far", source_dir=TMP)
+    imp.run(bpy.context)
+    dg = bpy.context.evaluated_depsgraph_get()
+    found = [(i.matrix_world.copy(), i.object.original) for i in dg.object_instances
+             if i.is_instance and i.object.type == 'MESH']
+    check("a block shows once", len(found) == 1, len(found))
+    if found:
+        start = min((found[0][0] @ v.co for v in found[0][1].data.vertices), key=lambda c: c.x)
+        want = (x + 1234 - imp.offset.x) / 1000
+        check("blocks of a drawing in map coordinates are in place", abs(start.x - want) < 1e-3, (start.x, want))
+        check("layer 0 in a block takes the layer of the insert",
+              found[0][1].data.materials[0].name.startswith("DWG FF0000"), found[0][1].data.materials[0].name)
+
+
 for name, test in list(globals().items()):
     if name.startswith("test_"):
         try:

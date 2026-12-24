@@ -22,6 +22,9 @@
 #include "util/log.h"
 #include "util/task.h"
 
+#include "BLI_math_matrix.hh"
+#include "BLI_math_vector.hh"
+
 #include "BKE_collection.hh"
 #include "BKE_duplilist.hh"
 #include "BKE_layer.hh"
@@ -118,6 +121,30 @@ static float cylinder_light_scale_factor(blender::Object &b_ob, const Transform 
   }
   const float scaled = around * h + len(cross(x, y)) * r;
   return (scaled > 0.0f) ? (h + r) / scaled : 0.0f;
+}
+
+/* The same for an instance of a Mesh Light: its shader has the power spread over the surface of the
+ * object itself, instances are scaled by what shows them. */
+float BlenderSync::mesh_light_scale_factor(blender::Object &b_real_ob, blender::Object &b_ob)
+{
+  const blender::float4x4 &real = b_real_ob.object_to_world();
+  const blender::float4x4 &instance = b_ob.object_to_world();
+  if (blender::math::abs(blender::math::determinant(blender::float3x3(real))) > 1e-20f) {
+    const blender::float3x3 scale = blender::float3x3(instance) *
+                                    blender::math::invert(blender::float3x3(real));
+    const float x = blender::math::length_squared(scale.x_axis());
+    const float y = blender::math::length_squared(scale.y_axis());
+    const float z = blender::math::length_squared(scale.z_axis());
+    const float skew = fabsf(blender::math::dot(scale.x_axis(), scale.y_axis())) +
+                       fabsf(blender::math::dot(scale.x_axis(), scale.z_axis())) +
+                       fabsf(blender::math::dot(scale.y_axis(), scale.z_axis()));
+    if (x > 0.0f && fabsf(y - x) + fabsf(z - x) + skew < 1e-3f * x) {
+      return 1.0f / x;
+    }
+  }
+  const float area = object_surface_area(b_real_ob, real);
+  const float scaled = object_surface_area(b_real_ob, instance);
+  return (scaled > 0.0f) ? area / scaled : 0.0f;
 }
 
 bool BlenderSync::object_is_mesh_light(blender::Object &b_ob)
@@ -390,8 +417,19 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
     object->set_pass_id(b_ob.index);
     const float *object_color = b_ob.color;
     object->set_color(make_float3(object_color[0], object_color[1], object_color[2]));
-    object->set_alpha(is_cylinder_light ? cylinder_light_scale_factor(b_ob, tfm) :
-                                          object_color[3]);
+    float alpha = object_color[3];
+    if (is_cylinder_light) {
+      alpha = cylinder_light_scale_factor(b_ob, tfm);
+    }
+    else if (object_is_mesh_light(*b_real_object)) {
+      /* What its Geometry Nodes instance is part of its surface already. */
+      const bool of_itself = !is_instance || b_parent == b_real_object ||
+                             (b_real_object->type == blender::OB_MESH &&
+                              b_deg_iter_data.dupli_object_current->ob_data !=
+                                  b_real_object->data);
+      alpha = of_itself ? 1.0f : mesh_light_scale_factor(*b_real_object, b_ob);
+    }
+    object->set_alpha(alpha);
     object->set_tfm(tfm);
 
     /* dupli texture coordinates and random_id */
@@ -471,6 +509,20 @@ void BlenderSync::sync_sections(blender::Depsgraph &b_depsgraph, blender::ViewLa
       /* The box is the cube the empty draws. */
       const float size = max(b_ob->empty_drawsize, 1e-6f);
       tfm = tfm * transform_scale(make_float3(size, size, size));
+    }
+    else {
+      /* Only the place and the normal of a plane matter: also when it is flattened along it. */
+      const float3 normal = cross(transform_get_column(&tfm, 0), transform_get_column(&tfm, 1));
+      const float3 z = transform_get_column(&tfm, 2);
+      if (is_zero(z) && !is_zero(normal)) {
+        transform_set_column(&tfm, 2, normalize(normal));
+      }
+    }
+    if (fabsf(dot(cross(transform_get_column(&tfm, 0), transform_get_column(&tfm, 1)),
+                  transform_get_column(&tfm, 2))) < 1e-30f)
+    {
+      /* Scaled to nothing. */
+      continue;
     }
     ksection.itfm = transform_inverse(tfm);
 

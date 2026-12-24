@@ -2238,6 +2238,26 @@ static void build_emitter_graph(ShaderGraph *graph,
   graph->connect(emission->output("Emission"), graph->output()->input("Surface"));
 }
 
+/* Multiply the strength of the emission of #build_emitter_graph with the alpha of the object. */
+static void scale_emitter_by_alpha(ShaderGraph *graph)
+{
+  ShaderInput *surface = graph->output()->input("Surface");
+  EmissionNode *emission = static_cast<EmissionNode *>(surface->link->parent);
+  ShaderOutput *front = emission->input("Strength")->link;
+  ObjectInfoNode *info = graph->create_node<ObjectInfoNode>();
+  MathNode *scaled = graph->create_node<MathNode>();
+  scaled->set_math_type(NODE_MATH_MULTIPLY);
+  if (front) {
+    graph->disconnect(emission->input("Strength"));
+    graph->connect(front, scaled->input("Value1"));
+  }
+  else {
+    scaled->set_value1(emission->get_strength());
+  }
+  graph->connect(info->output("Alpha"), scaled->input("Value2"));
+  graph->connect(scaled->output("Value"), emission->input("Strength"));
+}
+
 void BlenderSync::sync_lights(blender::Depsgraph &b_depsgraph, bool update_all, bool update_time)
 {
   shader_map.set_default(scene->default_light);
@@ -2285,16 +2305,7 @@ void BlenderSync::sync_lights(blender::Depsgraph &b_depsgraph, bool update_all, 
         build_emitter_graph(graph.get(), color, false, 0.0f, strength, false);
         if (!(b_light.mode & blender::LA_UNNORMALIZED)) {
           /* The object's scale doesn't change the power, see #cylinder_light_scale_factor. */
-          ShaderInput *surface = graph->output()->input("Surface");
-          EmissionNode *emission = static_cast<EmissionNode *>(surface->link->parent);
-          ShaderOutput *front = emission->input("Strength")->link;
-          ObjectInfoNode *info = graph->create_node<ObjectInfoNode>();
-          MathNode *scaled = graph->create_node<MathNode>();
-          scaled->set_math_type(NODE_MATH_MULTIPLY);
-          graph->disconnect(emission->input("Strength"));
-          graph->connect(front, scaled->input("Value1"));
-          graph->connect(info->output("Alpha"), scaled->input("Value2"));
-          graph->connect(scaled->output("Value"), emission->input("Strength"));
+          scale_emitter_by_alpha(graph.get());
         }
         shader->set_emission_sampling_method(EMISSION_SAMPLING_FRONT);
       }
@@ -2380,9 +2391,8 @@ static double instances_surface_area(const blender::bke::Instances &instances,
   return area;
 }
 
-static float object_surface_area(blender::Object &b_ob)
+float BlenderSync::object_surface_area(blender::Object &b_ob, const blender::float4x4 &mat)
 {
-  const blender::float4x4 &mat = b_ob.object_to_world();
   double area = 0.0;
   if (const blender::Mesh *mesh = blender::BKE_object_get_evaluated_mesh(&b_ob)) {
     area += mesh_surface_area(*mesh, mat);
@@ -2430,7 +2440,8 @@ void BlenderSync::sync_mesh_lights(blender::Depsgraph &b_depsgraph, bool update_
       float strength;
       if (get_enum(cobject, "mesh_light_units") == 0) {
         /* Power (W): spread over the surface (and both sides), as for area lights. */
-        const float area = object_surface_area(b_ob) * (double_sided ? 2.0f : 1.0f);
+        const float area = object_surface_area(b_ob, b_ob.object_to_world()) *
+                           (double_sided ? 2.0f : 1.0f);
         strength = (area > 0.0f) ? get_float(cobject, "mesh_light_power") * M_1_PI_F / area : 0.0f;
       }
       else {
@@ -2445,6 +2456,10 @@ void BlenderSync::sync_mesh_lights(blender::Depsgraph &b_depsgraph, bool update_
                           get_float(cobject, "mesh_light_temperature"),
                           strength,
                           double_sided);
+      if (get_enum(cobject, "mesh_light_units") == 0) {
+        /* Instances of it keep the power at any scale, see #mesh_light_scale_factor. */
+        scale_emitter_by_alpha(graph.get());
+      }
       shader->name = BKE_id_name(b_ob.id);
       shader->set_emission_sampling_method(double_sided ? EMISSION_SAMPLING_FRONT_BACK :
                                                           EMISSION_SAMPLING_FRONT);

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Color, Matrix, Vector
 from mathutils.geometry import delaunay_2d_cdt
 
 import ezdxf
@@ -53,6 +53,14 @@ IGNORED_TYPES = frozenset({
 })
 
 MAX_XREF_DEPTH = 4
+
+#: Blocks with coordinates larger than this get an origin of their own.
+MAX_LOCAL_COORDINATE = 10000.0
+
+#: Height of the capitals of Blender's own font, at size 1. CAD measures text by it.
+CAP_HEIGHT = 0.682
+#: CAD's distance between lines, in text heights.
+LINE_SPACING = 5.0 / 3.0
 
 
 #: Hatch outlines with more points than this are filled by Blender's own triangulation: ezdxf's, in
@@ -235,21 +243,29 @@ class Scope:
     `world` scopes apply the recentre offset and the unit scale to every
     vertex.  Block scopes do not: their geometry stays in raw drawing units so
     that the instancing matrix can carry scale and placement.
+
+    `inherit` is what the entities of a block take from the insert that shows
+    it: its layer, for those on layer 0, and its color, for those colored
+    "ByBlock".
     """
 
-    __slots__ = ("collection", "targets", "world", "extra_objects")
+    __slots__ = ("collection", "targets", "world", "extra_objects", "inherit", "origin")
 
-    def __init__(self, collection, world: bool) -> None:
+    def __init__(self, collection, world: bool, inherit: tuple | None = None) -> None:
+        self.inherit = inherit
+        # Block scopes: subtracted from their coordinates and put back by the
+        # instances, for blocks drawn far from their base point (Blender's
+        # coordinates are single precision).
+        self.origin: Vec3 | None = None
         self.collection = collection
         self.targets: dict[tuple[str, tuple], Target] = {}
         self.world = world
         self.extra_objects: list[bpy.types.Object] = []
 
 
-def _srgb_to_linear(value: float) -> float:
-    if value <= 0.04045:
-        return value / 12.92
-    return ((value + 0.055) / 1.055) ** 2.4
+def _scene_linear(rgb) -> tuple:
+    """0-255 sRGB -> the working space of the file's color management."""
+    return tuple(Color([c / 255.0 for c in rgb]).from_srgb_to_scene_linear())
 
 
 def _m44_to_matrix(m44) -> Matrix:
@@ -281,7 +297,10 @@ class DXFImporter:
 
         self._materials: dict[tuple, bpy.types.Material] = {}
         self._layer_collections: dict[tuple, bpy.types.Collection] = {}
-        self._block_collections: dict[str, bpy.types.Collection | None] = {}
+        self._block_collections: dict[tuple, bpy.types.Collection | None] = {}
+        self._inheriting: dict[str, bool] = {}
+        #: Collection name of a block -> the origin of its coordinates.
+        self._origins: dict[str, Vec3] = {}
         self._layer_cache: dict[str, tuple] = {}
         self._building: set[str] = set()
 
@@ -314,8 +333,11 @@ class DXFImporter:
                 sub = bpy.data.collections.new(f"Layout: {layout.name}")
                 self.root.children.link(sub)
                 layout_scope = Scope(sub, world=True)
+                # Paper has coordinates of its own.
+                offset, self.offset = self.offset, Vec3(0, 0, 0)
                 self.process_entities(layout, layout_scope, depth=0)
                 self.finalize(layout_scope)
+                self.offset = offset
 
         self.finalize(scope)
         self._hide_block_root(context)
@@ -366,7 +388,34 @@ class DXFImporter:
             return None
         if extmax.x < extmin.x or extmax.y < extmin.y:
             return None
+        # Left over from another state of the drawing?
+        size = max(extmax.x - extmin.x, extmax.y - extmin.y)
+        points = self._sample_points()
+        outside = sum(
+            not (extmin.x - size <= p.x <= extmax.x + size and extmin.y - size <= p.y <= extmax.y + size)
+            for p in points
+        )
+        if outside * 2 > len(points):
+            return None
         return extmin, extmax
+
+    def _sample_points(self, count: int = 200) -> list:
+        """A point of some of the entities, all over the drawing."""
+        entities = list(self.doc.modelspace())
+        points = []
+        for entity in entities[::max(1, len(entities) // count)]:
+            dxf = entity.dxf
+            try:
+                if entity.dxftype() == "LWPOLYLINE":
+                    points.append(Vec3(entity[0][0], entity[0][1]))
+                    continue
+                for name in ("start", "center", "insert"):
+                    if dxf.hasattr(name):
+                        points.append(Vec3(dxf.get(name)))
+                        break
+            except Exception:
+                continue
+        return points
 
     def _measured_extents(self):
         """Fall back to measuring the model space itself."""
@@ -461,7 +510,13 @@ class DXFImporter:
         self._layer_cache[layer_name] = result
         return result
 
-    def entity_rgb(self, entity) -> tuple:
+    @staticmethod
+    def entity_layer(entity, scope: Scope) -> str:
+        """The entity's layer. On layer 0 of a block it is the one of the insert."""
+        layer = entity.dxf.get("layer", "0") or "0"
+        return scope.inherit[0] if layer == "0" and scope.inherit else layer
+
+    def entity_rgb(self, entity, scope: Scope) -> tuple:
         dxf = entity.dxf
         try:
             if dxf.hasattr("true_color"):
@@ -469,12 +524,28 @@ class DXFImporter:
         except Exception:
             pass
         try:
-            aci = int(dxf.get("color", 256) or 256)
+            aci = int(dxf.get("color", 256))
         except Exception:
             aci = 256
+        if aci == 0:
+            # ByBlock: the color of the insert.
+            return scope.inherit[1] if scope.inherit else tuple(ezcolors.aci2rgb(7))
         if not (0 < aci < 256):
-            return self.layer_info(dxf.get("layer", "0"))[0]
+            return self.layer_info(self.entity_layer(entity, scope))[0]
         return tuple(ezcolors.aci2rgb(aci))
+
+    def inherit_from(self, entity, scope: Scope) -> tuple:
+        """What the contents of a block take from this insert of it."""
+        return self.entity_layer(entity, scope), self.entity_rgb(entity, scope)
+
+    def process_contents(self, owner, entities, scope: Scope, depth: int) -> None:
+        """Entities that stand for `owner` (an exploded insert, a dimension)."""
+        before = scope.inherit
+        scope.inherit = self.inherit_from(owner, scope)
+        try:
+            self.process_entities(entities, scope, depth)
+        finally:
+            scope.inherit = before
 
     def material_for(self, rgb):
         if not self.settings.create_materials:
@@ -483,7 +554,7 @@ class DXFImporter:
         if existing is not None:
             return existing
         mat = bpy.data.materials.new(f"DWG {rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}")
-        linear = tuple(_srgb_to_linear(c / 255.0) for c in rgb)
+        linear = _scene_linear(rgb)
         mat.diffuse_color = (*linear, 1.0)
         if mat.node_tree is None:
             # Blender 5 gives every new material its nodes; `use_nodes` is
@@ -527,9 +598,14 @@ class DXFImporter:
 
     # -- coordinates -------------------------------------------------------
 
-    def point(self, vec, world: bool):
-        if not world:
-            return (float(vec[0]), float(vec[1]), float(vec[2]))
+    def point(self, vec, scope: Scope):
+        if not scope.world:
+            vec = Vec3(vec)
+            origin = scope.origin
+            if origin is None:
+                # The first point of the block.
+                origin = scope.origin = vec if vec.magnitude > MAX_LOCAL_COORDINATE else Vec3(0, 0, 0)
+            return (vec.x - origin.x, vec.y - origin.y, vec.z - origin.z)
         scale, offset = self.scale, self.offset
         return (
             (float(vec[0]) - offset.x) * scale,
@@ -537,14 +613,14 @@ class DXFImporter:
             (float(vec[2]) - offset.z) * scale,
         )
 
-    def sagitta_for(self, world: bool) -> float:
+    def sagitta_for(self, _scope: Scope) -> float:
         # Block geometry is stored unscaled, so it needs the same tolerance in
         # drawing units either way.
         return self.sagitta
 
     def target_for(self, scope: Scope, entity) -> Target:
-        layer = entity.dxf.get("layer", "0") or "0"
-        rgb = self.entity_rgb(entity)
+        layer = self.entity_layer(entity, scope)
+        rgb = self.entity_rgb(entity, scope)
         key = (layer, rgb)
         target = scope.targets.get(key)
         if target is None:
@@ -565,7 +641,7 @@ class DXFImporter:
                 if entity.dxf.get("invisible", 0):
                     continue  # e.g. the other states of a dynamic block
                 if not scope.world and self.settings.hide_frozen_layers and \
-                        not self.layer_info(entity.dxf.get("layer", "0") or "0")[1]:
+                        not self.layer_info(self.entity_layer(entity, scope))[1]:
                     continue  # a block has no collection for each layer that could be hidden
                 if dxftype in PATH_TYPES:
                     self.add_path_entity(entity, scope)
@@ -600,7 +676,7 @@ class DXFImporter:
                 elif dxftype == "POINT":
                     if settings.import_points:
                         target = self.target_for(scope, entity)
-                        target.mesh.verts.append(self.point(entity.dxf.location, scope.world))
+                        target.mesh.verts.append(self.point(entity.dxf.location, scope))
                     else:
                         self.stats.skip(dxftype)
                 elif dxftype in IGNORED_TYPES:
@@ -612,7 +688,7 @@ class DXFImporter:
 
     # -- geometry builders -------------------------------------------------
 
-    def _emit_path(self, path, target: Target, world: bool) -> None:
+    def _emit_path(self, path, target: Target, world: Scope) -> None:
         if self.settings.geometry_type == "CURVE":
             for sub in path.sub_paths() if path.has_sub_paths else [path]:
                 knots, closed = self._path_to_bezier(sub, world)
@@ -626,7 +702,7 @@ class DXFImporter:
             if target.mesh.add_polyline(points, closed=sub.is_closed):
                 self.stats.curves += 1
 
-    def _path_to_bezier(self, path, world: bool):
+    def _path_to_bezier(self, path, world: Scope):
         """Convert an ezdxf Path into Blender bezier knots."""
         pt = self.point
         start = pt(path.start, world)
@@ -662,8 +738,8 @@ class DXFImporter:
         # Fast paths that skip the generic machinery entirely.
         dxftype = entity.dxftype()
         if dxftype == "LINE":
-            start = self.point(entity.dxf.start, scope.world)
-            end = self.point(entity.dxf.end, scope.world)
+            start = self.point(entity.dxf.start, scope)
+            end = self.point(entity.dxf.end, scope)
             if self.settings.geometry_type == "MESH":
                 if target.mesh.add_polyline((start, end)):
                     self.stats.curves += 1
@@ -673,11 +749,11 @@ class DXFImporter:
         except (TypeError, ValueError):
             self.stats.skip(dxftype)
             return
-        self._emit_path(path, target, scope.world)
+        self._emit_path(path, target, scope)
 
     def add_polyline(self, entity, scope: Scope) -> None:
         target = self.target_for(scope, entity)
-        world = scope.world
+        world = scope
         if entity.is_poly_face_mesh or entity.is_polygon_mesh:
             added = 0
             try:
@@ -703,7 +779,7 @@ class DXFImporter:
 
     def add_face_entity(self, entity, scope: Scope) -> None:
         target = self.target_for(scope, entity)
-        world = scope.world
+        world = scope
         dxftype = entity.dxftype()
         dxf = entity.dxf
         corners = []
@@ -723,7 +799,7 @@ class DXFImporter:
 
     def add_mesh_entity(self, entity, scope: Scope) -> None:
         target = self.target_for(scope, entity)
-        world = scope.world
+        world = scope
         try:
             vertices = list(entity.vertices)
             faces = list(entity.faces)
@@ -739,7 +815,7 @@ class DXFImporter:
 
     def add_hatch(self, entity, scope: Scope) -> None:
         target = self.target_for(scope, entity)
-        world = scope.world
+        world = scope
         try:
             paths = list(ezpath.from_hatch_ocs(entity))
         except Exception:
@@ -771,18 +847,23 @@ class DXFImporter:
         if dxftype == "MTEXT":
             body = entity.plain_text(split=False)
             height = float(entity.dxf.get("char_height", 1.0) or 1.0)
+            end = None
             insert = Vec3(entity.dxf.get("insert", (0, 0, 0)))
-            # The angle, or else a direction vector.
-            rotation = float(entity.get_rotation())
+            z_axis = Vec3(entity.dxf.get("extrusion", (0, 0, 1))).normalize()
+            x_axis = Vec3(entity.get_text_direction())
             attachment = int(entity.dxf.get("attachment_point", 1) or 1)
             align_x = ("LEFT", "CENTER", "RIGHT")[(attachment - 1) % 3]
             align_y = ("TOP", "CENTER", "BOTTOM")[(attachment - 1) // 3]
         else:
             body = entity.plain_text() if hasattr(entity, "plain_text") else str(entity.dxf.get("text", ""))
+            end = None
             height = float(entity.dxf.get("height", 1.0) or 1.0)
             rotation = float(entity.dxf.get("rotation", 0.0) or 0.0)
-            insert, align_x, align_y = self._text_placement(entity)
-
+            insert, align_x, align_y, end = self._text_placement(entity)
+            if end is not None:
+                rotation = (end - insert).angle_deg
+            z_axis = Vec3(entity.dxf.get("extrusion", (0, 0, 1))).normalize()
+            x_axis = entity.ocs().to_wcs(Vec3.from_deg_angle(rotation))
         body = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         if not body:
             return
@@ -792,7 +873,7 @@ class DXFImporter:
 
         curve = bpy.data.curves.new(name=body[:32] or "Text", type="FONT")
         curve.body = body
-        curve.size = height if height > 1e-9 else 1.0
+        curve.size = (height if height > 1e-9 else 1.0) / CAP_HEIGHT
         curve.align_x = align_x
         curve.align_y = align_y
         try:
@@ -804,6 +885,7 @@ class DXFImporter:
             width_factor = 1.0
 
         if dxftype == "MTEXT":
+            curve.space_line = LINE_SPACING * CAP_HEIGHT * float(entity.dxf.get("line_spacing_factor", 1.0) or 1.0)
             # The lines break at the text's own width.
             box_width = float(entity.dxf.get("width", 0.0) or 0.0)
             if box_width > height:
@@ -814,20 +896,38 @@ class DXFImporter:
 
         obj = bpy.data.objects.new(body[:48] or "Text", curve)
         scale = self.scale if scope.world else 1.0
-        location = self.point(world_insert, scope.world)
+        location = self.point(world_insert, scope)
+        height_factor = 1.0
+        if end is not None:
+            # From the first point to the second.
+            text_width = max((v.co.x for v in obj.to_mesh().vertices), default=0.0)
+            obj.to_mesh_clear()
+            if text_width > 1e-9:
+                width_factor = insert.distance(end) / text_width
+                if entity.get_align_enum().name == "ALIGNED":
+                    height_factor = width_factor
+        if dxftype != "MTEXT":
+            flags = int(entity.dxf.get("text_generation_flag", 0) or 0)
+            if flags & 2:       # backwards
+                width_factor = -width_factor
+            if flags & 4:       # upside down
+                height_factor = -height_factor
+        x_axis = (x_axis - z_axis * z_axis.dot(x_axis)).normalize()
+        y_axis = z_axis.cross(x_axis)
+        axes = Matrix((x_axis.xyz, y_axis.xyz, z_axis.xyz)).transposed()
         matrix = (
             Matrix.Translation(location)
-            @ Matrix.Rotation(math.radians(rotation), 4, "Z")
-            @ Matrix.Diagonal((scale * width_factor, scale, scale, 1.0))
+            @ axes.to_4x4()
+            @ Matrix.Diagonal((scale * width_factor, scale * height_factor, scale, 1.0))
         )
         obj.matrix_world = matrix
 
-        material = self.material_for(self.entity_rgb(entity))
+        material = self.material_for(self.entity_rgb(entity, scope))
         if material is not None:
             obj.data.materials.append(material)
-        obj.color = (*[_srgb_to_linear(c / 255.0) for c in self.entity_rgb(entity)], 1.0)
+        obj.color = (*_scene_linear(self.entity_rgb(entity, scope)), 1.0)
 
-        collection = self.scope_collection(scope, entity.dxf.get("layer", "0") or "0")
+        collection = self.scope_collection(scope, self.entity_layer(entity, scope))
         collection.objects.link(obj)
         scope.extra_objects.append(obj)
         self.stats.texts += 1
@@ -835,17 +935,17 @@ class DXFImporter:
 
     @staticmethod
     def _text_placement(entity):
-        """Return (insert_point, align_x, align_y) in OCS for TEXT/ATTRIB."""
+        """Return (insert_point, align_x, align_y, end_point or None) in OCS for TEXT/ATTRIB."""
         try:
             align, p1, p2 = entity.get_placement()
             name = align.name  # e.g. LEFT, MIDDLE_CENTER, BOTTOM_RIGHT
         except Exception:
-            return Vec3(entity.dxf.get("insert", (0, 0, 0))), "LEFT", "BOTTOM"
+            return Vec3(entity.dxf.get("insert", (0, 0, 0))), "LEFT", "BOTTOM_BASELINE", None
 
         if name in ("ALIGNED", "FIT") and p2 is not None:
-            return Vec3(p1), "LEFT", "BOTTOM"
+            return Vec3(p1), "LEFT", "BOTTOM_BASELINE", Vec3(p2)
         if name == "MIDDLE":
-            return Vec3(p1), "CENTER", "CENTER"
+            return Vec3(p1), "CENTER", "CENTER", None
         if "_" in name:
             vertical, horizontal = name.split("_", 1)
         else:
@@ -855,7 +955,7 @@ class DXFImporter:
             "TOP": "TOP", "MIDDLE": "CENTER", "BOTTOM": "BOTTOM",
             "BASELINE": "BOTTOM_BASELINE",
         }.get(vertical, "BOTTOM_BASELINE")
-        return Vec3(p1), align_x, align_y
+        return Vec3(p1), align_x, align_y, None
 
     # -- dimensions & leaders ---------------------------------------------
 
@@ -869,7 +969,7 @@ class DXFImporter:
             self.add_virtual(entity, scope, depth)
             return
         before = self.stats.objects
-        self.process_entities(block, scope, depth + 1)
+        self.process_contents(entity, block, scope, depth + 1)
         self.stats.dimensions += 1
         _ = before
 
@@ -879,7 +979,7 @@ class DXFImporter:
         except Exception:
             self.stats.skip(entity.dxftype())
             return
-        self.process_entities(virtual, scope, depth + 1)
+        self.process_contents(entity, virtual, scope, depth + 1)
         self.stats.dimensions += 1
 
     # -- blocks ------------------------------------------------------------
@@ -893,14 +993,14 @@ class DXFImporter:
             return
         if self.settings.block_mode == "EXPLODE" or depth >= MAX_XREF_DEPTH:
             try:
-                self.process_entities(entity.virtual_entities(), scope, depth + 1)
+                self.process_contents(entity, entity.virtual_entities(), scope, depth + 1)
             except Exception:
                 self.stats.skip("INSERT")
             if self.settings.import_text:
                 self._insert_attribs(entity, scope)
             return
 
-        block_collection = self.block_collection(name, depth)
+        block_collection = self.block_collection(name, depth, self.inherit_from(entity, scope))
         if block_collection is None:
             # nothing to instance (empty or unresolvable block)
             if self.settings.import_text:
@@ -912,19 +1012,20 @@ class DXFImporter:
         empty.instance_collection = block_collection
         empty.empty_display_size = 0.0
 
+        # The place in double precision, only the axes in Blender's matrices.
+        origin = self._origins.get(block_collection.name, Vec3(0, 0, 0))
         try:
-            local = _m44_to_matrix(entity.matrix44())
+            m44 = entity.matrix44()
+            local = _m44_to_matrix(m44).to_3x3()
+            place = m44.transform(origin)
         except Exception:
-            local = Matrix.Translation(Vec3(entity.dxf.get("insert", (0, 0, 0))))
-
+            local = Matrix.Identity(3)
+            place = Vec3(entity.dxf.get("insert", (0, 0, 0))) + origin
         if scope.world:
-            outer = Matrix.Diagonal((self.scale, self.scale, self.scale, 1.0)) @ \
-                Matrix.Translation((-self.offset.x, -self.offset.y, -self.offset.z))
-            empty.matrix_world = outer @ local
-        else:
-            empty.matrix_world = local
+            local = local * self.scale
+        empty.matrix_world = Matrix.Translation(self.point(place, scope)) @ local.to_4x4()
 
-        collection = self.scope_collection(scope, entity.dxf.get("layer", "0") or "0")
+        collection = self.scope_collection(scope, self.entity_layer(entity, scope))
         collection.objects.link(empty)
         scope.extra_objects.append(empty)
         self.stats.inserts += 1
@@ -946,20 +1047,39 @@ class DXFImporter:
             except Exception:
                 self.stats.skip("ATTRIB")
 
-    def block_collection(self, name: str, depth: int):
-        if name in self._block_collections:
-            return self._block_collections[name]
+    def block_collection(self, name: str, depth: int, inherit: tuple):
+        # Another copy for inserts that give its contents other colors.
+        key = (name, inherit if self._block_inherits(name) else None)
+        if key in self._block_collections:
+            return self._block_collections[key]
         if name in self._building:      # circular reference guard
             return None
         self._building.add(name)
         try:
-            collection = self._build_block(name, depth)
+            collection = self._build_block(name, depth, key[1])
         finally:
             self._building.discard(name)
-        self._block_collections[name] = collection
+        self._block_collections[key] = collection
         return collection
 
-    def _build_block(self, name: str, depth: int):
+    def _block_inherits(self, name: str) -> bool:
+        """Does something in the block take the layer or the color of its inserts?"""
+        cached = self._inheriting.get(name)
+        if cached is None:
+            cached = False
+            try:
+                block = self.doc.blocks.get(name)
+                if block is not None and not block.block_record.is_xref:
+                    cached = any(
+                        (entity.dxf.get("layer", "0") or "0") == "0" or entity.dxf.get("color", 256) == 0
+                        for entity in block
+                    )
+            except Exception:
+                cached = False
+            self._inheriting[name] = cached
+        return cached
+
+    def _build_block(self, name: str, depth: int, inherit: tuple | None):
         try:
             block = self.doc.blocks.get(name)
         except Exception:
@@ -983,9 +1103,10 @@ class DXFImporter:
 
         collection = bpy.data.collections.new(f"Block: {name}")
         self._block_container().children.link(collection)
-        scope = Scope(collection, world=False)
+        scope = Scope(collection, world=False, inherit=inherit)
         self.process_entities(entities, scope, depth + 1)
         self.finalize(scope)
+        self._origins[collection.name] = scope.origin or Vec3(0, 0, 0)
         if not collection.objects and not collection.children:
             # nothing came out of it
             self._block_container().children.unlink(collection)
@@ -1037,6 +1158,7 @@ class DXFImporter:
         scope = Scope(collection, world=False)
         sub.process_entities(xref_doc.modelspace(), scope, depth + 1)
         sub.finalize(scope)
+        self._origins[collection.name] = scope.origin or Vec3(0, 0, 0)
         self.messages.extend(sub.messages)
         self.stats.xrefs += 1
         self.stats.objects += sub.stats.objects
@@ -1096,7 +1218,7 @@ class DXFImporter:
     def finalize(self, scope: Scope) -> None:
         for (layer, rgb), target in scope.targets.items():
             material = self.material_for(rgb)
-            colour = (*[_srgb_to_linear(c / 255.0) for c in rgb], 1.0)
+            colour = (*_scene_linear(rgb), 1.0)
             collection = self.scope_collection(scope, layer)
 
             if target.mesh:

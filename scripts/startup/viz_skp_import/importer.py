@@ -13,7 +13,7 @@ import math
 import os
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Color, Matrix, Vector
 from mathutils.geometry import tessellate_polygon
 
 INCH = 0.0254
@@ -53,10 +53,6 @@ def unit_scale(units, model_units, scene_length):
         scale = UNIT_METRES[units] / shown
     return scale / (scene_length if scene_length and scene_length > 0 else 1.0)
 UNTAGGED = {"Layer0", "Untagged", ""}
-
-
-def _srgb_to_linear(c):
-    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
 def _newell(pts):
@@ -185,7 +181,7 @@ class SkpImporter:
             return None
         mat = bpy.data.materials.new(sm.name or "Material")
         color = sm.color or (200, 200, 200, 255)
-        rgb = [_srgb_to_linear(c / 255.0) for c in color[:3]]
+        rgb = Color([c / 255.0 for c in color[:3]]).from_srgb_to_scene_linear()
         alpha = sm.transparency if sm.transparency is not None else 1.0
         alpha = max(0.0, min(1.0, float(alpha)))
         mat.diffuse_color = (*rgb, alpha)
