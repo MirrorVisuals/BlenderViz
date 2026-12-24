@@ -937,6 +937,23 @@ def test_traffic_trams_cross_the_island():
     check("trams of two lines take turns on the island", ways == {"x", "y"} and not both, (sorted(ways), both))
 
 
+def test_skp_unpainted_faces():
+    import viz_skp_import  # noqa: F401 (its libraries)
+    from viz_skp_import import importer
+    import openskp
+    reset()
+    b = openskp.create()
+    red = b.add_material("Red", (200, 0, 0))
+    b.add_face([(0, 0, 0), (9, 0, 0), (9, 9, 0), (0, 9, 0)], material=red)
+    b.add_face([(20, 0, 0), (29, 0, 0), (29, 9, 0), (20, 9, 0)])
+    path = os.path.join(TMP, "faces.skp")
+    b.save(path)
+    importer.import_skp(bpy.context, path, importer.Settings())
+    me = next(o.data for o in bpy.data.objects if o.type == 'MESH')
+    painted = {p.center.x > 0.3: me.materials[p.material_index] for p in me.polygons}
+    check("unpainted faces stay unpainted", painted[False] is not None and painted[True] is None, painted)
+
+
 for name, test in list(globals().items()):
     if name.startswith("test_"):
         try:
