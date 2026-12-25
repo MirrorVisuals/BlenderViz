@@ -55,6 +55,11 @@ bool BlenderOutputDriver::read_render_tile(const Tile &tile)
   return true;
 }
 
+bool BlenderOutputDriver::use_update_for_display() const
+{
+  return (b_engine_.flag & blender::RE_ENGINE_PREVIEW) || RE_engine_use_result_display(&b_engine_);
+}
+
 bool BlenderOutputDriver::update_render_tile(const Tile &tile)
 {
   /* Use final write for preview renders, otherwise render result wouldn't be updated

@@ -660,6 +660,15 @@ void PathTrace::cryptomatte_postprocess(const RenderWork &render_work)
 
 void PathTrace::denoise(const RenderWork &render_work)
 {
+  /* On display the Light Mix is applied before denoising: the light groups are not denoised,
+   * mixing them with the denoised image would bring their noise back, and leave light of groups
+   * that are off. Final renders keep the denoised pass as rendered, the mix is applied to the
+   * render result. */
+  denoise(render_work, use_denoised_light_mix() ? get_light_mix() : LightMix());
+}
+
+void PathTrace::denoise(const RenderWork &render_work, const LightMix &light_mix)
+{
   if (!render_work.tile.denoise) {
     return;
   }
@@ -673,10 +682,6 @@ void PathTrace::denoise(const RenderWork &render_work)
 
   const double start_time = time_dt();
 
-  /* In the viewport the Light Mix is applied before denoising: the light groups are not denoised,
-   * mixing them with the denoised image would bring their noise back. Final renders keep the
-   * denoised pass as rendered, the mix is applied to the render result. */
-  const LightMix light_mix = use_denoised_light_mix() ? get_light_mix() : LightMix();
   denoiser_->set_light_mix(light_mix);
 
   RenderBuffers *buffer_to_denoise = nullptr;
@@ -804,7 +809,8 @@ LightMix PathTrace::get_light_mix() const
 
 bool PathTrace::use_denoised_light_mix() const
 {
-  return display_ && !output_driver_;
+  return display_ && (!output_driver_ || (background_interactive_ &&
+                                          !output_driver_->use_update_for_display()));
 }
 
 void PathTrace::refresh_display()
@@ -969,6 +975,14 @@ void PathTrace::write_tile_buffer(const RenderWork &render_work)
   }
 
   LOG_DEBUG << "Write tile result.";
+
+  if (output_driver_ && has_denoised_result() && !light_mix_denoised_.empty()) {
+    /* The mix was denoised for the display. The result is written as rendered, the mix is applied
+     * to it afterwards. */
+    RenderWork denoise_work = render_work;
+    denoise_work.tile.denoise = true;
+    denoise(denoise_work, LightMix());
+  }
 
   render_state_.tile_written = true;
 

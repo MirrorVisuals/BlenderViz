@@ -80,7 +80,9 @@ struct RenderPass {
 
   /** Light Mix: the pass (a light group pass) was denoised since the engine last wrote it. */
   bool light_mix_denoised;
-  char _pad0[3];
+  /** Light Mix: the light groups have all the light of this (denoised Combined) pass. */
+  bool light_mix_complete;
+  char _pad0[2];
 
   /**
    * Light Mix: the Combined pass as rendered, while the pass itself has the Light Mix applied

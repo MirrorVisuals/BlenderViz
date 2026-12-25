@@ -112,6 +112,20 @@ def _window(scene):
     return None
 
 
+def _ensure_light_groups(scene, *, only_new=False):
+    """Light groups for the Light Mix, so that every light can be mixed in the frame buffer."""
+    if scene.render.engine != 'CYCLES':
+        return
+    try:
+        from cycles import light_mix
+    except ImportError:
+        return
+    window = _window(scene)
+    view_layer = window.view_layer if window is not None else scene.view_layers[0]
+    if not only_new or light_mix.has_light_without_group(scene, view_layer):
+        light_mix.ensure_light_groups(scene, view_layer)
+
+
 def _on_depsgraph_update(scene, depsgraph):
     if not _State.scene_name or scene.name != _State.scene_name:
         return
@@ -181,6 +195,8 @@ def _tick():
                         bpy.ops.render.render_stop(wait=False)
             return _INTERVAL
         _State.stop_requested = False
+        _ensure_light_groups(scene, only_new=True)
+        _State.signature = _signature(scene)
         _State.dirty = False
         if not _render(scene):
             # No window shows this scene any more. Returning None ends this timer.
@@ -201,6 +217,7 @@ def _start(scene):
     # No empty image between one render and the next.
     render.render_keep_result = True
 
+    _ensure_light_groups(scene)
     _State.scene_name = scene.name
     _State.signature = _signature(scene)
     _State.dirty = True

@@ -1109,6 +1109,7 @@ static void engine_render_result_move_previous(RenderResult *rr, RenderResult *r
           IMB_free_gpu_textures(rp.ibuf);
           /* With the Light Mix, the pass as rendered too. */
           rp.light_mix_denoised = rp_prev.light_mix_denoised;
+          rp.light_mix_complete = rp_prev.light_mix_complete;
           std::swap(rp.light_mix_base, rp_prev.light_mix_base);
         }
         break;

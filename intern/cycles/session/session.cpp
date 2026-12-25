@@ -71,6 +71,7 @@ Session::Session(const SessionParams &params_, const SceneParams &scene_params)
   if (params.background_interactive) {
     /* It is started again after every change: do not wait for all the samples of a work. */
     path_trace_->set_stop_requested_cb([&]() { return progress.get_cancel(); });
+    path_trace_->set_background_interactive(true);
   }
 
   tile_manager_.full_buffer_written_cb = [&](string_view filename) {

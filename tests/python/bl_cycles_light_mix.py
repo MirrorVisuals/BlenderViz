@@ -414,7 +414,31 @@ check("Lamp" in names, "linked duplicates share one group named after their data
 check(all(bpy.data.objects[n].lightgroup == "Lamp" for n in ("Lamp", "Lamp.001", "Lamp.002")),
       "every linked duplicate is assigned")
 check("Spot" in names and "A" in names and "B" in names, "lights with their own data get their own group")
-check("Glow" in names, "emissive objects are grouped per material")
+check("Emissive" in names and "Glow" not in names, "emissive objects are in one group of their own")
+settings.emissive_mode = 'MATERIAL'
+bpy.ops.cycles.light_mix_scan()
+check("Glow" in [lightgroup.name for lightgroup in view_layer.lightgroups], "or grouped per material")
+settings.emissive_mode = 'SINGLE'
+bpy.ops.cycles.light_mix_scan()
+
+# Made by the interactive render: lights without a group get one, the others keep theirs.
+from cycles import light_mix
+view_layer.lightgroups["Lamp"].mix_value = 0.5
+before = {ob.name: ob.lightgroup for ob in scene.objects}
+late = bpy.data.objects.new("Late", bpy.data.lights.new("Late", 'POINT'))
+scene.collection.objects.link(late)
+late_copy = bpy.data.objects.new("Late.001", late.data)
+scene.collection.objects.link(late_copy)
+check(light_mix.has_light_without_group(scene, view_layer), "an added light is seen")
+check(light_mix.ensure_light_groups(scene, view_layer), "an added light gets a group")
+check(late.lightgroup == late_copy.lightgroup != "", "the same one as its linked duplicate")
+check(all(bpy.data.objects[n].lightgroup == g for n, g in before.items()), "the other lights keep their groups")
+check(view_layer.lightgroups["Lamp"].mix_value == 0.5, "and their mix")
+check(not light_mix.ensure_light_groups(scene, view_layer), "nothing to do the second time")
+for ob in (late, late_copy):
+    bpy.data.objects.remove(ob)
+bpy.ops.cycles.light_mix_scan()
+view_layer.lightgroups["Lamp"].mix_value = 1.0
 check("Black_Emission" not in names and "No_Strength" not in names, "materials that give no light get no group")
 check("World" in names and scene.world.lightgroup == "World", "the world gets a group")
 check(view_layer.use_light_mix, "scanning turns Light Mix on")

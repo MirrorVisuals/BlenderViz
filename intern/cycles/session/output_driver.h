@@ -58,6 +58,13 @@ class OutputDriver {
     return false;
   }
 
+  /* True when #update_render_tile writes the passes for display, so the display driver is not
+   * what is seen. */
+  virtual bool use_update_for_display() const
+  {
+    return false;
+  }
+
   /* For baking, read render pass PASS_BAKE_PRIMITIVE/SEED/DIFFERENTIAL
    * to determine which shading points to use for baking at each pixel. Return
    * true if any data was read. */

@@ -125,6 +125,13 @@ class PathTrace {
   /* True for the viewport, where the Light Mix is applied before denoising. */
   bool use_denoised_light_mix() const;
 
+  /* A final render that is watched while it renders, see #SessionParams::background_interactive:
+   * its display denoises the Light Mix as the viewport does. */
+  void set_background_interactive(const bool background_interactive)
+  {
+    background_interactive_ = background_interactive;
+  }
+
   /* Update the display from the render buffers as they are, without rendering, for example after
    * the Light Mix changed. To be called from the thread that renders, between renders. */
   void refresh_display();
@@ -231,6 +238,7 @@ class PathTrace {
   void path_trace(RenderWork &render_work);
   void adaptive_sample(RenderWork &render_work);
   void denoise(const RenderWork &render_work);
+  void denoise(const RenderWork &render_work, const LightMix &light_mix);
   void denoise_volume_guiding_buffers(const RenderWork &render_work, const bool has_volume);
   void cryptomatte_postprocess(const RenderWork &render_work);
   void update_display(const RenderWork &render_work);
@@ -318,6 +326,7 @@ class PathTrace {
   LightMix light_mix_display_;
   /* Light Mix which is in the denoised combined pass. */
   LightMix light_mix_denoised_;
+  bool background_interactive_ = false;
 
 #if defined(WITH_PATH_GUIDING)
   /* Guiding related attributes */

@@ -431,6 +431,7 @@ void render_result_scale_combined(RenderResult *rr, const int rectx, const int r
       rp.ibuf = nullptr;
       rp.light_mix_base = nullptr;
       rp.light_mix_denoised = false;
+      rp.light_mix_complete = false;
       rp.rectx = rectx;
       rp.recty = recty;
       render_layer_allocate_pass(rr, &rp);
@@ -862,6 +863,7 @@ void render_result_merge(RenderResult *rr, RenderResult *rrpart)
                       rpass->channels);
         /* New pixels as rendered: denoise them again for the Light Mix. */
         rpass->light_mix_denoised = false;
+        rpass->light_mix_complete = false;
 
         IMB_partial_update_mark_region(rpass->ibuf, tile_region);
 
@@ -1493,6 +1495,50 @@ static const RenderPass *light_mix_guide_pass(RenderLayer &rl,
   return guide;
 }
 
+/**
+ * True when the light groups add up to the image before it was denoised, so that every light is in
+ * one of them. Only known while the light groups are as rendered.
+ */
+static bool light_mix_is_complete(RenderLayer &rl, const RenderPass &combined)
+{
+  const RenderPass *noisy = light_mix_guide_pass(rl, combined, "Noisy Image");
+  if (noisy == nullptr) {
+    return false;
+  }
+  Vector<const RenderPass *> groups;
+  for (const RenderPass &pass : rl.passes) {
+    if (STRPREFIX(pass.name, "Combined_") && STREQ(pass.view, combined.view)) {
+      if (pass.light_mix_denoised || light_mix_guide_pass(rl, combined, pass.name) != &pass) {
+        return false;
+      }
+      groups.append(&pass);
+    }
+  }
+  if (groups.is_empty()) {
+    return false;
+  }
+  const int64_t num_pixels = int64_t(combined.rectx) * int64_t(combined.recty);
+  const double2 sum = threading::parallel_reduce(
+      IndexRange(num_pixels),
+      4096,
+      double2(0.0),
+      [&](const IndexRange range, double2 value) {
+        for (const int64_t i : range) {
+          for (int c = 0; c < 3; c++) {
+            const float light = noisy->ibuf->float_data()[i * noisy->channels + c];
+            float rest = light;
+            for (const RenderPass *group : groups) {
+              rest -= group->ibuf->float_data()[i * group->channels + c];
+            }
+            value += double2(std::abs(rest), std::abs(light));
+          }
+        }
+        return value;
+      },
+      [](const double2 &a, const double2 &b) { return a + b; });
+  return sum.x <= sum.y * 1e-3;
+}
+
 bool RE_render_result_light_mix(RenderResult *rr, const Scene *scene, const bool allow_denoise)
 {
   if (rr == nullptr || scene == nullptr) {
@@ -1518,7 +1564,11 @@ bool RE_render_result_light_mix(RenderResult *rr, const Scene *scene, const bool
       }
 
       Vector<Group> groups;
+      Vector<Group> all_groups;
       if (use_light_mix) {
+        if (!rpass.light_mix_complete) {
+          rpass.light_mix_complete = light_mix_is_complete(rl, rpass);
+        }
         const bool use_denoise = allow_denoise &&
                                  (view_layer->light_mix_flag & VIEW_LAYER_LIGHT_MIX_DENOISE);
         for (const ViewLayerLightgroup &lightgroup : view_layer->lightgroups) {
@@ -1546,11 +1596,12 @@ bool RE_render_result_light_mix(RenderResult *rr, const Scene *scene, const bool
            * only the ones that change the image are mixed. */
           Group group;
           BKE_view_layer_lightgroup_mix_weight(view_layer, &lightgroup, group.weight);
+          group.pixels = group_pass->ibuf->float_data();
+          group.channels = group_pass->channels;
+          all_groups.append(group);
           if (group.weight[0] == 1.0f && group.weight[1] == 1.0f && group.weight[2] == 1.0f) {
             continue;
           }
-          group.pixels = group_pass->ibuf->float_data();
-          group.channels = group_pass->channels;
           groups.append(group);
         }
       }
@@ -1566,6 +1617,51 @@ bool RE_render_result_light_mix(RenderResult *rr, const Scene *scene, const bool
       const float *base = rpass.light_mix_base;
       float *pixels = rpass.ibuf->float_data_for_write();
       const int64_t num_pixels = int64_t(rpass.rectx) * int64_t(rpass.recty);
+
+      if (rpass.light_mix_complete && !groups.is_empty()) {
+        /* All the light is in the light groups, but the denoised Combined pass does not match them
+         * exactly. Scale it by what the mix does to the groups: adding the difference instead
+         * leaves some light when every group is off. */
+        /* For pixels without any light in the groups: what the mix does to the whole image. */
+        float3 average(0.0f);
+        for (int c = 0; c < 3; c++) {
+          const double2 sum = threading::parallel_reduce(
+              IndexRange(num_pixels),
+              4096,
+              double2(0.0),
+              [&](const IndexRange range, double2 value) {
+                for (const int64_t i : range) {
+                  for (const Group &group : all_groups) {
+                    const double in = std::max(group.pixels[i * group.channels + c], 0.0f);
+                    value += double2(in, in * group.weight[c]);
+                  }
+                }
+                return value;
+              },
+              [](const double2 &a, const double2 &b) { return a + b; });
+          average[c] = sum.x > 0.0 ? float(sum.y / sum.x) : 0.0f;
+        }
+        threading::parallel_for(IndexRange(num_pixels), 4096, [&](const IndexRange range) {
+          for (const int64_t i : range) {
+            float *out = pixels + i * 4;
+            copy_v4_v4(out, base + i * 4);
+            for (int c = 0; c < 3; c++) {
+              float groups_sum = 0.0f;
+              float mixed = 0.0f;
+              for (const Group &group : all_groups) {
+                const float in = std::max(group.pixels[i * group.channels + c], 0.0f);
+                groups_sum += in;
+                mixed += group.weight[c] * in;
+              }
+              out[c] *= groups_sum > 0.0f ? mixed / groups_sum : average[c];
+            }
+          }
+        });
+        IMB_partial_update_mark_full(rpass.ibuf);
+        changed = true;
+        continue;
+      }
+
       threading::parallel_for(IndexRange(num_pixels), 4096, [&](const IndexRange range) {
         for (const int64_t i : range) {
           float *out = pixels + i * 4;

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 
 import bpy
@@ -105,12 +106,18 @@ class CyclesLightMixSettings(PropertyGroup):
             ('MATERIAL', "Per Material", "One group per emissive material"),
             ('OBJECT', "Per Object", "One group per emissive object, following the grouping rules"),
         ),
-        default='MATERIAL',
+        default='SINGLE',
     )
     emissive_group_name: StringProperty(
         name="Global Emissive Name",
         default="Emissive",
         description="Group name used when all emissive objects share one group",
+    )
+    use_auto_groups: BoolProperty(
+        name="Automatic Light Groups",
+        default=True,
+        description="Make the light groups when the interactive render starts, and for lights added later. "
+        "Lights that are in a light group stay in it",
     )
     purge_unused: BoolProperty(
         name="Purge Unused Groups",
@@ -294,13 +301,29 @@ def group_owner(obj, settings):
     return obj.data if (obj.data is not None and is_instanced(obj)) else obj
 
 
+def _common_name(names):
+    """A name for a set of linked duplicates: what the names of the objects have in common."""
+    if len(names) == 1:
+        return names[0]
+    common = os.path.commonprefix(names)
+    # Not in the middle of a number, and without what comes before one: "Shelf.001", "Shelf 2".
+    common = common.rstrip("0123456789").rstrip(" ._-")
+    return common if len(common) > 2 else sorted(names)[0]
+
+
 def light_buckets(emitters, settings):
     """``{light group name: [objects]}``"""
     buckets = {}
+    shared = {}  # Light data: the names of the objects with it.
+    for obj in emitters:
+        if obj.data is not None:
+            shared.setdefault(obj.data, []).append(obj.name)
     names = {}  # Owner: its light group.
     for obj in emitters:
         key = group_key(obj, settings)
         owner = group_owner(obj, settings)
+        if owner is not None and owner == obj.data:
+            key = sanitize(settings.prefix + _common_name(shared[owner]))
         if owner is not None:
             if owner in names:
                 key = names[owner]
@@ -582,6 +605,58 @@ class CyclesLightMixOperator:
         return context.scene is not None and context.view_layer is not None
 
 
+def ensure_light_groups(scene, view_layer):
+    """Make the light groups for lights that have none, without changing the others. Called by the interactive
+    render, see ``use_auto_groups``. Returns True when something changed."""
+    settings = scene.cycles_light_mix
+    if not settings.use_auto_groups or scene.render.engine != 'CYCLES':
+        return False
+    names = {lightgroup.name for lightgroup in view_layer.lightgroups}
+    is_new = not names
+    changed = False
+
+    def assign(target, name):
+        nonlocal changed
+        if name not in names:
+            name = view_layer.lightgroups.add(name=name).name
+            names.add(name)
+        target.lightgroup = name
+        changed = True
+
+    for key, objects in light_buckets(collect_emitters(scene, settings), settings).items():
+        without = [obj for obj in objects if obj.lightgroup not in names and obj.is_editable]
+        if not without:
+            continue
+        # Next to its linked duplicates.
+        used = [obj.lightgroup for obj in objects if obj.lightgroup in names]
+        name = used[0] if used else key
+        if not used and name in names and name != sanitize(settings.prefix + settings.emissive_group_name):
+            # Of another light.
+            index = 2
+            while _shorten(name, "_{:d}".format(index)) in names:
+                index += 1
+            name = _shorten(name, "_{:d}".format(index))
+        for obj in without:
+            assign(obj, name)
+    world = scene.world
+    if settings.include_world and world is not None and world.lightgroup not in names and world.is_editable:
+        name = sanitize(settings.prefix + "World")
+        assign(world, _shorten(name, "_Background") if name in names else name)
+
+    if changed:
+        if is_new:
+            view_layer.use_light_mix = True
+        _update_passes(view_layer)
+        _member_info_invalidate()
+    return changed
+
+
+def has_light_without_group(scene, view_layer):
+    """Quick check for lights added while rendering interactively."""
+    names = {lightgroup.name for lightgroup in view_layer.lightgroups}
+    return any(obj.type == 'LIGHT' and obj.lightgroup not in names for obj in scene.objects)
+
+
 class CYCLES_OT_light_mix_scan(CyclesLightMixOperator, Operator):
     """Build light groups from the lights (and emissive objects and World) of the scene, assign them, """ \
         """and turn Light Mix on"""
@@ -594,7 +669,21 @@ class CYCLES_OT_light_mix_scan(CyclesLightMixOperator, Operator):
         settings = scene.cycles_light_mix
 
         emitters = collect_emitters(scene, settings)
-        buckets = light_buckets(emitters, settings)
+        buckets = {}
+        members = {}
+        for obj in bpy.data.objects:
+            if obj.lightgroup:
+                members.setdefault(obj.lightgroup, set()).add(obj)
+        known = {lightgroup.name for lightgroup in view_layer.lightgroups}
+        for key, objects in light_buckets(emitters, settings).items():
+            # Lights that have a group of their own already keep it, and its mix.
+            old = objects[0].lightgroup
+            if (settings.naming_mode == 'AUTO' and objects[0].type == 'LIGHT' and old in known and
+                    members[old] == set(objects)):
+                key = old
+            while key in buckets:
+                key = _shorten(key, "_2")
+            buckets[key] = objects
 
         world_key = None
         if settings.include_world and scene.world is not None:
@@ -1265,7 +1354,8 @@ def draw_light_mix(layout, context):
     mix.active = view_layer.use_light_mix
     mix.template_list(
         "CYCLES_UL_light_mix", "light_mix", view_layer,
-        "lightgroups", view_layer, "active_lightgroup_index", rows=6,
+        "lightgroups", view_layer, "active_lightgroup_index",
+        rows=max(6, min(len(view_layer.lightgroups), 16)),
     )
 
     lightgroup = view_layer.active_lightgroup
@@ -1330,6 +1420,7 @@ def draw_light_mix_options(layout, context):
     layout.use_property_split = True
     layout.use_property_decorate = False
 
+    layout.prop(settings, "use_auto_groups")
     layout.prop(settings, "naming_mode")
     if settings.naming_mode == 'PREFIX':
         layout.prop(settings, "separator")
