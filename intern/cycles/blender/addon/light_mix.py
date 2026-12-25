@@ -1307,6 +1307,35 @@ class CYCLES_OT_light_mix_setup_import(CyclesLightMixOperator, Operator, ImportH
 # Interface
 # ---------------------------------------------------------------------------
 
+def _light_mix_columns(row, active=True):
+    """Columns of the mix list, the same for the names above it and for every light."""
+    split = row.split(factor=0.38, align=True)
+    split.active = active
+    name = split.row(align=True)
+    split = split.split(factor=0.16, align=True)
+    color = split.row(align=True)
+    values = split.row(align=True)
+    values.use_property_split = False
+    split = values.split(factor=0.5, align=True)
+    return name, color, split.row(align=True), split.row(align=True)
+
+
+def _draw_light_mix_header(layout):
+    """Names of the columns of the mix list."""
+    row = layout.row(align=True)
+    # As wide as the buttons on both sides of a light.
+    row.label(text="", icon='BLANK1')
+    row.label(text="", icon='BLANK1')
+    name, color, strength, exposure = _light_mix_columns(row)
+    name.label(text="Light")
+    # The colour needs no name, and is too narrow for one.
+    color.label(text="")
+    for column, text in ((strength, "Strength"), (exposure, "Exposure")):
+        column.alignment = 'CENTER'
+        column.label(text=text)
+    row.label(text="", icon='BLANK1')
+
+
 class CYCLES_UL_light_mix(UIList):
     def draw_item(self, context, layout, data, item, _icon, _active_data, _active_prop, _index):
         view_layer = data
@@ -1316,16 +1345,13 @@ class CYCLES_UL_light_mix(UIList):
         row = layout.row(align=True)
         row.prop(item, "use_mix_solo", text="", emboss=False, icon='SOLO_ON' if item.use_mix_solo else 'SOLO_OFF')
         row.prop(item, "use_mix", text="", emboss=False, icon='HIDE_OFF' if item.use_mix else 'HIDE_ON')
-        sub = row.row(align=True)
-        sub.active = item.use_mix and (item.use_mix_solo or not solo)
-        sub.label(text=item.name, icon=icon)
+        name, color, strength, exposure = _light_mix_columns(row, item.use_mix and (item.use_mix_solo or not solo))
+        name.label(text=item.name, icon=icon)
         if instanced:
-            sub.label(text="", icon='LINKED')
-        color = sub.row(align=True)
-        color.ui_units_x = 1.5
+            name.label(text="", icon='LINKED')
         color.prop(item, "mix_color", text="")
-        sub.prop(item, "mix_value", text="")
-        sub.prop(item, "mix_exposure", text="")
+        strength.prop(item, "mix_value", text="")
+        exposure.prop(item, "mix_exposure", text="")
         row.operator("cycles.light_mix_select", text="", icon='RESTRICT_SELECT_OFF', emboss=False).group = item.name
 
 
@@ -1352,7 +1378,9 @@ def draw_light_mix(layout, context):
 
     mix = col.column()
     mix.active = view_layer.use_light_mix
-    mix.template_list(
+    header = mix.column(align=True)
+    _draw_light_mix_header(header)
+    header.template_list(
         "CYCLES_UL_light_mix", "light_mix", view_layer,
         "lightgroups", view_layer, "active_lightgroup_index",
         rows=max(6, min(len(view_layer.lightgroups), 16)),
@@ -1366,7 +1394,7 @@ def draw_light_mix(layout, context):
         sub.use_property_split = True
         sub.use_property_decorate = False
         sub.active = lightgroup.use_mix
-        sub.prop(lightgroup, "mix_value", text="Value")
+        sub.prop(lightgroup, "mix_value", text="Strength")
         sub.prop(lightgroup, "mix_exposure", text="Exposure")
         sub.prop(lightgroup, "mix_color", text="Tint")
 
@@ -1377,7 +1405,7 @@ def draw_light_mix(layout, context):
     sub = box.column(align=True)
     sub.use_property_split = True
     sub.use_property_decorate = False
-    sub.prop(view_layer, "light_mix_value", text="Value")
+    sub.prop(view_layer, "light_mix_value", text="Strength")
     sub.prop(view_layer, "light_mix_exposure", text="Exposure")
     sub.prop(view_layer, "light_mix_color", text="Tint")
 
