@@ -1,0 +1,93 @@
+# Cycles kernels for AMD graphics cards (HIP and HIP RT). They hold GPU code only, so they are compiled once, on Linux,
+# and build-release.yml puts them into the Windows and Linux downloads.
+#
+# - Used by build-release.yml.
+# - Push to the branch "ci-kernels": only compiles them, to find errors early.
+
+name: AMD kernels
+
+on:
+  workflow_call:
+  push:
+    branches: ["ci-kernels"]
+
+jobs:
+  kernels:
+    name: ${{ matrix.kind }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [hip, hiprt]
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          lfs: false
+          submodules: false
+          fetch-depth: 1
+
+      - name: HIP RT headers
+        if: matrix.kind == 'hiprt'
+        run: |
+          git lfs install --skip-smudge
+          git config submodule.lib/linux_x64.update checkout
+          GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --depth 1 lib/linux_x64
+          git -C lib/linux_x64 lfs pull --include "hiprt/include/**"
+          ls lib/linux_x64/hiprt/include/hiprt
+
+      - name: AMD compiler
+        run: |
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor | sudo tee /etc/apt/keyrings/rocm.gpg > /dev/null
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/7.2.1 noble main" | sudo tee /etc/apt/sources.list.d/rocm.list
+          printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/rocm
+          sudo apt-get update
+          sudo apt-get install -y hipcc hip-dev rocm-device-libs zstd
+          /opt/rocm-7.2.1/bin/hipcc --version
+
+      # Same options as in intern/cycles/kernel/device/hip and hiprt.
+      - name: Compile
+        shell: bash
+        run: |
+          set -o pipefail
+          export HIPCC=/opt/rocm-7.2.1/bin/hipcc K="$PWD/intern/cycles" L="$PWD/lib/linux_x64/hiprt/include" KIND=${{ matrix.kind }}
+          mkdir -p out log
+          compile() {
+            arch=$1
+            common=(--offload-arch=$arch --genco -D CCL_NAMESPACE_BEGIN= -D CCL_NAMESPACE_END= -D HIPCC -D WITH_NANOVDB
+                    -I "$K" -Wno-parentheses-equality -Wno-unused-value -ffast-math -std=c++17)
+            if [ $KIND = hip ]; then
+              f=out/kernel_$arch.fatbin
+              $HIPCC "${common[@]}" "$K/kernel/device/hip/kernel.cpp" -o $f
+            else
+              f=out/kernel_rt_$arch.hipfb
+              $HIPCC "${common[@]}" -D __KERNEL_HIPRT__ -mllvm -amdgpu-early-inline-all=false \
+                -mllvm -amdgpu-function-calls=true -parallel-jobs=1 -I "$L" "$K/kernel/device/hiprt/kernel.cpp" -o $f
+            fi > log/$arch.txt 2>&1 || { echo "FAILED $arch"; grep -m 20 -A4 "error" log/$arch.txt; return 255; }
+            zstd -q -19 --rm $f && echo "$(date +%T) $arch $(stat -c %s $f.zst)"
+          }
+          export -f compile
+          printf '%s\n' gfx1010 gfx1011 gfx1012 gfx1030 gfx1031 gfx1032 gfx1034 gfx1035 gfx1036 gfx1100 gfx1101 gfx1102 \
+            gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201 | xargs -P 4 -I{} bash -c 'compile {}' | tee all.txt
+          test "$(ls out/*.zst | wc -l)" = 19
+
+      - name: Report errors as annotations
+        if: failure()
+        shell: bash
+        run: |
+          msg=$(grep -h -A2 "error" log/*.txt | head -40 | cut -c1-300)
+          msg="${msg//'%'/'%25'}"; msg="${msg//$'\n'/'%0A'}"
+          echo "::error title=${{ matrix.kind }}::$msg"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: amd-${{ matrix.kind }}
+          path: out/*.zst
+          compression-level: 0
+          retention-days: 14
