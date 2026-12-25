@@ -50,6 +50,11 @@ RenderContext *Context::render_context() const
   return nullptr;
 }
 
+bool Context::skip_denoising() const
+{
+  return false;
+}
+
 bool Context::is_viewport() const
 {
   return false;

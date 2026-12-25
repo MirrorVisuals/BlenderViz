@@ -12,6 +12,7 @@
 /* exposed internal in render module only! */
 /* ------------------------------------------------------------------------- */
 
+#include <atomic>
 #include <memory>
 
 #include "DNA_scene_types.h"
@@ -128,6 +129,8 @@ struct Render : public BaseRender {
   ListBaseT<RenderResult> fullresult = {nullptr, nullptr};
   /* True if result has GPU textures, to quickly skip cache clear. */
   bool result_has_gpu_texture_caches = false;
+  /* The result was made by an interactive render, see #RE_render_keep_result_set. */
+  std::atomic<bool> is_interactive_result = false;
 
   /**
    * Window size, display rect, viewplane.

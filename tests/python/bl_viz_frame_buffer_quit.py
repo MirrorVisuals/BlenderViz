@@ -4,14 +4,18 @@
 
 """BlenderViz: Blender closes without a crash after an interactive render.
 
-Opens a window for a few seconds (not for background mode). Set TEMP to another folder: closing writes the session
-recovery file there. The other frame buffer tests end the process, so they do not see a crash on exit.
+Opens a window for a few seconds (not for background mode). The other frame buffer tests end the process, so they do not see a crash on exit.
 blender --factory-startup --python tests/python/bl_viz_frame_buffer_quit.py
 Passes when the exit code is 0 and there is no "Not freed memory blocks" in the output.
 """
 
+import tempfile
+
 import bpy
 
+# Closing writes the session recovery file: not over the one of the user.
+bpy.context.preferences.filepaths.temporary_directory = tempfile.mkdtemp(prefix="viz_frame_buffer_quit_")
+bpy.context.preferences.use_preferences_save = False
 scene = bpy.context.scene
 window = bpy.context.window
 

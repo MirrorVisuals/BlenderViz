@@ -6,7 +6,10 @@
  * \ingroup spnode
  */
 
+#include <atomic>
+
 #include "BLI_listbase.hh"
+#include "BLI_time.hh"
 
 #include "GPU_capabilities.hh"
 
@@ -51,7 +54,26 @@ struct CompositorJob {
   /* Identifies if the compositor is executing due to the user making a modification or if it is
    * executing due to playback or rendering. */
   bool triggered_by_user = false;
+  const bool *stop = nullptr;
+  double start_time = 0.0;
+  /* A newer job waits for this one. */
+  std::atomic<bool> is_superseded = false;
+  /* Everything was computed, even when the job was stopped meanwhile. */
+  bool is_finished = false;
 };
+
+/* Time in seconds that a job gets to finish when a newer one waits for it. Without it dragging a
+ * slider would stop every job before it shows anything. */
+constexpr double SUPERSEDED_JOB_TIME = 0.5;
+
+static bool should_break(const CompositorJob &job)
+{
+  if (G.is_break) {
+    return true;
+  }
+  return *job.stop &&
+         !(job.is_superseded && BLI_time_now_seconds() - job.start_time < SUPERSEDED_JOB_TIME);
+}
 
 /* Suspend or resume animation playback if animation is playing. */
 static void set_animation_playback(wmWindowManager *window_manager, const bool enabled)
@@ -92,7 +114,7 @@ static void compositor_job_init(void *compositor_job_data)
   DEG_evaluate_on_refresh(compositor_runtime.preview_depsgraph);
 
   compositor_job->render = RE_NewInteractiveCompositorRender(scene);
-  if (scene->r.compositor_device == SCE_COMPOSITOR_DEVICE_GPU) {
+  if (RE_compositor_use_gpu(*scene, scene->r)) {
     RE_display_ensure_gpu_context(compositor_job->render);
     IMB_ensure_gpu_context();
   }
@@ -106,8 +128,10 @@ static void compositor_job_start(void *compositor_job_data, wmJobWorkerStatus *w
 {
   CompositorJob *compositor_job = static_cast<CompositorJob *>(compositor_job_data);
 
-  RE_test_break_cb(compositor_job->render, &worker_status->stop, [](void *should_stop) -> bool {
-    return *static_cast<bool *>(should_stop) || G.is_break;
+  compositor_job->start_time = BLI_time_now_seconds();
+  compositor_job->stop = &worker_status->stop;
+  RE_test_break_cb(compositor_job->render, compositor_job, [](void *data) -> bool {
+    return should_break(*static_cast<const CompositorJob *>(data));
   });
 
   BKE_callback_exec_id(
@@ -135,6 +159,7 @@ static void compositor_job_start(void *compositor_job_data, wmJobWorkerStatus *w
       RE_compositor_execute(input_data);
     }
   }
+  compositor_job->is_finished = !should_break(*compositor_job);
 }
 
 static void compositor_job_complete(void *compositor_job_data)
@@ -157,6 +182,11 @@ static void compositor_job_complete(void *compositor_job_data)
 static void compositor_job_cancel(void *compositor_job_data)
 {
   CompositorJob *compositor_job = static_cast<CompositorJob *>(compositor_job_data);
+
+  if (compositor_job->is_superseded && compositor_job->is_finished) {
+    compositor_job_complete(compositor_job_data);
+    return;
+  }
 
   Scene *scene = compositor_job->scene;
   BKE_callback_exec_id(compositor_job->bmain, &scene->id, BKE_CB_EVT_COMPOSITE_CANCEL);
@@ -309,8 +339,13 @@ void ED_node_compositor_job(Main *bmain,
   compositor_job->needed_side_effect_outputs = needed_side_effect_outputs;
   compositor_job->triggered_by_user = triggered_by_user;
 
+  if (WM_jobs_is_running(job)) {
+    /* Either the running job, or one that waits already and is replaced now. */
+    static_cast<CompositorJob *>(WM_jobs_customdata_get(job))->is_superseded = true;
+  }
   WM_jobs_customdata_set(job, compositor_job, compositor_job_free);
-  WM_jobs_timer(job, 0.1, 0, 0);
+  /* Follow the Light Mix of an interactive render closely. */
+  WM_jobs_timer(job, RE_is_interactive_result(*scene) ? 0.02 : 0.1, 0, 0);
   WM_jobs_callbacks_ex(job,
                        compositor_job_start,
                        compositor_job_init,

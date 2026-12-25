@@ -53,6 +53,13 @@ class CompositorInputData {
 /* Execute compositor. */
 void RE_compositor_execute(render::CompositorInputData input_data);
 
+/* True when the render result of the scene was made by an interactive render. */
+bool RE_is_interactive_result(const Scene &scene);
+
+/* True to composite on the GPU: as set in the scene, always for the result of an interactive render
+ * if it fits, to keep up with its changes. */
+bool RE_compositor_use_gpu(const Scene &scene, const RenderData &render_data);
+
 /* Free compositor caches. */
 void RE_compositor_free(Render &render);
 

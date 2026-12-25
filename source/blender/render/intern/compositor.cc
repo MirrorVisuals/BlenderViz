@@ -23,6 +23,7 @@
 #include "BKE_compute_context_cache.hh"
 #include "BKE_cryptomatte.hh"
 #include "BKE_global.hh"
+#include "BKE_idprop.hh"
 #include "BKE_image.hh"
 #include "BKE_node.hh"
 #include "BKE_node_runtime.hh"
@@ -63,6 +64,43 @@
 
 namespace blender {
 
+bool RE_is_interactive_result(const Scene &scene)
+{
+  const Render *render = RE_GetSceneRender(&scene);
+  return render && render->is_interactive_result;
+}
+
+bool RE_compositor_use_gpu(const Scene &scene, const RenderData &render_data)
+{
+  if (render_data.compositor_device == SCE_COMPOSITOR_DEVICE_GPU) {
+    return true;
+  }
+  if (G.background || !RE_is_interactive_result(scene)) {
+    return false;
+  }
+  /* What can be allocated as a GPU texture. */
+  int width, height;
+  BKE_render_resolution(&render_data, false, &width, &height);
+  return width <= 8192 && height <= 8192;
+}
+
+/* The Denoise setting of the render also counts for the Denoise nodes of the scene while rendering
+ * interactively: turning it off shows the render as it is. Final renders use the nodes as set. */
+static bool is_denoising_off_for_interactive_result(const Scene &scene)
+{
+  if (!RE_is_interactive_result(scene) || !STREQ(scene.r.engine, "CYCLES")) {
+    return false;
+  }
+  const IDProperty *properties = scene.id.system_properties;
+  const IDProperty *cycles = properties ?
+                                 IDP_GetPropertyTypeFromGroup(properties, "cycles", IDP_GROUP) :
+                                 nullptr;
+  const IDProperty *use_denoising = cycles ? IDP_GetPropertyFromGroup(cycles, "use_denoising") :
+                                             nullptr;
+  /* On when it was never changed. */
+  return use_denoising && IDP_coerce_to_int_or_zero(use_denoising) == 0;
+}
+
 namespace render {
 
 class Context : public compositor::Context {
@@ -80,6 +118,9 @@ class Context : public compositor::Context {
 
   /* True if GPU compute is supported and can be used, if false, we fallback to CPU. */
   bool gpu_supported_ = true;
+  /* Read once, they must not change during the evaluation. */
+  const bool use_gpu_;
+  const bool skip_denoising_;
 
  public:
   Context(compositor::StaticCacheManager &cache_manager,
@@ -88,7 +129,9 @@ class Context : public compositor::Context {
       : compositor::Context(cache_manager, compute_context_cache),
         input_data_(input_data),
         viewer_compute_context_(bke::compositor::compute_viewer_compute_context(
-            input_data_.scene, compute_context_cache))
+            input_data_.scene, compute_context_cache)),
+        use_gpu_(RE_compositor_use_gpu(input_data_.scene, input_data_.render_data)),
+        skip_denoising_(is_denoising_off_for_interactive_result(input_data_.scene))
   {
   }
 
@@ -119,8 +162,12 @@ class Context : public compositor::Context {
 
   bool use_gpu() const override
   {
-    return gpu_supported_ &&
-           this->get_render_data().compositor_device == SCE_COMPOSITOR_DEVICE_GPU;
+    return gpu_supported_ && use_gpu_;
+  }
+
+  bool skip_denoising() const override
+  {
+    return skip_denoising_;
   }
 
   compositor::SideEffectOutputTypes needed_side_effect_output_types() const override

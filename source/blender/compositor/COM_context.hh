@@ -116,6 +116,10 @@ class Context {
    * compositor or a final render. */
   virtual bool is_viewport() const;
 
+  /* Returns true if the Denoise node passes its image through: denoising is off for the
+   * interactive render that is composited. */
+  virtual bool skip_denoising() const;
+
   /* Returns a pointer to a nodes evaluation log of the context, this can be nullptr for context
    * that does not support logging. */
   virtual nodes::eval_log::NodesEvalLog *nodes_evaluation_log() const;

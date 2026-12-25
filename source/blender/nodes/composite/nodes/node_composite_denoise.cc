@@ -152,7 +152,9 @@ class DenoiseOperation : public NodeOperation {
     const Result &input_image = this->get_input("Image");
     Result &output_image = this->get_result("Image");
 
-    if (!is_oidn_supported() || input_image.is_single_value()) {
+    if (!is_oidn_supported() || input_image.is_single_value() ||
+        this->context().skip_denoising())
+    {
       output_image.share_data(input_image);
       return;
     }

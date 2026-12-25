@@ -2062,6 +2062,7 @@ void RE_RenderFrame(Render *re,
   /* Ugly global still...
    * is to prevent preview events and signal subdivision-surface etc to make full resolution. */
   G.is_rendering = true;
+  re->is_interactive_result = RE_render_keep_result_get();
 
   scene->r.cfra = frame;
   scene->r.subframe = subframe;
