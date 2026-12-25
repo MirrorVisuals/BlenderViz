@@ -3068,8 +3068,8 @@ void rna_LightMix_update(Main *bmain, Scene * /*active_scene*/, PointerRNA *ptr)
       WM_main_add_notifier(NC_IMAGE | NA_EDITED, &image);
     }
   }
-  if ((scene->r.scemode & R_DOCOMP) && scene->compositing_node_group) {
-    DEG_id_tag_update(&scene->compositing_node_group->id, ID_RECALC_NTREE_OUTPUT);
+  if (bke::compositor::is_enabled(*scene, bke::compositor::ExecutionMode::Render)) {
+    DEG_id_tag_update(&scene->id, ID_RECALC_COMPOSITOR);
   }
 }
 

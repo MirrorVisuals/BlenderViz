@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """BlenderViz: Light Mix in the interactive render. The light groups are made without scanning, and each light can be
-mixed and turned off while it renders and when it is finished, also with denoising.
+mixed and turned off while it renders and when it is finished, also with denoising and with compositing.
 
 Opens a window for about half a minute (not for background mode):
 blender --factory-startup --python tests/python/bl_viz_frame_buffer_light_mix.py
@@ -19,10 +19,12 @@ import traceback
 
 import bpy
 import numpy as np
+import OpenImageIO
 
 TMP = tempfile.mkdtemp(prefix="viz_frame_buffer_light_mix_")
 failed = []
 scene = bpy.context.scene
+renders = [0]
 window = bpy.context.window
 bpy.context.preferences.view.show_splash = False
 area = max(window.screen.areas, key=lambda a: a.width * a.height)
@@ -39,13 +41,13 @@ def picture():
     filepath = os.path.join(TMP, "shot_%d.png" % time.perf_counter_ns())
     with bpy.context.temp_override(window=window, area=area):
         bpy.ops.screen.screenshot_area(filepath=filepath)
-    image = bpy.data.images.load(filepath)
-    w, h = image.size
-    pixels = np.empty(w * h * 4, dtype=np.float32)
-    image.pixels.foreach_get(pixels)
-    bpy.data.images.remove(image)
+    # Not as an image of the file: adding one renders the scene again, which hides a mix that does not show.
+    image = OpenImageIO.ImageInput.open(filepath)
+    pixels = image.read_image("float")
+    image.close()
     os.remove(filepath)
-    color = pixels.reshape(h, w, 4)[int(h * .48):int(h * .52), int(w * .48):int(w * .52), :3].mean((0, 1))
+    h, w = pixels.shape[:2]
+    color = pixels[int(h * .48):int(h * .52), int(w * .48):int(w * .52), :3].mean((0, 1))
     if color.max() < .02:
         return "black"
     top = int(color.argmax())
@@ -63,6 +65,19 @@ def shows(name, color, limit=5.0):
     yield .6
     seen = picture()
     check(name, seen == color, "%s, expected %s" % (seen, color))
+
+
+def add_compositing():
+    """Compositing as in files for final images: the render is denoised by a node."""
+    tree = bpy.data.node_groups.new("Compositing", 'CompositorNodeTree')
+    tree.interface.new_socket("Image", in_out='OUTPUT', socket_type='NodeSocketColor')
+    layers = tree.nodes.new('CompositorNodeRLayers')
+    denoise = tree.nodes.new('CompositorNodeDenoise')
+    output = tree.nodes.new('NodeGroupOutput')
+    tree.links.new(layers.outputs["Image"], denoise.inputs["Image"])
+    tree.links.new(denoise.outputs["Image"], output.inputs["Image"])
+    scene.compositing_node_group = tree
+    return tree
 
 
 def toggle():
@@ -131,6 +146,37 @@ def run():
             toggle()
             yield .4
 
+    # The finished picture is the composited one: a mix has to composite it again, without rendering again.
+    layer.use_light_mix_denoise = False
+    tree = add_compositing()
+    scene.cycles.samples = 8
+    for denoise in (False, True):
+        scene.cycles.use_denoising = denoise
+        info = "composited, Denoise %s" % ("on" if denoise else "off")
+        for group in layer.lightgroups:
+            group.mix_value = 1
+        toggle()
+        yield 1.0
+        for _i in range(100):
+            if not bpy.app.is_job_running('RENDER'):
+                break
+            yield .1
+        yield 1.0
+        count = renders[0]
+        for group in layer.lightgroups:
+            group.mix_value = 0
+        yield from shows("all off, " + info, "black")
+        for name, color in (("Red", "red"), ("Blue", "blue"), ("Emissive", "green")):
+            layer.lightgroups[name].mix_value = 1
+            yield from shows("only %s, %s" % (name, info), color)
+            layer.lightgroups[name].mix_value = 0
+        yield from shows("all off again, " + info, "black")
+        check("mixing does not render again, " + info, count > 0 and renders[0] == count, (count, renders[0]))
+        toggle()
+        yield .4
+    scene.compositing_node_group = None
+    bpy.data.node_groups.remove(tree)
+
     scene.cycles.samples = 64
     toggle()
     yield 1.0
@@ -150,6 +196,11 @@ def run():
     yield from shows("final render, only Blue", "blue")
 
 
+def count_render(*_args):
+    renders[0] += 1
+
+
+bpy.app.handlers.render_pre.append(count_render)
 steps = run()
 
 
