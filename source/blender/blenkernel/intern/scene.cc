@@ -11,9 +11,7 @@
 
 #include <cstddef>
 #include <cstdio>
-#include <chrono>
 #include <cstring>
-#include <mutex>
 #include <optional>
 
 #include "MEM_guardedalloc.h"
@@ -108,10 +106,6 @@
 
 #include "SEQ_iterator.hh"
 #include "SEQ_sequencer.hh"
-
-#ifdef WITH_PYTHON
-#  include "BPY_extern.hh"
-#endif
 
 #include "BLO_read_write.hh"
 
@@ -2790,45 +2784,6 @@ void BKE_scene_update_tag_audio_volume(Depsgraph * /*depsgraph*/, Scene *scene)
   scene->id.recalc |= ID_RECALC_AUDIO_VOLUME;
 }
 
-/* Recursive: handlers can update the scene again. */
-static std::recursive_timed_mutex g_scene_graph_render_mutex;
-
-bool BKE_scene_graph_render_lock(const FunctionRef<bool()> cancel)
-{
-  while (!g_scene_graph_render_mutex.try_lock_for(std::chrono::milliseconds(5))) {
-    if (cancel()) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void BKE_scene_graph_render_unlock()
-{
-  g_scene_graph_render_mutex.unlock();
-}
-
-/** Locks for the main thread only, the render thread does it for itself. */
-class SceneGraphMainThreadLock {
-  std::unique_lock<std::recursive_timed_mutex> lock_{g_scene_graph_render_mutex, std::defer_lock};
-
- public:
-  SceneGraphMainThreadLock()
-  {
-    if (!BLI_thread_is_main() || lock_.try_lock()) {
-      return;
-    }
-    /* The render can be waiting for Python, to evaluate drivers. */
-#ifdef WITH_PYTHON
-    BPy_BEGIN_ALLOW_THREADS;
-#endif
-    lock_.lock();
-#ifdef WITH_PYTHON
-    BPy_END_ALLOW_THREADS;
-#endif
-  }
-};
-
 /* TODO(sergey): This actually should become view_layer_graph or so.
  * Same applies to update_for_newframe.
  *
@@ -2840,8 +2795,6 @@ static void scene_graph_update_tagged(Depsgraph *depsgraph, Main *bmain, bool on
   if (only_if_tagged && DEG_is_fully_evaluated(depsgraph)) {
     return;
   }
-
-  const SceneGraphMainThreadLock lock;
 
   Scene *scene = DEG_get_input_scene(depsgraph);
   ViewLayer *view_layer = DEG_get_input_view_layer(depsgraph);
@@ -2927,8 +2880,6 @@ void BKE_scene_graph_evaluated_ensure(Depsgraph *depsgraph, Main *bmain)
 
 void BKE_scene_graph_update_for_newframe_ex(Depsgraph *depsgraph, const bool clear_recalc)
 {
-  const SceneGraphMainThreadLock lock;
-
   Scene *scene = DEG_get_input_scene(depsgraph);
   Main *bmain = DEG_get_bmain(depsgraph);
   bool used_multiple_passes = false;

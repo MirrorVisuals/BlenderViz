@@ -43,7 +43,7 @@ def check(name, ok, info=""):
 def setup():
     prefs = bpy.context.preferences
     cycles_prefs = prefs.addons["cycles"].preferences
-    for device_type in ('CUDA', 'HIP', 'METAL', 'ONEAPI'):
+    for device_type in (os.environ.get("GPU_TYPE", 'CUDA'), 'HIP', 'METAL', 'ONEAPI'):
         try:
             cycles_prefs.compute_device_type = device_type
         except TypeError:

@@ -124,10 +124,10 @@ def run():
     scene.cycles.use_denoising = False
     if os.environ.get("GPU"):
         prefs = bpy.context.preferences.addons["cycles"].preferences
-        prefs.compute_device_type = 'CUDA'
+        prefs.compute_device_type = os.environ.get("GPU_TYPE", 'CUDA')
         prefs.get_devices()
         for device in prefs.devices:
-            device.use = device.type == 'CUDA'
+            device.use = device.type == prefs.compute_device_type
         scene.cycles.device = 'GPU'
     scene.render.resolution_x = scene.render.resolution_y = SIZE
     bpy.context.view_layer.use_pass_z = True
@@ -242,12 +242,11 @@ def run():
         color.default_value = value
         yield .01 + .03 * k
         scene.render.render_pause = True
-        if k >= 2:
-            yield from shows("paused right after a change", name)
-            group.mix_value = 0.0
-            yield from shows("Light Mix while paused", "black")
-            group.mix_value = 1.0
-            yield from shows("Light Mix while paused, back", name)
+        yield from shows("paused right after a change", name)
+        group.mix_value = 0.0
+        yield from shows("Light Mix while paused", "black")
+        group.mix_value = 1.0
+        yield from shows("Light Mix while paused, back", name)
         scene.render.render_pause = False
         yield .5
     yield from stop()

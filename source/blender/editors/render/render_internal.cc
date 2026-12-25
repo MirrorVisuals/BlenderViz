@@ -98,6 +98,8 @@ struct RenderJob : public RenderJobBase {
   ColorManagedViewSettings view_settings;
   ColorManagedDisplaySettings display_settings;
   bool interface_locked;
+  /** The job itself, for an interactive render only. See #render_drawlock. */
+  wmJob *interactive_job;
   int frame_start;
   int frame_end;
 };
@@ -726,9 +728,19 @@ static void render_drawlock(void *rjv, bool lock)
 {
   RenderJob *rj = static_cast<RenderJob *>(rjv);
 
+  /* An interactive render starts right when something is edited. The interface waits while the
+   * scene is evaluated and given to the engine, as both would change and read the same data. */
+  if (lock && rj->interactive_job) {
+    WM_job_main_thread_lock_acquire(rj->interactive_job);
+  }
+
   /* If interface is locked, renderer callback shall do nothing. */
   if (!rj->interface_locked) {
     BKE_spacedata_draw_locks(lock ? REGION_DRAW_LOCK_RENDER : REGION_DRAW_LOCK_NONE);
+  }
+
+  if (!lock && rj->interactive_job) {
+    WM_job_main_thread_lock_release(rj->interactive_job);
   }
 }
 
@@ -1004,6 +1016,7 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
                        name,
                        WM_JOB_EXCL_RENDER | WM_JOB_PRIORITY | WM_JOB_PROGRESS,
                        WM_JOB_TYPE_RENDER);
+  rj->interactive_job = (RE_render_keep_result_get() && !rj->interface_locked) ? wm_job : nullptr;
   WM_jobs_customdata_set(wm_job, rj, render_freejob);
   /* An interactive render (#RE_render_keep_result_get) is started again after every change:
    * show its progress without delay. */

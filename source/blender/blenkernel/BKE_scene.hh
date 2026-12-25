@@ -235,14 +235,6 @@ int BKE_scene_orientation_get_index_from_flag(Scene *scene, int flag);
 void BKE_scene_update_sound(Depsgraph *depsgraph, Main *bmain);
 void BKE_scene_update_tag_audio_volume(Depsgraph *, Scene *scene);
 
-/**
- * An interactive render starts at the moment the interface evaluates the same change. Both copy the
- * scene, so the render thread evaluates between these, and the main thread waits meanwhile.
- * \param cancel: Checked while waiting. When true, false is returned and nothing is locked.
- */
-[[nodiscard]] bool BKE_scene_graph_render_lock(FunctionRef<bool()> cancel);
-void BKE_scene_graph_render_unlock();
-
 void BKE_scene_graph_update_tagged(Depsgraph *depsgraph, Main *bmain);
 void BKE_scene_graph_evaluated_ensure(Depsgraph *depsgraph, Main *bmain);
 

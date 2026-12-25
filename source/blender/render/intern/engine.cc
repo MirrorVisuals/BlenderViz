@@ -837,12 +837,7 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
     }
   }
   else if (RE_render_keep_result_get() && (engine->re->r.mode & R_MBLUR) == 0) {
-    const bool locked = BKE_scene_graph_render_lock(
-        [&]() { return engine->re->display->test_break(); });
     engine_depsgraph_update_keep_edits(engine, reuse_depsgraph);
-    if (locked) {
-      BKE_scene_graph_render_unlock();
-    }
   }
   else {
     /* Go through update with full Python callbacks for regular render. */

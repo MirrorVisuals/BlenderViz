@@ -51,6 +51,10 @@ class _State:
     dirty = False
     # The render in progress was asked to stop, to start the next one.
     stop_requested = False
+    # The change was made before the pause: it is still rendered.
+    before_pause = False
+    # The render that starts next pauses at its first pixels.
+    pause_next = False
     # Settings of the scene that have no dependency graph update, to see them change.
     signature = None
     # Names of the simple properties of a type, see `_values`.
@@ -126,6 +130,13 @@ def _ensure_light_groups(scene, *, only_new=False):
         light_mix.ensure_light_groups(scene, view_layer)
 
 
+def _set_dirty(scene):
+    _State.dirty = True
+    _State.change_time = time.monotonic()
+    if not scene.render.render_pause:
+        _State.before_pause = True
+
+
 def _on_depsgraph_update(scene, depsgraph):
     if not _State.scene_name or scene.name != _State.scene_name:
         return
@@ -140,8 +151,7 @@ def _on_depsgraph_update(scene, depsgraph):
         if isinstance(update.id, bpy.types.NodeTree) and update.id.bl_idname == 'CompositorNodeTree':
             continue
         if update.is_updated_transform or update.is_updated_geometry or update.is_updated_shading:
-            _State.dirty = True
-            _State.change_time = time.monotonic()
+            _set_dirty(scene)
             return
 
 
@@ -170,13 +180,12 @@ def _tick():
     signature = _signature(scene)
     if signature != _State.signature:
         _State.signature = signature
-        _State.dirty = True
-        _State.change_time = time.monotonic()
+        _set_dirty(scene)
 
-    # While paused, changes wait for the render to be resumed. Not when the render was stopped just
-    # before for the next one: that one pauses at its first pixels.
+    # While paused, changes wait for the render to be resumed. Not the ones from before the pause:
+    # they are rendered, up to the first pixels.
     is_paused = scene.render.render_pause
-    if _State.dirty and (not is_paused or _State.stop_requested):
+    if _State.dirty and (not is_paused or _State.stop_requested or _State.before_pause):
         if bpy.app.is_job_running('RENDER'):
             # Ask the render in progress to stop, and start the next one once it has. Waiting
             # for it here would freeze the whole interface for every change.
@@ -191,12 +200,17 @@ def _tick():
                 if is_dragging and not has_pixels:
                     return _INTERVAL
                 _State.stop_requested = True
+                # Stopping ends the pause.
+                _State.pause_next = is_paused
                 window = _window(scene)
                 if window is not None:
                     with bpy.context.temp_override(window=window):
                         bpy.ops.render.render_stop(wait=False, restart=True)
             return _INTERVAL
         _State.stop_requested = False
+        _State.before_pause = False
+        is_paused = is_paused or _State.pause_next
+        _State.pause_next = False
         _ensure_light_groups(scene, only_new=True)
         _State.signature = _signature(scene)
         _State.dirty = False
@@ -226,7 +240,7 @@ def _start(scene):
     _State.scene_name = scene.name
     _State.signature = _signature(scene)
     _State.dirty = True
-    _State.stop_requested = False
+    _State.stop_requested = _State.before_pause = _State.pause_next = False
 
     handlers = bpy.app.handlers.depsgraph_update_post
     if _on_depsgraph_update not in handlers:
