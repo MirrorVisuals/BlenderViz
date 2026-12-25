@@ -77,7 +77,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential ninja-build libx11-dev libxxf86vm-dev libxcursor-dev \
             libxi-dev libxrandr-dev libxinerama-dev libegl-dev libwayland-dev wayland-protocols \
-            libxkbcommon-dev libdbus-1-dev linux-libc-dev gcc-14 g++-14
+            libxkbcommon-dev libdbus-1-dev linux-libc-dev libpulse-dev libjack-jackd2-dev gcc-14 g++-14
           echo "CC=gcc-14" >> "$GITHUB_ENV"
           echo "CXX=g++-14" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-14" >> "$GITHUB_ENV"
@@ -95,24 +95,36 @@ jobs:
           sub-packages: ${{ runner.os == 'Windows' && '["nvcc", "cudart", "visual_studio_integration"]' || '["nvcc", "cudart"]' }}
           linux-local-args: '["--toolkit"]'
 
+      # Only headers, OptiX itself is part of the graphics driver. 8.0 also works with older drivers.
+      - name: OptiX headers (Windows, Linux)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: git clone --depth 1 --branch v8.0.0 https://github.com/NVIDIA/optix-dev ../optix
+
       - name: Configure (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           set -o pipefail
+          OPTIX="$(cygpath -m "$PWD/../optix")"
           cmake -S . -B ../build -G "Visual Studio 17 2022" -A x64 \
             -DWITH_CYCLES_CUDA_BINARIES=ON -DCYCLES_CUDA_BINARIES_ARCH="$CUDA_ARCHS" \
-            -DWITH_CYCLES_DEVICE_OPTIX=OFF -DWITH_CYCLES_DEVICE_HIP=OFF \
+            -DWITH_CYCLES_DEVICE_OPTIX=ON -DOPTIX_ROOT_DIR="$OPTIX" -DWITH_CYCLES_DEVICE_HIP=OFF \
             -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_BUILDINFO=OFF 2>&1 | tee ../configure.log
+          # Without the headers it is only turned off.
+          grep "OPTIX_INCLUDE_DIR:PATH=.*/include" ../build/CMakeCache.txt
 
       - name: Configure (Linux)
         if: runner.os == 'Linux'
         run: |
           set -o pipefail
+          OPTIX="$(realpath ../optix)"
           cmake -S . -B ../build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DWITH_CYCLES_CUDA_BINARIES=ON -DCYCLES_CUDA_BINARIES_ARCH="$CUDA_ARCHS" \
-            -DWITH_CYCLES_DEVICE_OPTIX=OFF -DWITH_CYCLES_DEVICE_HIP=OFF \
-            -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_BUILDINFO=OFF 2>&1 | tee ../configure.log
+            -DWITH_CYCLES_DEVICE_OPTIX=ON -DOPTIX_ROOT_DIR="$OPTIX" -DWITH_CYCLES_DEVICE_HIP=OFF \
+            -DWITH_CYCLES_DEVICE_ONEAPI=OFF -DWITH_PULSEAUDIO_DYNLOAD=ON -DWITH_JACK_DYNLOAD=ON -DWITH_BUILDINFO=OFF 2>&1 | tee ../configure.log
+          # Without the headers it is only turned off.
+          grep "OPTIX_INCLUDE_DIR:PATH=.*/include" ../build/CMakeCache.txt
 
       - name: Configure (macOS)
         if: runner.os == 'macOS'
@@ -314,6 +326,6 @@ jobs:
             - **Linux** (x64): unpack and run `./blender`.
             - **macOS** (Apple Silicon): unzip and move Blender.app to Applications. The app is not signed: the first time, right-click it and choose Open, or run `xattr -cr /Applications/Blender.app`.
 
-            GPU rendering in Cycles: NVIDIA CUDA on Windows and Linux (RTX 20 to RTX 50 series), Metal on macOS. OptiX, AMD HIP and Intel oneAPI are not included.
+            GPU rendering in Cycles: NVIDIA OptiX and CUDA on Windows x64 and Linux (RTX 20 to RTX 50 series), Metal on macOS. AMD HIP and Intel oneAPI are not included.
             Built and tested mainly on Windows; Linux, macOS and Windows on ARM are less tested.
             Licence: GNU GPL v3, like Blender. Not affiliated with the Blender Foundation.
