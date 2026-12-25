@@ -85,6 +85,15 @@ void Geometry::compute_bvh(Device *device,
 
       bvh = BVH::create(bparams, geometry, objects, device);
       MEM_GUARDED_CALL(progress, device->build_bvh, bvh.get(), *progress, false);
+
+      if (progress->get_cancel()) {
+        /* Not complete. The scene can be kept for the next render (interactive render), which
+         * would refit this BVH without nodes: build it again then. */
+        bvh.reset();
+        need_update_rebuild = true;
+        need_update_bvh_for_offset = true;
+        return;
+      }
     }
   }
 
