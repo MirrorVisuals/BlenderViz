@@ -6,7 +6,8 @@
 Image Editor: Light Mix, pause, percentage, region, dragging and settings.
 
 Opens a window for about a minute (not for background mode):
-blender --factory-startup --python tests/python/bl_viz_frame_buffer.py
+blender --factory-startup --window-geometry 100 100 1300 900 --python tests/python/bl_viz_frame_buffer.py
+In a large window the screenshots are too slow for the checks while dragging.
 Ends with "RESULT: ALL PASSED".
 """
 
@@ -151,10 +152,12 @@ def test_settings():
 
     render.render_pause = True
     yield 1.5
+    # It can have few samples: compare with itself, not with the first picture.
+    paused = picture()
     mix("Red", 0.0)
-    yield from until("Light Mix while paused", red_is_off)
+    yield from until("Light Mix while paused", lambda color: color[0] < paused[0] * .7)
     mix("Red", 1.0)
-    yield from until("Light Mix while paused, back", red_is_on)
+    yield from until("Light Mix while paused, back", lambda color: abs(color - paused).max() < .005)
     render.render_pause = False
     yield .5
     check("goes on after the pause", is_rendering())

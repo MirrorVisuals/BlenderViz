@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "util/half.h"
 #include "util/math.h"
 #include "util/string.h"
 #include "util/types.h"
@@ -63,6 +64,15 @@ class OutputDriver {
   virtual bool use_update_for_display() const
   {
     return false;
+  }
+
+  /* The combined image as it was displayed, instead of the passes, for a render that is stopped to
+   * start the next one. It can be smaller than the render. */
+  virtual void write_display_pixels(const half4 * /*pixels*/,
+                                    const int2 /*size*/,
+                                    const string_view /*layer*/,
+                                    const string_view /*view*/)
+  {
   }
 
   /* For baking, read render pass PASS_BAKE_PRIMITIVE/SEED/DIFFERENTIAL

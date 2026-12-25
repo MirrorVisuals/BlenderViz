@@ -44,6 +44,7 @@ class PathTraceWorkCPU : public PathTraceWork {
   void copy_to_display(PathTraceDisplay *display,
                        PassMode pass_mode,
                        const int num_samples) override;
+  bool keep_display_pixels(PassMode pass_mode, const int num_samples) override;
   void destroy_gpu_resources(PathTraceDisplay *display) override;
 
   bool copy_render_buffers_from_device() override;
@@ -82,6 +83,9 @@ class PathTraceWorkCPU : public PathTraceWork {
   /* Pointer to device-owned kernel globals which is suitable for concurrent access from multiple
    * threads. This allows dynamic updates to image_info when textures are loaded on demand. */
   vector<ThreadKernelGlobalsCPU> *kernel_thread_globals_ = nullptr;
+
+  /* See #keep_display_pixels. */
+  vector<half4> kept_rgba_half_;
 };
 
 CCL_NAMESPACE_END

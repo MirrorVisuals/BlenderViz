@@ -138,6 +138,9 @@ void PathTrace::reset(const BufferParams &full_params,
 
   render_state_.has_denoised_result = false;
   render_state_.tile_written = false;
+  for (auto &&path_trace_work : path_trace_works_) {
+    path_trace_work->kept_display_pixels = nullptr;
+  }
 
   did_draw_after_reset_ = false;
 }
@@ -186,6 +189,10 @@ void PathTrace::render_pipeline(RenderWork render_work)
   /* NOTE: Only check for "instant" cancel here. The user-requested cancel via progress is
    * checked in Session and the work in the event of cancel is to be finished here. */
 
+  if (finish_with_display_pixels()) {
+    return;
+  }
+
   render_scheduler_.set_need_schedule_cryptomatte(device_scene_->data.film.cryptomatte_passes !=
                                                   0);
 
@@ -216,7 +223,7 @@ void PathTrace::render_pipeline(RenderWork render_work)
   }
 
   path_trace(render_work);
-  if (render_cancel_.is_requested) {
+  if (render_cancel_.is_requested || is_abort_requested()) {
     return;
   }
 
@@ -475,6 +482,9 @@ void PathTrace::path_trace(RenderWork &render_work)
 
     path_trace_work->use_stop_requested = render_work.path_trace.start_sample >
                                           render_work.path_trace.sample_offset;
+
+    path_trace_work->use_quick_samples = background_interactive_ &&
+                                         render_work.denoised_resolution_divider > 1.0f;
 
     PathTraceWork::RenderStatistics statistics;
     path_trace_work->render_samples(statistics,
@@ -910,6 +920,13 @@ void PathTrace::update_display(const RenderWork &render_work)
     }
 
     display_->update_end();
+
+    if (background_interactive_ && output_driver_ && path_trace_works_.size() == 1 &&
+        !big_tile_denoise_work_ && !output_driver_->use_update_for_display() &&
+        pass_type == PASS_COMBINED)
+    {
+      path_trace_works_[0]->keep_display_pixels(pass_mode, num_samples);
+    }
   }
 
   render_scheduler_.report_display_update_time(render_work, time_dt() - start_time);
@@ -1034,6 +1051,48 @@ void PathTrace::set_stop_requested_cb(const std::function<bool()> &stop_requeste
   for (auto &&path_trace_work : path_trace_works_) {
     path_trace_work->stop_requested_cb = stop_requested_cb;
   }
+}
+
+void PathTrace::set_abort_requested_cb(const std::function<bool()> &abort_requested_cb)
+{
+  abort_requested_cb_ = abort_requested_cb;
+  for (auto &&path_trace_work : path_trace_works_) {
+    path_trace_work->abort_requested_cb = (abort_requested_cb) ?
+                                              [this]() { return is_abort_requested(); } :
+                                              std::function<bool()>();
+  }
+}
+
+bool PathTrace::is_abort_requested() const
+{
+  return background_interactive_ && abort_requested_cb_ && path_trace_works_.size() == 1 &&
+         !big_tile_denoise_work_ && display_ && film_->get_display_pass() == PASS_COMBINED &&
+         abort_requested_cb_();
+}
+
+bool PathTrace::finish_with_display_pixels()
+{
+  if (!background_interactive_ || !output_driver_ || path_trace_works_.empty()) {
+    return false;
+  }
+
+  const PathTraceWork &path_trace_work = *path_trace_works_[0];
+  if (!is_abort_requested()) {
+    /* Stopped by the user: the passes are only there at the full resolution. */
+    if (!(progress_ && progress_->get_cancel()) || !path_trace_work.kept_display_pixels ||
+        render_state_.resolution_divider == 1.0f)
+    {
+      return false;
+    }
+  }
+
+  if (path_trace_work.kept_display_pixels && !output_driver_->use_update_for_display()) {
+    output_driver_->write_display_pixels(path_trace_work.kept_display_pixels,
+                                         path_trace_work.kept_display_size,
+                                         big_tile_params_.layer,
+                                         big_tile_params_.view);
+  }
+  return true;
 }
 
 void PathTrace::cancel()

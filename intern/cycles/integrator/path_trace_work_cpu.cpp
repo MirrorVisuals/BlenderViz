@@ -84,7 +84,9 @@ void PathTraceWorkCPU::render_samples(RenderStatistics &statistics,
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
   local_arena.execute([&]() {
     parallel_for(int64_t(0), total_pixels_num, [&](int64_t work_index) {
-      if (is_cancel_requested() || is_stop_requested()) {
+      if (is_cancel_requested() || is_stop_requested() ||
+          (abort_requested_cb && abort_requested_cb()))
+      {
         return;
       }
 
@@ -138,7 +140,9 @@ void PathTraceWorkCPU::render_samples_full_pipeline(ThreadKernelGlobalsCPU *kern
   fast_timer render_timer;
 
   for (int sample = 0; sample < samples_num; ++sample) {
-    if (is_cancel_requested() || (sample > 0 && is_stop_requested())) {
+    if (is_cancel_requested() || (sample > 0 && is_stop_requested()) ||
+        (abort_requested_cb && abort_requested_cb()))
+    {
       break;
     }
 
@@ -228,6 +232,33 @@ void PathTraceWorkCPU::copy_to_display(PathTraceDisplay *display,
   });
 
   display->unmap_texture_buffer();
+}
+
+bool PathTraceWorkCPU::keep_display_pixels(PassMode pass_mode, const int num_samples)
+{
+  kept_display_pixels = nullptr;
+
+  const PassAccessor::PassAccessInfo pass_access_info = get_display_pass_access_info(pass_mode);
+  if (pass_access_info.type == PASS_NONE) {
+    return false;
+  }
+
+  const BufferParams &params = (pass_mode == PassMode::DENOISED) ?
+                                   effective_denoised_buffer_params_ :
+                                   effective_buffer_params_;
+  kept_rgba_half_.resize(size_t(params.window_width) * params.window_height);
+
+  const PassAccessorCPU pass_accessor(
+      pass_access_info, device_scene_->data.film.exposure, num_samples);
+  PassAccessor::Destination destination(film_->get_display_pass(), pass_mode);
+  destination.pixels_half_rgba = kept_rgba_half_.data();
+  tbb::task_arena local_arena = local_tbb_arena_create(device_);
+  local_arena.execute(
+      [&]() { pass_accessor.get_render_tile_pixels(buffers_.get(), params, destination); });
+
+  kept_display_pixels = kept_rgba_half_.data();
+  kept_display_size = make_int2(params.window_width, params.window_height);
+  return true;
 }
 
 void PathTraceWorkCPU::destroy_gpu_resources(PathTraceDisplay * /*display*/) {}

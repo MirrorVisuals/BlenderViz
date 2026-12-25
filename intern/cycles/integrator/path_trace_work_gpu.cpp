@@ -107,6 +107,7 @@ PathTraceWorkGPU::PathTraceWorkGPU(Device *device,
       num_queued_paths_(device, "num_queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
       work_tiles_(device, "work_tiles", MEM_READ_WRITE),
       display_rgba_half_(device, "display buffer half", MEM_READ_WRITE),
+      kept_rgba_half_(device, "kept display buffer half", MEM_READ_WRITE),
       max_num_paths_(0),
       min_num_active_main_paths_(0),
       max_active_main_path_index_(0)
@@ -394,13 +395,26 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
       }
     }
 
-    if (is_cancel_requested()) {
+    if (is_cancel_requested() || (abort_requested_cb && abort_requested_cb())) {
       break;
     }
 
     /* Stop if no more work remaining. */
     if (finished) {
       break;
+    }
+
+    if (use_quick_samples && work_tile_scheduler_.is_all_scheduled()) {
+      const IntegratorQueueCounter *queue_counter = integrator_queue_counter_.data();
+      int64_t num_active_paths = 0;
+      for (int i = 0; i < DEVICE_GPU_KERNEL_INTEGRATOR_NUM; i++) {
+        num_active_paths += queue_counter->num_queued[i];
+      }
+      const int64_t num_paths = int64_t(effective_buffer_params_.width) *
+                                effective_buffer_params_.height * samples_num;
+      if (num_active_paths < num_paths / 50) {
+        break;
+      }
     }
 
     /* Enqueue on of the path iteration kernels. */
@@ -410,7 +424,7 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
       }
     }
 
-    if (is_cancel_requested()) {
+    if (is_cancel_requested() || (abort_requested_cb && abort_requested_cb())) {
       break;
     }
 
@@ -1106,6 +1120,37 @@ void PathTraceWorkGPU::copy_to_display_naive(PathTraceDisplay *display,
   queue_->synchronize();
 
   display->copy_pixels_to_texture(display_rgba_half_.data(), texture_x, texture_y, width, height);
+}
+
+bool PathTraceWorkGPU::keep_display_pixels(PassMode pass_mode, const int num_samples)
+{
+  kept_display_pixels = nullptr;
+  if (device_->have_error() || !buffers_->buffer.device_pointer) {
+    return false;
+  }
+
+  const BufferParams &params = (pass_mode == PassMode::DENOISED) ?
+                                   effective_denoised_buffer_params_ :
+                                   effective_buffer_params_;
+  const int width = params.window_width;
+  const int height = params.window_height;
+  if (kept_rgba_half_.data_width != width || kept_rgba_half_.data_height != height) {
+    kept_rgba_half_.alloc(width, height);
+    queue_->zero_to_device(kept_rgba_half_);
+  }
+
+  PassAccessor::Destination destination(film_->get_display_pass(), pass_mode);
+  destination.d_pixels_half_rgba = kept_rgba_half_.device_pointer;
+  get_render_tile_film_pixels(destination, pass_mode, num_samples);
+
+  queue_->copy_from_device(kept_rgba_half_);
+  if (!queue_->synchronize()) {
+    return false;
+  }
+
+  kept_display_pixels = kept_rgba_half_.data();
+  kept_display_size = make_int2(width, height);
+  return true;
 }
 
 bool PathTraceWorkGPU::copy_to_display_interop(PathTraceDisplay *display,

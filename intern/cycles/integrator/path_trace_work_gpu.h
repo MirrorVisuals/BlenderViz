@@ -40,6 +40,7 @@ class PathTraceWorkGPU : public PathTraceWork {
   void copy_to_display(PathTraceDisplay *display,
                        PassMode pass_mode,
                        const int num_samples) override;
+  bool keep_display_pixels(PassMode pass_mode, const int num_samples) override;
   void destroy_gpu_resources(PathTraceDisplay *display) override;
 
   bool copy_render_buffers_from_device() override;
@@ -153,6 +154,8 @@ class PathTraceWorkGPU : public PathTraceWork {
   /* Temporary buffer used by the copy_to_display() whenever graphics interoperability is not
    * available. Is allocated on-demand. */
   device_vector<half4> display_rgba_half_;
+  /* See #keep_display_pixels. Not #display_rgba_half_, which has the size of the display. */
+  device_vector<half4> kept_rgba_half_;
 
   unique_ptr<DeviceGraphicsInterop> device_graphics_interop_;
 

@@ -42,6 +42,12 @@ class WorkTileScheduler {
    * work tile is kept unchanged.
    *
    * Optionally pass max_work_size to do nothing if there is no tile small enough. */
+  /* All the work was given out. */
+  bool is_all_scheduled() const
+  {
+    return next_work_index_ >= total_work_size_;
+  }
+
   bool get_work(KernelWorkTile *work_tile, const int max_work_size = 0);
 
  protected:

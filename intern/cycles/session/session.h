@@ -134,6 +134,9 @@ class Session {
   /* Background render only: whether it is paused. Called between works, and repeatedly while it
    * is paused. */
   std::function<bool()> background_pause_cb;
+  /* Interactive render: true when it is stopped to start the next one, see
+   * #PathTrace::set_abort_requested_cb. */
+  std::function<bool()> background_abort_cb;
 
   explicit Session(const SessionParams &params, const SceneParams &scene_params);
   ~Session();

@@ -16,6 +16,7 @@
 
 #include "BLI_hash_md5.hh"
 #include "BLI_listbase.hh"
+#include "BLI_math_half.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_path_utils.hh"
@@ -804,6 +805,33 @@ static float *render_pass_light_mix_base_copy(const RenderPass &rpass)
   return base;
 }
 
+void render_pass_set_displayed(RenderPass &rpass, const uint16_t *pixels, const int2 size)
+{
+  if (rpass.channels != 4 || rpass.ibuf == nullptr || rpass.ibuf->float_data() == nullptr) {
+    return;
+  }
+  float *dst = rpass.ibuf->float_data_for_write();
+  const int2 dst_size(rpass.rectx, rpass.recty);
+  const bool use_scale = size != dst_size;
+  float *src = use_scale ? MEM_new_array_uninitialized<float>(
+                               size_t(size.x) * size.y * 4, "displayed pixels") :
+                           dst;
+  threading::parallel_for(IndexRange(size.y), 32, [&](const IndexRange rows) {
+    const size_t offset = size_t(rows.first()) * size.x * 4;
+    math::half_to_float_array(pixels + offset, src + offset, size_t(rows.size()) * size.x * 4);
+  });
+  if (use_scale) {
+    float *scaled = render_pass_scaled_pixels(src, 4, size, dst_size, "displayed pixels scaled");
+    memcpy(dst, scaled, sizeof(float) * 4 * size_t(dst_size.x) * dst_size.y);
+    MEM_delete(scaled);
+    MEM_delete(src);
+  }
+  MEM_SAFE_DELETE(rpass.light_mix_base);
+  rpass.light_mix_complete = false;
+  rpass.light_mix_displayed = true;
+  IMB_partial_update_mark_full(rpass.ibuf);
+}
+
 static void do_merge_tile(
     RenderResult *rr, RenderResult *rrpart, float *target, float *tile, int pixsize)
 {
@@ -864,6 +892,7 @@ void render_result_merge(RenderResult *rr, RenderResult *rrpart)
         /* New pixels as rendered: denoise them again for the Light Mix. */
         rpass->light_mix_denoised = false;
         rpass->light_mix_complete = false;
+        rpass->light_mix_displayed = false;
 
         IMB_partial_update_mark_region(rpass->ibuf, tile_region);
 
@@ -1558,7 +1587,7 @@ bool RE_render_result_light_mix(RenderResult *rr, const Scene *scene, const bool
 
     for (RenderPass &rpass : rl.passes) {
       if (!STREQ(rpass.name, RE_PASSNAME_COMBINED) || rpass.channels != 4 ||
-          rpass.ibuf == nullptr || rpass.ibuf->float_data() == nullptr)
+          rpass.ibuf == nullptr || rpass.ibuf->float_data() == nullptr || rpass.light_mix_displayed)
       {
         continue;
       }

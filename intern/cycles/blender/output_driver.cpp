@@ -60,6 +60,19 @@ bool BlenderOutputDriver::use_update_for_display() const
   return (b_engine_.flag & blender::RE_ENGINE_PREVIEW) || RE_engine_use_result_display(&b_engine_);
 }
 
+void BlenderOutputDriver::write_display_pixels(const half4 *pixels,
+                                               const int2 size,
+                                               const string_view layer,
+                                               const string_view view)
+{
+  RE_engine_set_displayed_result(&b_engine_,
+                                 string(layer).c_str(),
+                                 string(view).c_str(),
+                                 reinterpret_cast<const uint16_t *>(pixels),
+                                 size.x,
+                                 size.y);
+}
+
 bool BlenderOutputDriver::update_render_tile(const Tile &tile)
 {
   /* Use final write for preview renders, otherwise render result wouldn't be updated

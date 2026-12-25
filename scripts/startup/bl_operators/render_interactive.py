@@ -173,8 +173,10 @@ def _tick():
         _State.dirty = True
         _State.change_time = time.monotonic()
 
-    # While paused, changes wait for the render to be resumed.
-    if _State.dirty and not scene.render.render_pause:
+    # While paused, changes wait for the render to be resumed. Not when the render was stopped just
+    # before for the next one: that one pauses at its first pixels.
+    is_paused = scene.render.render_pause
+    if _State.dirty and (not is_paused or _State.stop_requested):
         if bpy.app.is_job_running('RENDER'):
             # Ask the render in progress to stop, and start the next one once it has. Waiting
             # for it here would freeze the whole interface for every change.
@@ -192,7 +194,7 @@ def _tick():
                 window = _window(scene)
                 if window is not None:
                     with bpy.context.temp_override(window=window):
-                        bpy.ops.render.render_stop(wait=False)
+                        bpy.ops.render.render_stop(wait=False, restart=True)
             return _INTERVAL
         _State.stop_requested = False
         _ensure_light_groups(scene, only_new=True)
@@ -202,6 +204,9 @@ def _tick():
             # No window shows this scene any more. Returning None ends this timer.
             _stop(scene, from_timer=True)
             return None
+        if is_paused:
+            # Starting a render ends the pause.
+            scene.render.render_pause = True
     return _INTERVAL
 
 

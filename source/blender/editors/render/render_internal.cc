@@ -903,6 +903,7 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
   /* Flush sculpt and editmode changes. */
   ED_editors_flush_edits(bmain);
 
+  RE_render_restart_set(false);
   if (RE_render_keep_result_get()) {
     /* Interactive render: show objects, cameras and lights as they are in the interface, also
      * after changes that have no keyframe. Not the ones disabled there, their values can be of
@@ -1079,6 +1080,7 @@ static bool render_stop_poll(bContext *C)
 static wmOperatorStatus render_stop_exec(bContext *C, wmOperator *op)
 {
   wmWindowManager *wm = CTX_wm_manager(C);
+  RE_render_restart_set(RNA_boolean_get(op->ptr, "restart") && RE_render_keep_result_get());
   if (RNA_boolean_get(op->ptr, "wait")) {
     /* As Escape while rendering. A paused render is waiting for this too. */
     WM_jobs_kill_type(wm, nullptr, WM_JOB_TYPE_RENDER);
@@ -1111,6 +1113,13 @@ void RENDER_OT_render_stop(wmOperatorType *ot)
       "Wait",
       "Wait until the render has stopped. Otherwise it is only asked to stop, and is still "
       "running for a moment when this returns");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  prop = RNA_def_boolean(ot->srna,
+                         "restart",
+                         false,
+                         "Restart",
+                         "Interactive render: stop only to render again. The render does not write "
+                         "its passes, only the picture that was displayed");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE);
 }
 

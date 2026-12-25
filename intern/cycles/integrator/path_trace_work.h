@@ -83,6 +83,23 @@ class PathTraceWork {
                                PassMode pass_mode,
                                const int num_samples) = 0;
 
+  /* Keep a copy of the display pass on the host, as #copy_to_display shows it, to be used after
+   * the render buffers have changed. */
+  virtual bool keep_display_pixels(PassMode /*pass_mode*/, const int /*num_samples*/)
+  {
+    return false;
+  }
+  /* The kept pixels and their size, null when there are none. */
+  const half4 *kept_display_pixels = nullptr;
+  int2 kept_display_size = make_int2(0, 0);
+
+  /* The samples are only for a quick picture that is replaced soon: leave out the last few percent
+   * of the paths, that bounce much longer than the others (glass, hair). */
+  bool use_quick_samples = false;
+
+  /* Stop at once, also in the middle of paths: the render buffers are not used any more. */
+  std::function<bool()> abort_requested_cb;
+
   virtual void destroy_gpu_resources(PathTraceDisplay *display) = 0;
 
   /* Copy data from/to given render buffers.

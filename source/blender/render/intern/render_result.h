@@ -43,6 +43,10 @@ struct RenderResult *render_result_new(struct Render *re,
 
 void render_result_passes_allocated_ensure(struct RenderResult *rr);
 
+/** Set a pass to displayed pixels (half float RGBA) of any size, see
+ * #RE_engine_set_displayed_result. */
+void render_pass_set_displayed(RenderPass &rpass, const uint16_t *pixels, int2 size);
+
 /**
  * True when the result has the size of the frame while a region of it is rendered: the result
  * kept from the previous render by an interactive render (#RE_render_keep_result_get), so that

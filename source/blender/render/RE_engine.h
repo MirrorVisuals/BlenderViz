@@ -280,6 +280,21 @@ void RE_engine_tag_display_ready(RenderEngine *engine);
  * with motion blur, which needs the animation. Set before the render starts.
  */
 void RE_engine_keep_edits_set(Set<const ID *> &&ids);
+/**
+ * Set the Combined pass of the result to what the engine displayed (half float RGBA with the Light
+ * Mix, at any size), for an interactive render that is stopped before it has a full result.
+ */
+void RE_engine_set_displayed_result(RenderEngine *engine,
+                                    const char *layername,
+                                    const char *viewname,
+                                    const uint16_t *pixels,
+                                    int width,
+                                    int height);
+/**
+ * The display of the engine is about to be freed: an interactive render shows the result from now
+ * on. Waits for a draw in progress.
+ */
+void RE_engine_display_finish(RenderEngine *engine);
 /** Whether the final render in progress shows pixels of its own yet. Cleared when it starts. */
 void RE_engine_display_ready_clear();
 bool RE_engine_display_ready_get();

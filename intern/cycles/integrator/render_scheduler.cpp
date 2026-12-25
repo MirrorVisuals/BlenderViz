@@ -138,7 +138,15 @@ void RenderScheduler::reset(const BufferParams &buffer_params)
 
   /* In background mode never do lower resolution render preview, as it is not really supported
    * by the software. */
-  if (background_ || start_resolution_divider_ == 0) {
+  if (background_interactive_) {
+    /* Slow scenes get a first picture at a lower resolution, to follow changes. It is only for the
+     * display, the software gets the result at the full resolution. */
+    state_.user_is_navigating = true;
+    state_.resolution_divider = pixel_size_ * ((interactive_sample_time_ > 0.8) ? 4 :
+                                               (interactive_sample_time_ > 0.15) ? 2 :
+                                                                                   1);
+  }
+  else if (background_ || start_resolution_divider_ == 0) {
     state_.resolution_divider = 1;
   }
   else {
@@ -337,6 +345,9 @@ RenderWork RenderScheduler::get_render_work()
       /* Don't progress the resolution divider as the user is currently navigating in the scene. */
       state_.user_is_navigating = false;
     }
+    else if (background_interactive_) {
+      state_.resolution_divider = pixel_size_;
+    }
     else if (default_start_resolution_divider_ != 0) {
       /* If the resolution divider is greater than or equal to default_start_resolution_divider_,
        * drop the resolution divider down to 4. This is so users with slow hardware and thus high
@@ -520,6 +531,7 @@ void RenderScheduler::report_path_trace_time(const RenderWork &render_work,
   if (work_is_usable_for_first_render_estimation(render_work)) {
     first_render_time_.path_trace_per_sample = final_time_approx /
                                                render_work.path_trace.num_samples;
+    interactive_sample_time_ = first_render_time_.path_trace_per_sample;
   }
 
   if (work_report_reset_average(render_work)) {

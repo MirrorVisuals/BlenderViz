@@ -22,6 +22,10 @@ class BlenderOutputDriver : public OutputDriver {
   void write_render_tile(const Tile &tile) override;
   bool update_render_tile(const Tile &tile) override;
   bool use_update_for_display() const override;
+  void write_display_pixels(const half4 *pixels,
+                            const int2 size,
+                            const string_view layer,
+                            const string_view view) override;
   bool read_render_tile(const Tile &tile) override;
 
   /* Called on the full-frame Combined pass, and on that of each light group, before it is

@@ -82,7 +82,12 @@ struct RenderPass {
   bool light_mix_denoised;
   /** Light Mix: the light groups have all the light of this (denoised Combined) pass. */
   bool light_mix_complete;
-  char _pad0[2];
+  /**
+   * Light Mix: the pixels are what was displayed, with the mix, see
+   * #RE_engine_set_displayed_result. They are not mixed again.
+   */
+  bool light_mix_displayed;
+  char _pad0[1];
 
   /**
    * Light Mix: the Combined pass as rendered, while the pass itself has the Light Mix applied
@@ -457,6 +462,13 @@ bool RE_render_pause_get();
  */
 void RE_render_keep_result_set(bool keep);
 bool RE_render_keep_result_get();
+
+/**
+ * An interactive render was asked to stop only to start the next one: it does not have to finish
+ * or write its passes, only what it displayed. Cleared when a render starts.
+ */
+void RE_render_restart_set(bool restart);
+bool RE_render_restart_get();
 void RE_prepare_viewlayer_cb(struct Render *re,
                              void *handle,
                              bool (*f)(void *handle, ViewLayer *vl, struct Depsgraph *depsgraph));

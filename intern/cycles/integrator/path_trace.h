@@ -146,6 +146,9 @@ class PathTrace {
   /* Check this while sampling, to stop early with valid render buffers (see
    * #PathTraceWork::is_stop_requested). */
   void set_stop_requested_cb(const std::function<bool()> &stop_requested_cb);
+  /* For an interactive render that is stopped to start the next one: nothing more is rendered,
+   * and what was displayed last is written instead of the passes. */
+  void set_abort_requested_cb(const std::function<bool()> &abort_requested_cb);
 
   /* Copy an entire render buffer to/from the path trace. */
 
@@ -239,6 +242,9 @@ class PathTrace {
   void adaptive_sample(RenderWork &render_work);
   void denoise(const RenderWork &render_work);
   void denoise(const RenderWork &render_work, const LightMix &light_mix);
+  bool is_abort_requested() const;
+  /* Finish a stopped render with what was displayed. False when the passes are to be written. */
+  bool finish_with_display_pixels();
   void denoise_volume_guiding_buffers(const RenderWork &render_work, const bool has_volume);
   void cryptomatte_postprocess(const RenderWork &render_work);
   void update_display(const RenderWork &render_work);
@@ -327,6 +333,7 @@ class PathTrace {
   /* Light Mix which is in the denoised combined pass. */
   LightMix light_mix_denoised_;
   bool background_interactive_ = false;
+  std::function<bool()> abort_requested_cb_;
 
 #if defined(WITH_PATH_GUIDING)
   /* Guiding related attributes */

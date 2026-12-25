@@ -29,6 +29,7 @@
 #include "BKE_camera.h"
 #include "BKE_compositor.hh"
 #include "BKE_global.hh"
+#include "BKE_layer.hh"
 #include "BKE_node.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
@@ -519,6 +520,18 @@ bool RE_render_keep_result_get()
   return g_render_keep_result;
 }
 
+static std::atomic<bool> g_render_restart = false;
+
+void RE_render_restart_set(const bool restart)
+{
+  g_render_restart = restart;
+}
+
+bool RE_render_restart_get()
+{
+  return g_render_restart;
+}
+
 bool RE_engine_test_break(RenderEngine *engine)
 {
   Render *re = engine->re;
@@ -751,8 +764,21 @@ static void engine_depsgraph_update_keep_edits(RenderEngine *engine, const bool 
     }
   }
 
+  const bool is_same_frame = reuse_depsgraph && depsgraph == g_keep_edits_depsgraph &&
+                             frame == g_keep_edits_frame;
+
   BKE_animsys_keep_edits_set(depsgraph, &g_keep_edits_ids);
-  BKE_scene_graph_update_for_newframe_ex(depsgraph, false);
+  if (is_same_frame) {
+    /* Only what was edited. Evaluating the frame again tags everything that is animated as
+     * changed, and then the engine updates all the geometry and materials for every change. */
+    BKE_main_view_layers_synced_ensure(engine->re->main);
+    DEG_graph_relations_update(depsgraph);
+    /* The recalc flags stay, for the engine to see what changed. */
+    DEG_evaluate_on_refresh(depsgraph, DEG_EVALUATE_SYNC_WRITEBACK_YES);
+  }
+  else {
+    BKE_scene_graph_update_for_newframe_ex(depsgraph, false);
+  }
   BKE_animsys_keep_edits_set(nullptr, nullptr);
 
   g_keep_edits_depsgraph = depsgraph;
@@ -811,7 +837,12 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
     }
   }
   else if (RE_render_keep_result_get() && (engine->re->r.mode & R_MBLUR) == 0) {
+    const bool locked = BKE_scene_graph_render_lock(
+        [&]() { return engine->re->display->test_break(); });
     engine_depsgraph_update_keep_edits(engine, reuse_depsgraph);
+    if (locked) {
+      BKE_scene_graph_render_unlock();
+    }
   }
   else {
     /* Go through update with full Python callbacks for regular render. */
@@ -1110,6 +1141,7 @@ static void engine_render_result_move_previous(RenderResult *rr, RenderResult *r
           /* With the Light Mix, the pass as rendered too. */
           rp.light_mix_denoised = rp_prev.light_mix_denoised;
           rp.light_mix_complete = rp_prev.light_mix_complete;
+          rp.light_mix_displayed = rp_prev.light_mix_displayed;
           std::swap(rp.light_mix_base, rp_prev.light_mix_base);
         }
         break;
@@ -1391,10 +1423,41 @@ bool RE_engine_use_result_display(const RenderEngine *engine)
   return RE_render_keep_result_get() && (re->r.mode & R_BORDER) != 0 && (re->r.mode & R_CROP) == 0;
 }
 
+void RE_engine_set_displayed_result(RenderEngine *engine,
+                                    const char *layername,
+                                    const char *viewname,
+                                    const uint16_t *pixels,
+                                    const int width,
+                                    const int height)
+{
+  Render *re = engine->re;
+  if (re == nullptr || width <= 0 || height <= 0) {
+    return;
+  }
+  re_ensure_passes_allocated_thread_safe(re);
+
+  BLI_rw_mutex_lock(&re->resultmutex, THREAD_LOCK_WRITE);
+  RenderLayer *rl = re->result ? RE_GetRenderLayer(re->result, layername) : nullptr;
+  RenderPass *rpass = rl ? RE_pass_find_by_name(rl, RE_PASSNAME_COMBINED, viewname) : nullptr;
+  if (rpass) {
+    render_pass_set_displayed(*rpass, pixels, int2(width, height));
+  }
+  BLI_rw_mutex_unlock(&re->resultmutex);
+}
+
 void RE_engine_tag_display_ready(RenderEngine *engine)
 {
   if ((engine->flag & RE_ENGINE_PREVIEW) == 0 && engine->re) {
     g_engine_display_ready = true;
+  }
+}
+
+void RE_engine_display_finish(RenderEngine *engine)
+{
+  if ((engine->flag & RE_ENGINE_PREVIEW) == 0 && engine->re) {
+    BLI_mutex_lock(&engine->re->engine_draw_mutex);
+    g_engine_display_ready = false;
+    BLI_mutex_unlock(&engine->re->engine_draw_mutex);
   }
 }
 

@@ -386,8 +386,10 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
 
   session->full_buffer_written_cb = [&](string_view filename) { full_buffer_written(filename); };
   if ((b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0) {
+    session->background_abort_cb = [] { return blender::RE_render_restart_get(); };
     session->background_pause_cb = [this] {
-      if (!blender::RE_render_pause_get()) {
+      /* The first picture still comes, there is nothing to mix the lights of before. */
+      if (!blender::RE_render_pause_get() || !blender::RE_engine_display_ready_get()) {
         return false;
       }
       update_light_mix();
@@ -554,6 +556,7 @@ void BlenderSession::render_frame_finish()
   session->set_output_driver(nullptr);
   session->full_buffer_written_cb = nullptr;
   session->background_pause_cb = nullptr;
+  session->background_abort_cb = nullptr;
 
   /* The display driver is the source of drawing context for both drawing and possible graphics
    * interoperability objects in the path trace. Once the frame is finished the OpenGL context
@@ -562,6 +565,7 @@ void BlenderSession::render_frame_finish()
    * Ideally would only do this when OpenGL context is actually destroyed, but there is no way to
    * know when this happens (at least in the code at the time when this comment was written).
    * The penalty of re-creating resources on every frame is unlikely to be noticed. */
+  RE_engine_display_finish(&b_engine);
   display_driver_ = nullptr;
   session->set_display_driver(nullptr);
 

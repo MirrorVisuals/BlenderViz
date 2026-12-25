@@ -485,6 +485,8 @@ class RenderScheduler {
    * #SessionParams::background_interactive. Display updates, denoising and the amount of work
    * scheduled at once follow the viewport. */
   bool background_interactive_;
+  /* Time of the first sample at the full resolution, of the last render that got that far. */
+  double interactive_sample_time_ = 0.0;
 
   /* Until this time the display is updated often. */
   std::atomic<double> fast_display_updates_until_ = 0.0;
