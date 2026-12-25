@@ -352,7 +352,7 @@ jobs:
         with:
           draft: true
           name: BlenderViz ${{ github.ref_name }} (Blender 5.3.1)
-          files: dist/*
+          files: dist/BlenderViz-*
           body: |
             BlenderViz ${{ github.ref_name }}: an experimental fork of Blender 5.3.1 for archviz.
 
