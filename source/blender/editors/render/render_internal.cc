@@ -12,6 +12,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "BLI_listbase.hh"
+#include "BLI_set.hh"
 #include "BLI_math_base.hh"
 #include "BLI_string_utf8.hh"
 #include "BLI_string_utils.hh"
@@ -21,11 +22,14 @@
 
 #include "BLT_translation.hh"
 
+#include "DNA_camera_types.h"
+#include "DNA_light_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_userdef_types.h"
 #include "DNA_view3d_types.h"
 
+#include "BKE_anim_data.hh"
 #include "BKE_callbacks.hh"
 #include "BKE_colortools.hh"
 #include "BKE_compositor.hh"
@@ -44,6 +48,7 @@
 #include "BKE_screen.hh"
 
 #include "DEG_depsgraph.hh"
+#include "DEG_depsgraph_query.hh"
 
 #include "WM_api.hh"
 #include "WM_types.hh"
@@ -897,6 +902,33 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
 
   /* Flush sculpt and editmode changes. */
   ED_editors_flush_edits(bmain);
+
+  if (RE_render_keep_result_get()) {
+    /* Interactive render: show objects, cameras and lights as they are in the interface, also
+     * after changes that have no keyframe. Not the ones disabled there, their values can be of
+     * another frame, and not armatures, their pose needs its animation. */
+    const Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+    Set<const ID *> ids;
+    auto add = [&](const ID &id) {
+      if (BKE_animdata_from_id(&id) && DEG_get_evaluated_id(depsgraph, &id) != &id &&
+          DEG_id_is_fully_evaluated(depsgraph, &id))
+      {
+        ids.add(&id);
+      }
+    };
+    for (const Object &object : bmain->objects) {
+      if (object.pose == nullptr) {
+        add(object.id);
+      }
+    }
+    for (const Camera &camera : bmain->cameras) {
+      add(camera.id);
+    }
+    for (const Light &light : bmain->lights) {
+      add(light.id);
+    }
+    RE_engine_keep_edits_set(std::move(ids));
+  }
 
   /* store spare
    * get view3d layer, local layer, make this nice API call to render

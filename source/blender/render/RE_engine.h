@@ -14,6 +14,7 @@
 #include "RE_bake.h"
 #include "RNA_types.hh"
 
+#include "BLI_set.hh"
 #include "BLI_threads.hh"
 
 namespace blender {
@@ -272,6 +273,13 @@ bool RE_engine_draw_acquire(struct Render *re);
  * previous result, instead of an empty display at the start of every render.
  */
 void RE_engine_tag_display_ready(RenderEngine *engine);
+/**
+ * For an interactive render (#RE_render_keep_result_get): the animated objects, cameras and
+ * lights that are evaluated in the interface at the current frame. They are rendered as they are
+ * there, with changes that have no keyframe, instead of jumping back to their animation. Not
+ * with motion blur, which needs the animation. Set before the render starts.
+ */
+void RE_engine_keep_edits_set(Set<const ID *> &&ids);
 /** Whether the final render in progress shows pixels of its own yet. Cleared when it starts. */
 void RE_engine_display_ready_clear();
 bool RE_engine_display_ready_get();

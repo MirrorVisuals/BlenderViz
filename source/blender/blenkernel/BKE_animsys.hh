@@ -12,6 +12,7 @@
 
 #include "BLI_bit_vector.hh"
 #include "BLI_map.hh"
+#include "BLI_set.hh"
 #include "BLI_span.hh"
 #include "BLI_string.hh"
 #include "BLI_sys_types.hh" /* for bool */
@@ -363,6 +364,12 @@ void animsys_evaluate_action_group(PointerRNA *ptr,
 /* ------------ Evaluation API --------------- */
 
 void BKE_animsys_eval_animdata(Depsgraph *depsgraph, ID *id);
+/**
+ * While set, the animation of these (original) data-blocks is not evaluated in this dependency
+ * graph: they keep the values of the original data, with changes that have no keyframe. Used by
+ * the interactive render, see #RE_engine_keep_edits_set. Null to clear.
+ */
+void BKE_animsys_keep_edits_set(const Depsgraph *depsgraph, const Set<const ID *> *ids);
 void BKE_animsys_eval_driver_unshare(Depsgraph *depsgraph, ID *id);
 void BKE_animsys_eval_driver(Depsgraph *depsgraph, ID *id, int driver_index, FCurve *fcu_orig);
 

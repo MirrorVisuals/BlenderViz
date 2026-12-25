@@ -1606,7 +1606,11 @@ static void do_render_full_pipeline(Render *re)
 
   re->display->current_scene_update_cb(re->display->suh, re->scene);
 
-  BKE_scene_camera_switch_update(re->scene);
+  /* An interactive render uses the camera chosen in the interface, which already follows the
+   * markers when the frame changes. */
+  if (!RE_render_keep_result_get()) {
+    BKE_scene_camera_switch_update(re->scene);
+  }
 
   re->i.starttime = BLI_time_now_seconds();
 
@@ -1993,7 +1997,9 @@ void RE_SetReports(Render *re, ReportList *reports)
 static void render_update_depsgraph(Render *re)
 {
   Scene *scene = re->scene;
-  BKE_scene_camera_switch_update(re->scene);
+  if (!RE_render_keep_result_get()) {
+    BKE_scene_camera_switch_update(re->scene);
+  }
   DEG_evaluate_on_framechange(re->pipeline_depsgraph, BKE_scene_frame_get(scene));
   BKE_scene_update_sound(re->pipeline_depsgraph, re->main);
 }

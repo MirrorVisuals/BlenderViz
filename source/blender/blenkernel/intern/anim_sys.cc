@@ -3774,8 +3774,21 @@ void BKE_animsys_evaluate_animdata(ID *id,
 /* ************** */
 /* Evaluation API */
 
+static const Depsgraph *g_keep_edits_depsgraph = nullptr;
+static const Set<const ID *> *g_keep_edits_ids = nullptr;
+
+void BKE_animsys_keep_edits_set(const Depsgraph *depsgraph, const Set<const ID *> *ids)
+{
+  g_keep_edits_ids = ids;
+  g_keep_edits_depsgraph = ids ? depsgraph : nullptr;
+}
+
 void BKE_animsys_eval_animdata(Depsgraph *depsgraph, ID *id)
 {
+  if (depsgraph == g_keep_edits_depsgraph && g_keep_edits_ids->contains(DEG_get_original_id(id))) {
+    return;
+  }
+
   float ctime = DEG_get_ctime(depsgraph);
   AnimData *adt = BKE_animdata_from_id(id);
   /* XXX: this is only needed for flushing RNA updates,

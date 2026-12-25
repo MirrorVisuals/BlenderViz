@@ -17,6 +17,7 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_math_bits.hh"
+#include "BLI_set.hh"
 #include "BLI_string.hh"
 #include "BLI_time.hh"
 #include "BLI_utildefines.hh"
@@ -24,6 +25,7 @@
 #include "DNA_layer_types.h"
 #include "DNA_object_types.h"
 
+#include "BKE_animsys.hh"
 #include "BKE_camera.h"
 #include "BKE_compositor.hh"
 #include "BKE_global.hh"
@@ -721,6 +723,42 @@ static bool engine_keep_depsgraph(RenderEngine *engine)
 }
 
 /* Depsgraph */
+static Set<const ID *> g_keep_edits_ids;
+/* What the kept dependency graph was last evaluated for, with the changes of the interface. */
+static const Depsgraph *g_keep_edits_depsgraph = nullptr;
+static float g_keep_edits_frame = 0.0f;
+
+void RE_engine_keep_edits_set(Set<const ID *> &&ids)
+{
+  g_keep_edits_ids = std::move(ids);
+}
+
+/* Evaluate for an interactive render, see #RE_engine_keep_edits_set. */
+static void engine_depsgraph_update_keep_edits(RenderEngine *engine, const bool reuse_depsgraph)
+{
+  Depsgraph *depsgraph = engine->depsgraph;
+  const float frame = BKE_scene_frame_get(engine->re->scene);
+
+  if (reuse_depsgraph && (depsgraph != g_keep_edits_depsgraph || frame != g_keep_edits_frame)) {
+    /* It has the values of another frame or of the animation: get the ones of the interface. */
+    for (const ID *id : g_keep_edits_ids) {
+      DEG_graph_id_tag_update(engine->re->main,
+                              depsgraph,
+                              const_cast<ID *>(id),
+                              ID_RECALC_SYNC_TO_EVAL | (GS(id->name) == ID_OB ?
+                                                            ID_RECALC_TRANSFORM :
+                                                            ID_RECALC_PARAMETERS));
+    }
+  }
+
+  BKE_animsys_keep_edits_set(depsgraph, &g_keep_edits_ids);
+  BKE_scene_graph_update_for_newframe_ex(depsgraph, false);
+  BKE_animsys_keep_edits_set(nullptr, nullptr);
+
+  g_keep_edits_depsgraph = depsgraph;
+  g_keep_edits_frame = frame;
+}
+
 static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
 {
   Main *bmain = engine->re->main;
@@ -772,9 +810,13 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
       DRW_render_context_disable(engine->re);
     }
   }
+  else if (RE_render_keep_result_get() && (engine->re->r.mode & R_MBLUR) == 0) {
+    engine_depsgraph_update_keep_edits(engine, reuse_depsgraph);
+  }
   else {
     /* Go through update with full Python callbacks for regular render. */
     BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
+    g_keep_edits_depsgraph = nullptr;
   }
 
   engine->has_grease_pencil = DRW_render_check_grease_pencil(engine->depsgraph);
@@ -810,8 +852,11 @@ void RE_engine_frame_set(RenderEngine *engine, int frame, float subframe)
   CLAMP(cfra, MINAFRAME, MAXFRAME);
   BKE_scene_frame_set(re->scene, cfra);
   BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
+  g_keep_edits_depsgraph = nullptr;
 
-  BKE_scene_camera_switch_update(re->scene);
+  if (!RE_render_keep_result_get()) {
+    BKE_scene_camera_switch_update(re->scene);
+  }
 }
 
 /* Bake */
