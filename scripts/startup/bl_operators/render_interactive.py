@@ -127,7 +127,9 @@ def _ensure_light_groups(scene, *, only_new=False):
     window = _window(scene)
     view_layer = window.view_layer if window is not None else scene.view_layers[0]
     if not only_new or light_mix.has_light_without_group(scene, view_layer):
-        light_mix.ensure_light_groups(scene, view_layer)
+        if light_mix.ensure_light_groups(scene, view_layer):
+            # Evaluate them now: seen later, they would start the render again right away.
+            view_layer.update()
 
 
 def _set_dirty(scene):

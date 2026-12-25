@@ -219,7 +219,11 @@ void BlenderSession::reset_session(blender::Main &b_data, blender::Depsgraph &b_
       use_developer_ui,
       session_params.background_interactive);
 
-  if (scene->params.modified(scene_params) || session->params.modified(session_params) ||
+  /* Part of the scene is missing when the last render was canceled while it was handed over. */
+  const bool is_incomplete = is_sync_cancelled_.exchange(false);
+
+  if (is_incomplete || scene->params.modified(scene_params) ||
+      session->params.modified(session_params) ||
       (this->b_render->mode & blender::R_PERSISTENT_DATA) == 0)
   {
     /* if scene or session parameters changed, it's easier to simply re-create
@@ -441,6 +445,7 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
 
     /* update scene */
     sync->sync_camera(*b_render, width, height, b_rview_name.c_str());
+    is_syncing_ = true;
     sync->sync_data(*b_render,
                     *b_depsgraph,
                     b_screen,
@@ -449,6 +454,7 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
                     width,
                     height,
                     session_params.denoise_device);
+    is_syncing_ = false;
 
     /* At the moment we only free if we are not doing multi-view
      * (or if we are rendering the last view). See #58142/D4239 for discussion.
@@ -1174,8 +1180,16 @@ void BlenderSession::test_cancel()
 {
   /* test if we need to cancel rendering */
   if (background) {
+    /* An interactive render hands the whole scene over first, however soon it is started again:
+     * the next render only updates what changed, objects left out now would stay missing. */
+    if (is_syncing_ && blender::RE_render_keep_result_get()) {
+      return;
+    }
     /* A pause is handled between works, see #Session::background_pause_cb. */
     if (RE_engine_test_break_no_pause(&b_engine)) {
+      if (is_syncing_) {
+        is_sync_cancelled_ = true;
+      }
       session->progress.set_cancel("Cancelled");
     }
   }

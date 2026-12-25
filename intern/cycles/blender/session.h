@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "device/device.h"
 
 #include "scene/scene.h"
@@ -112,6 +114,12 @@ class BlenderSession {
   string b_rview_name;
 
   string last_status;
+
+  /* The scene is being handed over to Cycles by #render. */
+  std::atomic<bool> is_syncing_ = false;
+  /* The render was canceled meanwhile, so the scene is incomplete. */
+  std::atomic<bool> is_sync_cancelled_ = false;
+
   string last_error;
   double last_progress;
   double last_status_time;
