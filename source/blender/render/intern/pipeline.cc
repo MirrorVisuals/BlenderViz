@@ -564,6 +564,9 @@ void RE_FreeAllRender()
 
   RE_FreeInteractiveCompositorRenders();
 
+  /* Static, so on exit it would be freed after the allocator has shut down. */
+  RE_engine_keep_edits_set({});
+
 #ifdef WITH_FREESTYLE
   /* finalize Freestyle */
   FRS_exit();
