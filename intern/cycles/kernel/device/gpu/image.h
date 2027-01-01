@@ -18,40 +18,44 @@ ccl_device_inline float frac(const float x, ccl_private int *ix)
   return x - (float)i;
 }
 
+/* The cubic helpers below must be force inlined. When the CUDA 12.8 compiler keeps them as
+ * separate functions on Blackwell, bicubic lookups return wrong values for some pixels (bright or
+ * dark specks). Inlining only #kernel_image_interp_bicubic (see #161492) is not enough here. */
+
 /* w0, w1, w2, and w3 are the four cubic B-spline basis functions. */
-ccl_device float cubic_w0(const float a)
+ccl_device_forceinline float cubic_w0(const float a)
 {
   return (1.0f / 6.0f) * (a * (a * (-a + 3.0f) - 3.0f) + 1.0f);
 }
-ccl_device float cubic_w1(const float a)
+ccl_device_forceinline float cubic_w1(const float a)
 {
   return (1.0f / 6.0f) * (a * a * (3.0f * a - 6.0f) + 4.0f);
 }
-ccl_device float cubic_w2(const float a)
+ccl_device_forceinline float cubic_w2(const float a)
 {
   return (1.0f / 6.0f) * (a * (a * (-3.0f * a + 3.0f) + 3.0f) + 1.0f);
 }
-ccl_device float cubic_w3(const float a)
+ccl_device_forceinline float cubic_w3(const float a)
 {
   return (1.0f / 6.0f) * (a * a * a);
 }
 
 /* g0 and g1 are the two amplitude functions. */
-ccl_device float cubic_g0(const float a)
+ccl_device_forceinline float cubic_g0(const float a)
 {
   return cubic_w0(a) + cubic_w1(a);
 }
-ccl_device float cubic_g1(const float a)
+ccl_device_forceinline float cubic_g1(const float a)
 {
   return cubic_w2(a) + cubic_w3(a);
 }
 
 /* h0 and h1 are the two offset functions */
-ccl_device float cubic_h0(const float a)
+ccl_device_forceinline float cubic_h0(const float a)
 {
   return (cubic_w1(a) / cubic_g0(a)) - 1.0f;
 }
-ccl_device float cubic_h1(const float a)
+ccl_device_forceinline float cubic_h1(const float a)
 {
   return (cubic_w3(a) / cubic_g1(a)) + 1.0f;
 }
