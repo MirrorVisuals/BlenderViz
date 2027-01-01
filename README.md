@@ -444,6 +444,26 @@ sidebars, and in a Light Mix button of the Image Editor header.
 - **From the Light Mix add-on:** Import Light Mix Add-on Mix takes over its settings and
   removes its compositor nodes. Disable the add-on afterwards.
 
+### Cycles: Light Bake for real-time engines (experimental)
+
+Render Properties > **Light Bake for Real Time**. Bakes the light of every light group into its own
+picture, so an engine or a web page can still dim and switch the lights of a baked scene. Code in
+`scripts/startup/viz_light_bake.py`.
+
+- **One picture per light group** (half float EXR, all objects in one atlas): the groups of Light
+  Mix, or Sun, Lights, Emission (glowing materials) and World where nothing is assigned. In the
+  engine: `base colour * (slider 1 * picture 1 + slider 2 * picture 2 + ...)`.
+- **Meshes** as FBX or glTF, with modifiers applied. The second UV map is for the light.
+  `light_bake.json` lists the pictures, the lights in each and what was not baked.
+- **Runs in the background** on a temporary copy: the scene is not changed, work goes on meanwhile.
+- **Sun: Bounce Light Only** for engines that draw the sun and its shadow in real time.
+- **Not baked:** glass, objects with instances (scatters) and objects above **Max Faces**. They
+  still give shadow and bounce light.
+- **Known limits:** one atlas of up to 8192 px for everything; light only, no reflections and no
+  direction for normal maps; materials that use Object or Generated coordinates bounce a slightly
+  different colour; light linking is ignored on baked objects; dim corners need more than the
+  default 256 samples. The engine material is up to you.
+
 ### Cycles: Sky clouds
 
 World Properties > Clouds (or the Sky Texture node, Single and Multiple Scattering): cirrus as
