@@ -1474,8 +1474,8 @@ class BCR_OT_BatchRender(Operator):
         scene.camera = setup.camera
 
         # Apply world if set
-        if setup.world:
-            scene.world = setup.world
+        # Without a world of its own, a setup uses the world of the scene, not the one of the setup before it.
+        scene.world = setup.world or self._originals.get('world', scene.world)
 
         for vl in scene.view_layers:
             vl.use = (vl.name == setup.view_layer_name)
