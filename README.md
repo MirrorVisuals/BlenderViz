@@ -464,6 +464,43 @@ picture, so an engine or a web page can still dim and switch the lights of a bak
   different colour; light linking is ignored on baked objects; dim corners need more than the
   default 256 samples. The engine material is up to you.
 
+### Cycles: DEYES denoiser for animations (experimental)
+
+Render Properties > **DEYES Animation Denoiser**. Renders the frame range with few samples and cleans it
+with [DEYES](https://github.com/vibe007/DEYES) by Vaibhav Vavilala and D. A. Forsyth, which also looks at
+the frames before and after. Code in `scripts/startup/viz_deyes/`.
+
+- **Result:** `denoised/` with linear EXR frames, `png/` with the color management of the scene, and
+  `frames/` with the noisy frames, for **Denoise Again** with the other model. About 80 MB a frame in Full HD.
+- **Runs in the background** on a temporary copy: the scene is not changed. With Overwrite off in the
+  output settings, a stopped render goes on where it was.
+- **Cleaner in fog, grass and depth of field:** albedo and normal go through Open Image Denoise first.
+- **Measured** on one exterior with a moving camera, 4 samples, PSNR against a clean render: OptiX 30.3,
+  Open Image Denoise 30.7, DEYES 32.6, with about half the flicker. In a simple scene with moving objects
+  DEYES and Open Image Denoise were equal.
+- **Graphics memory:** Best needs about 8 GB in Full HD and 14 GB in 2560 x 1440, and does not fit in
+  32 GB in 4K. Light needs 20 GB in 4K.
+- **Known limits:** perspective cameras only; no motion blur, no transparent background, no compositing
+  (use the EXR frames for that). Moving instances and bending objects work, their depth is estimated.
+
+DEYES is not part of BlenderViz. The code is Apache 2.0, the models are under the DINOv3 License of Meta:
+read it before you use them. To install it on Windows with an NVIDIA card, Git and Python 3.11:
+
+```
+git clone https://github.com/vibe007/DEYES
+cd DEYES
+py -3.11 -m venv venv
+venv\Scripts\pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu128
+venv\Scripts\pip install transformers==4.57.3 numpy "OpenEXR>=3.3"
+```
+
+Then put `deyes_default.pt` and `deyes_interactive.pt` from the
+[models page](https://huggingface.co/vv1233/DEYES) into the folder `weights`, and choose the DEYES folder
+in the panel.
+
+`scripts/startup/viz_deyes/run.py` works without Blender. The top of the file describes the frames it
+reads, for use with other renderers.
+
 ### Cycles: Sky clouds
 
 World Properties > Clouds (or the Sky Texture node, Single and Multiple Scattering): cirrus as

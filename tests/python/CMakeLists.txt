@@ -817,6 +817,11 @@ add_blender_test(
 )
 
 add_blender_test(
+  viz_deyes
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_viz_deyes.py
+)
+
+add_blender_test(
   batch_render
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_batch_render.py
 )
